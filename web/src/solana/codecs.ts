@@ -190,11 +190,23 @@ function requireU64(value: bigint, label: string): bigint {
   return value;
 }
 
+const MAX_INT64 = (1n << 63n) - 1n;
+
 function requireI64(value: bigint, label: string): bigint {
-  if (typeof value !== "bigint" || value < -(1n << 63n) || value > (1n << 63n) - 1n) {
+  if (typeof value !== "bigint" || value < -(1n << 63n) || value > MAX_INT64) {
     throw new SolanaCodecError(`${label} must be an i64 bigint, got: ${String(value)}`);
   }
   return value;
+}
+
+function requireU64FittingI64(value: bigint, label: string): bigint {
+  const u64 = requireU64(value, label);
+  if (u64 > MAX_INT64) {
+    throw new SolanaCodecError(
+      `${label} must fit in an i64 (<= ${MAX_INT64}), got: ${String(value)}`,
+    );
+  }
+  return u64;
 }
 
 function requireI32(value: number, label: string): number {
@@ -414,13 +426,18 @@ class BorshWriter {
         if (mode === undefined) {
           throw new SolanaCodecError(`Unknown PriceMode: ${String(config.mode)}`);
         }
+        const maxStaleness = requireU64FittingI64(config.maxStaleness, "PythPrice.maxStaleness");
+        const touchChallengeWindow = requireU64FittingI64(
+          config.touchChallengeWindow,
+          "PythPrice.touchChallengeWindow",
+        );
         this.u8(2).raw(feedId);
         this.i64(config.targetPrice, "PythPrice.targetPrice");
         this.i32(config.expectedExpo, "PythPrice.expectedExpo");
         this.u64(config.maxConf, "PythPrice.maxConf");
         this.u8(mode);
-        this.u64(config.maxStaleness, "PythPrice.maxStaleness");
-        this.u64(config.touchChallengeWindow, "PythPrice.touchChallengeWindow");
+        this.u64(maxStaleness, "PythPrice.maxStaleness");
+        this.u64(touchChallengeWindow, "PythPrice.touchChallengeWindow");
         return this;
       }
       default: {

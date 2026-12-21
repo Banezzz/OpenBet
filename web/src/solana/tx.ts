@@ -86,6 +86,9 @@ export function buildEd25519VerifyInstruction(
   if (!Array.isArray(entries) || entries.length === 0) {
     throw new SolanaCodecError("Ed25519SigVerify requires at least one signature entry");
   }
+  if (entries.length > 255) {
+    throw new SolanaCodecError("Ed25519SigVerify supports at most 255 signature entries");
+  }
   if (!isPrintableAscii(sharedMessageUtf8) || sharedMessageUtf8.length === 0) {
     throw new SolanaCodecError(
       "Ed25519SigVerify messages must be non-empty printable ASCII UTF-8 (see solana/SPEC.md §3)",

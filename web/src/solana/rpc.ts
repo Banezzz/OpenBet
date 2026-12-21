@@ -41,7 +41,14 @@ import {
   type VoteTallyAccountData,
   type WitnessSetAccountData,
 } from "./codecs";
-import { derivePositionPda, deriveProgramDataAddress, deriveTallyPda } from "./pda";
+import {
+  deriveBetPda,
+  derivePositionPda,
+  derivePoolPda,
+  deriveProgramDataAddress,
+  deriveTallyPda,
+  deriveWitnessSetPda,
+} from "./pda";
 
 /** Base64-encoded account payload as returned by `getAccountInfo`. */
 export interface SolanaRpcAccountInfo {
@@ -613,14 +620,52 @@ export class SolanaRpcClient {
     return markets;
   }
 
-  async getBetAccount(betPda: string): Promise<BetAccountData | null> {
-    const data = await this.getAccountData(betPda);
-    return data === null ? null : decodeBetAccount(data);
+  async getBetAccount(
+    betPda: string,
+    expectedProgramId?: string,
+  ): Promise<BetAccountData | null> {
+    const info = await this.getAccountInfo(betPda);
+    if (info === null) return null;
+    if (expectedProgramId === undefined) return decodeBetAccount(info.data);
+
+    const program = requirePubkey(expectedProgramId, "expectedProgramId");
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${betPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    const bet = decodeBetAccount(info.data);
+    const canonicalPda = requirePubkey(betPda, "betPda");
+    if (deriveBetPda(program, bet.maker, bet.betSeed) !== canonicalPda) {
+      throw new SolanaRpcError(
+        `BetAccount ${canonicalPda} is not the canonical PDA for maker ${bet.maker} and betSeed ${bet.betSeed}`,
+      );
+    }
+    return bet;
   }
 
-  async getPoolAccount(poolPda: string): Promise<PoolAccountData | null> {
-    const data = await this.getAccountData(poolPda);
-    return data === null ? null : decodePoolAccount(data);
+  async getPoolAccount(
+    poolPda: string,
+    expectedProgramId?: string,
+  ): Promise<PoolAccountData | null> {
+    const info = await this.getAccountInfo(poolPda);
+    if (info === null) return null;
+    if (expectedProgramId === undefined) return decodePoolAccount(info.data);
+
+    const program = requirePubkey(expectedProgramId, "expectedProgramId");
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${poolPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    const pool = decodePoolAccount(info.data);
+    const canonicalPda = requirePubkey(poolPda, "poolPda");
+    if (derivePoolPda(program, pool.creator, pool.poolSeed) !== canonicalPda) {
+      throw new SolanaRpcError(
+        `PoolAccount ${canonicalPda} is not the canonical PDA for creator ${pool.creator} and poolSeed ${pool.poolSeed}`,
+      );
+    }
+    return pool;
   }
 
   async getPoolPositionAccount(
@@ -628,14 +673,40 @@ export class SolanaRpcClient {
     poolPda: string,
     bettor: string,
   ): Promise<PoolPositionAccountData | null> {
-    const positionPda = derivePositionPda(programId, poolPda, bettor);
-    const data = await this.getAccountData(positionPda);
-    return data === null ? null : decodePoolPositionAccount(data);
+    const program = requirePubkey(programId, "programId");
+    const positionPda = derivePositionPda(program, poolPda, bettor);
+    const info = await this.getAccountInfo(positionPda);
+    if (info === null) return null;
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${positionPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    return decodePoolPositionAccount(info.data);
   }
 
-  async getWitnessSetAccount(witnessSetPda: string): Promise<WitnessSetAccountData | null> {
-    const data = await this.getAccountData(witnessSetPda);
-    return data === null ? null : decodeWitnessSetAccount(data);
+  async getWitnessSetAccount(
+    witnessSetPda: string,
+    expectedProgramId?: string,
+  ): Promise<WitnessSetAccountData | null> {
+    const info = await this.getAccountInfo(witnessSetPda);
+    if (info === null) return null;
+    if (expectedProgramId === undefined) return decodeWitnessSetAccount(info.data);
+
+    const program = requirePubkey(expectedProgramId, "expectedProgramId");
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${witnessSetPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    const witnessSet = decodeWitnessSetAccount(info.data);
+    const canonicalPda = requirePubkey(witnessSetPda, "witnessSetPda");
+    if (deriveWitnessSetPda(program, witnessSet.creator, witnessSet.setSeed) !== canonicalPda) {
+      throw new SolanaRpcError(
+        `WitnessSetAccount ${canonicalPda} is not the canonical PDA for creator ${witnessSet.creator} and setSeed ${witnessSet.setSeed}`,
+      );
+    }
+    return witnessSet;
   }
 
   async getVoteTallyAccount(
@@ -643,9 +714,16 @@ export class SolanaRpcClient {
     marketPda: string,
     outcome: number,
   ): Promise<VoteTallyAccountData | null> {
-    const tallyPda = deriveTallyPda(programId, marketPda, outcome);
-    const data = await this.getAccountData(tallyPda);
-    return data === null ? null : decodeVoteTallyAccount(data);
+    const program = requirePubkey(programId, "programId");
+    const tallyPda = deriveTallyPda(program, marketPda, outcome);
+    const info = await this.getAccountInfo(tallyPda);
+    if (info === null) return null;
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${tallyPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    return decodeVoteTallyAccount(info.data);
   }
 
   /**

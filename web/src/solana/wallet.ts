@@ -7,7 +7,7 @@
  */
 
 import { decodeBase58, encodeBase58, parseSolanaPubkey } from "./base58";
-import { PACKET_DATA_SIZE } from "./tx";
+import { PACKET_DATA_SIZE, serializeLegacyTransactionPacket } from "./tx";
 
 export interface SolanaWalletPublicKey {
   toBase58(): string;
@@ -210,6 +210,18 @@ export interface LegacyWalletTransactionAdapter {
   serialize(): Uint8Array;
 }
 
+function decodeShortVecPrefix(packet: Uint8Array): { value: number; byteLength: number } {
+  let value = 0;
+  let shift = 0;
+  for (let index = 0; index < packet.length && index < 3; index += 1) {
+    const byte = packet[index];
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) return { value, byteLength: index + 1 };
+    shift += 7;
+  }
+  throw new SolanaWalletError("Unsigned transaction packet has a truncated shortvec signature count");
+}
+
 export function createLegacyWalletTransactionAdapter(
   unsignedPacket: Uint8Array,
   requiredSignatures = 1,
@@ -225,10 +237,31 @@ export function createLegacyWalletTransactionAdapter(
       `Unsigned transaction packet is ${unsignedPacket.length} bytes, exceeding the ${PACKET_DATA_SIZE}-byte limit`,
     );
   }
+  if (!Number.isInteger(requiredSignatures) || requiredSignatures < 0 || requiredSignatures > 255) {
+    throw new SolanaWalletError(
+      `requiredSignatures must be an integer in 0..=255, got: ${String(requiredSignatures)}`,
+    );
+  }
+  const { value: sigCount, byteLength: shortVecByteLength } = decodeShortVecPrefix(unsignedPacket);
+  if (sigCount !== requiredSignatures) {
+    throw new SolanaWalletError(
+      `Unsigned transaction packet declares ${sigCount} signatures but ${requiredSignatures} were required`,
+    );
+  }
+  const signatureSectionLength = shortVecByteLength + 64 * sigCount;
+  if (unsignedPacket.length <= signatureSectionLength) {
+    throw new SolanaWalletError(
+      "Unsigned transaction packet does not contain a serialized message after its signature section",
+    );
+  }
+  const messageBytes = unsignedPacket.slice(signatureSectionLength);
+  const signatures = Array.from({ length: sigCount }, (_, index) =>
+    unsignedPacket.slice(shortVecByteLength + 64 * index, shortVecByteLength + 64 * (index + 1)),
+  );
   return {
     version: "legacy",
-    signatures: Array.from({ length: requiredSignatures }, () => new Uint8Array(64)),
-    serialize: () => new Uint8Array(unsignedPacket),
+    signatures,
+    serialize: () => serializeLegacyTransactionPacket(messageBytes, signatures),
   };
 }
 

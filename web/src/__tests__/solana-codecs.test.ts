@@ -2,6 +2,8 @@ import { ed25519 } from "@noble/curves/ed25519";
 import { sha256 } from "@noble/hashes/sha2";
 import { describe, expect, it } from "vitest";
 
+import { formatTemplate } from "../i18n";
+import { en as enDictionary } from "../i18n/en";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   BET_DISCRIMINATOR,
@@ -39,6 +41,7 @@ import {
   decodePoolAccount,
   decodePoolPositionAccount,
   decodePriceUpdateV2,
+  decodeSolanaOpenBetError,
   decodeVoteTallyAccount,
   decodeWitnessSetAccount,
   deriveAssociatedTokenAddress,
@@ -64,6 +67,7 @@ import {
   encodeU64LE,
   encodeVoteTallyAccount,
   encodeWitnessSetAccount,
+  extractSolanaOpenBetErrorCode,
   findProgramAddressSync,
   formatSolanaMutualResolveMessage,
   formatSolanaPoolInviteMessage,
@@ -94,8 +98,10 @@ import {
   serializeSolanaWitnessVoteTicket,
   signSolanaOffchainMessage,
   SolanaBlockhashExpiredError,
+  SolanaCodecError,
   SolanaPacketTooLargeError,
   SolanaRpcClient,
+  SolanaRpcError,
   SolanaTransactionError,
   solanaAccount,
   SYS_PROGRAM_ID,
@@ -787,6 +793,31 @@ describe("OpenBetInstruction encodings", () => {
       }),
     ).toThrow(/outcomeOrFlag/);
   });
+
+  it("rejects Pyth maxStaleness and touchChallengeWindow beyond i64::MAX", () => {
+    const base = sampleResolverPyth();
+    if (base.kind !== "PythPrice") throw new Error("expected PythPrice resolver");
+    const encodeWith = (overrides: Partial<typeof base.config>) =>
+      encodeOpenBetInstruction({
+        name: "CreatePool",
+        poolSeed: 1n,
+        gateSigner: SYS_PROGRAM_ID,
+        bettingCloseTime: 1n,
+        expiry: 2n,
+        resolveDeadline: 3n,
+        numOutcomes: 2,
+        maxStakePerUser: 0n,
+        termsHash: TERMS_HASH,
+        resolver: { kind: "PythPrice", config: { ...base.config, ...overrides } },
+      });
+    const maxI64 = (1n << 63n) - 1n;
+
+    expect(() => encodeWith({ maxStaleness: maxI64 + 1n })).toThrow(SolanaCodecError);
+    expect(() => encodeWith({ maxStaleness: maxI64 + 1n })).toThrow(/maxStaleness/);
+    expect(() => encodeWith({ touchChallengeWindow: maxI64 + 1n })).toThrow(SolanaCodecError);
+    expect(() => encodeWith({ touchChallengeWindow: maxI64 + 1n })).toThrow(/touchChallengeWindow/);
+    expect(() => encodeWith({ maxStaleness: maxI64, touchChallengeWindow: maxI64 })).not.toThrow();
+  });
 });
 
 describe("instruction account-meta builders", () => {
@@ -1464,6 +1495,16 @@ describe("ed25519 verify instruction and legacy transaction compilation", () => 
     expect(() => buildEd25519VerifyInstruction([voteEntry(31)], "bad\u0000message")).toThrow(
       /printable ASCII/,
     );
+    const tooManyEntries = Array.from({ length: 256 }, () => ({
+      pubkey: MAKER,
+      signature: new Uint8Array(64),
+    }));
+    expect(() => buildEd25519VerifyInstruction(tooManyEntries, sharedMessage)).toThrow(
+      SolanaCodecError,
+    );
+    expect(() => buildEd25519VerifyInstruction(tooManyEntries, sharedMessage)).toThrow(
+      /at most 255/,
+    );
   });
 
   it("chunks witness votes into 4-vote batches that fit a 1232-byte packet", () => {
@@ -1676,6 +1717,44 @@ describe("OpenBet custom error table", () => {
     expect(getOpenBetSolanaErrorName(38)).toBe("PythPublishTimeInvalid");
     expect(getOpenBetSolanaErrorName(39)).toBeNull();
     expect(getOpenBetSolanaErrorName(-1)).toBeNull();
+  });
+
+  it("does not mislabel foreign CPI custom errors as OpenBet errors", () => {
+    const splLog =
+      "Program TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA failed: custom program error: 0x1";
+    expect(extractSolanaOpenBetErrorCode(splLog)).toBeNull();
+    expect(decodeSolanaOpenBetError(splLog, enDictionary)).toBe(
+      formatTemplate(enDictionary.errors.UnknownErrorWithDetail, { message: splLog }),
+    );
+    expect(decodeSolanaOpenBetError(splLog, enDictionary)).not.toBe(
+      enDictionary.errors.solana.ZeroAmount,
+    );
+    expect(
+      decodeSolanaOpenBetError(
+        { logs: ["Program log: Error: insufficient funds", splLog] },
+        enDictionary,
+        PROGRAM_ID,
+      ),
+    ).toContain("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    expect(
+      extractSolanaOpenBetErrorCode(
+        { data: { logs: [splLog] }, err: { InstructionError: [0, { Custom: 1 }] } },
+        PROGRAM_ID,
+      ),
+    ).toBeNull();
+
+    const openbetLog = `Program ${PROGRAM_ID} failed: custom program error: 0x1`;
+    expect(extractSolanaOpenBetErrorCode(openbetLog)).toBe(1);
+    expect(extractSolanaOpenBetErrorCode(openbetLog, PROGRAM_ID)).toBe(1);
+    expect(decodeSolanaOpenBetError(openbetLog, enDictionary, PROGRAM_ID)).toBe(
+      enDictionary.errors.solana.ZeroAmount,
+    );
+    expect(
+      extractSolanaOpenBetErrorCode(
+        `Program ${TAKER} failed: custom program error: 0x1`,
+        PROGRAM_ID,
+      ),
+    ).toBeNull();
   });
 });
 
@@ -2141,6 +2220,72 @@ describe("SolanaRpcClient", () => {
     expect(await client.getPoolPositionTotalStake(PROGRAM_ID, poolPda, TAKER)).toBe(0n);
   });
 
+  it("verifies owner and canonical PDA when getBetAccount enforces expectedProgramId", async () => {
+    const betPda = deriveBetPda(PROGRAM_ID, MAKER, 7n);
+    const betForSeed = (betSeed: bigint) =>
+      encodeBetAccount({
+        bump: 251,
+        authBump: 254,
+        vaultBump: 253,
+        status: "Open",
+        finalOutcome: "Void",
+        makerClaimed: false,
+        takerClaimed: false,
+        betSeed,
+        createdSlot: 123n,
+        createdAt: 1_760_000_000n,
+        maker: MAKER,
+        taker: SYS_PROGRAM_ID,
+        mint: MINT,
+        vault: deriveBetVaultPda(PROGRAM_ID, betPda),
+        makerStake: 10n,
+        takerStake: 20n,
+        acceptDeadline: 100n,
+        lockedAt: 0n,
+        expiry: 200n,
+        resolveDeadline: 300n,
+        termsHash: TERMS_HASH,
+        makerMutualOutcome: 255,
+        makerMutualDeadline: 0n,
+        takerMutualOutcome: 255,
+        takerMutualDeadline: 0n,
+        resolver: sampleResolverInline(),
+      });
+
+    const clientFor = (owner: string, data: Uint8Array) =>
+      mockRpc({
+        getAccountInfo: () => ({
+          context: { slot: 1 },
+          value: {
+            data: b64(data),
+            executable: false,
+            lamports: 1,
+            owner,
+            rentEpoch: 0,
+          },
+        }),
+      }).client;
+
+    const foreignOwner = clientFor(TAKER, betForSeed(7n));
+    await expect(foreignOwner.getBetAccount(betPda, PROGRAM_ID)).rejects.toThrow(SolanaRpcError);
+    await expect(foreignOwner.getBetAccount(betPda, PROGRAM_ID)).rejects.toThrow(
+      `Account ${betPda} is owned by ${TAKER}, expected OpenBet program ${PROGRAM_ID}`,
+    );
+
+    const mismatchedSeed = clientFor(PROGRAM_ID, betForSeed(8n));
+    await expect(mismatchedSeed.getBetAccount(betPda, PROGRAM_ID)).rejects.toThrow(
+      /canonical PDA/i,
+    );
+
+    const legitimate = clientFor(PROGRAM_ID, betForSeed(7n));
+    await expect(legitimate.getBetAccount(betPda, PROGRAM_ID)).resolves.toMatchObject({
+      maker: MAKER,
+      betSeed: 7n,
+    });
+    // Backward-compatible single-argument read remains decode-only.
+    await expect(foreignOwner.getBetAccount(betPda)).resolves.toMatchObject({ betSeed: 7n });
+  });
+
   it("confirms transactions and surfaces blockhash expiry without re-signing", async () => {
     const blockhash = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAn";
     const { client } = mockRpc({
@@ -2278,25 +2423,72 @@ describe("injected Solana wallet helpers", () => {
   });
 
   it("wraps unsigned packets in a VersionedTransaction-compatible legacy adapter", () => {
-    const packet = new Uint8Array([1, 2, 3]);
+    const message = new Uint8Array([0, 1, 0, 2, 9, 9, 9]);
+    const packet = serializeLegacyTransactionPacket(message, [
+      new Uint8Array(64),
+      new Uint8Array(64),
+    ]);
     const adapter = createLegacyWalletTransactionAdapter(packet, 2);
     expect(adapter.version).toBe("legacy");
     expect(adapter.signatures).toHaveLength(2);
     expect(adapter.signatures.every((signature) => signature.length === 64)).toBe(true);
-    expect(Array.from(adapter.serialize())).toEqual([1, 2, 3]);
+    expect(Array.from(adapter.serialize())).toEqual(Array.from(packet));
     const copy = adapter.serialize();
     copy[0] = 9;
-    expect(Array.from(adapter.serialize())).toEqual([1, 2, 3]);
-    expect(Array.from(packet)).toEqual([1, 2, 3]);
+    expect(Array.from(adapter.serialize())).toEqual(Array.from(packet));
+    expect(Array.from(packet)).toEqual(
+      Array.from(
+        serializeLegacyTransactionPacket(message, [new Uint8Array(64), new Uint8Array(64)]),
+      ),
+    );
 
     expect(() => createLegacyWalletTransactionAdapter(new Uint8Array(0))).toThrow(SolanaWalletError);
     expect(
       () => createLegacyWalletTransactionAdapter(new Uint8Array(PACKET_DATA_SIZE + 1)),
     ).toThrow(SolanaWalletError);
+    expect(() => createLegacyWalletTransactionAdapter(packet, 1)).toThrow(
+      /declares 2 signatures/,
+    );
+    expect(() =>
+      createLegacyWalletTransactionAdapter(
+        serializeLegacyTransactionPacket(new Uint8Array(0), [new Uint8Array(64)]),
+      ),
+    ).toThrow(/serialized message/);
+  });
+
+  it("serializes wallet-signed packets when signTransaction mutates signatures in place", async () => {
+    const message = new Uint8Array([0, 1, 0, 3, 7, 8, 9]);
+    const unsigned = serializeLegacyTransactionPacket(message, [new Uint8Array(64)]);
+    const walletSignature = new Uint8Array(64).fill(0x5a);
+    const seen: { adapter: LegacyWalletTransactionAdapter | null } = { adapter: null };
+    const signed = await signLegacyTransactionPacket(
+      {
+        async connect() {
+          return {};
+        },
+        async disconnect() {},
+        async signTransaction(transaction: unknown) {
+          const adapter = transaction as LegacyWalletTransactionAdapter;
+          seen.adapter = adapter;
+          adapter.signatures[0].set(walletSignature);
+          return adapter;
+        },
+      },
+      unsigned,
+      1,
+    );
+    expect(signed).toEqual(serializeLegacyTransactionPacket(message, [walletSignature]));
+    expect(seen.adapter?.signatures).toHaveLength(1);
+    expect(Array.from(seen.adapter?.signatures[0] ?? [])).toEqual(Array.from(walletSignature));
+    // The original unsigned packet is not mutated.
+    expect(Array.from(unsigned)).toEqual(
+      Array.from(serializeLegacyTransactionPacket(message, [new Uint8Array(64)])),
+    );
   });
 
   it("extracts signed transaction packets from each wallet response shape", async () => {
-    const unsigned = new Uint8Array([1, 2, 3, 4]);
+    const message = new Uint8Array([1, 2, 3, 4]);
+    const unsigned = serializeLegacyTransactionPacket(message, [new Uint8Array(64)]);
     const signed = new Uint8Array([9, 9, 9, 9]);
     const seen: { current: LegacyWalletTransactionAdapter | null } = { current: null };
     const providerFor = (response: unknown) => ({
@@ -2313,7 +2505,7 @@ describe("injected Solana wallet helpers", () => {
     await expect(signLegacyTransactionPacket(providerFor(signed), unsigned)).resolves.toBe(signed);
     expect(seen.current?.version).toBe("legacy");
     expect(seen.current?.signatures).toHaveLength(1);
-    expect(Array.from(seen.current?.serialize() ?? [])).toEqual([1, 2, 3, 4]);
+    expect(Array.from(seen.current?.serialize() ?? [])).toEqual(Array.from(unsigned));
 
     await expect(
       signLegacyTransactionPacket(providerFor({ serialize: () => signed }), unsigned),
@@ -2330,7 +2522,8 @@ describe("injected Solana wallet helpers", () => {
   });
 
   it("wraps raw Uint8Array packets for signAndSendTransaction providers", async () => {
-    const packet = new Uint8Array([5, 6, 7]);
+    const message = new Uint8Array([5, 6, 7, 8]);
+    const packet = serializeLegacyTransactionPacket(message, [new Uint8Array(64)]);
     const seen: { current: LegacyWalletTransactionAdapter | null } = { current: null };
     const signatureBytes = new Uint8Array(64).fill(3);
     const signature = await signAndSendSolanaTransaction(
@@ -2348,7 +2541,7 @@ describe("injected Solana wallet helpers", () => {
     );
     expect(seen.current?.version).toBe("legacy");
     expect(seen.current?.signatures).toHaveLength(1);
-    expect(Array.from(seen.current?.serialize() ?? [])).toEqual([5, 6, 7]);
+    expect(Array.from(seen.current?.serialize() ?? [])).toEqual(Array.from(packet));
     expect(signature).toBe(encodeBase58(signatureBytes));
   });
 });

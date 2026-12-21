@@ -9,9 +9,27 @@
 
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  BPF_UPGRADEABLE_LOADER_ID,
+  ED25519_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  SYS_PROGRAM_ID,
+} from "./base58";
 import { getOpenBetSolanaErrorName } from "./codecs";
 
 const MAX_DEPTH = 8;
+
+const KNOWN_FOREIGN_PROGRAM_IDS = new Set([
+  SPL_TOKEN_PROGRAM_ID,
+  SYS_PROGRAM_ID,
+  ED25519_PROGRAM_ID,
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  BPF_UPGRADEABLE_LOADER_ID,
+]);
+
+const PROGRAM_FAILURE_PATTERN =
+  /Program\s+([1-9A-HJ-NP-Za-km-z]{32,44})\s+failed:\s*custom program error:/gi;
 
 function parseDecimalCode(value: string): number | null {
   if (!/^\d+$/.test(value)) return null;
@@ -134,8 +152,66 @@ function searchErrorValue(value: unknown, depth: number, seen: Set<unknown>): nu
   return null;
 }
 
-/** Extracts an `OpenBetSolanaError` custom code from an RPC or wallet error, if present. */
-export function extractSolanaOpenBetErrorCode(error: unknown): number | null {
+function collectErrorLogStrings(
+  value: unknown,
+  depth: number,
+  seen: Set<unknown>,
+  out: string[],
+): void {
+  if (value === null || value === undefined || depth > MAX_DEPTH) return;
+  if (typeof value === "string") {
+    out.push(value);
+    return;
+  }
+  if (typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (value instanceof Error) {
+    if (typeof value.message === "string") out.push(value.message);
+    const record = value as unknown as Record<string, unknown>;
+    for (const key of ["cause", "data", "logs", "transactionLogs"]) {
+      if (key in record) collectErrorLogStrings(record[key], depth + 1, seen, out);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectErrorLogStrings(item, depth + 1, seen, out);
+    return;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of ["logs", "transactionLogs", "message", "cause", "data"]) {
+    if (key in record) collectErrorLogStrings(record[key], depth + 1, seen, out);
+  }
+}
+
+function findFailedProgramPubkeys(error: unknown): string[] {
+  const strings: string[] = [];
+  collectErrorLogStrings(error, 0, new Set(), strings);
+  const pubkeys: string[] = [];
+  for (const text of strings) {
+    PROGRAM_FAILURE_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = PROGRAM_FAILURE_PATTERN.exec(text)) !== null) {
+      pubkeys.push(match[1]);
+    }
+  }
+  return pubkeys;
+}
+
+/**
+ * Extracts an `OpenBetSolanaError` custom code from an RPC or wallet error, if
+ * present. Returns `null` when the error log identifies a foreign CPI program
+ * (SPL Token, System, Ed25519, Associated Token, or BPF Upgradeable Loader) or
+ * when `expectedProgramId` is supplied and the failing program differs from it.
+ */
+export function extractSolanaOpenBetErrorCode(
+  error: unknown,
+  expectedProgramId?: string,
+): number | null {
+  for (const pubkey of findFailedProgramPubkeys(error)) {
+    if (KNOWN_FOREIGN_PROGRAM_IDS.has(pubkey)) return null;
+    if (expectedProgramId !== undefined && pubkey !== expectedProgramId) return null;
+  }
   return searchErrorValue(error, 0, new Set());
 }
 
@@ -160,8 +236,12 @@ function extractDetail(error: unknown): string | null {
  * message. Known custom codes `0..=38` map to `dict.errors.solana.<Variant>`;
  * unknown failures fall back to the localized unknown-error templates.
  */
-export function decodeSolanaOpenBetError(error: unknown, dict: TranslationDictionary): string {
-  const code = extractSolanaOpenBetErrorCode(error);
+export function decodeSolanaOpenBetError(
+  error: unknown,
+  dict: TranslationDictionary,
+  expectedProgramId?: string,
+): string {
+  const code = extractSolanaOpenBetErrorCode(error, expectedProgramId);
   if (code !== null) {
     const name = getOpenBetSolanaErrorName(code);
     if (name !== null) return dict.errors.solana[name];
