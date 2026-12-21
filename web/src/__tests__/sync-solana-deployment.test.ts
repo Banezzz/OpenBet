@@ -1,16 +1,21 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256 } from "@noble/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { encodeBase58 } from "../solana/base58";
+import { encodeBase58, pubkeyToBytes } from "../solana/base58";
+import { encodeU64LE } from "../solana/bytes";
+import { deriveProgramDataAddress } from "../solana/pda";
 
 // @ts-ignore -- sync-solana-deployment.mjs is plain ESM JavaScript without type declarations.
 import {
   buildSolanaDeploymentEntry,
+  DEVNET_GENESIS_HASH,
+  MAINNET_BETA_GENESIS_HASH,
   mergeSolanaDeploymentRegistry,
   parseSolanaDeploymentReceipt,
   readSolanaLockMetadata,
@@ -20,6 +25,8 @@ import {
 } from "../../scripts/sync-solana-deployment.mjs";
 
 const SCRIPT_PATH = fileURLToPath(new URL("../../scripts/sync-solana-deployment.mjs", import.meta.url));
+const TEST_REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "../..");
+const DEPLOY_SCRIPT_SOURCE = path.join(TEST_REPO_ROOT, "solana", "scripts", "deploy-solana.sh");
 
 const SYS_PROGRAM_ID = "11111111111111111111111111111111";
 const PROGRAM_BY_CLUSTER: Record<string, string> = {
@@ -35,8 +42,8 @@ function genesisHashFor(cluster: string): string {
   return encodeBase58(sha256(new TextEncoder().encode(`openbet-genesis-${cluster}`)));
 }
 const GENESIS_HASHES: Record<string, string> = {
-  "mainnet-beta": genesisHashFor("mainnet-beta"),
-  devnet: genesisHashFor("devnet"),
+  "mainnet-beta": MAINNET_BETA_GENESIS_HASH,
+  devnet: DEVNET_GENESIS_HASH,
   localnet: genesisHashFor("localnet"),
 };
 
@@ -121,6 +128,39 @@ describe("sync-solana-deployment", () => {
       parseSolanaDeploymentReceipt(makeReceipt("devnet", { upgradeAuthority: UPGRADE_AUTHORITY }))
         .upgradeAuthority,
     ).toBe(UPGRADE_AUTHORITY);
+  });
+
+  it("cryptographically binds receipt genesisHash to the cluster", () => {
+    expect(MAINNET_BETA_GENESIS_HASH).toBe("5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d");
+    expect(DEVNET_GENESIS_HASH).toBe("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG");
+
+    expect(() =>
+      parseSolanaDeploymentReceipt(
+        makeReceipt("mainnet-beta", { genesisHash: DEVNET_GENESIS_HASH }),
+      ),
+    ).toThrow(
+      /mainnet-beta receipt genesisHash must equal 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d/,
+    );
+    expect(() =>
+      parseSolanaDeploymentReceipt(
+        makeReceipt("devnet", { genesisHash: MAINNET_BETA_GENESIS_HASH }),
+      ),
+    ).toThrow(/devnet receipt genesisHash must equal EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG/);
+    expect(() =>
+      parseSolanaDeploymentReceipt(
+        makeReceipt("localnet", { genesisHash: MAINNET_BETA_GENESIS_HASH }),
+      ),
+    ).toThrow(/public cluster genesis hash/i);
+    expect(() =>
+      parseSolanaDeploymentReceipt(
+        makeReceipt("localnet", { genesisHash: DEVNET_GENESIS_HASH }),
+      ),
+    ).toThrow(/public cluster genesis hash/i);
+
+    expect(parseSolanaDeploymentReceipt(makeReceipt("mainnet-beta")).genesisHash).toBe(
+      MAINNET_BETA_GENESIS_HASH,
+    );
+    expect(parseSolanaDeploymentReceipt(makeReceipt("devnet")).genesisHash).toBe(DEVNET_GENESIS_HASH);
   });
 
   it("rejects simulated, malformed, or System Program receipts", () => {
@@ -645,6 +685,416 @@ describe("sync-solana-deployment", () => {
     expect(help).toContain("--receipt");
     expect(help).toContain("--cluster");
   });
+
+  interface MockProgramDataState {
+    readonly present?: boolean;
+    readonly authority: string | null;
+    readonly slot: number;
+    readonly dataLen: number;
+  }
+
+  interface MockSolanaRpcOptions {
+    readonly getGenesisHash: () => string;
+    readonly programId: string;
+    readonly programDataAddress: string;
+    readonly getProgramData: () => MockProgramDataState;
+  }
+
+  async function startMockSolanaRpc(
+    options: MockSolanaRpcOptions,
+  ): Promise<{ url: string; close: () => Promise<void> }> {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: Buffer) => {
+        body += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        let payload: { id?: unknown; method?: string; params?: unknown[] };
+        try {
+          payload = JSON.parse(body) as { id?: unknown; method?: string; params?: unknown[] };
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: "Parse error" },
+            }),
+          );
+          return;
+        }
+        const id = payload.id ?? 1;
+        const method = payload.method ?? "";
+        const params = Array.isArray(payload.params) ? payload.params : [];
+        let result: unknown;
+        if (method === "getGenesisHash") {
+          result = options.getGenesisHash();
+        } else if (method === "getAccountInfo") {
+          const pubkey = String(params[0] ?? "");
+          if (pubkey === options.programId) {
+            const programAccount = new Uint8Array(36);
+            programAccount.set([2, 0, 0, 0], 0);
+            programAccount.set(pubkeyToBytes(options.programDataAddress), 4);
+            result = {
+              context: { slot: 1 },
+              value: {
+                data: [Buffer.from(programAccount).toString("base64"), "base64"],
+                executable: true,
+                lamports: 1,
+                owner: "BPFLoaderUpgradeab1e11111111111111111111111",
+                rentEpoch: 0,
+                space: 36,
+              },
+            };
+          } else if (pubkey === options.programDataAddress) {
+            const state = options.getProgramData();
+            if (state.present === false) {
+              result = { context: { slot: 1 }, value: null };
+            } else {
+              const data = new Uint8Array(45 + 16);
+              data.set([3, 0, 0, 0], 0);
+              data.set(encodeU64LE(BigInt(state.slot)), 4);
+              if (state.authority === null) {
+                data[12] = 0;
+              } else {
+                data[12] = 1;
+                data.set(pubkeyToBytes(state.authority), 13);
+              }
+              result = {
+                context: { slot: 1 },
+                value: {
+                  data: [Buffer.from(data).toString("base64"), "base64"],
+                  executable: false,
+                  lamports: 1,
+                  owner: "BPFLoaderUpgradeab1e11111111111111111111111",
+                  rentEpoch: 0,
+                  space: state.dataLen,
+                },
+              };
+            }
+          } else {
+            result = { context: { slot: 1 }, value: null };
+          }
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32601, message: `no handler: ${method}` },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("Mock Solana RPC server did not expose a TCP address");
+    }
+    return {
+      url: `http://127.0.0.1:${address.port}`,
+      close: () =>
+        new Promise<void>((resolve, reject) => {
+          server.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        }),
+    };
+  }
+
+  function writeExecutableScript(filePath: string, content: string): void {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o755 });
+    fs.chmodSync(filePath, 0o755);
+  }
+
+  interface DeployFixture {
+    readonly repoRoot: string;
+    readonly receiptPath: string;
+    readonly soBytes: Uint8Array;
+    readonly solanaBin: string;
+    readonly keygenBin: string;
+  }
+
+  function makeDeployFixture(programId: string, showJson: Record<string, unknown>): DeployFixture {
+    const repoRoot = makeTempRepo();
+    const scriptDir = path.join(repoRoot, "solana", "scripts");
+    fs.mkdirSync(scriptDir, { recursive: true });
+    const deployScript = path.join(scriptDir, "deploy-solana.sh");
+    fs.copyFileSync(DEPLOY_SCRIPT_SOURCE, deployScript);
+    fs.chmodSync(deployScript, 0o755);
+
+    const soPath = path.join(repoRoot, "solana", "target", "deploy", "openbet_solana.so");
+    fs.mkdirSync(path.dirname(soPath), { recursive: true });
+    const soBytes = new TextEncoder().encode("openbet-sbf-fixture-binary-v1");
+    fs.writeFileSync(soPath, soBytes);
+
+    const keypairPath = path.join(
+      repoRoot,
+      "solana",
+      "deploy-keys",
+      "openbet-mainnet-beta-keypair.json",
+    );
+    fs.mkdirSync(path.dirname(keypairPath), { recursive: true });
+    fs.writeFileSync(keypairPath, "[]\n", "utf8");
+
+    fs.mkdirSync(path.join(repoRoot, "web"), { recursive: true });
+    fs.cpSync(path.join(TEST_REPO_ROOT, "web", "scripts"), path.join(repoRoot, "web", "scripts"), {
+      recursive: true,
+    });
+    fs.symlinkSync(
+      path.resolve(path.dirname(SCRIPT_PATH), "..", "node_modules"),
+      path.join(repoRoot, "web", "node_modules"),
+      "dir",
+    );
+
+    const stubsDir = path.join(repoRoot, "stubs");
+    fs.mkdirSync(stubsDir, { recursive: true });
+    const solanaBin = path.join(stubsDir, "solana");
+    writeExecutableScript(
+      solanaBin,
+      `#!/bin/sh
+case "$1 $2" in
+  "program deploy")
+    printf '%s\\n' '${JSON.stringify({ programId, signature: DEPLOYMENT_SIGNATURE })}'
+    ;;
+  "program show")
+    printf '%s\\n' '${JSON.stringify(showJson)}'
+    ;;
+  *)
+    echo "unexpected solana invocation: $*" >&2
+    exit 1
+    ;;
+esac
+`,
+    );
+    const keygenBin = path.join(stubsDir, "solana-keygen");
+    writeExecutableScript(
+      keygenBin,
+      `#!/bin/sh
+if [ "$1" = "pubkey" ]; then
+  printf '%s\\n' '${programId}'
+  exit 0
+fi
+exit 0
+`,
+    );
+
+    return {
+      repoRoot,
+      receiptPath: path.join(repoRoot, "solana", "target", "deploy", "receipt-mainnet-beta.json"),
+      soBytes,
+      solanaBin,
+      keygenBin,
+    };
+  }
+
+  function runDeployScript(
+    scriptPath: string,
+    args: string[],
+    env: Record<string, string>,
+    cwd: string,
+  ): Promise<{ code: number; stdout: string; stderr: string }> {
+    return new Promise((resolve) => {
+      const child = spawn(scriptPath, args, { cwd, env: { ...process.env, ...env } });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+      child.on("error", (error) => resolve({ code: -1, stdout, stderr: `${stderr}${error.message}` }));
+    });
+  }
+
+  it(
+    "runs deploy-solana.sh for an initial deploy and refreshes the receipt after ProgramData finalization",
+    async () => {
+      const programId = PROGRAM_BY_CLUSTER["mainnet-beta"];
+      const programDataAddress = deriveProgramDataAddress(programId);
+      let programDataState: MockProgramDataState = {
+        authority: UPGRADE_AUTHORITY,
+        slot: 456789,
+        dataLen: 98304,
+      };
+      const rpc = await startMockSolanaRpc({
+        getGenesisHash: () => MAINNET_BETA_GENESIS_HASH,
+        programId,
+        programDataAddress,
+        getProgramData: () => programDataState,
+      });
+      try {
+        const fixture = makeDeployFixture(programId, {
+          programId,
+          authority: UPGRADE_AUTHORITY,
+          lastDeploySlot: 456789,
+          dataLen: 98304,
+          programDataAddress,
+        });
+
+        const initialRun = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--rpc-url", rpc.url],
+          {
+            ALLOW_UPGRADEABLE_NON_MAINNET: "true",
+            SKIP_BUILD: "true",
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: fixture.solanaBin,
+            KEYGEN_BIN: fixture.keygenBin,
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(initialRun.code, initialRun.stderr).toBe(0);
+        const initialReceipt = JSON.parse(fs.readFileSync(fixture.receiptPath, "utf8"));
+        expect(initialReceipt).toMatchObject({
+          cluster: "mainnet-beta",
+          programId,
+          deploymentSignature: DEPLOYMENT_SIGNATURE,
+          slot: 456789,
+          executable: true,
+          dataLen: 98304,
+          upgradeAuthority: UPGRADE_AUTHORITY,
+          genesisHash: MAINNET_BETA_GENESIS_HASH,
+          binarySha256: Buffer.from(sha256(fixture.soBytes)).toString("hex"),
+        });
+        expect(Number.isNaN(Date.parse(initialReceipt.deployedAt))).toBe(false);
+
+        // Simulate post-finalization on-chain state: ProgramData upgrade
+        // authority is None and the slot/dataLen have advanced.
+        programDataState = { authority: null, slot: 456790, dataLen: 99999 };
+
+        const refreshRun = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--refresh-receipt", "--rpc-url", rpc.url],
+          {
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: path.join(fixture.repoRoot, "solana-cli-absent"),
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(refreshRun.code, refreshRun.stderr).toBe(0);
+
+        const refreshedReceipt = JSON.parse(fs.readFileSync(fixture.receiptPath, "utf8"));
+        expect(refreshedReceipt).toEqual({
+          ...initialReceipt,
+          slot: 456790,
+          dataLen: 99999,
+          upgradeAuthority: null,
+        });
+
+        const canonical = JSON.parse(
+          fs.readFileSync(
+            path.join(fixture.repoRoot, "deployments", "solana-mainnet-beta.json"),
+            "utf8",
+          ),
+        );
+        expect(canonical).toMatchObject({
+          cluster: "mainnet-beta",
+          programId,
+          deploymentSignature: DEPLOYMENT_SIGNATURE,
+          slot: 456790,
+          dataLen: 99999,
+          upgradeAuthority: null,
+          genesisHash: MAINNET_BETA_GENESIS_HASH,
+        });
+        const registry = JSON.parse(
+          fs.readFileSync(
+            path.join(fixture.repoRoot, "web", "src", "config", "solana-deployments.json"),
+            "utf8",
+          ),
+        );
+        expect(registry["mainnet-beta"]).toEqual(canonical);
+      } finally {
+        await rpc.close();
+      }
+    },
+    20_000,
+  );
+
+  it(
+    "enforces cluster genesis binding and falls back to Agave lastDeploySlot when ProgramData is unavailable",
+    async () => {
+      const programId = PROGRAM_BY_CLUSTER["mainnet-beta"];
+      const programDataAddress = deriveProgramDataAddress(programId);
+      let genesisHash = DEVNET_GENESIS_HASH;
+      const rpc = await startMockSolanaRpc({
+        getGenesisHash: () => genesisHash,
+        programId,
+        programDataAddress,
+        getProgramData: () => ({ present: false, authority: null, slot: 0, dataLen: 0 }),
+      });
+      try {
+        const fixture = makeDeployFixture(programId, {
+          programId,
+          authority: "none",
+          lastDeploySlot: 456789,
+          dataLen: 98304,
+          programDataAddress,
+        });
+
+        const mismatched = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--final", "--rpc-url", rpc.url],
+          {
+            SKIP_BUILD: "true",
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: fixture.solanaBin,
+            KEYGEN_BIN: fixture.keygenBin,
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(mismatched.code).not.toBe(0);
+        expect(mismatched.stderr).toContain(
+          `mainnet-beta receipt genesisHash must equal ${MAINNET_BETA_GENESIS_HASH}`,
+        );
+        expect(fs.existsSync(fixture.receiptPath)).toBe(false);
+
+        genesisHash = MAINNET_BETA_GENESIS_HASH;
+        const fallbackRun = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--final", "--rpc-url", rpc.url],
+          {
+            SKIP_BUILD: "true",
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: fixture.solanaBin,
+            KEYGEN_BIN: fixture.keygenBin,
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(fallbackRun.code, fallbackRun.stderr).toBe(0);
+        const receipt = JSON.parse(fs.readFileSync(fixture.receiptPath, "utf8"));
+        expect(receipt).toMatchObject({
+          cluster: "mainnet-beta",
+          programId,
+          slot: 456789,
+          dataLen: 98304,
+          upgradeAuthority: null,
+          genesisHash: MAINNET_BETA_GENESIS_HASH,
+        });
+      } finally {
+        await rpc.close();
+      }
+    },
+    20_000,
+  );
 
   it("rejects a cluster flag that disagrees with the receipt", () => {
     const repoRoot = makeTempRepo();

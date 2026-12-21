@@ -16,6 +16,10 @@ export const SOLANA_CLUSTERS = ["localnet", "devnet", "mainnet-beta"];
 const SOLANA_CLUSTER_SET = new Set(SOLANA_CLUSTERS);
 const SYS_PROGRAM_ID = "11111111111111111111111111111111";
 
+/** Official Solana cluster genesis hashes (cryptographic cluster binding). */
+export const MAINNET_BETA_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+export const DEVNET_GENESIS_HASH = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const BASE58_LOOKUP = (() => {
   const table = new Int16Array(128).fill(-1);
@@ -167,10 +171,33 @@ function normalizeUpgradeAuthority(value, cluster) {
   if (cluster === "mainnet-beta" && normalized !== null) {
     throw new Error(
       `Refusing to publish an upgradeable mainnet-beta program: upgradeAuthority ${normalized} must be null ` +
-        "(deploy with --final or run `solana program set-upgrade-authority <PROGRAM_ID> --final`)",
+        "(deploy with --final, or run `solana program set-upgrade-authority <PROGRAM_ID> --final` and then " +
+        "`./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url <RPC_URL>`)",
     );
   }
   return normalized;
+}
+
+function assertClusterGenesisBinding(cluster, genesisHash) {
+  if (cluster === "mainnet-beta" && genesisHash !== MAINNET_BETA_GENESIS_HASH) {
+    throw new Error(
+      `mainnet-beta receipt genesisHash must equal ${MAINNET_BETA_GENESIS_HASH}, got: ${genesisHash}`,
+    );
+  }
+  if (cluster === "devnet" && genesisHash !== DEVNET_GENESIS_HASH) {
+    throw new Error(
+      `devnet receipt genesisHash must equal ${DEVNET_GENESIS_HASH}, got: ${genesisHash}`,
+    );
+  }
+  if (
+    cluster === "localnet" &&
+    (genesisHash === MAINNET_BETA_GENESIS_HASH || genesisHash === DEVNET_GENESIS_HASH)
+  ) {
+    throw new Error(
+      `localnet receipt genesisHash must not equal a public cluster genesis hash (${genesisHash}); ` +
+        "refusing to mislabel mainnet-beta/devnet as localnet",
+    );
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -190,6 +217,8 @@ function isPlainObject(value) {
  *   - programId is a 32-byte non-System Base58 public key
  *   - executable === true, dataLen > 0, slot > 0
  *   - 64-byte Base58 deploymentSignature, 32-byte Base58 genesisHash, 64-hex sha256
+ *   - genesisHash cryptographically bound to the cluster (mainnet-beta / devnet
+ *     official genesis hashes; localnet must not match either public cluster)
  *   - mainnet-beta MUST be immutable (upgradeAuthority === null / "none")
  */
 export function parseSolanaDeploymentReceipt(receipt) {
@@ -220,6 +249,7 @@ export function parseSolanaDeploymentReceipt(receipt) {
     "receipt deploymentSignature",
   );
   const genesisHash = parseBase58FixedBytes(receipt.genesisHash, 32, "receipt genesisHash");
+  assertClusterGenesisBinding(cluster, genesisHash);
 
   if (typeof receipt.binarySha256 !== "string" || !SHA256_PATTERN.test(receipt.binarySha256)) {
     throw new Error(

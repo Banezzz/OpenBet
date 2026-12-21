@@ -412,7 +412,7 @@ What happens on `localnet`:
 1. `cargo build-sbf ... --no-default-features` produces `solana/target/deploy/openbet_solana.so`.
 2. If `solana/deploy-keys/openbet-localnet-keypair.json` does not exist, a disposable keypair is generated there. The shared default `solana/target/deploy/openbet_solana-keypair.json` is tolerated on `localnet` only.
 3. `solana program deploy --output json` deploys the program (upgradeable by default; `--final` is optional on localnet).
-4. `solana program show <PROGRAM_ID> --output json` and JSON-RPC `getGenesisHash` / `getAccountInfo` verify `executable === true`, read `lastDeployedInSlot`, `dataLen`, and the upgrade authority.
+4. JSON-RPC `getGenesisHash` (cryptographically checked against the official cluster genesis hash), `getAccountInfo` for the program account (`executable === true`) and its `ProgramData` account (authoritative `slot`, `upgradeAuthority`, `dataLen`), plus `solana program show <PROGRAM_ID> --output json` (Agave `lastDeploySlot` / `authority` / `dataLen` fallback) verify the deployment.
 5. The SHA-256 of the deployed `.so` is computed and the confirmed receipt is written to `solana/target/deploy/receipt-localnet.json`.
 6. `node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-localnet.json` validates the receipt and writes `deployments/solana-localnet.json` plus the `localnet` entry in `web/src/config/solana-deployments.json`.
 
@@ -448,14 +448,22 @@ solana/scripts/deploy-solana.sh \
   --final
 ```
 
-`--final` passes `--final` to `solana program deploy`, which clears `ProgramData.upgrade_authority_address`. If a program was deployed without `--final` (only possible on `mainnet-beta` by explicitly setting `ALLOW_UPGRADEABLE_NON_MAINNET=true`, or on devnet/localnet), finalize it in place and re-sync:
+`--final` passes `--final` to `solana program deploy`, which clears `ProgramData.upgrade_authority_address`. If a program was deployed without `--final` (only possible on `mainnet-beta` by explicitly setting `ALLOW_UPGRADEABLE_NON_MAINNET=true`, or on devnet/localnet), finalize it in place, refresh the local receipt from live on-chain state, and re-sync:
 
 ```bash
 solana program set-upgrade-authority <PROGRAM_ID> --final --url <RPC_URL>
-node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-mainnet-beta.json
+./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url "$RPC_URL"
 ```
 
-`sync-solana-deployment.mjs` **refuses** to publish a `mainnet-beta` receipt whose `upgradeAuthority` is non-null (`Refusing to publish an upgradeable mainnet-beta program`). The deploy script writes the receipt and then invokes the sync; when the sync rejects an unfinalized mainnet program the script exits non-zero and prints the `set-upgrade-authority ... --final` remediation command. `ALLOW_UPGRADEABLE_NON_MAINNET=true` never bypasses the sync invariant — it only lets the deployment transaction complete so the operator can finalize it afterwards.
+`--refresh-receipt` does not require `--program-keypair`, `cargo build-sbf`, or `solana program deploy`. It preserves `programId`, `deploymentSignature`, `binarySha256`, and `deployedAt` from the existing `RECEIPT_PATH` (optionally refreshing `binarySha256` from `--so`), queries `getGenesisHash` and `getAccountInfo` for the program and `ProgramData` accounts (using `solana program show` when the CLI is present, but not requiring it when the `ProgramData` RPC read succeeds), atomically rewrites the receipt with the fresh on-chain `slot`, `dataLen`, and `upgradeAuthority` (`null` once finalized), and invokes `sync-solana-deployment.mjs`. Re-running `node web/scripts/sync-solana-deployment.mjs --receipt ...` alone would fail because the local receipt file still holds the stale non-null `upgradeAuthority`.
+
+`sync-solana-deployment.mjs` **refuses** to publish a `mainnet-beta` receipt whose `upgradeAuthority` is non-null (`Refusing to publish an upgradeable mainnet-beta program`). The deploy script writes the receipt and then invokes the sync; when the sync rejects an unfinalized mainnet program the script exits non-zero and prints the `set-upgrade-authority ... --final` + `./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url "$RPC_URL"` remediation commands. `ALLOW_UPGRADEABLE_NON_MAINNET=true` never bypasses the sync invariant — it only lets the deployment transaction complete so the operator can finalize it afterwards.
+
+Both `deploy-solana.sh` (immediately after `getGenesisHash`) and `sync-solana-deployment.mjs` (`parseSolanaDeploymentReceipt`) enforce cryptographic cluster genesis binding:
+
+- `mainnet-beta` requires `5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`.
+- `devnet` requires `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`.
+- `localnet` rejects either public cluster genesis hash so a mainnet/devnet RPC can never be mislabeled as `localnet`.
 
 Review and commit both files produced by a successful sync:
 
@@ -470,19 +478,20 @@ cargo build-sbf --no-default-features
   ▼
 solana program deploy --output json [--final]
   │
-  ├─ solana program show <PROGRAM_ID> --output json
-  ├─ JSON-RPC getGenesisHash + getAccountInfo (executable === true)
+  ├─ JSON-RPC getGenesisHash (official cluster genesis binding)
+  ├─ JSON-RPC getAccountInfo (Program + ProgramData: executable, slot, dataLen, upgradeAuthority)
+  ├─ solana program show <PROGRAM_ID> --output json (Agave lastDeploySlot fallback)
   ├─ SHA-256 of solana/target/deploy/openbet_solana.so
   │
   ▼
 solana/target/deploy/receipt-<cluster>.json
   { cluster, programId, deploymentSignature, slot, executable: true,
     dataLen, upgradeAuthority, genesisHash, binarySha256, deployedAt }
-  │
+  │  (after finalizing: deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url "$RPC_URL")
   ▼
 node web/scripts/sync-solana-deployment.mjs --receipt <receipt>
   │
-  ├─ validates the receipt (confirmed only; mainnet-beta must be immutable)
+  ├─ validates the receipt (confirmed only; genesis bound to cluster; mainnet-beta must be immutable)
   ├─ rejects cross-cluster programId reuse
   ├─ rejects symlinked receipts/outputs/ancestors
   ├─ atomic lock (.sync-solana-deployment.lock) + dual temp-file commit + rollback
@@ -558,7 +567,8 @@ Security gates applied before a Solana transaction is built:
 | --- | --- |
 | `refusing to deploy to devnet with the shared default program keypair` | Pass `--program-keypair` pointing at a cluster-specific keypair (`solana/deploy-keys/openbet-<cluster>-keypair.json`), never `solana/target/deploy/openbet_solana-keypair.json`. |
 | `--final is mandatory on mainnet-beta` | Re-run with `--final`. Only staged rollouts should set `ALLOW_UPGRADEABLE_NON_MAINNET=true`, and the receipt still cannot be synced until the program is finalized. |
-| `Refusing to publish an upgradeable mainnet-beta program` | Run `solana program set-upgrade-authority <PROGRAM_ID> --final --url <RPC_URL>`, then `node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-mainnet-beta.json`. |
+| `Refusing to publish an upgradeable mainnet-beta program` | Run `solana program set-upgrade-authority <PROGRAM_ID> --final --url <RPC_URL>`, then `./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url "$RPC_URL"` to rewrite the local receipt from live on-chain `ProgramData` (`upgradeAuthority: null`) and re-sync. Re-running `sync-solana-deployment.mjs --receipt` alone fails while the local receipt still holds the old non-null authority. |
+| `mainnet-beta receipt genesisHash must equal 5eyk...` / `devnet receipt genesisHash must equal EtWTR...` / `localnet ... public cluster genesis hash` | `getGenesisHash` does not match the selected `--cluster`, or a public RPC is being used with `--cluster localnet`. Verify `--cluster` and `--rpc-url`; receipts are cryptographically bound to the official cluster genesis hash. |
 | `Cross-cluster programId reuse forbidden` | A `programId` is already registered under another cluster. Generate a fresh cluster-specific keypair and deploy again. |
 | `Script too large` / `SolanaPacketTooLargeError` | The transaction exceeds `1232` bytes. Reduce witness votes per batch (`MAX_WITNESSES_PER_BATCH_TX = 4`, `chunkWitnessVotes`), split consensus into multiple `RecordWitnessVotes` transactions, or free `PoolPositionAccount` / `VoteTallyAccount` rent with `CloseClaimedPosition` / `CloseVoteTally`. |
 | `PriceUpdateV2 verification level is Partial` | The oracle account was not fully verified. Submit a fresh Pyth `PriceUpdateV2` with verification level `Full` (`data[40] == 1`). |
