@@ -699,6 +699,57 @@ describe("on-chain compatible signature verification", () => {
       undeployedErc6492: false,
     });
   });
+
+  it("requires the exact 32-byte zero-padded IERC1271 magic return value from raw calls", async () => {
+    const smartSigner = addr("9c");
+    const innerSig = `0x${"ab".repeat(65)}` as Hex;
+    let returnData: Hex = `0x1626ba7effffffffffffffffffffffffffffffffffffffffffffffffffffffff` as Hex;
+    const calls: any[] = [];
+    const client = {
+      getBytecode: async () => "0x6080",
+      call: async (call: any) => {
+        calls.push(call);
+        return { data: returnData };
+      },
+    } as unknown as PublicClient;
+
+    const dirty = await verifyOnChainCompatibleTypedSignature({
+      publicClient: client,
+      signer: smartSigner,
+      digest,
+      signature: innerSig,
+    });
+    expect(dirty).toEqual({
+      valid: false,
+      unwrappedSignature: innerSig,
+      undeployedErc6492: false,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].to).toBe(smartSigner);
+    expect(calls[0].data.toLowerCase().startsWith("0x1626ba7e")).toBe(true);
+
+    returnData = "0x1626ba7e";
+    const shortReturn = await verifyOnChainCompatibleTypedSignature({
+      publicClient: client,
+      signer: smartSigner,
+      digest,
+      signature: innerSig,
+    });
+    expect(shortReturn.valid).toBe(false);
+
+    returnData = `0x1626ba7e${"0".repeat(56)}` as Hex;
+    const exact = await verifyOnChainCompatibleTypedSignature({
+      publicClient: client,
+      signer: smartSigner,
+      digest,
+      signature: innerSig,
+    });
+    expect(exact).toEqual({
+      valid: true,
+      unwrappedSignature: innerSig,
+      undeployedErc6492: false,
+    });
+  });
 });
 
 describe("unified market deep links", () => {
@@ -1262,6 +1313,61 @@ describe("bigint math, uint80 phase helpers, Chainlink scanners", () => {
     if (touch.status === "found") {
       expect(touch.round.roundId).toBe(10n);
     }
+  });
+
+  it("finds cross-phase anchors and touch rounds across a missing round id", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    const put = (id: bigint, updatedAt: bigint, answer: bigint) =>
+      rounds.set(id.toString(), { roundId: id, answer, updatedAt });
+    const p1r1 = buildPhaseRoundId(1n, 1n);
+    const p1r3 = buildPhaseRoundId(1n, 3n);
+    const p2r1 = buildPhaseRoundId(2n, 1n);
+    put(p1r1, 100n, 2900n);
+    // Phase 1 round 2 is missing (a hole) between round 1 and round 3.
+    put(p1r3, 200n, 3100n);
+    put(p2r1, 300n, 3200n);
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+
+    const anchor = await findExpiryAnchorRound(reader, p2r1, 250n, 3600n, 350n);
+    expect(anchor?.roundId).toBe(p1r3);
+    expect(anchor?.nextRoundId).toBe(p2r1);
+    expect(anchor?.anchor.answer).toBe(3100n);
+
+    const touch = await scanTouchRoundDetailed(reader, p2r1, 50n, 250n, 3000n, 2);
+    expect(touch.status).toBe("found");
+    if (touch.status === "found") {
+      expect(touch.round.roundId).toBe(p1r3);
+      expect(touch.round.answer).toBe(3100n);
+    }
+  });
+
+  it("bounds upward hole probing when a feed has a huge missing-round gap", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    const put = (id: bigint, updatedAt: bigint, answer = 100n) =>
+      rounds.set(id.toString(), { roundId: id, answer, updatedAt });
+    const p1r1 = buildPhaseRoundId(1n, 1n);
+    const p1r2 = buildPhaseRoundId(1n, 2n);
+    const p1Latest = buildPhaseRoundId(1n, 1_000_000n);
+    put(p1r1, 100n, 100n);
+    put(p1r2, 130n, 100n);
+    put(p1Latest, 1_300n, 100n);
+
+    let readCalls = 0;
+    const reader = async (id: bigint) => {
+      readCalls += 1;
+      return rounds.get(id.toString()) ?? null;
+    };
+
+    const anchor = await findExpiryAnchorRound(
+      reader,
+      rounds.get(p1Latest.toString())!,
+      120n,
+      1000n,
+      200n,
+    );
+    expect(anchor?.roundId).toBe(p1r1);
+    expect(anchor?.nextRoundId).toBe(p1r2);
+    expect(readCalls).toBeLessThanOrEqual(300);
   });
 
   it("skips missing round ids while walking backwards in touch scans", async () => {

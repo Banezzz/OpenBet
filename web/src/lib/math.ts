@@ -299,6 +299,47 @@ async function readPhaseFirstRound(
   return readRound(buildPhaseRoundId(phaseId, 1n));
 }
 
+/**
+ * Scans upward from `startAgg` for the first non-null round in a bounded
+ * window of at most `maxHoles` skipped round ids. Bounding the scan prevents a
+ * malicious feed with huge gaps from forcing unbounded serial RPC calls.
+ */
+async function probeNextNonNullRound(
+  readRound: CachedRoundReader,
+  phaseId: bigint,
+  startAgg: bigint,
+  maxAgg: bigint,
+  maxHoles: number = MAX_CONSECUTIVE_HOLE_SKIPS,
+  signal?: AbortSignal,
+): Promise<{ agg: bigint; data: ChainlinkRoundData } | null> {
+  if (startAgg < 1n) startAgg = 1n;
+  if (startAgg > maxAgg) return null;
+  const limit = startAgg + BigInt(Math.max(0, maxHoles));
+  const upper = limit < maxAgg ? limit : maxAgg;
+  for (let agg = startAgg; agg <= upper; agg += 1n) {
+    throwIfAborted(signal);
+    const data = await readRound(buildPhaseRoundId(phaseId, agg));
+    if (data) return { agg, data };
+  }
+  return null;
+}
+
+async function firstNonNullInPhase(
+  readRound: CachedRoundReader,
+  phaseId: bigint,
+  signal?: AbortSignal,
+): Promise<ChainlinkRoundData | null> {
+  const hit = await probeNextNonNullRound(
+    readRound,
+    phaseId,
+    1n,
+    MAX_UINT64,
+    MAX_CONSECUTIVE_HOLE_SKIPS,
+    signal,
+  );
+  return hit ? hit.data : null;
+}
+
 /** Finds the last existing aggregator round in a phase via exponential + binary search. */
 async function findLastRoundInPhase(
   readRound: CachedRoundReader,
@@ -306,11 +347,18 @@ async function findLastRoundInPhase(
   signal?: AbortSignal,
 ): Promise<ChainlinkRoundData | null> {
   throwIfAborted(signal);
-  const first = await readRound(buildPhaseRoundId(phaseId, 1n));
+  const firstHit = await probeNextNonNullRound(
+    readRound,
+    phaseId,
+    1n,
+    MAX_UINT64,
+    MAX_CONSECUTIVE_HOLE_SKIPS,
+    signal,
+  );
   throwIfAborted(signal);
-  if (!first) return null;
+  if (!firstHit) return null;
 
-  let lo = 1n;
+  let lo = firstHit.agg;
   let step = 1n;
   let hi: bigint;
   for (;;) {
@@ -325,8 +373,21 @@ async function findLastRoundInPhase(
       lo = probe;
       step <<= 1n;
     } else {
-      hi = probe;
-      break;
+      const afterHole = await probeNextNonNullRound(
+        readRound,
+        phaseId,
+        probe + 1n,
+        MAX_UINT64,
+        MAX_CONSECUTIVE_HOLE_SKIPS,
+        signal,
+      );
+      if (afterHole) {
+        lo = afterHole.agg;
+        step <<= 1n;
+      } else {
+        hi = probe;
+        break;
+      }
     }
   }
 
@@ -334,8 +395,23 @@ async function findLastRoundInPhase(
     throwIfAborted(signal);
     const mid = (lo + hi) >> 1n;
     const data = await readRound(buildPhaseRoundId(phaseId, mid));
-    if (data) lo = mid;
-    else hi = mid;
+    if (data) {
+      lo = mid;
+    } else {
+      const afterHole = await probeNextNonNullRound(
+        readRound,
+        phaseId,
+        mid + 1n,
+        hi - 1n,
+        MAX_CONSECUTIVE_HOLE_SKIPS,
+        signal,
+      );
+      if (afterHole) {
+        lo = afterHole.agg;
+      } else {
+        hi = mid;
+      }
+    }
   }
 
   const last = await readRound(buildPhaseRoundId(phaseId, lo));
@@ -372,7 +448,7 @@ async function findLatestRoundAtOrBefore(
   const latestAgg = latest.roundId & MAX_UINT64;
   const phaseStart = await detectPhaseStart(readRound, latestPhase, signal);
   throwIfAborted(signal);
-  const firstRound = await readPhaseFirstRound(readRound, phaseStart);
+  const firstRound = await firstNonNullInPhase(readRound, phaseStart, signal);
   throwIfAborted(signal);
   if (!firstRound || firstRound.updatedAt > timestamp) return null;
 
@@ -381,9 +457,29 @@ async function findLatestRoundAtOrBefore(
   while (loPhase < hiPhase) {
     throwIfAborted(signal);
     const mid = (loPhase + hiPhase + 1n) >> 1n;
-    const first = await readPhaseFirstRound(readRound, mid);
-    if (first && first.updatedAt <= timestamp) loPhase = mid;
-    else hiPhase = mid - 1n;
+    const first = await firstNonNullInPhase(readRound, mid, signal);
+    if (first) {
+      if (first.updatedAt <= timestamp) loPhase = mid;
+      else hiPhase = mid - 1n;
+      continue;
+    }
+    // The intermediate phase has no non-null round within the bounded hole
+    // window. Probe upward toward hiPhase so a sparse/empty phase never
+    // discards a later phase that still holds the anchor.
+    let foundUpward = false;
+    for (let probePhase = mid + 1n; probePhase <= hiPhase; probePhase += 1n) {
+      throwIfAborted(signal);
+      const upwardFirst = await firstNonNullInPhase(readRound, probePhase, signal);
+      if (!upwardFirst) continue;
+      foundUpward = true;
+      if (upwardFirst.updatedAt <= timestamp) {
+        loPhase = probePhase;
+      } else {
+        hiPhase = mid - 1n;
+      }
+      break;
+    }
+    if (!foundUpward) hiPhase = mid - 1n;
   }
   throwIfAborted(signal);
   const phase = loPhase;
@@ -401,26 +497,36 @@ async function findLatestRoundAtOrBefore(
   let foundAgg = 0n;
   let low = 1n;
   let high = lastAgg;
+  let upwardProbeExhausted = false;
   while (low <= high) {
     throwIfAborted(signal);
     const mid = (low + high) >> 1n;
     const data = await readRound(buildPhaseRoundId(phase, mid));
     if (!data) {
       // A missing/zero round id is a hole, not proof that every higher round is
-      // also past the timestamp. Probe upward within the current search window.
-      let probe = mid + 1n;
-      let probeData: ChainlinkRoundData | null = null;
-      while (probe <= high) {
-        throwIfAborted(signal);
-        probeData = await readRound(buildPhaseRoundId(phase, probe));
-        if (probeData) break;
-        probe += 1n;
-      }
-      if (!probeData) {
-        high = mid - 1n;
-      } else if (probeData.updatedAt <= timestamp) {
-        foundAgg = probe;
-        low = probe + 1n;
+      // also past the timestamp. Probe upward within the current search window,
+      // bounded by MAX_CONSECUTIVE_HOLE_SKIPS so a malicious sparse feed cannot
+      // trigger unbounded serial RPC calls.
+      if (!upwardProbeExhausted) {
+        const hit = await probeNextNonNullRound(
+          readRound,
+          phase,
+          mid + 1n,
+          high,
+          MAX_CONSECUTIVE_HOLE_SKIPS,
+          signal,
+        );
+        if (!hit) {
+          if (high > mid + 1n + BigInt(MAX_CONSECUTIVE_HOLE_SKIPS)) {
+            upwardProbeExhausted = true;
+          }
+          high = mid - 1n;
+        } else if (hit.data.updatedAt <= timestamp) {
+          foundAgg = hit.agg;
+          low = hit.agg + 1n;
+        } else {
+          high = mid - 1n;
+        }
       } else {
         high = mid - 1n;
       }

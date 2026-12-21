@@ -1,5 +1,6 @@
 import {
   decodeAbiParameters,
+  encodeFunctionData,
   getAddress,
   hashTypedData,
   isAddress,
@@ -296,6 +297,14 @@ export const SECP256K1_HALF_N =
 const IERC1271_MAGIC_VALUE = "0x1626ba7e";
 
 /**
+ * Raw 32-byte ABI return value accepted by OpenZeppelin v5
+ * SignatureChecker.sol: `abi.decode(result, (bytes32)) == bytes32(selector)`.
+ * The trailing 28 bytes must be zero, unlike a decoded `bytes4` return value.
+ */
+const IERC1271_MAGIC_RETURN_BYTES =
+  "0x1626ba7e00000000000000000000000000000000000000000000000000000000" as const satisfies Hex;
+
+/**
  * Matches OpenZeppelin v5 ECDSA.tryRecover's low-s, 65-byte, v-in-{27,28}
  * signature requirements for EOA witnesses.
  */
@@ -359,15 +368,32 @@ export async function verifyOnChainCompatibleTypedSignature(params: {
   if (deployed) {
     let valid = false;
     try {
-      const result = await publicClient.readContract({
-        address: signer,
-        abi: IERC1271ABI,
-        functionName: "isValidSignature",
-        args: [digest, rawSignature],
-      });
-      valid =
-        typeof result === "string" &&
-        result.toLowerCase() === IERC1271_MAGIC_VALUE;
+      if (typeof publicClient.call === "function") {
+        const callResult = await publicClient.call({
+          to: signer,
+          data: encodeFunctionData({
+            abi: IERC1271ABI,
+            functionName: "isValidSignature",
+            args: [digest, rawSignature],
+          }),
+        });
+        const returnData = callResult?.data;
+        valid =
+          typeof returnData === "string" &&
+          returnData.length >= 66 &&
+          returnData.slice(0, 66).toLowerCase() === IERC1271_MAGIC_RETURN_BYTES;
+      } else {
+        // Graceful fallback for lightweight unit-test mocks without `call`.
+        const result = await publicClient.readContract({
+          address: signer,
+          abi: IERC1271ABI,
+          functionName: "isValidSignature",
+          args: [digest, rawSignature],
+        });
+        valid =
+          typeof result === "string" &&
+          result.toLowerCase() === IERC1271_MAGIC_VALUE;
+      }
     } catch {
       valid = false;
     }
