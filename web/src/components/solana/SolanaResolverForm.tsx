@@ -1,0 +1,1320 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { Plus, Search, Trash2 } from "lucide-react";
+
+import {
+  KNOWN_PYTH_PRICE_FEEDS,
+  PYTH_SOLANA_RECEIVER_PROGRAM_ID,
+  classifyPythFeed,
+} from "../../config/solana";
+import { formatTemplate } from "../../i18n";
+import { formatPythPrice } from "../../lib/links";
+import { parseTokenAmount } from "../../lib/math";
+import { parseSolanaPubkey } from "../../solana/base58";
+import {
+  MAX_INLINE_WITNESSES,
+  MAX_WITNESS_SET_SIZE,
+  buildAppendWitnessesInstruction,
+  buildFreezeWitnessSetInstruction,
+  buildInitWitnessSetInstruction,
+  decodePriceUpdateV2,
+  priceUpdateVerificationTag,
+  type PriceMode,
+  type ResolverSpec,
+} from "../../solana/codecs";
+import { decodeSolanaOpenBetError } from "../../solana/errors";
+import { deriveWitnessSetPda } from "../../solana/pda";
+import { formatUtcTimestamp } from "../guards";
+import { useI18n } from "../Providers";
+import {
+  Card,
+  Field,
+  InlineAlert,
+  INPUT_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
+  Spinner,
+  StatusPill,
+} from "../ui";
+import { useSolana } from "./SolanaProvider";
+import { formatPythFeedSymbol } from "./solana-view-helpers";
+
+const PRICE_MODES: readonly PriceMode[] = [
+  "ExpiryGte",
+  "ExpiryLte",
+  "TouchGte",
+  "TouchLte",
+];
+
+const MAX_UINT64 = (1n << 64n) - 1n;
+const MAX_INT64 = (1n << 63n) - 1n;
+const MIN_INT32 = -0x80000000;
+const MAX_INT32 = 0x7fffffff;
+const BUILD_CHUNK_SIZE = MAX_INLINE_WITNESSES;
+
+export type SolanaResolverFormKind =
+  | "inline"
+  | "set"
+  | "pyth"
+  | "SocialMultisigInline"
+  | "SocialMultisigSet"
+  | "PythPrice"
+  | "witnessSet";
+
+export interface SolanaResolverFormState {
+  kind: SolanaResolverFormKind | string;
+  witnesses: string[];
+  threshold: number;
+  allowEarlyResolve: boolean;
+  forbidStakedWitness: boolean;
+  witnessSetPda: string;
+  witnessCount: string | number;
+  setSeed: string | number | bigint;
+  feedId: string;
+  targetPrice: string | number;
+  expectedExpo: string | number;
+  maxConf: string | number | bigint;
+  mode: PriceMode | string | number;
+  maxStaleness: string | number | bigint;
+  touchChallengeWindow: string | number | bigint;
+  pythPriceAccount: string;
+  /** Optional alternate name accepted by callers that keep the selector separately. */
+  resolverKind?: SolanaResolverFormKind | string;
+}
+
+export interface SolanaResolverResolution {
+  ok: boolean;
+  resolver: ResolverSpec | null;
+  witnessSetAccount?: string;
+  pythPriceAccount?: string;
+  errorMessage: string | null;
+}
+
+export interface SolanaResolverResolutionContext {
+  numOutcomes: number;
+  expiry: bigint | null;
+  resolveDeadline: bigint | null;
+}
+
+export function createInitialSolanaResolverFormState(): SolanaResolverFormState {
+  return {
+    kind: "inline",
+    witnesses: [""],
+    threshold: 1,
+    allowEarlyResolve: false,
+    forbidStakedWitness: true,
+    witnessSetPda: "",
+    witnessCount: "1",
+    setSeed: "0",
+    feedId: "",
+    targetPrice: "3000",
+    expectedExpo: "-8",
+    maxConf: "500000000",
+    mode: "ExpiryGte",
+    maxStaleness: "3600",
+    touchChallengeWindow: "3600",
+    pythPriceAccount: "",
+  };
+}
+
+function normalizeResolverKind(value: unknown): "inline" | "set" | "pyth" | null {
+  if (typeof value !== "string") return null;
+  const compact = value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (
+    compact === "inline" ||
+    compact === "socialmultisiginline" ||
+    compact === "socialmultisig" ||
+    compact === "multisig" ||
+    compact === "multisiginline"
+  ) {
+    return "inline";
+  }
+  if (
+    compact === "set" ||
+    compact === "witnessset" ||
+    compact === "socialmultisigset" ||
+    compact === "frozenset" ||
+    compact === "frozenwitnessset"
+  ) {
+    return "set";
+  }
+  if (
+    compact === "pyth" ||
+    compact === "pythprice" ||
+    compact === "pythoracle" ||
+    compact === "chainlink" ||
+    compact === "chainlinkprice" ||
+    compact === "oracle"
+  ) {
+    return "pyth";
+  }
+  return null;
+}
+
+function normalizePriceMode(value: unknown): PriceMode | null {
+  if (value === 0 || value === 0n || value === "0") return "ExpiryGte";
+  if (value === 1 || value === 1n || value === "1") return "ExpiryLte";
+  if (value === 2 || value === 2n || value === "2") return "TouchGte";
+  if (value === 3 || value === 3n || value === "3") return "TouchLte";
+  if (typeof value !== "string") return null;
+  const compact = value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (compact === "expirygte" || compact === "expirygreaterorequal") return "ExpiryGte";
+  if (compact === "expirylte" || compact === "expirylessorequal") return "ExpiryLte";
+  if (compact === "touchgte" || compact === "touchgreaterorequal") return "TouchGte";
+  if (compact === "touchlte" || compact === "touchlessorequal") return "TouchLte";
+  return null;
+}
+
+function isTouchMode(mode: PriceMode): boolean {
+  return mode === "TouchGte" || mode === "TouchLte";
+}
+
+function parseUintBigInt(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return BigInt(value);
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+function parseSignedInteger(value: unknown): number | null {
+  if (typeof value === "bigint") {
+    if (value < BigInt(MIN_INT32) || value > BigInt(MAX_INT32)) return null;
+    return Number(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < MIN_INT32 || value > MAX_INT32) return null;
+    return value;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  try {
+    const parsed = BigInt(trimmed);
+    if (parsed < BigInt(MIN_INT32) || parsed > BigInt(MAX_INT32)) return null;
+    return Number(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeFeedId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const body =
+    trimmed.startsWith("0x") || trimmed.startsWith("0X")
+      ? trimmed.slice(2)
+      : trimmed;
+  if (!/^[0-9a-fA-F]{64}$/.test(body)) return null;
+  return `0x${body.toLowerCase()}`;
+}
+
+function normalizeWitnessList(
+  witnesses: readonly string[],
+  max: number,
+): { ok: true; witnesses: string[] } | { ok: false; error: string } {
+  if (!Array.isArray(witnesses) || witnesses.length === 0 || witnesses.length > max) {
+    return {
+      ok: false,
+      error: `The witness list is invalid: it must contain 1 to ${max} unique non-default pubkeys.`,
+    };
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of witnesses) {
+    const pubkey = typeof raw === "string" ? parseSolanaPubkey(raw) : null;
+    if (pubkey === null) {
+      return {
+        ok: false,
+        error: "Enter a valid non-default Base58 Solana public key.",
+      };
+    }
+    if (seen.has(pubkey)) {
+      return {
+        ok: false,
+        error: "A witness appears more than once in the proof or vote batch.",
+      };
+    }
+    seen.add(pubkey);
+    normalized.push(pubkey);
+  }
+  return { ok: true, witnesses: normalized };
+}
+
+function failure(errorMessage: string): SolanaResolverResolution {
+  return {
+    ok: false,
+    resolver: null,
+    errorMessage,
+  };
+}
+
+/**
+ * Validates the controlled `SolanaResolverFormState` and builds the matching
+ * on-chain `ResolverSpec`. Also returns the extra account required by
+ * `CreateBet`/`CreatePool` preflight (`witnessSetAccount` or
+ * `pythPriceAccount`).
+ */
+export function resolveSolanaResolverForm(
+  state: SolanaResolverFormState,
+  context: SolanaResolverResolutionContext,
+): SolanaResolverResolution {
+  let kind = normalizeResolverKind(state.resolverKind);
+  if (kind === null) {
+    const modeAsKind =
+      normalizePriceMode(state.mode) === null
+        ? normalizeResolverKind(state.mode)
+        : null;
+    kind = modeAsKind ?? normalizeResolverKind(state.kind);
+  }
+  if (kind === null) {
+    kind = normalizeResolverKind(state.kind);
+  }
+  if (kind === null) {
+    return failure("Unsupported resolver kind.");
+  }
+
+  if (kind === "inline") {
+    const parsed = normalizeWitnessList(state.witnesses, MAX_INLINE_WITNESSES);
+    if (!parsed.ok) return failure(parsed.error);
+
+    const thresholdRaw = parseUintBigInt(state.threshold);
+    if (
+      thresholdRaw === null ||
+      thresholdRaw < 1n ||
+      thresholdRaw > BigInt(parsed.witnesses.length)
+    ) {
+      return failure(
+        "The witness threshold must be between 1 and the number of witnesses.",
+      );
+    }
+
+    const resolver: ResolverSpec = {
+      kind: "SocialMultisigInline",
+      config: {
+        witnesses: parsed.witnesses,
+        threshold: Number(thresholdRaw),
+        allowEarlyResolve: Boolean(state.allowEarlyResolve),
+        forbidStakedWitness: Boolean(state.forbidStakedWitness),
+      },
+    };
+    return { ok: true, resolver, errorMessage: null };
+  }
+
+  if (kind === "set") {
+    const witnessSet = parseSolanaPubkey(state.witnessSetPda);
+    if (witnessSet === null) {
+      return failure("Enter a valid non-default Base58 Solana public key.");
+    }
+
+    const witnessCountRaw = parseUintBigInt(state.witnessCount);
+    if (
+      witnessCountRaw === null ||
+      witnessCountRaw < 1n ||
+      witnessCountRaw > BigInt(MAX_WITNESS_SET_SIZE)
+    ) {
+      return failure(
+        "The cache witness count must be between 1 and 32 unique non-default pubkeys.",
+      );
+    }
+    const witnessCount = Number(witnessCountRaw);
+
+    const thresholdRaw = parseUintBigInt(state.threshold);
+    if (
+      thresholdRaw === null ||
+      thresholdRaw < 1n ||
+      thresholdRaw > BigInt(witnessCount)
+    ) {
+      return failure(
+        "The witness threshold must be between 1 and the number of witnesses.",
+      );
+    }
+
+    const resolver: ResolverSpec = {
+      kind: "SocialMultisigSet",
+      config: {
+        witnessSet,
+        witnessCount,
+        threshold: Number(thresholdRaw),
+        allowEarlyResolve: Boolean(state.allowEarlyResolve),
+        forbidStakedWitness: Boolean(state.forbidStakedWitness),
+      },
+    };
+    return {
+      ok: true,
+      resolver,
+      witnessSetAccount: witnessSet,
+      errorMessage: null,
+    };
+  }
+
+  // PythPrice
+  if (context.numOutcomes !== 2) {
+    return failure("PythPriceResolver only supports two-outcome markets.");
+  }
+  if (
+    context.expiry === null ||
+    context.resolveDeadline === null ||
+    typeof context.expiry !== "bigint" ||
+    typeof context.resolveDeadline !== "bigint"
+  ) {
+    return failure(
+      "The deadline ordering is invalid. Time must increase strictly across each phase.",
+    );
+  }
+  const expiry = context.expiry;
+  const resolveDeadline = context.resolveDeadline;
+
+  const feedId = normalizeFeedId(state.feedId);
+  if (feedId === null) {
+    return failure("Enter a valid 32-byte hex Pyth feed id.");
+  }
+
+  const expectedExpo = parseSignedInteger(state.expectedExpo);
+  if (expectedExpo === null) {
+    return failure("Enter an integer Pyth expected exponent.");
+  }
+
+  const rawTarget =
+    typeof state.targetPrice === "string"
+      ? state.targetPrice
+      : typeof state.targetPrice === "number" && Number.isFinite(state.targetPrice)
+        ? String(state.targetPrice)
+        : "";
+  let targetPrice: bigint | null = null;
+  try {
+    if (expectedExpo <= 0) {
+      const decimals = -expectedExpo;
+      targetPrice =
+        decimals <= 255 ? parseTokenAmount(rawTarget, decimals) : null;
+    } else {
+      const trimmed = rawTarget.trim();
+      if (/^\d+$/.test(trimmed)) {
+        targetPrice = BigInt(trimmed) * 10n ** BigInt(expectedExpo);
+      }
+    }
+  } catch {
+    targetPrice = null;
+  }
+  if (targetPrice === null || targetPrice <= 0n || targetPrice > MAX_INT64) {
+    return failure("The target price must be greater than zero.");
+  }
+
+  const maxConf = parseUintBigInt(state.maxConf);
+  if (maxConf === null || maxConf <= 0n || maxConf > MAX_UINT64) {
+    return failure("The max confidence interval must be a positive u64 integer.");
+  }
+
+  const mode = normalizePriceMode(state.mode);
+  if (mode === null) {
+    return failure("Unsupported Pyth price mode.");
+  }
+
+  const maxStaleness = parseUintBigInt(state.maxStaleness);
+  if (
+    maxStaleness === null ||
+    maxStaleness < 60n ||
+    maxStaleness > MAX_UINT64
+  ) {
+    return failure("The maximum price staleness must be at least 60 seconds.");
+  }
+
+  let touchChallengeWindow = 0n;
+  if (isTouchMode(mode)) {
+    const parsedWindow = parseUintBigInt(state.touchChallengeWindow);
+    if (
+      parsedWindow === null ||
+      parsedWindow < 3600n ||
+      parsedWindow > MAX_UINT64
+    ) {
+      return failure(
+        "The touch challenge window is invalid for the selected mode or deadline.",
+      );
+    }
+    touchChallengeWindow = parsedWindow;
+  }
+  if (expiry + touchChallengeWindow > resolveDeadline) {
+    return failure(
+      "The touch challenge window is invalid for the selected mode or deadline.",
+    );
+  }
+
+  const pythPriceAccount = parseSolanaPubkey(state.pythPriceAccount);
+  if (pythPriceAccount === null) {
+    return failure(
+      "Enter a valid non-default Base58 Pyth PriceUpdateV2 account.",
+    );
+  }
+
+  const resolver: ResolverSpec = {
+    kind: "PythPrice",
+    config: {
+      feedId,
+      targetPrice,
+      expectedExpo,
+      maxConf,
+      mode,
+      maxStaleness,
+      touchChallengeWindow,
+    },
+  };
+  return {
+    ok: true,
+    resolver,
+    pythPriceAccount,
+    errorMessage: null,
+  };
+}
+
+export interface SolanaResolverFormProps {
+  value: SolanaResolverFormState;
+  onChange: (next: SolanaResolverFormState) => void;
+  numOutcomes: number;
+  expiry: bigint | null;
+  resolveDeadline: bigint | null;
+  onResolutionChange?: (resolution: SolanaResolverResolution) => void;
+}
+
+export function SolanaResolverForm({
+  value,
+  onChange,
+  numOutcomes,
+  expiry,
+  resolveDeadline,
+  onResolutionChange,
+}: SolanaResolverFormProps) {
+  const { dict } = useI18n();
+  const {
+    rpc,
+    submitInstructions,
+    solanaWallet,
+    resolvedSolanaDeployment,
+  } = useSolana();
+  const programId = resolvedSolanaDeployment?.programId ?? null;
+
+  const [inspectingSet, setInspectingSet] = useState(false);
+  const [setInspectError, setSetInspectError] = useState<string | null>(null);
+  const [setInspectNotice, setSetInspectNotice] = useState<string | null>(null);
+  const [builderBusy, setBuilderBusy] = useState(false);
+  const [builderError, setBuilderError] = useState<string | null>(null);
+  const [builderNotice, setBuilderNotice] = useState<string | null>(null);
+  const [inspectingPyth, setInspectingPyth] = useState(false);
+  const [pythInspectError, setPythInspectError] = useState<string | null>(null);
+  const [pythInspectNotice, setPythInspectNotice] = useState<string | null>(null);
+
+  const resolution = useMemo(
+    () =>
+      resolveSolanaResolverForm(value, {
+        numOutcomes,
+        expiry,
+        resolveDeadline,
+      }),
+    [value, numOutcomes, expiry, resolveDeadline],
+  );
+
+  const resolutionKey = useMemo(
+    () =>
+      JSON.stringify([
+        resolution.ok,
+        resolution.errorMessage,
+        resolution.witnessSetAccount ?? null,
+        resolution.pythPriceAccount ?? null,
+        resolution.resolver?.kind ?? null,
+      ]),
+    [resolution],
+  );
+
+  useEffect(() => {
+    onResolutionChange?.(resolution);
+    // The serialized key captures every parent-visible change without relying
+    // on resolver object identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolutionKey]);
+
+  const resolverKind: "inline" | "set" | "pyth" =
+    normalizeResolverKind(value.resolverKind) ??
+    (normalizePriceMode(value.mode) === null
+      ? normalizeResolverKind(value.mode)
+      : null) ??
+    normalizeResolverKind(value.kind) ??
+    "inline";
+
+  const update = (patch: Partial<SolanaResolverFormState>) => {
+    onChange({ ...value, ...patch });
+  };
+
+  const witnesses = Array.isArray(value.witnesses) ? value.witnesses : [];
+  const maxWitnesses =
+    resolverKind === "inline" ? MAX_INLINE_WITNESSES : MAX_WITNESS_SET_SIZE;
+
+  const updateWitness = (index: number, nextValue: string) => {
+    const next = witnesses.slice();
+    next[index] = nextValue;
+    update({ witnesses: next });
+  };
+
+  const addWitness = () => {
+    if (witnesses.length >= maxWitnesses) return;
+    update({ witnesses: [...witnesses, ""] });
+  };
+
+  const removeWitness = (index: number) => {
+    if (witnesses.length <= 1) return;
+    const next = witnesses.filter((_, itemIndex) => itemIndex !== index);
+    const maxThreshold = resolverKind === "inline" ? next.length : witnessCountNumber();
+    update({
+      witnesses: next,
+      threshold: Math.min(Math.max(1, value.threshold), Math.max(1, maxThreshold)),
+    });
+  };
+
+  function witnessCountNumber(): number {
+    const parsed = parseUintBigInt(value.witnessCount);
+    if (parsed === null || parsed < 1n || parsed > BigInt(MAX_WITNESS_SET_SIZE)) {
+      return Math.max(1, witnesses.length);
+    }
+    return Number(parsed);
+  }
+
+  const thresholdMax =
+    resolverKind === "inline"
+      ? Math.max(1, witnesses.length)
+      : Math.max(1, witnessCountNumber());
+  const rawThreshold =
+    typeof value.threshold === "number"
+      ? value.threshold
+      : Number(value.threshold);
+  const thresholdValue = Math.min(
+    Math.max(1, Number.isFinite(rawThreshold) ? Math.floor(rawThreshold) : 1),
+    thresholdMax,
+  );
+
+  const priceMode = normalizePriceMode(value.mode) ?? "ExpiryGte";
+  const touchMode = isTouchMode(priceMode);
+  const feedClassification = classifyPythFeed(value.feedId);
+  const normalizedFeedId = normalizeFeedId(value.feedId);
+
+  const handleInspectWitnessSet = async () => {
+    setSetInspectError(null);
+    setSetInspectNotice(null);
+    const pda = parseSolanaPubkey(value.witnessSetPda);
+    if (pda === null) {
+      setSetInspectError(dict.solana.tx.invalidPubkey);
+      return;
+    }
+    setInspectingSet(true);
+    try {
+      const set = await rpc.getWitnessSetAccount(pda);
+      if (set === null) {
+        setSetInspectError(dict.common.notFound);
+        return;
+      }
+      onChange({
+        ...value,
+        witnessSetPda: pda,
+        witnessCount: String(set.witnesses.length),
+      });
+      if (!set.frozen) {
+        setSetInspectError(dict.solana.witness.unfrozenLabel);
+        return;
+      }
+      setSetInspectNotice(
+        `${dict.solana.witness.frozenLabel} · ${formatTemplate(
+          dict.solana.witness.witnessesCountLabel,
+          { count: set.witnesses.length },
+        )}`,
+      );
+    } catch (error) {
+      setSetInspectError(decodeSolanaOpenBetError(error, dict));
+    } finally {
+      setInspectingSet(false);
+    }
+  };
+
+  const parseBuilderContext = (): {
+    creator: string;
+    seed: bigint;
+    witnesses: string[];
+    program: string;
+  } | null => {
+    const creator =
+      typeof solanaWallet?.publicKey === "string"
+        ? parseSolanaPubkey(solanaWallet.publicKey)
+        : null;
+    if (creator === null) {
+      setBuilderError(dict.solana.tx.notConnected);
+      return null;
+    }
+    if (programId === null) {
+      setBuilderError(dict.common.notFound);
+      return null;
+    }
+    const seed = parseUintBigInt(value.setSeed);
+    if (seed === null || seed > MAX_UINT64) {
+      setBuilderError(dict.solana.tx.invalidSeed);
+      return null;
+    }
+    const parsed = normalizeWitnessList(witnesses, MAX_WITNESS_SET_SIZE);
+    if (!parsed.ok) {
+      setBuilderError(parsed.error);
+      return null;
+    }
+    return { creator, seed, witnesses: parsed.witnesses, program: programId };
+  };
+
+  const handleInitWitnessSet = async () => {
+    setBuilderError(null);
+    setBuilderNotice(null);
+    const context = parseBuilderContext();
+    if (!context) return;
+    const initialWitnesses = context.witnesses.slice(0, MAX_INLINE_WITNESSES);
+    let witnessSetPda: string;
+    try {
+      witnessSetPda = deriveWitnessSetPda(
+        context.program,
+        context.creator,
+        context.seed,
+      );
+    } catch (error) {
+      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      return;
+    }
+    setBuilderBusy(true);
+    try {
+      await submitInstructions([
+        buildInitWitnessSetInstruction({
+          programId: context.program,
+          creator: context.creator,
+          witnessSetPda,
+          args: {
+            setSeed: context.seed,
+            initialWitnesses,
+          },
+        }),
+      ]);
+      onChange({
+        ...value,
+        witnessSetPda,
+        witnessCount: String(initialWitnesses.length),
+        witnesses: context.witnesses,
+      });
+      setBuilderNotice(dict.solana.tx.success);
+    } catch (error) {
+      setBuilderError(decodeSolanaOpenBetError(error, dict));
+    } finally {
+      setBuilderBusy(false);
+    }
+  };
+
+  const handleAppendWitnesses = async () => {
+    setBuilderError(null);
+    setBuilderNotice(null);
+    const context = parseBuilderContext();
+    if (!context) return;
+    const remaining = context.witnesses.slice(MAX_INLINE_WITNESSES);
+    if (remaining.length === 0) {
+      setBuilderError(dict.common.invalidInput);
+      return;
+    }
+    let witnessSetPda: string;
+    try {
+      witnessSetPda = deriveWitnessSetPda(
+        context.program,
+        context.creator,
+        context.seed,
+      );
+    } catch (error) {
+      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      return;
+    }
+    setBuilderBusy(true);
+    try {
+      for (let offset = 0; offset < remaining.length; offset += BUILD_CHUNK_SIZE) {
+        const chunk = remaining.slice(offset, offset + BUILD_CHUNK_SIZE);
+        await submitInstructions([
+          buildAppendWitnessesInstruction({
+            programId: context.program,
+            creator: context.creator,
+            witnessSetPda,
+            args: { witnesses: chunk },
+          }),
+        ]);
+      }
+      onChange({
+        ...value,
+        witnessSetPda,
+        witnessCount: String(context.witnesses.length),
+        witnesses: context.witnesses,
+      });
+      setBuilderNotice(dict.solana.tx.success);
+    } catch (error) {
+      setBuilderError(decodeSolanaOpenBetError(error, dict));
+    } finally {
+      setBuilderBusy(false);
+    }
+  };
+
+  const handleFreezeWitnessSet = async () => {
+    setBuilderError(null);
+    setBuilderNotice(null);
+    const creator =
+      typeof solanaWallet?.publicKey === "string"
+        ? parseSolanaPubkey(solanaWallet.publicKey)
+        : null;
+    if (creator === null) {
+      setBuilderError(dict.solana.tx.notConnected);
+      return;
+    }
+    if (programId === null) {
+      setBuilderError(dict.common.notFound);
+      return;
+    }
+    const seed = parseUintBigInt(value.setSeed);
+    let witnessSetPda: string | null = null;
+    if (seed !== null && seed <= MAX_UINT64) {
+      try {
+        witnessSetPda = deriveWitnessSetPda(programId, creator, seed);
+      } catch {
+        witnessSetPda = null;
+      }
+    }
+    if (witnessSetPda === null) {
+      witnessSetPda = parseSolanaPubkey(value.witnessSetPda);
+    }
+    if (witnessSetPda === null) {
+      setBuilderError(dict.common.invalidInput);
+      return;
+    }
+    setBuilderBusy(true);
+    try {
+      await submitInstructions([
+        buildFreezeWitnessSetInstruction({
+          programId,
+          creator,
+          witnessSetPda,
+        }),
+      ]);
+      const parsed = normalizeWitnessList(witnesses, MAX_WITNESS_SET_SIZE);
+      onChange({
+        ...value,
+        witnessSetPda,
+        witnessCount: parsed.ok
+          ? String(parsed.witnesses.length)
+          : String(value.witnessCount),
+        witnesses: parsed.ok ? parsed.witnesses : witnesses,
+      });
+      setBuilderNotice(dict.solana.witness.frozenLabel);
+    } catch (error) {
+      setBuilderError(decodeSolanaOpenBetError(error, dict));
+    } finally {
+      setBuilderBusy(false);
+    }
+  };
+
+  const handleInspectPythAccount = async () => {
+    setPythInspectError(null);
+    setPythInspectNotice(null);
+    const pda = parseSolanaPubkey(value.pythPriceAccount);
+    if (pda === null) {
+      setPythInspectError(dict.solana.tx.invalidPubkey);
+      return;
+    }
+    setInspectingPyth(true);
+    try {
+      const info = await rpc.getAccountInfo(pda);
+      if (
+        info === null ||
+        info.owner !== PYTH_SOLANA_RECEIVER_PROGRAM_ID ||
+        priceUpdateVerificationTag(info.data) !== "Full"
+      ) {
+        setPythInspectError(dict.solana.pyth.preflightError);
+        return;
+      }
+      const decoded = decodePriceUpdateV2(info.data);
+      const expectedFeed = normalizeFeedId(value.feedId);
+      if (
+        expectedFeed === null ||
+        decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase()
+      ) {
+        setPythInspectError(dict.solana.pyth.preflightError);
+        return;
+      }
+      onChange({
+        ...value,
+        pythPriceAccount: pda,
+        expectedExpo: String(decoded.expo),
+      });
+      const feed = formatPythFeedSymbol(decoded.feedId);
+      setPythInspectNotice(
+        `${feed.label} · ${formatPythPrice(decoded.price, decoded.expo)} · ${formatUtcTimestamp(
+          decoded.publishTime,
+        )}`,
+      );
+    } catch {
+      setPythInspectError(dict.solana.pyth.preflightError);
+    } finally {
+      setInspectingPyth(false);
+    }
+  };
+
+  const pythDisabled = numOutcomes !== 2;
+  const errorText = resolution.ok ? null : resolution.errorMessage;
+
+  return (
+    <Card title={dict.common.resolver}>
+      <div className="space-y-4">
+        <div className="grid gap-2 sm:grid-cols-3">
+          <button
+            type="button"
+            onClick={() => update({ kind: "inline" })}
+            className={`border p-3 text-left transition-colors ${
+              resolverKind === "inline"
+                ? "border-[var(--border-strong)] bg-[var(--surface)]"
+                : "border-[var(--border)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <p className="text-sm font-semibold">
+              {dict.solana.witness.inlineTitle}
+            </p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {dict.solana.witness.inlineDescription}
+            </p>
+          </button>
+          <button
+            type="button"
+            onClick={() => update({ kind: "set" })}
+            className={`border p-3 text-left transition-colors ${
+              resolverKind === "set"
+                ? "border-[var(--border-strong)] bg-[var(--surface)]"
+                : "border-[var(--border)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <p className="text-sm font-semibold">
+              {dict.solana.witness.setTitle}
+            </p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {dict.solana.witness.setDescription}
+            </p>
+          </button>
+          <button
+            type="button"
+            disabled={pythDisabled}
+            onClick={() => update({ kind: "pyth" })}
+            className={`border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              resolverKind === "pyth"
+                ? "border-[var(--border-strong)] bg-[var(--surface)]"
+                : "border-[var(--border)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <p className="text-sm font-semibold">{dict.solana.pyth.title}</p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {pythDisabled
+                ? dict.errors.solana.UnsupportedOutcomeCount
+                : dict.solana.pyth.description}
+            </p>
+          </button>
+        </div>
+
+        {resolverKind === "inline" || resolverKind === "set" ? (
+          <div className="space-y-4">
+            {resolverKind === "set" ? (
+              <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+                <Field
+                  label={dict.solana.witness.witnessSetPdaLabel}
+                  hint={dict.solana.witness.setDescription}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={value.witnessSetPda}
+                      onChange={(event) =>
+                        update({ witnessSetPda: event.target.value })
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleInspectWitnessSet()}
+                      disabled={inspectingSet}
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {inspectingSet ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                      {dict.solana.witness.useSetAction}
+                    </button>
+                  </div>
+                </Field>
+                <Field label={dict.solana.witness.witnessCountLabel}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={String(value.witnessCount ?? "")}
+                    onChange={(event) =>
+                      update({ witnessCount: event.target.value })
+                    }
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                {setInspectError ? (
+                  <InlineAlert tone="plain">{setInspectError}</InlineAlert>
+                ) : null}
+                {setInspectNotice ? (
+                  <InlineAlert tone="plain">{setInspectNotice}</InlineAlert>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="space-y-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                {dict.solana.witness.witnessListLabel}
+              </p>
+              <div className="space-y-2">
+                {witnesses.map((witness, index) => (
+                  <div key={index} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={witness}
+                      onChange={(event) => updateWitness(index, event.target.value)}
+                      placeholder={dict.solana.witness.witnessPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeWitness(index)}
+                      disabled={witnesses.length <= 1}
+                      aria-label={dict.solana.witness.removeWitness}
+                      title={dict.solana.witness.removeWitness}
+                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={addWitness}
+                disabled={witnesses.length >= maxWitnesses}
+                className={SMALL_BUTTON_CLASS}
+              >
+                <Plus aria-hidden className="h-3.5 w-3.5" />
+                {dict.solana.witness.addWitness}
+              </button>
+            </div>
+
+            {resolverKind === "set" ? (
+              <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+                <div>
+                  <p className="text-sm font-semibold">
+                    {dict.solana.witness.setBuilderTitle}
+                  </p>
+                  <p className="mt-1 text-xs text-[var(--muted)]">
+                    {dict.solana.witness.setBuilderDescription}
+                  </p>
+                </div>
+                <Field label={dict.solana.witness.setSeedLabel}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={String(value.setSeed ?? "")}
+                    onChange={(event) => update({ setSeed: event.target.value })}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleInitWitnessSet()}
+                    disabled={builderBusy}
+                    className={PRIMARY_BUTTON_CLASS}
+                  >
+                    {builderBusy ? <Spinner /> : null}
+                    {dict.solana.witness.initAction}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAppendWitnesses()}
+                    disabled={builderBusy || witnesses.length <= MAX_INLINE_WITNESSES}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.solana.witness.appendAction}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleFreezeWitnessSet()}
+                    disabled={builderBusy}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.solana.witness.freezeAction}
+                  </button>
+                </div>
+                {builderError ? (
+                  <InlineAlert tone="plain">{builderError}</InlineAlert>
+                ) : null}
+                {builderNotice ? (
+                  <InlineAlert tone="plain">{builderNotice}</InlineAlert>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={dict.solana.witness.thresholdLabel}
+                hint={dict.solana.witness.thresholdHint}
+              >
+                <select
+                  value={thresholdValue}
+                  onChange={(event) =>
+                    update({ threshold: Number(event.target.value) })
+                  }
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                >
+                  {Array.from({ length: thresholdMax }, (_, index) => index + 1).map(
+                    (threshold) => (
+                      <option key={threshold} value={threshold}>
+                        {threshold}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </Field>
+              <div className="space-y-3 pt-1">
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={value.allowEarlyResolve}
+                    onChange={(event) =>
+                      update({ allowEarlyResolve: event.target.checked })
+                    }
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>
+                    <span className="block font-medium">
+                      {dict.solana.witness.allowEarlyResolveLabel}
+                    </span>
+                    <span className="block text-xs text-[var(--muted)]">
+                      {dict.solana.witness.allowEarlyResolveHint}
+                    </span>
+                  </span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={value.forbidStakedWitness}
+                    onChange={(event) =>
+                      update({ forbidStakedWitness: event.target.checked })
+                    }
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>
+                    <span className="block font-medium">
+                      {dict.solana.witness.forbidStakedWitnessLabel}
+                    </span>
+                    <span className="block text-xs text-[var(--muted)]">
+                      {dict.solana.witness.forbidStakedWitnessHint}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                {dict.solana.pyth.feedLabel}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {Object.entries(KNOWN_PYTH_PRICE_FEEDS).map(([feedId, pair]) => (
+                  <button
+                    key={feedId}
+                    type="button"
+                    onClick={() => update({ feedId })}
+                    className={
+                      normalizedFeedId === feedId
+                        ? PRIMARY_BUTTON_CLASS
+                        : SECONDARY_BUTTON_CLASS
+                    }
+                  >
+                    {pair}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={value.feedId}
+                  onChange={(event) => update({ feedId: event.target.value })}
+                  placeholder={dict.solana.pyth.feedPlaceholder}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                />
+                <StatusPill>
+                  {feedClassification.verified
+                    ? dict.solana.pyth.verifiedFeedBadge
+                    : dict.solana.pyth.unverifiedFeedBadge}
+                </StatusPill>
+              </div>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={dict.solana.pyth.modeLabel}
+                hint={dict.solana.pyth.modeDescriptions[priceMode]}
+              >
+                <select
+                  value={priceMode}
+                  onChange={(event) => {
+                    const nextMode =
+                      normalizePriceMode(event.target.value) ?? "ExpiryGte";
+                    const nextIsTouch = isTouchMode(nextMode);
+                    const currentWindow = parseUintBigInt(value.touchChallengeWindow);
+                    update({
+                      mode: nextMode,
+                      ...(nextIsTouch &&
+                      (currentWindow === null || currentWindow < 3600n)
+                        ? { touchChallengeWindow: "3600" }
+                        : {}),
+                    });
+                  }}
+                  className={INPUT_CLASS}
+                >
+                  {PRICE_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {dict.solana.pyth.modes[mode]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field
+                label={dict.solana.pyth.expectedExpoLabel}
+                hint={dict.solana.pyth.targetPriceHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.expectedExpo ?? "")}
+                  onChange={(event) =>
+                    update({ expectedExpo: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.solana.pyth.targetPriceLabel}>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={String(value.targetPrice ?? "")}
+                  onChange={(event) =>
+                    update({ targetPrice: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.solana.pyth.maxConfLabel}
+                hint={dict.solana.pyth.maxConfHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.maxConf ?? "")}
+                  onChange={(event) => update({ maxConf: event.target.value })}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.solana.pyth.maxStalenessLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.maxStaleness ?? "")}
+                  onChange={(event) =>
+                    update({ maxStaleness: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.solana.pyth.touchChallengeWindowLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={touchMode ? String(value.touchChallengeWindow ?? "") : "0"}
+                  disabled={!touchMode}
+                  onChange={(event) =>
+                    update({ touchChallengeWindow: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
+
+            <Field
+              label={dict.solana.pyth.priceUpdateAccountLabel}
+              hint={dict.solana.pyth.priceUpdateAccountHint}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={value.pythPriceAccount}
+                  onChange={(event) =>
+                    update({ pythPriceAccount: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleInspectPythAccount()}
+                  disabled={inspectingPyth}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {inspectingPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                  {inspectingPyth
+                    ? dict.solana.pyth.inspecting
+                    : dict.solana.pyth.inspectAction}
+                </button>
+              </div>
+            </Field>
+            {pythInspectError ? (
+              <InlineAlert tone="plain">{pythInspectError}</InlineAlert>
+            ) : null}
+            {pythInspectNotice ? (
+              <InlineAlert tone="plain">{pythInspectNotice}</InlineAlert>
+            ) : null}
+          </div>
+        )}
+
+        {errorText ? <InlineAlert tone="plain">{errorText}</InlineAlert> : null}
+      </div>
+    </Card>
+  );
+}
