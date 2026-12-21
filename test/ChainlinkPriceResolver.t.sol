@@ -414,6 +414,10 @@ contract ChainlinkPriceResolverTest is Test {
         vm.expectRevert(ChainlinkPriceResolver.InvalidNextRound.selector);
         resolver.verifyResolution(ctx, data, _proof(false, roundId, nextRoundId));
 
+        // Reset missingSamePhase back to updatedAt == 0 so subsequent assertions strictly test phase/round adjacency.
+        feed.setRoundData(missingSamePhase, 1, 0, 0, missingSamePhase);
+        assertEq(uint256(resolver.verifyResolution(ctx, data, _proof(false, roundId, nextRoundId))), 1);
+
         // Wrong round number inside the next phase.
         uint80 nextSamePhaseSecond = (uint80(2) << 64) | 2;
         feed.setRoundData(nextSamePhaseSecond, 120e8, expiry + 5, expiry + 5, nextSamePhaseSecond);

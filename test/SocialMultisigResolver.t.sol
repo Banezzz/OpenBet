@@ -549,7 +549,7 @@ contract SocialMultisigResolverTest is Test {
         uint8 outcome,
         address[] memory signers,
         uint256[] memory pks
-    ) internal returns (bytes memory) {
+    ) internal view returns (bytes memory) {
         bytes32 digest = resolver.hashWitnessVote(coreAddr, marketId, outcome);
         bytes[] memory sigs = new bytes[](signers.length);
         for (uint256 i = 0; i < signers.length; ++i) {
@@ -558,7 +558,7 @@ contract SocialMultisigResolverTest is Test {
         return _encodeProof(outcome, signers, sigs);
     }
 
-    function _proof2of3(address coreAddr, uint256 marketId, uint8 outcome) internal returns (bytes memory) {
+    function _proof2of3(address coreAddr, uint256 marketId, uint8 outcome) internal view returns (bytes memory) {
         address[] memory signers = new address[](2);
         signers[0] = w1;
         signers[1] = w2;
@@ -568,7 +568,7 @@ contract SocialMultisigResolverTest is Test {
         return _proofWithPks(coreAddr, marketId, outcome, signers, pks);
     }
 
-    function _proof3of5(address coreAddr, uint256 marketId, uint8 outcome) internal returns (bytes memory) {
+    function _proof3of5(address coreAddr, uint256 marketId, uint8 outcome) internal view returns (bytes memory) {
         address[] memory signers = new address[](3);
         signers[0] = w1;
         signers[1] = w3;
