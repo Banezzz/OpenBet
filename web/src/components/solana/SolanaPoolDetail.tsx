@@ -9,6 +9,7 @@ import {
   getSolanaRpcUrl,
   verifySolanaProgram,
   type ResolvedSolanaDeployment,
+  type SolanaCluster,
 } from "../../config/solana";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
@@ -71,6 +72,7 @@ import {
   buildShareUrl,
 } from "../ui";
 import { SolanaPythStudio } from "./SolanaPythStudio";
+import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 import { SolanaWitnessStudio } from "./SolanaWitnessStudio";
 import {
@@ -79,6 +81,7 @@ import {
   createSolanaRecipientAtaState,
   preValidateSolanaPoolInvite,
   reduceSolanaRecipientAtaState,
+  selectSplFundingTokenAccount,
   useSplMintState,
   type SolanaPoolInvitePrecheckFailureCode,
   type SolanaRecipientAtaState,
@@ -141,10 +144,49 @@ function invitePrecheckMessage(
   }
 }
 
-function describeError(error: unknown, dict: TranslationDictionary): string {
+function describeError(
+  error: unknown,
+  dict: TranslationDictionary,
+  programId?: string | null,
+): string {
   if (error instanceof SolanaBlockhashExpiredError) return dict.solana.tx.blockhashExpired;
-  return decodeSolanaOpenBetError(error, dict);
+  return decodeSolanaOpenBetError(error, dict, programId ?? undefined);
 }
+
+type SolanaClockHook = (targetCluster?: SolanaCluster) => {
+  clockNow: bigint | null;
+  refreshClock: () => Promise<void>;
+};
+
+const useSolanaClockSafe: SolanaClockHook = (() => {
+  let actual: SolanaClockHook | null = null;
+  try {
+    const candidate = (SolanaProviderModule as unknown as Record<string, unknown>)
+      .useSolanaClock;
+    if (typeof candidate === "function") {
+      actual = candidate as SolanaClockHook;
+    }
+  } catch {
+    actual = null;
+  }
+  return (targetCluster?: SolanaCluster) => {
+    if (actual !== null) {
+      try {
+        return actual(targetCluster);
+      } catch {
+        // Partial provider mocks can expose the real hook without a provider.
+      }
+    }
+    const ctx = useSolana();
+    return {
+      clockNow: ctx.solanaClockNow ?? null,
+      refreshClock:
+        typeof ctx.refreshSolanaClock === "function"
+          ? ctx.refreshSolanaClock
+          : async () => {},
+    };
+  };
+})();
 
 export function SolanaPoolDetail({
   market,
@@ -157,12 +199,14 @@ export function SolanaPoolDetail({
 }) {
   const { dict } = useI18n();
   const solana = useSolana();
+  const activeCluster = solana.activeCluster;
+  const setActiveCluster = solana.setActiveCluster;
 
   const solanaWallet = solana.solanaWallet;
   const rawWalletPublicKey =
     typeof solanaWallet?.publicKey === "string" ? solanaWallet.publicKey : null;
   const connected = parseSolanaPubkey(rawWalletPublicKey);
-  const solanaClockNow = solana.solanaClockNow ?? null;
+  const { clockNow: solanaClockNow } = useSolanaClockSafe(market.cluster);
 
   const [pool, setPool] = useState<PoolAccountData | null>(initialPool);
   const [position, setPosition] = useState<PoolPositionAccountData | null>(initialPosition);
@@ -200,7 +244,7 @@ export function SolanaPoolDetail({
   const [bettorInviteSig, setBettorInviteSig] = useState(market.inviteSig ?? "");
   const inviteDeadlineInit = useRef(false);
 
-  const mintState = useSplMintState(pool?.mint ?? "", rawWalletPublicKey);
+  const mintState = useSplMintState(pool?.mint ?? "", rawWalletPublicKey, market.cluster);
   const poolMint = pool?.mint ?? null;
   const mintMatchesPool =
     pool !== null && (mintState.mint == null || mintState.mint === pool.mint);
@@ -284,7 +328,10 @@ export function SolanaPoolDetail({
     void (async () => {
       try {
         const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
-        const fetchedPool = await clusterRpc.getPoolAccount(market.market);
+        const fetchedPool = await clusterRpc.getPoolAccount(
+          market.market,
+          market.program,
+        );
         if (cancelled) return;
         setPool(fetchedPool);
         if (fetchedPool !== null && connected !== null) {
@@ -300,7 +347,7 @@ export function SolanaPoolDetail({
         if (!cancelled) setIsLoading(false);
       } catch (error) {
         if (cancelled) return;
-        setFetchError(describeError(error, dict));
+        setFetchError(describeError(error, dict, market.program));
         setIsLoading(false);
       }
     })();
@@ -399,8 +446,7 @@ export function SolanaPoolDetail({
     typeof solanaWithImmutabilityKey.programImmutabilityKey === "function"
       ? solanaWithImmutabilityKey.programImmutabilityKey(market.cluster, market.program)
       : `${market.cluster}:${market.program}`;
-  const activeClusterMatches =
-    !solana.activeCluster || solana.activeCluster === market.cluster;
+  const activeClusterMatches = activeCluster === market.cluster;
   const immutability =
     solana.programImmutabilityByKey?.[immutabilityKey] ??
     (activeClusterMatches &&
@@ -478,6 +524,7 @@ export function SolanaPoolDetail({
 
   const writeAllowed = canWriteAgainstSolanaMarket({
     cluster: market.cluster,
+    activeCluster,
     programVerification,
     unverifiedProgramAck,
     programImmutability: immutability,
@@ -624,10 +671,36 @@ export function SolanaPoolDetail({
   const formatAmount = (amount: bigint): string =>
     decimals !== null ? formatTokenAmount(amount, decimals) : amount.toString();
 
-  const betAmountParsed =
-    betAmountInput.trim() === ""
-      ? null
-      : parseTokenAmount(betAmountInput.trim(), decimals ?? 0);
+  const mintDecimals = mintState.decimals;
+  const parsedBetAmount =
+    mintDecimals !== null &&
+    Number.isInteger(mintDecimals) &&
+    mintDecimals >= 0 &&
+    mintDecimals <= 255 &&
+    !mintState.isLoading &&
+    mintState.error === null &&
+    mintMatchesPool
+      ? parseTokenAmount(betAmountInput.trim(), mintDecimals)
+      : null;
+
+  const derivedBettorAta = useMemo(() => {
+    if (connected === null || poolMint === null) return null;
+    try {
+      return deriveAssociatedTokenAddress(connected, poolMint);
+    } catch {
+      return null;
+    }
+  }, [connected, poolMint]);
+
+  const selectedBettorFundingAccount =
+    parsedBetAmount !== null && parsedBetAmount > 0n
+      ? selectSplFundingTokenAccount(
+          mintState.accounts,
+          derivedBettorAta,
+          parsedBetAmount,
+        )
+      : null;
+
   const userTotalStake = position?.totalStake ?? 0n;
   const maxStakeRemaining =
     pool !== null && pool.maxStakePerUser !== 0n
@@ -638,18 +711,20 @@ export function SolanaPoolDetail({
   const maxStakeExceeded =
     pool !== null &&
     maxStakeRemaining !== null &&
-    betAmountParsed !== null &&
-    (betAmountParsed > maxStakeRemaining || betAmountParsed > pool.maxStakePerUser);
+    parsedBetAmount !== null &&
+    (parsedBetAmount > maxStakeRemaining || parsedBetAmount > pool.maxStakePerUser);
   const betAmountError =
     betAmountInput.trim() === ""
       ? undefined
-      : betAmountParsed === null || betAmountParsed > MAX_UINT64
-        ? dict.common.invalidInput
-        : betAmountParsed === 0n
-          ? dict.errors.solana.ZeroAmount
-          : maxStakeExceeded
-            ? dict.errors.solana.MaxStakeExceeded
-            : undefined;
+      : mintState.isLoading
+        ? undefined
+        : parsedBetAmount === null || parsedBetAmount > MAX_UINT64
+          ? dict.common.invalidInput
+          : parsedBetAmount === 0n
+            ? dict.errors.solana.ZeroAmount
+            : maxStakeExceeded
+              ? dict.errors.solana.MaxStakeExceeded
+              : undefined;
 
   const bettingClosed =
     pool !== null && solanaClockNow !== null && solanaClockNow >= pool.bettingCloseTime;
@@ -672,13 +747,17 @@ export function SolanaPoolDetail({
     pool === null ||
     pendingAction !== null ||
     !canPlaceBetNow ||
-    Boolean(mintState.isLoading) ||
-    betAmountParsed === null ||
-    betAmountParsed <= 0n ||
-    betAmountParsed > MAX_UINT64 ||
+    mintState.isLoading ||
+    mintState.decimals === null ||
+    mintState.error !== null ||
+    !mintMatchesPool ||
+    parsedBetAmount === null ||
+    parsedBetAmount <= 0n ||
+    parsedBetAmount > MAX_UINT64 ||
     maxStakeExceeded ||
     selectedOutcome < 1 ||
     selectedOutcome > pool.numOutcomes ||
+    (mintState.totalAmount !== null && selectedBettorFundingAccount === null) ||
     (gateRequired && inviteCheck?.ok !== true);
 
   const claimPayout = pool !== null ? computePoolPayout(pool, position) : 0n;
@@ -714,7 +793,7 @@ export function SolanaPoolDetail({
     }
   };
 
-  const requireSubmit = (): ((instructions: readonly SolanaInstruction[]) => Promise<unknown>) => {
+  const requireSubmit = (): typeof solana.submitInstructions => {
     if (typeof solana.submitInstructions !== "function") {
       throw new Error(dict.solana.tx.notConnected);
     }
@@ -775,7 +854,7 @@ export function SolanaPoolDetail({
       }
       setInviteSignature(signatureHex);
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -812,9 +891,10 @@ export function SolanaPoolDetail({
     if (
       pool === null ||
       connected === null ||
-      betAmountParsed === null ||
-      betAmountParsed <= 0n ||
-      betAmountParsed > MAX_UINT64
+      parsedBetAmount === null ||
+      parsedBetAmount <= 0n ||
+      parsedBetAmount > MAX_UINT64 ||
+      (mintState.totalAmount !== null && selectedBettorFundingAccount === null)
     ) {
       return;
     }
@@ -829,7 +909,7 @@ export function SolanaPoolDetail({
       return;
     }
     const bettor = connected;
-    const amount = betAmountParsed;
+    const amount = parsedBetAmount;
     setPendingAction("place-bet");
     try {
       const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
@@ -869,12 +949,14 @@ export function SolanaPoolDetail({
       }
 
       const positionPda = derivePositionPda(market.program, market.market, bettor);
-      const primaryTokenAccount =
-        mintState.mint === pool.mint
-          ? parseSolanaPubkey(mintState.primaryTokenAccount)
-          : null;
       const bettorTokenAccount =
-        primaryTokenAccount ?? deriveAssociatedTokenAddress(bettor, pool.mint);
+        mintState.totalAmount !== null
+          ? selectedBettorFundingAccount
+          : selectedBettorFundingAccount ?? derivedBettorAta;
+      if (bettorTokenAccount === null) {
+        setActionError(dict.solana.tx.invalidAmount);
+        return;
+      }
       const placeBetIx = buildPlaceBetInstruction({
         programId: market.program,
         bettor,
@@ -893,12 +975,12 @@ export function SolanaPoolDetail({
         },
       });
       const submit = requireSubmit();
-      await submit([...prefix, placeBetIx]);
+      await submit([...prefix, placeBetIx], { cluster: market.cluster });
       setBetAmountInput("");
       setActionSuccess(dict.solana.poolDetail.placeBetSuccess);
       await refreshAfterTx();
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -911,16 +993,19 @@ export function SolanaPoolDetail({
     setPendingAction("void-unmatched");
     try {
       const submit = requireSubmit();
-      await submit([
-        buildVoidUnmatchedPoolInstruction({
-          programId: market.program,
-          poolPda: market.market,
-        }),
-      ]);
+      await submit(
+        [
+          buildVoidUnmatchedPoolInstruction({
+            programId: market.program,
+            poolPda: market.market,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.tx.success);
       await refreshAfterTx();
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -933,16 +1018,19 @@ export function SolanaPoolDetail({
     setPendingAction("timeout-void");
     try {
       const submit = requireSubmit();
-      await submit([
-        buildTriggerTimeoutVoidPoolInstruction({
-          programId: market.program,
-          poolPda: market.market,
-        }),
-      ]);
+      await submit(
+        [
+          buildTriggerTimeoutVoidPoolInstruction({
+            programId: market.program,
+            poolPda: market.market,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.tx.success);
       await refreshAfterTx();
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -963,22 +1051,25 @@ export function SolanaPoolDetail({
     setPendingAction("claim");
     try {
       const submit = requireSubmit();
-      await submit([
-        buildClaimPoolInstruction({
-          programId: market.program,
-          bettor: connected,
-          poolPda: market.market,
-          positionPda: derivePositionPda(market.program, market.market, connected),
-          vaultAuthPda: derivePoolAuthPda(market.program, market.market),
-          vaultPda: pool.vault,
-          mint: pool.mint,
-          recipientTokenAccount: parsedRecipient,
-        }),
-      ]);
+      await submit(
+        [
+          buildClaimPoolInstruction({
+            programId: market.program,
+            bettor: connected,
+            poolPda: market.market,
+            positionPda: derivePositionPda(market.program, market.market, connected),
+            vaultAuthPda: derivePoolAuthPda(market.program, market.market),
+            vaultPda: pool.vault,
+            mint: pool.mint,
+            recipientTokenAccount: parsedRecipient,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.poolDetail.claimSuccess);
       await refreshAfterTx();
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -995,20 +1086,23 @@ export function SolanaPoolDetail({
     setPendingAction("close-position");
     try {
       const submit = requireSubmit();
-      await submit([
-        buildCloseClaimedPositionInstruction({
-          programId: market.program,
-          bettor: connected,
-          poolPda: market.market,
-          positionPda: derivePositionPda(market.program, market.market, connected),
-          destinationLamports: parsedCloseDestination,
-        }),
-      ]);
+      await submit(
+        [
+          buildCloseClaimedPositionInstruction({
+            programId: market.program,
+            bettor: connected,
+            poolPda: market.market,
+            positionPda: derivePositionPda(market.program, market.market, connected),
+            destinationLamports: parsedCloseDestination,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.poolDetail.closePositionSuccess);
       setPosition(null);
       await refreshAfterTx();
     } catch (error) {
-      setActionError(describeError(error, dict));
+      setActionError(describeError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -1246,6 +1340,31 @@ export function SolanaPoolDetail({
           ) : null}
         </div>
       </div>
+
+      {activeCluster !== market.cluster ? (
+        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+          <div className="space-y-2">
+            <p>
+              {formatTemplate(dict.wallet.networkMismatchDescription, {
+                chain: dict.solana.clusters[market.cluster],
+              })}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchExpected}: ${dict.solana.clusters[market.cluster]}`}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchConnected}: ${dict.solana.clusters[activeCluster]}`}
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveCluster(market.cluster)}
+              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+            >
+              {dict.wallet.switchNetwork}
+            </button>
+          </div>
+        </InlineAlert>
+      ) : null}
 
       {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
       {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
@@ -1708,12 +1827,23 @@ export function SolanaPoolDetail({
                 </DataRow>
               </dl>
               {connected &&
-              decimals !== null &&
-              mintMatchesPool &&
-              typeof mintState.totalAmount === "bigint" &&
-              betAmountParsed !== null &&
-              mintState.totalAmount < betAmountParsed ? (
-                <InlineAlert tone="plain">{dict.solana.tx.invalidAmount}</InlineAlert>
+              mintState.totalAmount !== null &&
+              parsedBetAmount !== null &&
+              parsedBetAmount > 0n &&
+              selectedBettorFundingAccount === null ? (
+                <InlineAlert tone="plain">
+                  {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+                    sender: connected,
+                    balance:
+                      decimals !== null
+                        ? formatTokenAmount(mintState.totalAmount, decimals)
+                        : mintState.totalAmount.toString(),
+                    needed:
+                      decimals !== null
+                        ? formatTokenAmount(parsedBetAmount, decimals)
+                        : parsedBetAmount.toString(),
+                  })}
+                </InlineAlert>
               ) : null}
               <button
                 type="button"
@@ -1764,6 +1894,7 @@ export function SolanaPoolDetail({
                   }}
                   writeAllowed={writeAllowed}
                   onResolved={refreshAfterTx}
+                  cluster={market.cluster}
                 />
               ) : (
                 <SolanaWitnessStudio
@@ -1778,6 +1909,8 @@ export function SolanaPoolDetail({
                   outcomeLabels={outcomeLabels}
                   writeAllowed={writeAllowed}
                   onResolved={refreshAfterTx}
+                  cluster={market.cluster}
+                  marketStatus={pool.status}
                 />
               )}
             </Card>
@@ -1905,6 +2038,26 @@ export function SolanaPoolDetail({
             </div>
           </Card>
         </div>
+      ) : null}
+
+      {isResolved &&
+      (pool.resolver.kind === "SocialMultisigInline" ||
+        pool.resolver.kind === "SocialMultisigSet") ? (
+        <SolanaWitnessStudio
+          programId={market.program}
+          marketKind="Pool"
+          marketPda={market.market}
+          createdSlot={pool.createdSlot}
+          numOutcomes={pool.numOutcomes}
+          expiry={pool.expiry}
+          resolveDeadline={pool.resolveDeadline}
+          resolver={pool.resolver}
+          outcomeLabels={outcomeLabels}
+          writeAllowed={writeAllowed}
+          onResolved={refreshAfterTx}
+          cluster={market.cluster}
+          marketStatus={pool.status}
+        />
       ) : null}
     </div>
   );

@@ -61,7 +61,9 @@ import {
 } from "../components/Providers";
 import type { CoreBetData, PoolData } from "../components/hooks";
 import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
+import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
 import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
+import { SolanaPythStudio } from "../components/solana/SolanaPythStudio";
 import {
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
@@ -69,13 +71,19 @@ import {
   formatPythFeedSymbol,
   preValidateSolanaPoolInvite,
   reduceSolanaRecipientAtaState,
+  selectSplFundingTokenAccount,
 } from "../components/solana/solana-view-helpers";
-import type { SolanaProgramImmutabilityStatus } from "../components/solana/SolanaProvider";
+import {
+  deriveSolanaClusterFromQuery,
+  type SolanaProgramImmutabilityStatus,
+} from "../components/solana/SolanaProvider";
 import {
   BPF_UPGRADEABLE_LOADER_ID,
+  PRICE_UPDATE_V2_DISCRIMINATOR,
   SYS_PROGRAM_ID,
   bytesToHex,
   bytesToPubkey,
+  decodePriceUpdateV2,
   deriveAssociatedTokenAddress,
   deriveBetPda,
   deriveBetVaultPda,
@@ -83,7 +91,12 @@ import {
   derivePoolVaultPda,
   deriveProgramDataAddress,
   encodeBase58,
+  encodeI32LE,
+  encodeI64LE,
+  encodeU64LE,
   formatSolanaPoolInviteMessage,
+  hexToBytes,
+  pubkeyToBytes,
   signSolanaOffchainMessage,
   type BetAccountData,
   type PoolAccountData,
@@ -169,6 +182,25 @@ type MockSolanaImmutability = {
   checking: boolean;
 };
 
+type MockSplTokenAccountBalance = {
+  tokenAccount: string;
+  owner: string;
+  mint: string;
+  amount: bigint;
+};
+
+type MockSplMintState = {
+  parsedMint: string | null;
+  mint: string | null;
+  decimals: number | null;
+  totalAmount: bigint | null;
+  primaryTokenAccount: string | null;
+  accounts: readonly MockSplTokenAccountBalance[];
+  isLoading: boolean;
+  error: string | null;
+  refresh: () => void;
+};
+
 const solanaMock = vi.hoisted(() => {
   const state = {
     chainFamily: "evm" as "evm" | "solana",
@@ -203,6 +235,12 @@ const solanaMock = vi.hoisted(() => {
     refreshProgramImmutability: async () => {},
     solanaClockNow: null as bigint | null,
     refreshSolanaClock: async () => {},
+    mintStateOverride: null as MockSplMintState | null,
+    mintStateInputs: [] as Array<{
+      mintInput: string;
+      ownerPubkey: string | null;
+      targetCluster?: string;
+    }>,
     submitInstructions: async () => ({
       signature: "",
       confirmationStatus: "confirmed",
@@ -287,10 +325,53 @@ vi.mock("lucide-react", () => ({
   Trash2: () => null,
 }));
 
-vi.mock("../components/solana/SolanaProvider", () => ({
-  useSolana: () => solanaMock.getContext(),
-  programImmutabilityKey: (cluster: string, programId: string) => `${cluster}:${programId}`,
-}));
+vi.mock("../components/solana/SolanaProvider", async () => {
+  const actual = await vi.importActual<
+    typeof import("../components/solana/SolanaProvider")
+  >("../components/solana/SolanaProvider");
+  return {
+    useSolana: () => solanaMock.getContext(),
+    programImmutabilityKey: (cluster: string, programId: string) =>
+      `${cluster}:${programId}`,
+    useSolanaClock: (
+      targetCluster?: "mainnet-beta" | "devnet" | "localnet",
+    ) => {
+      const cluster = targetCluster ?? solanaMock.state.activeCluster;
+      return {
+        clockNow:
+          cluster === solanaMock.state.activeCluster
+            ? solanaMock.state.solanaClockNow
+            : null,
+        refreshClock: solanaMock.state.refreshSolanaClock,
+      };
+    },
+    deriveSolanaClusterFromQuery: actual.deriveSolanaClusterFromQuery,
+  };
+});
+
+vi.mock("../components/solana/solana-view-helpers", async () => {
+  const actual = await vi.importActual<
+    typeof import("../components/solana/solana-view-helpers")
+  >("../components/solana/solana-view-helpers");
+  return {
+    ...actual,
+    useSplMintState: (
+      mintInput: string,
+      ownerPubkey: string | null,
+      targetCluster?: "mainnet-beta" | "devnet" | "localnet",
+    ) => {
+      solanaMock.state.mintStateInputs.push({
+        mintInput,
+        ownerPubkey,
+        targetCluster,
+      });
+      if (solanaMock.state.mintStateOverride !== null) {
+        return solanaMock.state.mintStateOverride;
+      }
+      return actual.useSplMintState(mintInput, ownerPubkey, targetCluster);
+    },
+  };
+});
 
 vi.mock("../components/hooks", () => ({
   useCoreBet: () => mockState.coreBet,
@@ -399,6 +480,8 @@ function resetSolanaMock() {
   state.programImmutability = null;
   state.programImmutabilityByKey = {};
   state.solanaClockNow = SOLANA_SSR_NOW;
+  state.mintStateOverride = null;
+  state.mintStateInputs = [];
   state.rpc = {};
   state.solanaWallet = {
     publicKey: SOLANA_WALLET_B,
@@ -2717,5 +2800,409 @@ describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
     expect(inputValue(input!)).toBe(ATA_B);
     expect(inputValue(input!)).not.toBe(ATA_A);
     expect(inputValue(input!)).not.toBe(SOLANA_BETTOR);
+  });
+
+  it("R1-1: derives ?cluster= and blocks writes with a mismatch alert when active and market clusters differ", () => {
+    expect(
+      deriveSolanaClusterFromQuery(
+        `?family=solana&cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${CORE_MARKET_PDA}`,
+      ),
+    ).toBe("devnet");
+    expect(
+      deriveSolanaClusterFromQuery(
+        `?family=evm&cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${CORE_MARKET_PDA}`,
+      ),
+    ).toBeNull();
+
+    solanaMock.state.activeCluster = "mainnet-beta";
+    solanaMock.state.resolvedSolanaDeployment = {
+      cluster: "mainnet-beta",
+      programId: SOLANA_PROGRAM,
+      upgradeAuthority: null,
+      source: "registry",
+      isCustomOverride: false,
+    };
+
+    const coreHtml = renderCore(makeCoreMarket({ cluster: "devnet" }), makeCoreBet());
+    expect(coreHtml).toContain(dict.solana.clusters.devnet);
+    expect(coreHtml).toContain(dict.solana.clusters["mainnet-beta"]);
+    expect(isButtonDisabled(findButton(coreHtml, dict.wallet.switchNetwork))).toBe(false);
+    expect(
+      isButtonDisabled(findButton(coreHtml, dict.solana.coreDetail.acceptAction)),
+    ).toBe(true);
+    expect(coreHtml).not.toContain(dict.solana.warnings.unverifiedProgramTitle);
+
+    const makerOpenCore = renderCore(
+      makeCoreMarket({ cluster: "devnet" }),
+      makeCoreBet({ maker: SOLANA_WALLET_B, status: "Open" }),
+    );
+    expect(
+      isButtonDisabled(findButton(makerOpenCore, dict.solana.coreDetail.cancelAction)),
+    ).toBe(true);
+
+    const resolvedCore = renderCore(
+      makeCoreMarket({ cluster: "devnet" }),
+      makeCoreBet({
+        maker: SOLANA_WALLET_B,
+        status: "Resolved",
+        finalOutcome: "MakerWins",
+      }),
+    );
+    expect(
+      isButtonDisabled(findButton(resolvedCore, dict.solana.coreDetail.claimAction)),
+    ).toBe(true);
+
+    const poolHtml = renderPool(
+      makePoolMarket({ cluster: "devnet" }),
+      makePool(),
+      makePosition(),
+    );
+    expect(poolHtml).toContain(dict.solana.clusters.devnet);
+    expect(poolHtml).toContain(dict.solana.clusters["mainnet-beta"]);
+    expect(isButtonDisabled(findButton(poolHtml, dict.wallet.switchNetwork))).toBe(false);
+    expect(
+      isButtonDisabled(findButton(poolHtml, dict.solana.poolDetail.placeBetAction)),
+    ).toBe(true);
+
+    const resolvedPool = renderPool(
+      makePoolMarket({ cluster: "devnet" }),
+      makePool({ status: "Resolved", finalOutcome: 1 }),
+      makePosition(),
+    );
+    expect(
+      isButtonDisabled(findButton(resolvedPool, dict.solana.poolDetail.claimAction)),
+    ).toBe(true);
+    expect(
+      isButtonDisabled(findButton(resolvedPool, dict.solana.poolDetail.closePositionAction)),
+    ).toBe(true);
+    expect(
+      solanaMock.state.mintStateInputs.some((call) => call.targetCluster === "devnet"),
+    ).toBe(true);
+  });
+
+  it("R1-2: rejects mainnet writes when ProgramData lacks an upgrade authority proof", () => {
+    const missingProof = makeImmutability({
+      upgradeAuthority: null,
+      isImmutable: false,
+    });
+    expect(
+      canWriteAgainstSolanaMarket({
+        cluster: "mainnet-beta",
+        activeCluster: "mainnet-beta",
+        programVerification: "canonical",
+        unverifiedProgramAck: false,
+        programImmutability: missingProof,
+        upgradeableProgramAck: true,
+        isPythResolver: false,
+        pythFeedVerified: true,
+        unverifiedPythAck: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("R1-3: fails closed and disables Place bet when mint decimals are unavailable", () => {
+    const queueBetAmount = (amount: string): unknown[] => [
+      ...Array.from({ length: 11 }, () => undefined),
+      amount,
+    ];
+
+    solanaMock.state.mintStateOverride = {
+      parsedMint: SOLANA_MINT,
+      mint: SOLANA_MINT,
+      decimals: null,
+      totalAmount: null,
+      primaryTokenAccount: null,
+      accounts: [],
+      isLoading: false,
+      error: "RPC error",
+      refresh: () => {},
+    };
+    reactStateOverrides.queue = queueBetAmount("1");
+    let erroredHtml: string;
+    try {
+      erroredHtml = renderPool(makePoolMarket(), makePool(), makePosition());
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(
+      isButtonDisabled(findButton(erroredHtml, dict.solana.poolDetail.placeBetAction)),
+    ).toBe(true);
+
+    solanaMock.state.mintStateOverride = {
+      parsedMint: SOLANA_MINT,
+      mint: null,
+      decimals: null,
+      totalAmount: null,
+      primaryTokenAccount: null,
+      accounts: [],
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+    reactStateOverrides.queue = queueBetAmount("1");
+    let unloadedHtml: string;
+    try {
+      unloadedHtml = renderPool(makePoolMarket(), makePool(), makePosition());
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(
+      isButtonDisabled(findButton(unloadedHtml, dict.solana.poolDetail.placeBetAction)),
+    ).toBe(true);
+
+    solanaMock.state.mintStateOverride = {
+      parsedMint: SOLANA_MINT,
+      mint: SOLANA_MINT,
+      decimals: 6,
+      totalAmount: 1_000_000n,
+      primaryTokenAccount: ATA_B,
+      accounts: [
+        {
+          tokenAccount: ATA_B,
+          owner: SOLANA_WALLET_B,
+          mint: SOLANA_MINT,
+          amount: 1_000_000n,
+        },
+      ],
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+    reactStateOverrides.queue = queueBetAmount("1");
+    let readyHtml: string;
+    try {
+      readyHtml = renderPool(makePoolMarket(), makePool(), makePosition());
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(
+      isButtonDisabled(findButton(readyHtml, dict.solana.poolDetail.placeBetAction)),
+    ).toBe(false);
+  });
+
+  it("R1-4: selects a single funded SPL token account and rejects split balances", () => {
+    const accounts = [
+      {
+        tokenAccount: ATA_A,
+        owner: SOLANA_WALLET_B,
+        mint: SOLANA_MINT,
+        amount: 0n,
+      },
+      {
+        tokenAccount: ATA_B,
+        owner: SOLANA_WALLET_B,
+        mint: SOLANA_MINT,
+        amount: 10n,
+      },
+    ];
+    expect(selectSplFundingTokenAccount(accounts, ATA_A, 10n)).toBe(ATA_B);
+    expect(selectSplFundingTokenAccount(accounts, ATA_B, 10n)).toBe(ATA_B);
+
+    const splitAccounts = [
+      {
+        tokenAccount: ATA_A,
+        owner: SOLANA_WALLET_B,
+        mint: SOLANA_MINT,
+        amount: 4n,
+      },
+      {
+        tokenAccount: ATA_B,
+        owner: SOLANA_WALLET_B,
+        mint: SOLANA_MINT,
+        amount: 6n,
+      },
+    ];
+    expect(selectSplFundingTokenAccount(splitAccounts, ATA_A, 7n)).toBeNull();
+  });
+
+  it("R1-5: exposes CloseVoteTally after multisig settlement but not while the market is active", () => {
+    const resolvedCore = renderCore(
+      makeCoreMarket(),
+      makeCoreBet({ status: "Resolved", finalOutcome: "MakerWins" }),
+    );
+    expect(resolvedCore).toContain(dict.solana.witness.closeTallyAction);
+
+    const lockedCore = renderCore(makeCoreMarket(), makeCoreBet({ status: "Locked" }));
+    expect(lockedCore).not.toContain(dict.solana.witness.closeTallyAction);
+
+    const openCore = renderCore(makeCoreMarket(), makeCoreBet({ status: "Open" }));
+    expect(openCore).not.toContain(dict.solana.witness.closeTallyAction);
+
+    const resolvedPool = renderPool(
+      makePoolMarket(),
+      makePool({ status: "Resolved", finalOutcome: 1 }),
+      makePosition(),
+    );
+    expect(resolvedPool).toContain(dict.solana.witness.closeTallyAction);
+
+    solanaMock.state.solanaClockNow = SOLANA_SSR_NOW + 1500n;
+    const openPool = renderPool(
+      makePoolMarket(),
+      makePool({ status: "Open" }),
+      makePosition(),
+    );
+    expect(openPool).not.toContain(dict.solana.witness.closeTallyAction);
+  });
+
+  it("R1-6: enables No-Touch Pyth resolution and rejects invalid inspected PriceUpdateV2 accounts", () => {
+    const touchConfig: PythConfig = {
+      feedId: SOLANA_VERIFIED_FEED,
+      targetPrice: 1000_00000000n,
+      expectedExpo: -8,
+      maxConf: 1000_00000000n,
+      mode: "TouchGte",
+      maxStaleness: 3600n,
+      touchChallengeWindow: 3600n,
+    };
+    const observationStart = SOLANA_SSR_NOW - 10_000n;
+    const expiry = SOLANA_SSR_NOW - 4_000n;
+    const resolveDeadline = SOLANA_SSR_NOW + 1_000n;
+    const baseProps = {
+      programId: SOLANA_PROGRAM,
+      marketKind: "Pool" as const,
+      marketPda: POOL_MARKET_PDA,
+      observationStart,
+      expiry,
+      resolveDeadline,
+      config: touchConfig,
+      outcomeLabels: { outcome1: "Outcome 1", outcome2: "Outcome 2" },
+      writeAllowed: true,
+      onResolved: async () => {},
+      cluster: "devnet" as const,
+    };
+
+    reactStateOverrides.queue = [undefined, undefined, undefined, undefined, false];
+    let noTouchHtml: string;
+    try {
+      noTouchHtml = renderToStaticMarkup(
+        React.createElement(SolanaPythStudio, baseProps),
+      );
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    const noTouchButton = findButton(noTouchHtml, dict.solana.pyth.resolveAction);
+    expect(isButtonDisabled(noTouchButton)).toBe(false);
+
+    const expiryConfig: PythConfig = {
+      feedId: SOLANA_VERIFIED_FEED,
+      targetPrice: 1000_00000000n,
+      expectedExpo: -8,
+      maxConf: 1000_00000000n,
+      mode: "ExpiryGte",
+      maxStaleness: 3600n,
+      touchChallengeWindow: 0n,
+    };
+    const expiryTime = SOLANA_SSR_NOW - 100n;
+    const buildPriceUpdate = (
+      overrides: {
+        feedId?: string;
+        price?: bigint;
+        conf?: bigint;
+        expo?: number;
+        publishTime?: bigint;
+        prevPublishTime?: bigint;
+      } = {},
+    ) => {
+      const data = new Uint8Array(133);
+      data.set(PRICE_UPDATE_V2_DISCRIMINATOR, 0);
+      data.set(pubkeyToBytes(SOLANA_MAKER), 8);
+      data[40] = 1;
+      data.set(hexToBytes(overrides.feedId ?? SOLANA_VERIFIED_FEED), 41);
+      data.set(encodeI64LE(overrides.price ?? 1000_00000000n), 73);
+      data.set(encodeU64LE(overrides.conf ?? 1_00000000n), 81);
+      data.set(encodeI32LE(overrides.expo ?? -8), 89);
+      data.set(encodeI64LE(overrides.publishTime ?? expiryTime), 93);
+      data.set(encodeI64LE(overrides.prevPublishTime ?? expiryTime - 1n), 101);
+      data.set(encodeI64LE(1000_00000000n), 109);
+      data.set(encodeU64LE(1_00000000n), 117);
+      data.set(encodeU64LE(999n), 125);
+      return decodePriceUpdateV2(data);
+    };
+
+    const renderExpiry = (inspected: ReturnType<typeof buildPriceUpdate>): string => {
+      reactStateOverrides.queue = [
+        POOL_MARKET_PDA,
+        undefined,
+        undefined,
+        inspected,
+        true,
+      ];
+      try {
+        return renderToStaticMarkup(
+          React.createElement(SolanaPythStudio, {
+            ...baseProps,
+            config: expiryConfig,
+            observationStart: expiryTime - 3600n,
+            expiry: expiryTime,
+          }),
+        );
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+
+    const validHtml = renderExpiry(buildPriceUpdate({}));
+    expect(validHtml).toContain(renderedLabel(dict.solana.pyth.crossingAnchorValid));
+    expect(isButtonDisabled(findButton(validHtml, dict.solana.pyth.resolveAction))).toBe(false);
+
+    for (const invalidInspected of [
+      buildPriceUpdate({ feedId: SOLANA_UNVERIFIED_FEED }),
+      buildPriceUpdate({ expo: -7 }),
+      buildPriceUpdate({ conf: 1000_00000001n }),
+    ]) {
+      const invalidHtml = renderExpiry(invalidInspected);
+      expect(invalidHtml).not.toContain(renderedLabel(dict.solana.pyth.crossingAnchorValid));
+      expect(invalidHtml).not.toContain("Valid unique crossing anchor");
+      expect(invalidHtml).toContain(dict.errors.solana.InvalidPythAccount);
+      expect(
+        isButtonDisabled(findButton(invalidHtml, dict.solana.pyth.resolveAction)),
+      ).toBe(true);
+    }
+  });
+
+  it("R1-7: renders AmountOverflow and disables Create market when makerStake + takerStake exceeds u64", () => {
+    const maxUint64 = (1n << 64n) - 1n;
+    solanaMock.state.mintStateOverride = {
+      parsedMint: SOLANA_MINT,
+      mint: SOLANA_MINT,
+      decimals: 6,
+      totalAmount: maxUint64,
+      primaryTokenAccount: ATA_B,
+      accounts: [
+        {
+          tokenAccount: ATA_B,
+          owner: SOLANA_WALLET_B,
+          mint: SOLANA_MINT,
+          amount: maxUint64,
+        },
+      ],
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+
+    const renderDesk = (makerStake: string, takerStake: string): string => {
+      reactStateOverrides.queue = [
+        SOLANA_MINT,
+        "1",
+        "",
+        makerStake,
+        takerStake,
+      ];
+      try {
+        return renderToStaticMarkup(React.createElement(SolanaCoreDesk));
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+
+    const exactHtml = renderDesk("18446744073709.551614", "0.000001");
+    expect(exactHtml).not.toContain(dict.errors.solana.AmountOverflow);
+
+    const overflowHtml = renderDesk("18446744073709.551615", "0.000001");
+    expect(overflowHtml).toContain(dict.errors.solana.AmountOverflow);
+    expect(
+      isButtonDisabled(findButton(overflowHtml, dict.solana.desks.common.createAction)),
+    ).toBe(true);
   });
 });

@@ -19,7 +19,7 @@ import { Card, PRIMARY_BUTTON_CLASS, useNavigateQuery } from "./ui";
 
 export function MarketRouter() {
   const { dict } = useI18n();
-  const { chainFamily, syncChainFamilyFromQuery } = useSolana();
+  const { activeCluster, chainFamily, syncChainFamilyFromQuery } = useSolana();
   const navigateQuery = useNavigateQuery();
   const searchParams = useSearchParams();
   const rawQuery = searchParams.toString();
@@ -30,10 +30,14 @@ export function MarketRouter() {
   }, [rawQuery, syncChainFamilyFromQuery]);
 
   if (route.view === "solana-core-detail") {
-    return <SolanaCoreBetDetail key={rawQuery} market={route.market} />;
+    return (
+      <SolanaCoreBetDetail key={`${rawQuery}:${activeCluster}`} market={route.market} />
+    );
   }
   if (route.view === "solana-pool-detail") {
-    return <SolanaPoolDetail key={rawQuery} market={route.market} />;
+    return (
+      <SolanaPoolDetail key={`${rawQuery}:${activeCluster}`} market={route.market} />
+    );
   }
   if (route.view === "solana-core-desk") return <SolanaCoreDesk />;
   if (route.view === "solana-pool-desk") return <SolanaPoolDesk />;

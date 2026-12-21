@@ -155,9 +155,13 @@ function randomUint64(): bigint {
   return value;
 }
 
-function describeError(error: unknown, dict: TranslationDictionary): string {
+function describeError(
+  error: unknown,
+  dict: TranslationDictionary,
+  programId?: string | null,
+): string {
   if (error instanceof SolanaBlockhashExpiredError) return dict.solana.tx.blockhashExpired;
-  return decodeSolanaOpenBetError(error, dict);
+  return decodeSolanaOpenBetError(error, dict, programId ?? undefined);
 }
 
 export function SolanaPoolDesk() {
@@ -195,6 +199,12 @@ export function SolanaPoolDesk() {
   const connected = parseSolanaPubkey(walletPublicKey);
 
   const mintState = useSplMintState(mintInput, walletPublicKey);
+
+  useEffect(() => {
+    setPoolSeedInput((previous) =>
+      previous === "0" ? randomUint64().toString() : previous,
+    );
+  }, []);
 
   const resolvedDeployment: ResolvedSolanaDeployment =
     (typeof solana.resolveDeploymentForCluster === "function"
@@ -504,8 +514,9 @@ export function SolanaPoolDesk() {
         program: programId,
         market: poolPda,
       });
+      setPoolSeedInput(randomUint64().toString());
     } catch (err) {
-      setError(describeError(err, dict));
+      setError(describeError(err, dict, programId));
     } finally {
       setPending(false);
     }

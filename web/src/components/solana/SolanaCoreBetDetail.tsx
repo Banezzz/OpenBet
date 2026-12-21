@@ -8,7 +8,9 @@ import {
   getSolanaRpcUrl,
   resolveSolanaDeployment,
   verifySolanaProgram,
+  type SolanaCluster,
 } from "../../config/solana";
+import { formatTemplate } from "../../i18n";
 import {
   solanaMarketStorageKey,
   verifyTermsPayload,
@@ -61,6 +63,7 @@ import {
   Spinner,
   StatusPill,
 } from "../ui";
+import * as SolanaProviderModule from "./SolanaProvider";
 import { programImmutabilityKey, useSolana } from "./SolanaProvider";
 import { SolanaPythStudio } from "./SolanaPythStudio";
 import {
@@ -68,6 +71,7 @@ import {
   canWriteAgainstSolanaMarket,
   createSolanaRecipientAtaState,
   reduceSolanaRecipientAtaState,
+  selectSplFundingTokenAccount,
   useSplMintState,
 } from "./solana-view-helpers";
 import { SolanaWitnessStudio } from "./SolanaWitnessStudio";
@@ -76,6 +80,41 @@ interface LoadedBetState {
   status: "loading" | "ready" | "error";
   bet: BetAccountData | null;
 }
+
+type SolanaClockHook = (targetCluster?: SolanaCluster) => {
+  clockNow: bigint | null;
+  refreshClock: () => Promise<void>;
+};
+
+const useSolanaClockSafe: SolanaClockHook = (() => {
+  let actual: SolanaClockHook | null = null;
+  try {
+    const candidate = (SolanaProviderModule as unknown as Record<string, unknown>)
+      .useSolanaClock;
+    if (typeof candidate === "function") {
+      actual = candidate as SolanaClockHook;
+    }
+  } catch {
+    actual = null;
+  }
+  return (targetCluster?: SolanaCluster) => {
+    if (actual !== null) {
+      try {
+        return actual(targetCluster);
+      } catch {
+        // Partial provider mocks can expose the real hook without a provider.
+      }
+    }
+    const ctx = useSolana();
+    return {
+      clockNow: ctx.solanaClockNow ?? null,
+      refreshClock:
+        typeof ctx.refreshSolanaClock === "function"
+          ? ctx.refreshSolanaClock
+          : async () => {},
+    };
+  };
+})();
 
 function decodeSignature64(value: string): Uint8Array | null {
   if (typeof value !== "string") return null;
@@ -202,8 +241,8 @@ export function SolanaCoreBetDetail({
   const fetchBet = useCallback(async (): Promise<void> => {
     setLoadedBetState({ status: "loading", bet: null });
     try {
-      const client = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
-      const account = await client.getBetAccount(market.market);
+      const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
+      const account = await clusterRpc.getBetAccount(market.market, market.program);
       if (account === null) {
         setLoadedBetState({ status: "error", bet: null });
         return;
@@ -271,12 +310,12 @@ function SolanaCoreBetDetailContent({
     programImmutabilityByKey,
     resolveDeploymentForCluster,
     resolvedSolanaDeployment,
-    solanaClockNow,
+    setActiveCluster,
     solanaWallet,
     submitInstructions,
   } = useSolana();
 
-  const clockNow = solanaClockNow ?? null;
+  const { clockNow } = useSolanaClockSafe(market.cluster);
   const solanaPublicKey = solanaWallet?.publicKey ?? null;
   const connected = solanaPublicKey ? parseSolanaPubkey(solanaPublicKey) : null;
 
@@ -305,7 +344,7 @@ function SolanaCoreBetDetailContent({
 
   const cancelRecipient = useRecipientAtaState(solanaPublicKey, bet.mint);
   const claimRecipient = useRecipientAtaState(solanaPublicKey, bet.mint);
-  const mintState = useSplMintState(bet.mint, solanaPublicKey);
+  const mintState = useSplMintState(bet.mint, solanaPublicKey, market.cluster);
 
   useEffect(() => {
     setUnverifiedProgramAck(false);
@@ -366,6 +405,7 @@ function SolanaCoreBetDetailContent({
 
   const writeAllowed = canWriteAgainstSolanaMarket({
     cluster: market.cluster,
+    activeCluster,
     programVerification,
     unverifiedProgramAck,
     programImmutability: immutability,
@@ -467,6 +507,12 @@ function SolanaCoreBetDetailContent({
   const isOpen = bet.status === "Open";
   const isLocked = bet.status === "Locked";
   const isResolved = bet.status === "Resolved";
+  const isCancelled = bet.status === "Cancelled";
+  const multisigResolver =
+    bet.resolver.kind === "SocialMultisigInline" ||
+    bet.resolver.kind === "SocialMultisigSet"
+      ? bet.resolver
+      : null;
   const acceptDeadlinePassed =
     clockNow !== null && clockNow > bet.acceptDeadline;
   const resolveDeadlinePassed =
@@ -474,20 +520,51 @@ function SolanaCoreBetDetailContent({
   const designatedMismatch =
     bet.taker !== SYS_PROGRAM_ID && connected !== null && connected !== bet.taker;
 
-  const takerTokenAccount = useMemo(() => {
+  const derivedTakerAta = useMemo(() => {
     if (connected === null) return null;
-    const accounts = Array.isArray(mintState.accounts) ? mintState.accounts : [];
-    const account = accounts[0]?.tokenAccount;
-    if (account) {
-      const parsed = parseSolanaPubkey(account);
-      if (parsed !== null) return parsed;
-    }
     try {
       return deriveAssociatedTokenAddress(connected, bet.mint);
     } catch {
       return null;
     }
-  }, [connected, mintState.accounts, bet.mint]);
+  }, [connected, bet.mint]);
+
+  const takerFundingAccount = useMemo(() => {
+    if (connected === null) return null;
+    return selectSplFundingTokenAccount(
+      mintState.accounts,
+      derivedTakerAta,
+      bet.takerStake,
+    );
+  }, [connected, mintState.accounts, derivedTakerAta, bet.takerStake]);
+
+  const takerTokenAccount = useMemo(() => {
+    if (connected === null) return null;
+    if (mintState.totalAmount !== null) return takerFundingAccount;
+    return takerFundingAccount ?? derivedTakerAta;
+  }, [connected, mintState.totalAmount, takerFundingAccount, derivedTakerAta]);
+
+  const takerFundingInsufficient =
+    connected !== null &&
+    mintState.totalAmount !== null &&
+    !mintState.isLoading &&
+    mintState.error === null &&
+    takerFundingAccount === null;
+
+  const takerInsufficientBalanceMessage =
+    takerFundingInsufficient && connected !== null
+      ? formatTemplate(dict.errors.ERC20InsufficientBalance, {
+          sender: connected,
+          balance:
+            liveDecimals !== null && mintState.totalAmount !== null
+              ? formatTokenAmount(mintState.totalAmount, liveDecimals)
+              : String(mintState.totalAmount ?? 0n),
+          needed:
+            liveDecimals !== null
+              ? formatTokenAmount(bet.takerStake, liveDecimals)
+              : bet.takerStake.toString(),
+        })
+      : null;
 
   const vaultAuthPda = useMemo(() => {
     try {
@@ -668,20 +745,23 @@ function SolanaCoreBetDetailContent({
     if (acceptDisabled || connected === null || takerTokenAccount === null) return;
     setPendingAction("accept");
     try {
-      await submitInstructions([
-        buildAcceptBetInstruction({
-          programId: market.program,
-          taker: connected,
-          betPda: market.market,
-          vaultPda: bet.vault,
-          mint: bet.mint,
-          takerTokenAccount,
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildAcceptBetInstruction({
+            programId: market.program,
+            taker: connected,
+            betPda: market.market,
+            vaultPda: bet.vault,
+            mint: bet.mint,
+            takerTokenAccount,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.coreDetail.acceptSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -700,21 +780,24 @@ function SolanaCoreBetDetailContent({
     }
     setPendingAction("cancel");
     try {
-      await submitInstructions([
-        buildCancelBetInstruction({
-          programId: market.program,
-          maker: connected,
-          betPda: market.market,
-          vaultAuthPda,
-          vaultPda: bet.vault,
-          mint: bet.mint,
-          recipientTokenAccount: cancelRecipientCheck.parsed,
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildCancelBetInstruction({
+            programId: market.program,
+            maker: connected,
+            betPda: market.market,
+            vaultAuthPda,
+            vaultPda: bet.vault,
+            mint: bet.mint,
+            recipientTokenAccount: cancelRecipientCheck.parsed,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.coreDetail.cancelSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -733,21 +816,24 @@ function SolanaCoreBetDetailContent({
     }
     setPendingAction("claim");
     try {
-      await submitInstructions([
-        buildClaimBetInstruction({
-          programId: market.program,
-          claimant: connected,
-          betPda: market.market,
-          vaultAuthPda,
-          vaultPda: bet.vault,
-          mint: bet.mint,
-          recipientTokenAccount: claimRecipientCheck.parsed,
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildClaimBetInstruction({
+            programId: market.program,
+            claimant: connected,
+            betPda: market.market,
+            vaultAuthPda,
+            vaultPda: bet.vault,
+            mint: bet.mint,
+            recipientTokenAccount: claimRecipientCheck.parsed,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.coreDetail.claimSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -759,16 +845,19 @@ function SolanaCoreBetDetailContent({
     if (timeoutDisabled || connected === null) return;
     setPendingAction("timeout");
     try {
-      await submitInstructions([
-        buildTriggerTimeoutVoidBetInstruction({
-          programId: market.program,
-          betPda: market.market,
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildTriggerTimeoutVoidBetInstruction({
+            programId: market.program,
+            betPda: market.market,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.coreDetail.timeoutVoidSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -780,18 +869,21 @@ function SolanaCoreBetDetailContent({
     if (approveMutualDisabled || connected === null || mutualDeadlineTs === null) return;
     setPendingAction("approve-mutual");
     try {
-      await submitInstructions([
-        buildApproveMutualResolveBetInstruction({
-          programId: market.program,
-          participant: connected,
-          betPda: market.market,
-          args: { outcome: mutualOutcome, deadline: mutualDeadlineTs },
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildApproveMutualResolveBetInstruction({
+            programId: market.program,
+            participant: connected,
+            betPda: market.market,
+            args: { outcome: mutualOutcome, deadline: mutualDeadlineTs },
+          }),
+        ],
+        { cluster: market.cluster },
+      );
       setActionSuccess(dict.solana.coreDetail.mutualSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -857,7 +949,7 @@ function SolanaCoreBetDetailContent({
         setTakerTicket(ticket);
       }
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setMutualSigning(false);
     }
@@ -935,11 +1027,11 @@ function SolanaCoreBetDetailContent({
           ed25519IxIndex: 0,
         },
       });
-      await submitInstructions([ed25519Ix, mutualIx]);
+      await submitInstructions([ed25519Ix, mutualIx], { cluster: market.cluster });
       setActionSuccess(dict.solana.coreDetail.mutualSuccess);
       refreshBet();
     } catch (error) {
-      setActionError(decodeSolanaOpenBetError(error, dict));
+      setActionError(decodeSolanaOpenBetError(error, dict, market.program));
     } finally {
       setPendingAction(null);
     }
@@ -972,6 +1064,31 @@ function SolanaCoreBetDetailContent({
           ) : null}
         </div>
       </div>
+
+      {activeCluster !== market.cluster ? (
+        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+          <div className="space-y-2">
+            <p>
+              {formatTemplate(dict.wallet.networkMismatchDescription, {
+                chain: dict.solana.clusters[market.cluster],
+              })}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchExpected}: ${dict.solana.clusters[market.cluster]}`}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchConnected}: ${dict.solana.clusters[activeCluster]}`}
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveCluster(market.cluster)}
+              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+            >
+              {dict.wallet.switchNetwork}
+            </button>
+          </div>
+        </InlineAlert>
+      ) : null}
 
       {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
       {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
@@ -1281,6 +1398,9 @@ function SolanaCoreBetDetailContent({
             {designatedMismatch ? (
               <InlineAlert tone="plain">{dict.core.accept.designatedOnlyHint}</InlineAlert>
             ) : null}
+            {takerInsufficientBalanceMessage ? (
+              <InlineAlert tone="plain">{takerInsufficientBalanceMessage}</InlineAlert>
+            ) : null}
             <button
               type="button"
               onClick={() => void handleAccept()}
@@ -1463,6 +1583,7 @@ function SolanaCoreBetDetailContent({
                   }}
                   writeAllowed={writeAllowed}
                   onResolved={refreshBet}
+                  cluster={market.cluster}
                 />
               ) : (
                 <SolanaWitnessStudio
@@ -1478,6 +1599,8 @@ function SolanaCoreBetDetailContent({
                   outcomeLabels={outcomeLabels}
                   writeAllowed={writeAllowed}
                   onResolved={refreshBet}
+                  cluster={market.cluster}
+                  marketStatus={bet.status}
                 />
               )}
             </div>
@@ -1582,6 +1705,25 @@ function SolanaCoreBetDetailContent({
             </button>
           </div>
         </Card>
+      ) : null}
+
+      {(isResolved || isCancelled) && multisigResolver !== null ? (
+        <SolanaWitnessStudio
+          programId={market.program}
+          marketKind="Core"
+          marketPda={market.market}
+          createdSlot={bet.createdSlot}
+          numOutcomes={2}
+          expiry={bet.expiry}
+          resolveDeadline={bet.resolveDeadline}
+          resolver={multisigResolver}
+          coreParticipants={{ maker: bet.maker, taker: bet.taker }}
+          outcomeLabels={outcomeLabels}
+          writeAllowed={writeAllowed}
+          onResolved={refreshBet}
+          cluster={market.cluster}
+          marketStatus={bet.status}
+        />
       ) : null}
     </div>
   );

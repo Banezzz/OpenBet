@@ -53,7 +53,11 @@ import {
   type SolanaResolverResolution,
 } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
-import { canWriteAgainstSolanaMarket, useSplMintState } from "./solana-view-helpers";
+import {
+  canWriteAgainstSolanaMarket,
+  selectSplFundingTokenAccount,
+  useSplMintState,
+} from "./solana-view-helpers";
 
 const MAX_UINT64 = (1n << 64n) - 1n;
 const DEFAULT_ACCEPT_OFFSET = 86_400n;
@@ -143,6 +147,12 @@ export function SolanaCoreDesk() {
   const mintState = useSplMintState(mintInput, solanaPublicKey);
 
   useEffect(() => {
+    setBetSeedInput((previous) =>
+      previous === "0" ? randomUint64Decimal() : previous,
+    );
+  }, []);
+
+  useEffect(() => {
     if (deadlinesInitialized.current || clockNow === null) return;
     deadlinesInitialized.current = true;
     const acceptDefault = timestampToDateTimeLocal(clockNow + DEFAULT_ACCEPT_OFFSET);
@@ -194,6 +204,36 @@ export function SolanaCoreDesk() {
   const takerStakeError = stakeError(takerStakeInput, takerStake);
 
   const parsedSeed = parseUint64Decimal(betSeedInput);
+
+  const combinedStakeOverflow =
+    makerStake !== null &&
+    takerStake !== null &&
+    makerStake > 0n &&
+    takerStake > 0n &&
+    makerStake <= MAX_UINT64 &&
+    takerStake <= MAX_UINT64 &&
+    makerStake + takerStake > MAX_UINT64;
+
+  const derivedMakerAta = useMemo(() => {
+    if (makerPubkey === null || parsedMint === null) return null;
+    try {
+      return deriveAssociatedTokenAddress(makerPubkey, parsedMint);
+    } catch {
+      return null;
+    }
+  }, [makerPubkey, parsedMint]);
+
+  const makerFundingAccount =
+    makerStake !== null && makerStake > 0n && makerStake <= MAX_UINT64
+      ? selectSplFundingTokenAccount(mintState.accounts, derivedMakerAta, makerStake)
+      : null;
+  const makerFundingInsufficient =
+    liveDecimals !== null &&
+    makerStake !== null &&
+    makerStake > 0n &&
+    makerStake <= MAX_UINT64 &&
+    mintState.totalAmount !== null &&
+    makerFundingAccount === null;
 
   const designatedTakerTrimmed = designatedTakerInput.trim();
   const designatedTakerParsed =
@@ -326,6 +366,8 @@ export function SolanaCoreDesk() {
       designatedTakerAddress !== null &&
       makerStakeValid &&
       takerStakeValid &&
+      !combinedStakeOverflow &&
+      (mintState.totalAmount === null || makerFundingAccount !== null) &&
       timeline.valid &&
       termsPayload &&
       resolverResolution.ok &&
@@ -344,6 +386,7 @@ export function SolanaCoreDesk() {
     if (
       !canSubmit ||
       !writeAllowed ||
+      combinedStakeOverflow ||
       programId === null ||
       makerPubkey === null ||
       parsedMint === null ||
@@ -352,6 +395,7 @@ export function SolanaCoreDesk() {
       designatedTakerAddress === null ||
       makerStake === null ||
       takerStake === null ||
+      (mintState.totalAmount !== null && makerFundingAccount === null) ||
       acceptDeadlineTs === null ||
       expiryTs === null ||
       resolveDeadlineTs === null ||
@@ -364,9 +408,11 @@ export function SolanaCoreDesk() {
 
     setPending(true);
     try {
-      const accounts = Array.isArray(mintState.accounts) ? mintState.accounts : [];
       const makerTokenAccount =
-        accounts[0]?.tokenAccount ?? deriveAssociatedTokenAddress(makerPubkey, parsedMint);
+        mintState.totalAmount !== null
+          ? makerFundingAccount
+          : makerFundingAccount ?? derivedMakerAta;
+      if (makerTokenAccount === null) return;
       const betPda = deriveBetPda(programId, makerPubkey, parsedSeed);
       const vaultAuthPda = deriveBetAuthPda(programId, betPda);
       const vaultPda = deriveBetVaultPda(programId, betPda);
@@ -425,8 +471,9 @@ export function SolanaCoreDesk() {
         payload: termsPayload.payload,
         termsHash: termsPayload.termsHash,
       });
+      setBetSeedInput(randomUint64Decimal());
     } catch (err) {
-      setError(decodeSolanaOpenBetError(err, dict));
+      setError(decodeSolanaOpenBetError(err, dict, programId ?? undefined));
     } finally {
       setPending(false);
     }
@@ -561,6 +608,23 @@ export function SolanaCoreDesk() {
               />
             </Field>
           </div>
+
+          {combinedStakeOverflow ? (
+            <InlineAlert tone="plain">{dict.errors.solana.AmountOverflow}</InlineAlert>
+          ) : null}
+          {makerFundingInsufficient &&
+          makerPubkey !== null &&
+          liveDecimals !== null &&
+          makerStake !== null &&
+          mintState.totalAmount !== null ? (
+            <InlineAlert tone="plain">
+              {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+                sender: makerPubkey,
+                balance: formatTokenAmount(mintState.totalAmount, liveDecimals),
+                needed: formatTokenAmount(makerStake, liveDecimals),
+              })}
+            </InlineAlert>
+          ) : null}
 
           <div className="grid gap-4 sm:grid-cols-3">
             <DeadlineInput
