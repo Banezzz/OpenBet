@@ -10,10 +10,13 @@ import type { ChainContracts } from "../config/deployments";
 import { formatTemplate } from "../i18n";
 import { MAX_INT256, parseTokenAmount, formatTokenAmount } from "../lib";
 import { decodeOpenBetError } from "../lib/errors";
+import { parseSolanaPubkey } from "../solana/base58";
 import {
   useChainTimestamp,
   useDeploymentOverride,
   useI18n,
+  useSolana,
+  type ChainFamily,
 } from "./Providers";
 import { useChainlinkFeed } from "./hooks";
 import {
@@ -91,6 +94,15 @@ export function ContractSettingsModal({
     bytecodeStatus,
     recheckBytecode,
   } = useDeploymentOverride();
+  const {
+    chainFamily,
+    activeCluster,
+    resolvedSolanaDeployment,
+    programImmutability,
+    setClusterOverride,
+    clearClusterOverride,
+    refreshProgramImmutability,
+  } = useSolana();
   const { address } = useAccount();
   const publicClient = usePublicClient({ chainId: activeChainId });
   const { data: walletClient } = useWalletClient();
@@ -107,10 +119,14 @@ export function ContractSettingsModal({
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [faucetError, setFaucetError] = useState<string | null>(null);
   const [lastTxHash, setLastTxHash] = useState<Hex | null>(null);
+  const [settingsFamily, setSettingsFamily] = useState<ChainFamily | null>(null);
+  const [solanaProgramInput, setSolanaProgramInput] = useState("");
+  const [solanaProgramError, setSolanaProgramError] = useState<string | null>(null);
 
   const chain = getSupportedChain(activeChainId);
   const chainName = chain ? `${chain.name} (${chain.id})` : `#${activeChainId}`;
   const samples = resolvedDeployment.samples;
+  const activeSettingsFamily: ChainFamily = settingsFamily ?? chainFamily;
 
   useEffect(() => {
     if (!open) return;
@@ -136,6 +152,16 @@ export function ContractSettingsModal({
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (open) setSettingsFamily(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    setSolanaProgramInput(resolvedSolanaDeployment.programId ?? "");
+    setSolanaProgramError(null);
+  }, [open, activeCluster, resolvedSolanaDeployment.programId]);
 
   const usdcAddress = parseAddressField(usdcInput);
   const wethAddress = parseAddressField(wethInput);
@@ -178,6 +204,33 @@ export function ContractSettingsModal({
     clearChainOverride(activeChainId);
     recheckBytecode();
   };
+
+  const handleSaveSolanaProgram = () => {
+    const parsed = parseSolanaPubkey(solanaProgramInput);
+    if (parsed === null) {
+      setSolanaProgramError(dict.solana.tx.invalidPubkey);
+      return;
+    }
+    setSolanaProgramError(null);
+    setSolanaProgramInput(parsed);
+    setClusterOverride(activeCluster, { programId: parsed });
+    void refreshProgramImmutability();
+  };
+
+  const handleClearSolanaProgram = () => {
+    setSolanaProgramError(null);
+    clearClusterOverride(activeCluster);
+  };
+
+  const solanaImmutabilityLabel =
+    programImmutability === null ||
+    programImmutability.checking ||
+    programImmutability.rpcError !== null ||
+    !programImmutability.exists
+      ? dict.solana.program.notChecked
+      : programImmutability.isImmutable
+        ? dict.solana.program.immutableYes
+        : dict.solana.program.immutableNo;
 
   const handleMint = async (kind: "usdc" | "weth") => {
     setFaucetError(null);
@@ -281,7 +334,9 @@ export function ContractSettingsModal({
         <header className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
           <div>
             <h2 className="text-base font-semibold tracking-tight">{dict.nav.settings}</h2>
-            <p className="font-mono-tabular text-xs text-[var(--muted)]">{chainName}</p>
+            <p className="font-mono-tabular text-xs text-[var(--muted)]">
+              {activeSettingsFamily === "evm" ? chainName : dict.solana.clusters[activeCluster]}
+            </p>
           </div>
           <button
             type="button"
@@ -294,261 +349,374 @@ export function ContractSettingsModal({
         </header>
 
         <div className="space-y-6 p-4">
-          <section className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold uppercase tracking-wide">
-                {dict.wallet.chain}
-              </h3>
-              <span className="border border-[var(--border-strong)] px-2 py-0.5 font-mono-tabular text-xs">
-                {resolvedDeployment.source}
-              </span>
-            </div>
-            <dl>
-              {CONTRACT_KEYS.map((key) => {
-                const contractAddress = resolvedDeployment.contracts?.[key];
-                const missing = missingKeys.has(key);
-                return (
-                  <DataRow key={key} label={key}>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className={missing ? "text-[var(--muted)] line-through" : ""}>
-                        {contractAddress ?? dict.common.none}
+          <div
+            className="flex w-fit items-center border border-[var(--border)]"
+            role="group"
+            aria-label={dict.family.label}
+          >
+            {(["evm", "solana"] as const).map((family) => {
+              const active = activeSettingsFamily === family;
+              return (
+                <button
+                  key={family}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setSettingsFamily(family)}
+                  className={`px-3 py-1.5 text-xs font-medium tracking-wide transition-colors ${
+                    active
+                      ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                      : "text-[var(--muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {family === "evm" ? dict.family.evm : dict.family.solana}
+                </button>
+              );
+            })}
+          </div>
+
+          {activeSettingsFamily === "evm" ? (
+            <>
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold uppercase tracking-wide">
+                    {dict.wallet.chain}
+                  </h3>
+                  <span className="border border-[var(--border-strong)] px-2 py-0.5 font-mono-tabular text-xs">
+                    {resolvedDeployment.source}
+                  </span>
+                </div>
+                <dl>
+                  {CONTRACT_KEYS.map((key) => {
+                    const contractAddress = resolvedDeployment.contracts?.[key];
+                    const missing = missingKeys.has(key);
+                    return (
+                      <DataRow key={key} label={key}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className={missing ? "text-[var(--muted)] line-through" : ""}>
+                            {contractAddress ?? dict.common.none}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            {missing ? (
+                              <span className="border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
+                                {dict.common.notFound}
+                              </span>
+                            ) : null}
+                            {bytecodeStatus.checking ? (
+                              <span className="text-[10px] text-[var(--muted)]">
+                                {dict.common.loading}
+                              </span>
+                            ) : null}
+                            {contractAddress ? (
+                              <CopyButton
+                                value={contractAddress}
+                                label={dict.common.copy}
+                                className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                              />
+                            ) : null}
+                          </div>
+                        </div>
+                      </DataRow>
+                    );
+                  })}
+                </dl>
+              </section>
+
+              <section className="space-y-3 border-t border-[var(--border)] pt-4">
+                <h3 className="text-sm font-semibold uppercase tracking-wide">
+                  {dict.resolvers.custom.addressLabel}
+                </h3>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {CONTRACT_KEYS.map((key) => (
+                    <Field
+                      key={key}
+                      label={`${key} · ${dict.common.address}`}
+                      error={inputErrors[key]}
+                    >
+                      <input
+                        type="text"
+                        value={inputs[key]}
+                        onChange={(event) =>
+                          setInputs((previous) => ({ ...previous, [key]: event.target.value }))
+                        }
+                        spellCheck={false}
+                        autoComplete="off"
+                        className={`${INPUT_CLASS} font-mono-tabular`}
+                      />
+                    </Field>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" onClick={handleSave} className={PRIMARY_BUTTON_CLASS}>
+                    {dict.common.confirm}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleClear}
+                    disabled={!resolvedDeployment.isCustomOverride}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.resolvers.socialMultisig.removeWitness}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      recheckBytecode();
+                    }}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.common.refresh}
+                  </button>
+                </div>
+              </section>
+
+              {showFaucet ? (
+                <section className="space-y-3 border-t border-[var(--border)] pt-4">
+                  <h3 className="text-sm font-semibold uppercase tracking-wide">LocalDevERC20</h3>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-2 border border-[var(--border)] p-3">
+                      <p className="font-mono-tabular text-xs font-semibold">mUSDC</p>
+                      <Field label={`${dict.common.token} · ${dict.common.address}`}>
+                        <input
+                          type="text"
+                          value={usdcInput}
+                          onChange={(event) => setUsdcInput(event.target.value)}
+                          spellCheck={false}
+                          autoComplete="off"
+                          className={`${INPUT_CLASS} font-mono-tabular`}
+                        />
+                      </Field>
+                      <Field label={dict.common.amount}>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={usdcAmount}
+                          onChange={(event) => setUsdcAmount(event.target.value)}
+                          className={`${INPUT_CLASS} font-mono-tabular`}
+                        />
+                      </Field>
+                      <button
+                        type="button"
+                        disabled={
+                          pendingAction !== null ||
+                          !address ||
+                          !walletClient ||
+                          !publicClient ||
+                          !usdcAddress
+                        }
+                        onClick={() => void handleMint("usdc")}
+                        className={`${PRIMARY_BUTTON_CLASS} w-full`}
+                      >
+                        {pendingAction === "mint-usdc" ? <Spinner /> : null}
+                        mint
+                      </button>
+                    </div>
+
+                    <div className="space-y-2 border border-[var(--border)] p-3">
+                      <p className="font-mono-tabular text-xs font-semibold">mWETH</p>
+                      <Field label={`${dict.common.token} · ${dict.common.address}`}>
+                        <input
+                          type="text"
+                          value={wethInput}
+                          onChange={(event) => setWethInput(event.target.value)}
+                          spellCheck={false}
+                          autoComplete="off"
+                          className={`${INPUT_CLASS} font-mono-tabular`}
+                        />
+                      </Field>
+                      <Field label={dict.common.amount}>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={wethAmount}
+                          onChange={(event) => setWethAmount(event.target.value)}
+                          className={`${INPUT_CLASS} font-mono-tabular`}
+                        />
+                      </Field>
+                      <button
+                        type="button"
+                        disabled={
+                          pendingAction !== null ||
+                          !address ||
+                          !walletClient ||
+                          !publicClient ||
+                          !wethAddress
+                        }
+                        onClick={() => void handleMint("weth")}
+                        className={`${PRIMARY_BUTTON_CLASS} w-full`}
+                      >
+                        {pendingAction === "mint-weth" ? <Spinner /> : null}
+                        mint
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 border-t border-[var(--border)] pt-4">
+                    <h3 className="text-sm font-semibold uppercase tracking-wide">
+                      LocalDevAggregatorV3
+                    </h3>
+                    <Field label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                      <input
+                        type="text"
+                        value={feedInput}
+                        onChange={(event) => setFeedInput(event.target.value)}
+                        spellCheck={false}
+                        autoComplete="off"
+                        className={`${INPUT_CLASS} font-mono-tabular`}
+                      />
+                    </Field>
+                    <div className="space-y-1 text-xs text-[var(--muted)]">
+                      {feedAddress && (feed.isLoading || !feedMatchesInput) ? (
+                        <p>{dict.common.loading}</p>
+                      ) : null}
+                      {feedReady && feed.isError ? <p>{dict.common.invalidInput}</p> : null}
+                      {feedReady && feedDecimals !== null ? (
+                        <>
+                          <p>
+                            <span>{dict.resolvers.chainlinkPrice.feedSymbolLabel}: </span>
+                            <span className="font-mono-tabular">{feed.symbol}</span>
+                          </p>
+                          <p>
+                            <span>{dict.resolvers.chainlinkPrice.decimalsLabel}: </span>
+                            <span className="font-mono-tabular">{feedDecimals}</span>
+                          </p>
+                        </>
+                      ) : null}
+                      {feedReady && feed.latestRound && feedDecimals !== null ? (
+                        <p className="font-mono-tabular">
+                          {formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
+                            roundId: feed.latestRound.roundId.toString(),
+                            answer: formatTokenAmount(feed.latestRound.answer, feedDecimals),
+                            updatedAt: formatUtcTimestamp(feed.latestRound.updatedAt),
+                          })}
+                        </p>
+                      ) : null}
+                    </div>
+                    <Field label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={priceInput}
+                        onChange={(event) => setPriceInput(event.target.value)}
+                        className={`${INPUT_CLASS} font-mono-tabular`}
+                      />
+                    </Field>
+                    <button
+                      type="button"
+                      disabled={
+                        pendingAction !== null ||
+                        !address ||
+                        !walletClient ||
+                        !publicClient ||
+                        !feedAddress ||
+                        !feedReady ||
+                        feedDecimals === null
+                      }
+                      onClick={() => void handlePushRound()}
+                      className={PRIMARY_BUTTON_CLASS}
+                    >
+                      {pendingAction === "push-round" ? <Spinner /> : null}
+                      pushRound
+                    </button>
+                  </div>
+
+                  {!address ? (
+                    <p className="text-xs text-[var(--muted)]">{dict.wallet.connect}</p>
+                  ) : null}
+                  {faucetError ? <InlineAlert tone="strong">{faucetError}</InlineAlert> : null}
+                  {lastTxHash ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs">
+                      <span className="break-all font-mono-tabular">
+                        {shortenAddress(lastTxHash, 12, 10)}
                       </span>
-                      <div className="flex items-center gap-2">
-                        {missing ? (
-                          <span className="border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
-                            {dict.common.notFound}
-                          </span>
-                        ) : null}
-                        {bytecodeStatus.checking ? (
-                          <span className="text-[10px] text-[var(--muted)]">
-                            {dict.common.loading}
-                          </span>
-                        ) : null}
-                        {contractAddress ? (
-                          <CopyButton
-                            value={contractAddress}
-                            label={dict.common.copy}
-                            className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
-                          />
-                        ) : null}
-                      </div>
+                      <CopyButton value={lastTxHash} label={dict.common.copy} />
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+            </>
+          ) : (
+            <>
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold uppercase tracking-wide">
+                    {dict.solana.program.overrideTitle}
+                  </h3>
+                  <span className="border border-[var(--border-strong)] px-2 py-0.5 font-mono-tabular text-xs">
+                    {resolvedSolanaDeployment.source}
+                  </span>
+                </div>
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.solana.program.overrideDescription}
+                </p>
+                <dl>
+                  <DataRow label={dict.solana.program.clusterLabel}>
+                    <span>{dict.solana.clusters[activeCluster]}</span>
+                  </DataRow>
+                  <DataRow label={dict.solana.program.overrideSourceLabel}>
+                    <span>{resolvedSolanaDeployment.source}</span>
+                  </DataRow>
+                  <DataRow label={dict.solana.program.programIdLabel}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>{resolvedSolanaDeployment.programId ?? dict.common.none}</span>
+                      {resolvedSolanaDeployment.programId ? (
+                        <CopyButton
+                          value={resolvedSolanaDeployment.programId}
+                          label={dict.common.copy}
+                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                        />
+                      ) : null}
                     </div>
                   </DataRow>
-                );
-              })}
-            </dl>
-          </section>
+                  <DataRow label={dict.solana.program.immutabilityLabel}>
+                    <span>{solanaImmutabilityLabel}</span>
+                  </DataRow>
+                  <DataRow label={dict.solana.program.upgradeAuthorityLabel}>
+                    <span>{programImmutability?.upgradeAuthority ?? dict.common.none}</span>
+                  </DataRow>
+                </dl>
+              </section>
 
-          <section className="space-y-3 border-t border-[var(--border)] pt-4">
-            <h3 className="text-sm font-semibold uppercase tracking-wide">
-              {dict.resolvers.custom.addressLabel}
-            </h3>
-            <div className="grid gap-3 sm:grid-cols-2">
-              {CONTRACT_KEYS.map((key) => (
+              <section className="space-y-3 border-t border-[var(--border)] pt-4">
                 <Field
-                  key={key}
-                  label={`${key} · ${dict.common.address}`}
-                  error={inputErrors[key]}
+                  label={dict.solana.program.overrideProgramIdLabel}
+                  error={solanaProgramError}
                 >
                   <input
                     type="text"
-                    value={inputs[key]}
-                    onChange={(event) =>
-                      setInputs((previous) => ({ ...previous, [key]: event.target.value }))
-                    }
+                    value={solanaProgramInput}
+                    onChange={(event) => setSolanaProgramInput(event.target.value)}
                     spellCheck={false}
                     autoComplete="off"
                     className={`${INPUT_CLASS} font-mono-tabular`}
                   />
                 </Field>
-              ))}
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" onClick={handleSave} className={PRIMARY_BUTTON_CLASS}>
-                {dict.common.confirm}
-              </button>
-              <button
-                type="button"
-                onClick={handleClear}
-                disabled={!resolvedDeployment.isCustomOverride}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {dict.resolvers.socialMultisig.removeWitness}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  recheckBytecode();
-                }}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {dict.common.refresh}
-              </button>
-            </div>
-          </section>
-
-          {showFaucet ? (
-            <section className="space-y-3 border-t border-[var(--border)] pt-4">
-              <h3 className="text-sm font-semibold uppercase tracking-wide">LocalDevERC20</h3>
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-2 border border-[var(--border)] p-3">
-                  <p className="font-mono-tabular text-xs font-semibold">mUSDC</p>
-                  <Field label={`${dict.common.token} · ${dict.common.address}`}>
-                    <input
-                      type="text"
-                      value={usdcInput}
-                      onChange={(event) => setUsdcInput(event.target.value)}
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
-                  <Field label={dict.common.amount}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={usdcAmount}
-                      onChange={(event) => setUsdcAmount(event.target.value)}
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={
-                      pendingAction !== null ||
-                      !address ||
-                      !walletClient ||
-                      !publicClient ||
-                      !usdcAddress
-                    }
-                    onClick={() => void handleMint("usdc")}
-                    className={`${PRIMARY_BUTTON_CLASS} w-full`}
+                    onClick={handleSaveSolanaProgram}
+                    className={PRIMARY_BUTTON_CLASS}
                   >
-                    {pendingAction === "mint-usdc" ? <Spinner /> : null}
-                    mint
+                    {dict.solana.program.overrideSaveAction}
                   </button>
-                </div>
-
-                <div className="space-y-2 border border-[var(--border)] p-3">
-                  <p className="font-mono-tabular text-xs font-semibold">mWETH</p>
-                  <Field label={`${dict.common.token} · ${dict.common.address}`}>
-                    <input
-                      type="text"
-                      value={wethInput}
-                      onChange={(event) => setWethInput(event.target.value)}
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
-                  <Field label={dict.common.amount}>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={wethAmount}
-                      onChange={(event) => setWethAmount(event.target.value)}
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
                   <button
                     type="button"
-                    disabled={
-                      pendingAction !== null ||
-                      !address ||
-                      !walletClient ||
-                      !publicClient ||
-                      !wethAddress
-                    }
-                    onClick={() => void handleMint("weth")}
-                    className={`${PRIMARY_BUTTON_CLASS} w-full`}
+                    onClick={handleClearSolanaProgram}
+                    disabled={!resolvedSolanaDeployment.isCustomOverride}
+                    className={SECONDARY_BUTTON_CLASS}
                   >
-                    {pendingAction === "mint-weth" ? <Spinner /> : null}
-                    mint
+                    {dict.solana.program.overrideClearAction}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void refreshProgramImmutability()}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.common.refresh}
                   </button>
                 </div>
-              </div>
-
-              <div className="space-y-2 border-t border-[var(--border)] pt-4">
-                <h3 className="text-sm font-semibold uppercase tracking-wide">
-                  LocalDevAggregatorV3
-                </h3>
-                <Field label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-                  <input
-                    type="text"
-                    value={feedInput}
-                    onChange={(event) => setFeedInput(event.target.value)}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-                <div className="space-y-1 text-xs text-[var(--muted)]">
-                  {feedAddress && (feed.isLoading || !feedMatchesInput) ? (
-                    <p>{dict.common.loading}</p>
-                  ) : null}
-                  {feedReady && feed.isError ? <p>{dict.common.invalidInput}</p> : null}
-                  {feedReady && feedDecimals !== null ? (
-                    <>
-                      <p>
-                        <span>{dict.resolvers.chainlinkPrice.feedSymbolLabel}: </span>
-                        <span className="font-mono-tabular">{feed.symbol}</span>
-                      </p>
-                      <p>
-                        <span>{dict.resolvers.chainlinkPrice.decimalsLabel}: </span>
-                        <span className="font-mono-tabular">{feedDecimals}</span>
-                      </p>
-                    </>
-                  ) : null}
-                  {feedReady && feed.latestRound && feedDecimals !== null ? (
-                    <p className="font-mono-tabular">
-                      {formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
-                        roundId: feed.latestRound.roundId.toString(),
-                        answer: formatTokenAmount(feed.latestRound.answer, feedDecimals),
-                        updatedAt: formatUtcTimestamp(feed.latestRound.updatedAt),
-                      })}
-                    </p>
-                  ) : null}
-                </div>
-                <Field label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={priceInput}
-                    onChange={(event) => setPriceInput(event.target.value)}
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-                <button
-                  type="button"
-                  disabled={
-                    pendingAction !== null ||
-                    !address ||
-                    !walletClient ||
-                    !publicClient ||
-                    !feedAddress ||
-                    !feedReady ||
-                    feedDecimals === null
-                  }
-                  onClick={() => void handlePushRound()}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "push-round" ? <Spinner /> : null}
-                  pushRound
-                </button>
-              </div>
-
-              {!address ? (
-                <p className="text-xs text-[var(--muted)]">{dict.wallet.connect}</p>
-              ) : null}
-              {faucetError ? <InlineAlert tone="strong">{faucetError}</InlineAlert> : null}
-              {lastTxHash ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs">
-                  <span className="break-all font-mono-tabular">{shortenAddress(lastTxHash, 12, 10)}</span>
-                  <CopyButton value={lastTxHash} label={dict.common.copy} />
-                </div>
-              ) : null}
-            </section>
-          ) : null}
+              </section>
+            </>
+          )}
         </div>
 
         <footer className="flex justify-end border-t border-[var(--border)] px-4 py-3">

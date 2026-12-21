@@ -14,16 +14,19 @@ import {
 import { useAccount, useConnect, useDisconnect, useSwitchChain } from "wagmi";
 
 import { SUPPORTED_CHAINS, getSupportedChain } from "../config/chains";
+import { SOLANA_CLUSTERS } from "../config/solana";
 import { decodeOpenBetError } from "../lib/errors";
 import { formatTemplate, isLocale, LOCALES, type Locale } from "../i18n";
 import {
   useChainTimestamp,
   useDeploymentOverride,
   useI18n,
+  useSolana,
   useTheme,
+  type ChainFamily,
   type ThemeMode,
 } from "./Providers";
-import { formatUtcTimestamp } from "./guards";
+import { formatUtcTimestamp, shortenAddress } from "./guards";
 import { useNavigateQuery } from "./ui";
 import { ContractSettingsModal } from "./ContractSettingsModal";
 
@@ -40,6 +43,36 @@ const THEME_OPTIONS: Array<{ mode: ThemeMode; icon: typeof Sun }> = [
   { mode: "dark", icon: Moon },
   { mode: "system", icon: Monitor },
 ];
+
+function SolanaClockBadge() {
+  const { dict } = useI18n();
+  const { solanaClockNow, refreshSolanaClock } = useSolana();
+
+  return (
+    <div className="flex items-center gap-2 border border-[var(--border)] px-2 py-1 text-xs">
+      <span className="font-medium uppercase tracking-wide text-[var(--muted)]">UTC</span>
+      <span className="font-mono-tabular">
+        {solanaClockNow !== null
+          ? formatUtcTimestamp(solanaClockNow).replace(/ UTC$/, "")
+          : dict.common.loading}
+      </span>
+      {solanaClockNow !== null ? (
+        <span className="hidden font-mono-tabular text-[var(--muted)] sm:inline">
+          #{solanaClockNow.toString()}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => void refreshSolanaClock()}
+        aria-label={dict.solana.wallet.refreshClock}
+        title={dict.solana.wallet.refreshClock}
+        className="text-[var(--muted)] transition-colors hover:text-[var(--fg)]"
+      >
+        <RefreshCw aria-hidden className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+}
 
 function ChainTimestampBadge() {
   const { dict } = useI18n();
@@ -84,6 +117,17 @@ export function Header() {
     bytecodeStatus,
     recheckBytecode,
   } = useDeploymentOverride();
+  const {
+    chainFamily,
+    setChainFamily,
+    activeCluster,
+    setActiveCluster,
+    resolvedSolanaDeployment,
+    programImmutability,
+    refreshProgramImmutability,
+    clearClusterOverride,
+    solanaWallet,
+  } = useSolana();
   const navigateQuery = useNavigateQuery();
   const { address, isConnected } = useAccount();
   const { connectors, connectAsync, isPending: isConnecting } = useConnect();
@@ -93,6 +137,7 @@ export function Header() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [walletMenuOpen, setWalletMenuOpen] = useState(false);
   const [chainMenuOpen, setChainMenuOpen] = useState(false);
+  const [clusterMenuOpen, setClusterMenuOpen] = useState(false);
   const [headerError, setHeaderError] = useState<string | null>(null);
 
   const chain = getSupportedChain(activeChainId);
@@ -136,6 +181,20 @@ export function Header() {
     clearChainOverride(activeChainId);
   };
 
+  const handleSelectFamily = (family: ChainFamily) => {
+    setHeaderError(null);
+    setChainMenuOpen(false);
+    setClusterMenuOpen(false);
+    setWalletMenuOpen(false);
+    setChainFamily(family);
+    navigateQuery(family === "solana" ? "family=solana" : "");
+  };
+
+  const familyQuery = (query: string): string => {
+    if (chainFamily !== "solana") return query;
+    return query ? `family=solana&${query}` : "family=solana";
+  };
+
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-[var(--border)] bg-[var(--bg)]">
@@ -152,21 +211,21 @@ export function Header() {
           <nav className="flex flex-wrap items-center gap-1" aria-label={dict.nav.home}>
             <button
               type="button"
-              onClick={() => navigateQuery("")}
+              onClick={() => navigateQuery(familyQuery(""))}
               className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >
               {dict.nav.home}
             </button>
             <button
               type="button"
-              onClick={() => navigateQuery("view=core")}
+              onClick={() => navigateQuery(familyQuery("view=core"))}
               className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >
               {dict.nav.core}
             </button>
             <button
               type="button"
-              onClick={() => navigateQuery("view=pool")}
+              onClick={() => navigateQuery(familyQuery("view=pool"))}
               className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >
               {dict.nav.pool}
@@ -182,6 +241,32 @@ export function Header() {
           </nav>
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
+            <div
+              className="flex items-center border border-[var(--border)]"
+              role="group"
+              aria-label={dict.family.label}
+            >
+              {(["evm", "solana"] as const).map((family) => {
+                const active = chainFamily === family;
+                const label = family === "evm" ? dict.family.evm : dict.family.solana;
+                return (
+                  <button
+                    key={family}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => handleSelectFamily(family)}
+                    className={`px-2.5 py-1.5 text-xs font-medium tracking-wide transition-colors ${
+                      active
+                        ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                        : "text-[var(--muted)] hover:text-[var(--fg)]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
             <select
               aria-label={dict.meta.localeName}
               title={dict.meta.localeName}
@@ -233,120 +318,240 @@ export function Header() {
               })}
             </div>
 
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setChainMenuOpen((open) => !open);
-                  setWalletMenuOpen(false);
-                }}
-                className={`inline-flex items-center gap-1.5 border bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg)] ${
-                  walletOnUnsupportedChain
-                    ? "border-[var(--border-strong)] font-semibold"
-                    : "border-[var(--border)] hover:border-[var(--border-strong)]"
-                }`}
-              >
-                {walletOnUnsupportedChain ? (
-                  <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                ) : null}
-                <span className="font-mono-tabular">{chain ? chain.name : `#${activeChainId}`}</span>
-                {walletOnUnsupportedChain ? (
-                  <span className="font-mono-tabular text-[var(--muted)]">
-                    {`· #${walletChainId ?? "?"}`}
-                  </span>
-                ) : null}
-                <ChevronDown aria-hidden className="h-3 w-3" />
-              </button>
-              {chainMenuOpen ? (
-                <div className="absolute right-0 top-full z-50 mt-1 min-w-52 border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-sm">
-                  {SUPPORTED_CHAINS.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => void handleSelectChain(item.id)}
-                      className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--surface)] ${
-                        item.id === activeChainId ? "bg-[var(--surface)] font-semibold" : ""
-                      }`}
-                    >
-                      <span>{item.name}</span>
-                      <span className="font-mono-tabular text-[var(--muted)]">{item.id}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-
-            <ChainTimestampBadge />
-
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setWalletMenuOpen((open) => !open);
-                  setChainMenuOpen(false);
-                }}
-                className="inline-flex items-center gap-2 border border-[var(--accent)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition-opacity hover:opacity-90"
-              >
-                <Wallet aria-hidden className="h-3.5 w-3.5" />
-                {isConnected && address ? (
-                  <span className="font-mono-tabular">{`${address.slice(0, 6)}…${address.slice(-4)}`}</span>
-                ) : isConnecting ? (
-                  <span>{dict.wallet.connecting}</span>
-                ) : (
-                  <span>{dict.wallet.connect}</span>
-                )}
-              </button>
-              {walletMenuOpen ? (
-                <div className="absolute right-0 top-full z-50 mt-1 w-72 border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-3 shadow-sm">
-                  {isConnected && address ? (
-                    <div className="space-y-3">
-                      <div>
-                        <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                          {dict.wallet.account}
-                        </p>
-                        <p className="mt-1 break-all font-mono-tabular text-xs">{address}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          disconnect();
-                          setWalletMenuOpen(false);
-                        }}
-                        className="w-full border border-[var(--border-strong)] px-3 py-2 text-xs font-medium hover:bg-[var(--surface)]"
-                      >
-                        {dict.wallet.disconnect}
-                      </button>
+            {chainFamily === "evm" ? (
+              <>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChainMenuOpen((open) => !open);
+                      setWalletMenuOpen(false);
+                    }}
+                    className={`inline-flex items-center gap-1.5 border bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg)] ${
+                      walletOnUnsupportedChain
+                        ? "border-[var(--border-strong)] font-semibold"
+                        : "border-[var(--border)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    {walletOnUnsupportedChain ? (
+                      <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                    ) : null}
+                    <span className="font-mono-tabular">{chain ? chain.name : `#${activeChainId}`}</span>
+                    {walletOnUnsupportedChain ? (
+                      <span className="font-mono-tabular text-[var(--muted)]">
+                        {`· #${walletChainId ?? "?"}`}
+                      </span>
+                    ) : null}
+                    <ChevronDown aria-hidden className="h-3 w-3" />
+                  </button>
+                  {chainMenuOpen ? (
+                    <div className="absolute right-0 top-full z-50 mt-1 min-w-52 border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-sm">
+                      {SUPPORTED_CHAINS.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => void handleSelectChain(item.id)}
+                          className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--surface)] ${
+                            item.id === activeChainId ? "bg-[var(--surface)] font-semibold" : ""
+                          }`}
+                        >
+                          <span>{item.name}</span>
+                          <span className="font-mono-tabular text-[var(--muted)]">{item.id}</span>
+                        </button>
+                      ))}
                     </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                        {dict.wallet.title}
-                      </p>
-                      {connectors.length === 0 ? (
-                        <p className="text-xs text-[var(--muted)]">{dict.wallet.noWallet}</p>
-                      ) : (
-                        connectors.map((connector) => (
+                  ) : null}
+                </div>
+
+                <ChainTimestampBadge />
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWalletMenuOpen((open) => !open);
+                      setChainMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-2 border border-[var(--accent)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition-opacity hover:opacity-90"
+                  >
+                    <Wallet aria-hidden className="h-3.5 w-3.5" />
+                    {isConnected && address ? (
+                      <span className="font-mono-tabular">{`${address.slice(0, 6)}…${address.slice(-4)}`}</span>
+                    ) : isConnecting ? (
+                      <span>{dict.wallet.connecting}</span>
+                    ) : (
+                      <span>{dict.wallet.connect}</span>
+                    )}
+                  </button>
+                  {walletMenuOpen ? (
+                    <div className="absolute right-0 top-full z-50 mt-1 w-72 border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-3 shadow-sm">
+                      {isConnected && address ? (
+                        <div className="space-y-3">
+                          <div>
+                            <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                              {dict.wallet.account}
+                            </p>
+                            <p className="mt-1 break-all font-mono-tabular text-xs">{address}</p>
+                          </div>
                           <button
-                            key={connector.uid}
                             type="button"
-                            disabled={isConnecting}
-                            onClick={() => void handleConnect(connector)}
-                            className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
+                            onClick={() => {
+                              disconnect();
+                              setWalletMenuOpen(false);
+                            }}
+                            className="w-full border border-[var(--border-strong)] px-3 py-2 text-xs font-medium hover:bg-[var(--surface)]"
                           >
-                            <span>{connector.name}</span>
-                            <span className="text-[var(--muted)]">{dict.wallet.connect}</span>
+                            {dict.wallet.disconnect}
                           </button>
-                        ))
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                            {dict.wallet.title}
+                          </p>
+                          {connectors.length === 0 ? (
+                            <p className="text-xs text-[var(--muted)]">{dict.wallet.noWallet}</p>
+                          ) : (
+                            connectors.map((connector) => (
+                              <button
+                                key={connector.uid}
+                                type="button"
+                                disabled={isConnecting}
+                                onClick={() => void handleConnect(connector)}
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
+                              >
+                                <span>{connector.name}</span>
+                                <span className="text-[var(--muted)]">{dict.wallet.connect}</span>
+                              </button>
+                            ))
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
+              </>
+            ) : (
+              <>
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label={dict.solana.clusters.label}
+                    title={dict.solana.clusters.label}
+                    onClick={() => {
+                      setClusterMenuOpen((open) => !open);
+                      setWalletMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg)] hover:border-[var(--border-strong)]"
+                  >
+                    <span className="font-mono-tabular">{dict.solana.clusters[activeCluster]}</span>
+                    <ChevronDown aria-hidden className="h-3 w-3" />
+                  </button>
+                  {clusterMenuOpen ? (
+                    <div className="absolute right-0 top-full z-50 mt-1 min-w-44 border border-[var(--border-strong)] bg-[var(--surface-elevated)] shadow-sm">
+                      {SOLANA_CLUSTERS.map((cluster) => (
+                        <button
+                          key={cluster}
+                          type="button"
+                          onClick={() => {
+                            setActiveCluster(cluster);
+                            setClusterMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--surface)] ${
+                            cluster === activeCluster ? "bg-[var(--surface)] font-semibold" : ""
+                          }`}
+                        >
+                          <span>{dict.solana.clusters[cluster]}</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                <SolanaClockBadge />
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWalletMenuOpen((open) => !open);
+                      setClusterMenuOpen(false);
+                    }}
+                    className="inline-flex items-center gap-2 border border-[var(--accent)] bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] transition-opacity hover:opacity-90"
+                  >
+                    <Wallet aria-hidden className="h-3.5 w-3.5" />
+                    {solanaWallet.publicKey ? (
+                      <span className="font-mono-tabular">
+                        {shortenAddress(solanaWallet.publicKey, 4, 4)}
+                      </span>
+                    ) : solanaWallet.isConnecting ? (
+                      <span>{dict.solana.wallet.connecting}</span>
+                    ) : (
+                      <span>{dict.solana.wallet.connect}</span>
+                    )}
+                  </button>
+                  {walletMenuOpen ? (
+                    <div className="absolute right-0 top-full z-50 mt-1 w-72 border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-3 shadow-sm">
+                      {solanaWallet.publicKey ? (
+                        <div className="space-y-3">
+                          <div>
+                            <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                              {dict.solana.wallet.account}
+                            </p>
+                            <p className="mt-1 break-all font-mono-tabular text-xs">
+                              {solanaWallet.publicKey}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void solanaWallet.disconnect();
+                              setWalletMenuOpen(false);
+                            }}
+                            className="w-full border border-[var(--border-strong)] px-3 py-2 text-xs font-medium hover:bg-[var(--surface)]"
+                          >
+                            {dict.solana.wallet.disconnect}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                            {dict.solana.wallet.title}
+                          </p>
+                          {solanaWallet.wallets.length === 0 ? (
+                            <p className="text-xs text-[var(--muted)]">
+                              {dict.solana.wallet.noWallet}
+                            </p>
+                          ) : (
+                            solanaWallet.wallets.map((wallet) => (
+                              <button
+                                key={wallet.id}
+                                type="button"
+                                disabled={solanaWallet.isConnecting}
+                                onClick={() => void solanaWallet.connect(wallet.id)}
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
+                              >
+                                <span>{wallet.name}</span>
+                                <span className="text-[var(--muted)]">
+                                  {dict.solana.wallet.connect}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                          {solanaWallet.error ? (
+                            <p className="text-xs text-[var(--muted)]">{solanaWallet.error}</p>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </>
+            )}
           </div>
         </div>
 
-        {isConnected && walletOnUnsupportedChain ? (
+        {chainFamily === "evm" && isConnected && walletOnUnsupportedChain ? (
           <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
             <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex min-w-0 items-start gap-2">
@@ -375,74 +580,181 @@ export function Header() {
           </div>
         ) : null}
 
-        {resolvedDeployment.isCustomOverride ? (
-          <div className="border-t border-[var(--accent)] bg-[var(--accent)] px-4 py-2.5 text-[var(--accent-fg)]">
-            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2">
-                <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
-                <div className="min-w-0 text-xs">
-                  <p className="font-semibold">{dict.wallet.customOverrideBannerTitle}</p>
-                  <p className="opacity-90">
-                    {formatTemplate(dict.wallet.customOverrideBannerDescription, {
-                      chain: chainName,
-                    })}
-                  </p>
+        {chainFamily === "evm" ? (
+          <>
+            {resolvedDeployment.isCustomOverride ? (
+              <div className="border-t border-[var(--accent)] bg-[var(--accent)] px-4 py-2.5 text-[var(--accent-fg)]">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0 text-xs">
+                      <p className="font-semibold">{dict.wallet.customOverrideBannerTitle}</p>
+                      <p className="opacity-90">
+                        {formatTemplate(dict.wallet.customOverrideBannerDescription, {
+                          chain: chainName,
+                        })}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetOverride}
+                    title={dict.wallet.customOverrideBannerTitle}
+                    className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+                  >
+                    {dict.resolvers.socialMultisig.removeWitness}
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={handleResetOverride}
-                title={dict.wallet.customOverrideBannerTitle}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-              >
-                {dict.resolvers.socialMultisig.removeWitness}
-              </button>
-            </div>
-          </div>
-        ) : null}
+            ) : null}
 
-        {bytecodeStatus.missing.length > 0 ? (
-          <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
-            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex min-w-0 items-start gap-2">
-                <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
-                <div className="min-w-0">
-                  <p className="font-semibold">{dict.common.notFound}</p>
-                  <p className="break-all font-mono-tabular text-[var(--muted)]">
-                    {bytecodeStatus.missing
-                      .map((item) => `${item.key}: ${item.address} · bytecode: 0x`)
-                      .join(" · ")}
-                  </p>
+            {bytecodeStatus.missing.length > 0 ? (
+              <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="font-semibold">{dict.common.notFound}</p>
+                      <p className="break-all font-mono-tabular text-[var(--muted)]">
+                        {bytecodeStatus.missing
+                          .map((item) => `${item.key}: ${item.address} · bytecode: 0x`)
+                          .join(" · ")}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={recheckBytecode}
+                    className="inline-flex items-center gap-1.5 border border-[var(--border-strong)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg)]"
+                  >
+                    <RefreshCw aria-hidden className="h-3 w-3" />
+                    {dict.common.refresh}
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={recheckBytecode}
-                className="inline-flex items-center gap-1.5 border border-[var(--border-strong)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg)]"
-              >
-                <RefreshCw aria-hidden className="h-3 w-3" />
-                {dict.common.refresh}
-              </button>
-            </div>
-          </div>
-        ) : null}
+            ) : null}
 
-        {!resolvedDeployment.contracts ? (
-          <div className="border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-xs">
-            <div className="mx-auto flex max-w-7xl items-center justify-between gap-3">
-              <span className="text-[var(--muted)]">
-                {`${chainName} · ${dict.common.notFound}`}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="border border-[var(--border-strong)] px-2 py-1 font-medium hover:bg-[var(--bg)]"
-              >
-                {dict.nav.settings}
-              </button>
-            </div>
-          </div>
-        ) : null}
+            {!resolvedDeployment.contracts ? (
+              <div className="border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-xs">
+                <div className="mx-auto flex max-w-7xl items-center justify-between gap-3">
+                  <span className="text-[var(--muted)]">
+                    {`${chainName} · ${dict.common.notFound}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="border border-[var(--border-strong)] px-2 py-1 font-medium hover:bg-[var(--bg)]"
+                  >
+                    {dict.nav.settings}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            {resolvedSolanaDeployment.isCustomOverride ? (
+              <div className="border-t border-[var(--accent)] bg-[var(--accent)] px-4 py-2.5 text-[var(--accent-fg)]">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0 text-xs">
+                      <p className="font-semibold">{dict.solana.wallet.customOverrideBannerTitle}</p>
+                      <p className="opacity-90">
+                        {formatTemplate(dict.solana.wallet.customOverrideBannerDescription, {
+                          cluster: dict.solana.clusters[activeCluster],
+                        })}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => clearClusterOverride(activeCluster)}
+                    title={dict.solana.wallet.customOverrideBannerTitle}
+                    className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+                  >
+                    {dict.solana.wallet.clearOverride}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {resolvedSolanaDeployment.programId === null ? (
+              <div className="border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-xs">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="font-semibold">{dict.solana.warnings.programMissingTitle}</p>
+                      <p className="text-[var(--muted)]">{dict.solana.explorer.noProgram}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="border border-[var(--border-strong)] px-2 py-1 font-medium hover:bg-[var(--bg)]"
+                  >
+                    {dict.nav.settings}
+                  </button>
+                </div>
+              </div>
+            ) : programImmutability !== null &&
+              !programImmutability.checking &&
+              programImmutability.rpcError === null &&
+              (!programImmutability.exists || !programImmutability.executable) ? (
+              <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="font-semibold">
+                        {programImmutability.exists
+                          ? dict.solana.warnings.programNonExecutableTitle
+                          : dict.solana.warnings.programMissingTitle}
+                      </p>
+                      <p className="text-[var(--muted)]">
+                        {programImmutability.exists
+                          ? dict.solana.warnings.programNonExecutableDescription
+                          : dict.solana.warnings.programMissingDescription}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void refreshProgramImmutability()}
+                    className="inline-flex items-center gap-1.5 border border-[var(--border-strong)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg)]"
+                  >
+                    <RefreshCw aria-hidden className="h-3 w-3" />
+                    {dict.common.refresh}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {activeCluster === "mainnet-beta" &&
+            programImmutability !== null &&
+            programImmutability.exists &&
+            programImmutability.executable &&
+            programImmutability.upgradeAuthority !== null ? (
+              <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
+                <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="flex min-w-0 items-start gap-2">
+                    <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div className="min-w-0">
+                      <p className="font-semibold">{dict.solana.warnings.upgradeableProgramTitle}</p>
+                      <p className="text-[var(--muted)]">
+                        {dict.solana.warnings.upgradeableProgramDescription}
+                      </p>
+                      <p className="break-all font-mono-tabular text-[var(--muted)]">
+                        {`${dict.solana.warnings.upgradeableProgramAuthorityLabel}: ${programImmutability.upgradeAuthority}`}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </>
+        )}
       </header>
 
       <ContractSettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
