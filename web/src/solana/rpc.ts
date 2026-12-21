@@ -12,6 +12,7 @@ import {
   encodeBase58,
   parseSolanaPubkey,
   SPL_TOKEN_PROGRAM_ID,
+  SYS_PROGRAM_ID,
   SYSVAR_CLOCK_ID,
 } from "./base58";
 import {
@@ -258,6 +259,16 @@ function decodeAccountValue(value: RawAccountValue | null | undefined): SolanaRp
   };
 }
 
+/**
+ * On Solana, anyone can pre-fund a deterministic PDA with rent-exempt lamports
+ * before initialization, creating a 0-byte account owned by the System Program.
+ * The on-chain program treats that state as uninitialized (pre-funded PDA DoS
+ * immunity), so account readers must do the same.
+ */
+function isUninitializedPdaAccount(info: SolanaRpcAccountInfo | null): boolean {
+  return info === null || (info.owner === SYS_PROGRAM_ID && info.data.length === 0);
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -466,7 +477,11 @@ export class SolanaRpcClient {
     }
 
     const programDataInfo = await this.getAccountInfo(programDataAddress);
-    if (programDataInfo === null || programDataInfo.data.length < 13) {
+    if (
+      programDataInfo === null ||
+      programDataInfo.owner !== BPF_UPGRADEABLE_LOADER_ID ||
+      programDataInfo.data.length < 13
+    ) {
       return {
         programId: canonical,
         exists: true,
@@ -486,9 +501,14 @@ export class SolanaRpcClient {
     // UpgradeableLoaderState::ProgramData { slot: u64, upgrade_authority_address: Option<Pubkey> }
     const optionTag = programDataInfo.data[12];
     let upgradeAuthority: string | null = null;
-    if (optionTag === 1 && programDataInfo.data.length >= 45) {
+    if (optionTag === 1) {
+      if (programDataInfo.data.length < 45) {
+        throw new SolanaRpcError(
+          `ProgramData account ${programDataAddress} upgrade authority pubkey is truncated (${programDataInfo.data.length} < 45 bytes)`,
+        );
+      }
       upgradeAuthority = bytesToPubkey(programDataInfo.data.subarray(13, 45));
-    } else if (optionTag !== 0 && optionTag !== 1) {
+    } else if (optionTag !== 0) {
       throw new SolanaRpcError(`Invalid upgrade authority option tag: ${optionTag}`);
     }
 
@@ -499,7 +519,7 @@ export class SolanaRpcClient {
       owner: programInfo.owner,
       programDataAddress,
       upgradeAuthority,
-      isImmutable: upgradeAuthority === null,
+      isImmutable: programInfo.executable && upgradeAuthority === null,
     };
   }
 
@@ -625,7 +645,7 @@ export class SolanaRpcClient {
     expectedProgramId?: string,
   ): Promise<BetAccountData | null> {
     const info = await this.getAccountInfo(betPda);
-    if (info === null) return null;
+    if (info === null || isUninitializedPdaAccount(info)) return null;
     if (expectedProgramId === undefined) return decodeBetAccount(info.data);
 
     const program = requirePubkey(expectedProgramId, "expectedProgramId");
@@ -649,7 +669,7 @@ export class SolanaRpcClient {
     expectedProgramId?: string,
   ): Promise<PoolAccountData | null> {
     const info = await this.getAccountInfo(poolPda);
-    if (info === null) return null;
+    if (info === null || isUninitializedPdaAccount(info)) return null;
     if (expectedProgramId === undefined) return decodePoolAccount(info.data);
 
     const program = requirePubkey(expectedProgramId, "expectedProgramId");
@@ -676,7 +696,7 @@ export class SolanaRpcClient {
     const program = requirePubkey(programId, "programId");
     const positionPda = derivePositionPda(program, poolPda, bettor);
     const info = await this.getAccountInfo(positionPda);
-    if (info === null) return null;
+    if (info === null || isUninitializedPdaAccount(info)) return null;
     if (info.owner !== program) {
       throw new SolanaRpcError(
         `Account ${positionPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
@@ -690,7 +710,7 @@ export class SolanaRpcClient {
     expectedProgramId?: string,
   ): Promise<WitnessSetAccountData | null> {
     const info = await this.getAccountInfo(witnessSetPda);
-    if (info === null) return null;
+    if (info === null || isUninitializedPdaAccount(info)) return null;
     if (expectedProgramId === undefined) return decodeWitnessSetAccount(info.data);
 
     const program = requirePubkey(expectedProgramId, "expectedProgramId");
@@ -717,7 +737,7 @@ export class SolanaRpcClient {
     const program = requirePubkey(programId, "programId");
     const tallyPda = deriveTallyPda(program, marketPda, outcome);
     const info = await this.getAccountInfo(tallyPda);
-    if (info === null) return null;
+    if (info === null || isUninitializedPdaAccount(info)) return null;
     if (info.owner !== program) {
       throw new SolanaRpcError(
         `Account ${tallyPda} is owned by ${info.owner}, expected OpenBet program ${program}`,

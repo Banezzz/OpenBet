@@ -1083,6 +1083,13 @@ export function isValidExpiryCrossingAnchor(params: {
   expiry: bigint;
   maxStaleness: bigint;
 }): boolean {
+  if (
+    params.maxStaleness < 0n ||
+    params.maxStaleness > MAX_INT64 ||
+    params.expiry + params.maxStaleness > MAX_INT64
+  ) {
+    return false;
+  }
   return (
     params.prevPublishTime < params.expiry &&
     params.expiry <= params.publishTime &&

@@ -603,6 +603,43 @@ describe("Pyth PriceUpdateV2 decoding", () => {
     expect(isTouchConditionMet("TouchGte", 100n, 100n)).toBe(true);
     expect(isTouchConditionMet("TouchLte", 100n, 100n)).toBe(true);
   });
+
+  it("rejects expiry crossing-anchor configurations whose i64 addition overflows", () => {
+    const expiry = 1_760_003_600n;
+    const maxInt64 = (1n << 63n) - 1n;
+    expect(
+      isValidExpiryCrossingAnchor({
+        prevPublishTime: expiry - 1n,
+        publishTime: expiry,
+        expiry,
+        maxStaleness: maxInt64 - expiry + 1n,
+      }),
+    ).toBe(false);
+    expect(
+      isValidExpiryCrossingAnchor({
+        prevPublishTime: expiry - 1n,
+        publishTime: expiry,
+        expiry,
+        maxStaleness: maxInt64 - expiry,
+      }),
+    ).toBe(true);
+    expect(
+      isValidExpiryCrossingAnchor({
+        prevPublishTime: expiry - 1n,
+        publishTime: expiry,
+        expiry,
+        maxStaleness: -1n,
+      }),
+    ).toBe(false);
+    expect(
+      isValidExpiryCrossingAnchor({
+        prevPublishTime: expiry - 1n,
+        publishTime: expiry,
+        expiry,
+        maxStaleness: maxInt64 + 1n,
+      }),
+    ).toBe(false);
+  });
 });
 
 describe("OpenBetInstruction encodings", () => {
@@ -2015,6 +2052,88 @@ describe("SolanaRpcClient", () => {
     });
   });
 
+  it("rejects truncated ProgramData authorities and non-executable or foreign ProgramData accounts", async () => {
+    const programDataAddress = deriveProgramDataAddress(PROGRAM_ID);
+    const programAccount = new Uint8Array(36);
+    programAccount.set([2, 0, 0, 0], 0);
+    programAccount.set(pubkeyToBytes(programDataAddress), 4);
+
+    const clientFor = (options: {
+      programExecutable?: boolean;
+      programDataOwner?: string;
+      programData: Uint8Array;
+    }) =>
+      mockRpc({
+        getAccountInfo: (params) => {
+          const pubkey = params[0] as string;
+          if (pubkey === PROGRAM_ID) {
+            return {
+              context: { slot: 1 },
+              value: {
+                data: b64(programAccount),
+                executable: options.programExecutable ?? true,
+                lamports: 1,
+                owner: BPF_UPGRADEABLE_LOADER_ID,
+                rentEpoch: 0,
+              },
+            };
+          }
+          if (pubkey === programDataAddress) {
+            return {
+              context: { slot: 1 },
+              value: {
+                data: b64(options.programData),
+                executable: false,
+                lamports: 1,
+                owner: options.programDataOwner ?? BPF_UPGRADEABLE_LOADER_ID,
+                rentEpoch: 0,
+              },
+            };
+          }
+          return { context: { slot: 1 }, value: null };
+        },
+      }).client;
+
+    for (const length of [20, 44]) {
+      const truncated = new Uint8Array(length);
+      truncated.set([3, 0, 0, 0], 0);
+      truncated[12] = 1;
+      const client = clientFor({ programData: truncated });
+      const call = client.inspectProgramImmutability(PROGRAM_ID);
+      await expect(call).rejects.toBeInstanceOf(SolanaRpcError);
+      await expect(
+        clientFor({ programData: truncated }).inspectProgramImmutability(PROGRAM_ID),
+      ).rejects.toThrow(/upgrade authority pubkey is truncated/);
+    }
+
+    const noAuthority = new Uint8Array(45);
+    noAuthority.set([3, 0, 0, 0], 0);
+    noAuthority[12] = 0;
+
+    const wrongOwner = await clientFor({
+      programDataOwner: TAKER,
+      programData: noAuthority,
+    }).inspectProgramImmutability(PROGRAM_ID);
+    expect(wrongOwner).toMatchObject({
+      exists: true,
+      executable: true,
+      owner: BPF_UPGRADEABLE_LOADER_ID,
+      upgradeAuthority: null,
+      isImmutable: false,
+    });
+
+    const notExecutable = await clientFor({
+      programExecutable: false,
+      programData: noAuthority,
+    }).inspectProgramImmutability(PROGRAM_ID);
+    expect(notExecutable).toMatchObject({
+      exists: true,
+      executable: false,
+      upgradeAuthority: null,
+      isImmutable: false,
+    });
+  });
+
   it("reads Classic SPL mint decimals and aggregated owner balances", async () => {
     const mintData = new Uint8Array(82);
     mintData.set([0, 0, 0, 0], 0); // mint authority = None
@@ -2284,6 +2403,85 @@ describe("SolanaRpcClient", () => {
     });
     // Backward-compatible single-argument read remains decode-only.
     await expect(foreignOwner.getBetAccount(betPda)).resolves.toMatchObject({ betSeed: 7n });
+  });
+
+  it("treats pre-funded 0-byte System-owned PDAs as uninitialized but rejects non-empty or foreign accounts", async () => {
+    const betPda = deriveBetPda(PROGRAM_ID, MAKER, 7n);
+    const poolPda = derivePoolPda(PROGRAM_ID, MAKER, 42n);
+    const witnessSetPda = deriveWitnessSetPda(PROGRAM_ID, MAKER, 5n);
+    const preFunded = {
+      context: { slot: 1 },
+      value: {
+        data: ["", "base64"],
+        executable: false,
+        lamports: 890880,
+        owner: SYS_PROGRAM_ID,
+        rentEpoch: 0,
+        space: 0,
+      },
+    };
+    const preFundedClient = mockRpc({ getAccountInfo: () => preFunded }).client;
+
+    expect(await preFundedClient.getBetAccount(betPda, PROGRAM_ID)).toBeNull();
+    expect(await preFundedClient.getBetAccount(betPda)).toBeNull();
+    expect(await preFundedClient.getPoolAccount(poolPda, PROGRAM_ID)).toBeNull();
+    expect(await preFundedClient.getPoolPositionAccount(PROGRAM_ID, poolPda, TAKER)).toBeNull();
+    expect(await preFundedClient.getPoolPositionTotalStake(PROGRAM_ID, poolPda, TAKER)).toBe(0n);
+    expect(await preFundedClient.getWitnessSetAccount(witnessSetPda, PROGRAM_ID)).toBeNull();
+    expect(await preFundedClient.getVoteTallyAccount(PROGRAM_ID, betPda, 1)).toBeNull();
+
+    const nonEmptySystem = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(new Uint8Array([1])),
+          executable: false,
+          lamports: 890880,
+          owner: SYS_PROGRAM_ID,
+          rentEpoch: 0,
+          space: 1,
+        },
+      }),
+    }).client;
+    await expect(nonEmptySystem.getBetAccount(betPda, PROGRAM_ID)).rejects.toThrow(SolanaRpcError);
+    await expect(nonEmptySystem.getPoolAccount(poolPda, PROGRAM_ID)).rejects.toThrow(SolanaRpcError);
+    await expect(
+      nonEmptySystem.getPoolPositionAccount(PROGRAM_ID, poolPda, TAKER),
+    ).rejects.toThrow(SolanaRpcError);
+    await expect(
+      nonEmptySystem.getPoolPositionTotalStake(PROGRAM_ID, poolPda, TAKER),
+    ).rejects.toThrow(SolanaRpcError);
+    await expect(nonEmptySystem.getWitnessSetAccount(witnessSetPda, PROGRAM_ID)).rejects.toThrow(
+      SolanaRpcError,
+    );
+    await expect(nonEmptySystem.getVoteTallyAccount(PROGRAM_ID, betPda, 1)).rejects.toThrow(
+      SolanaRpcError,
+    );
+
+    const foreignProgram = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(new Uint8Array(64)),
+          executable: false,
+          lamports: 890880,
+          owner: TAKER,
+          rentEpoch: 0,
+          space: 64,
+        },
+      }),
+    }).client;
+    await expect(foreignProgram.getBetAccount(betPda, PROGRAM_ID)).rejects.toThrow(SolanaRpcError);
+    await expect(foreignProgram.getPoolAccount(poolPda, PROGRAM_ID)).rejects.toThrow(SolanaRpcError);
+    await expect(
+      foreignProgram.getPoolPositionAccount(PROGRAM_ID, poolPda, TAKER),
+    ).rejects.toThrow(SolanaRpcError);
+    await expect(foreignProgram.getWitnessSetAccount(witnessSetPda, PROGRAM_ID)).rejects.toThrow(
+      SolanaRpcError,
+    );
+    await expect(foreignProgram.getVoteTallyAccount(PROGRAM_ID, betPda, 1)).rejects.toThrow(
+      SolanaRpcError,
+    );
   });
 
   it("confirms transactions and surfaces blockhash expiry without re-signing", async () => {
