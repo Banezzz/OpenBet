@@ -1,19 +1,26 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { useAccount, usePublicClient, useWalletClient } from "wagmi";
-import type { Address, PublicClient } from "viem";
+import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ExecutionRevertedError,
+  type Address,
+  type PublicClient,
+} from "viem";
 
 import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { getSupportedChain } from "../config/chains";
 import { formatTemplate } from "../i18n";
 import {
   PRICE_MODE,
   encodeChainlinkProof,
   findExpiryAnchorRound,
   formatTokenAmount,
-  scanTouchRound,
+  scanTouchRoundDetailed,
   type ChainlinkConfig,
   type ChainlinkRoundData,
 } from "../lib";
@@ -40,6 +47,7 @@ const MODE_KEYS = ["EXPIRY_GTE", "EXPIRY_LTE", "TOUCH_GTE", "TOUCH_LTE"] as cons
 
 export interface ChainlinkProofStudioProps {
   kind: "core" | "pool";
+  chainId: number;
   coreAddress: Address;
   marketId: bigint;
   expiry: bigint;
@@ -50,7 +58,44 @@ export interface ChainlinkProofStudioProps {
   chainlinkConfig: ChainlinkConfig;
   feedDecimals: number | null;
   feedSymbol: string;
+  writeDisabled?: boolean;
   onResolved: () => void | Promise<void>;
+}
+
+function collectErrorText(error: unknown): string {
+  const parts: string[] = [];
+  const queue: unknown[] = [error];
+  const seen = new Set<unknown>();
+  for (let index = 0; index < queue.length && index < 16; index += 1) {
+    const current = queue[index];
+    if (!current) continue;
+    if (typeof current === "string") {
+      parts.push(current);
+      continue;
+    }
+    if (typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    const record = current as Record<string, unknown>;
+    for (const key of ["name", "shortMessage", "details", "reason", "message"]) {
+      if (typeof record[key] === "string") parts.push(record[key] as string);
+    }
+    for (const key of ["cause", "error", "originalError"]) {
+      if (record[key]) queue.push(record[key]);
+    }
+  }
+  return parts.join(" | ");
+}
+
+function isOnChainRevertError(error: unknown): boolean {
+  if (error instanceof BaseError) {
+    const matched = error.walk(
+      (err) =>
+        err instanceof ContractFunctionRevertedError ||
+        err instanceof ExecutionRevertedError,
+    );
+    if (matched) return true;
+  }
+  return /revert|no data present/i.test(`${String(error)} ${collectErrorText(error)}`);
 }
 
 async function readRound(
@@ -73,8 +118,11 @@ async function readRound(
       updatedAt: result[3],
       answeredInRound: result[4],
     };
-  } catch {
-    return null;
+  } catch (error) {
+    // A missing/zero round reverts on-chain. Transport and RPC outages must
+    // propagate so the UI reports the real error instead of "no round found".
+    if (isOnChainRevertError(error)) return null;
+    throw error;
   }
 }
 
@@ -82,27 +130,24 @@ async function readLatestRound(
   publicClient: PublicClient,
   feedAddress: Address,
 ): Promise<ChainlinkRoundData | null> {
-  try {
-    const result = await publicClient.readContract({
-      address: feedAddress,
-      abi: AggregatorV3InterfaceABI,
-      functionName: "latestRoundData",
-    });
-    if (result[3] === 0n) return null;
-    return {
-      roundId: result[0],
-      answer: result[1],
-      startedAt: result[2],
-      updatedAt: result[3],
-      answeredInRound: result[4],
-    };
-  } catch {
-    return null;
-  }
+  const result = await publicClient.readContract({
+    address: feedAddress,
+    abi: AggregatorV3InterfaceABI,
+    functionName: "latestRoundData",
+  });
+  if (result[3] === 0n) return null;
+  return {
+    roundId: result[0],
+    answer: result[1],
+    startedAt: result[2],
+    updatedAt: result[3],
+    answeredInRound: result[4],
+  };
 }
 
 export function ChainlinkProofStudio({
   kind,
+  chainId,
   coreAddress,
   marketId,
   expiry,
@@ -112,14 +157,28 @@ export function ChainlinkProofStudio({
   chainlinkConfig,
   feedDecimals,
   feedSymbol,
+  writeDisabled = false,
   onResolved,
 }: ChainlinkProofStudioProps) {
   const { dict } = useI18n();
-  const { activeChainId } = useDeploymentOverride();
-  const { refreshChainTimestamp } = useChainTimestamp(activeChainId);
-  const { address } = useAccount();
-  const publicClient = usePublicClient({ chainId: activeChainId });
+  const { walletChainId } = useDeploymentOverride();
+  const { refreshChainTimestamp } = useChainTimestamp(chainId);
+  const { address, isConnected } = useAccount();
+  const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
+  const publicClient = usePublicClient({ chainId });
   const { data: walletClient } = useWalletClient();
+  const expectedChain = getSupportedChain(chainId);
+  const expectedChainName = expectedChain?.name ?? `#${chainId}`;
+  const walletChainMismatch = isConnected && walletChainId !== chainId;
+  const connectedChainUnsupported =
+    isConnected &&
+    (walletChainId === null || !getSupportedChain(walletChainId));
+  const connectedChainLabel =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : `#${chainId}`;
 
   const isTouchMode =
     chainlinkConfig.mode === PRICE_MODE.TOUCH_GTE ||
@@ -136,6 +195,7 @@ export function ChainlinkProofStudio({
   const [txSuccess, setTxSuccess] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const searchIdRef = useRef(0);
 
   const noTouchReady =
     isTouchMode &&
@@ -166,7 +226,9 @@ export function ChainlinkProofStudio({
     !deadlinePassed &&
     chainNow !== null &&
     !submitting &&
-    !searching;
+    !searching &&
+    !writeDisabled &&
+    !walletChainMismatch;
 
   const targetDisplay =
     feedDecimals !== null
@@ -189,10 +251,14 @@ export function ChainlinkProofStudio({
     }
 
     setSearching(true);
+    const runId = ++searchIdRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
+    const isCurrent = () =>
+      !controller.signal.aborted && searchIdRef.current === runId;
     try {
       const latest = await readLatestRound(publicClient, chainlinkConfig.priceFeed);
+      if (!isCurrent()) return;
       if (!latest) {
         setSearchError(dict.resolvers.chainlinkPrice.noRoundFound);
         return;
@@ -207,7 +273,9 @@ export function ChainlinkProofStudio({
           expiry,
           chainlinkConfig.maxStaleness,
           chainNow,
+          controller.signal,
         );
+        if (!isCurrent()) return;
         if (!anchor) {
           setSearchError(dict.resolvers.chainlinkPrice.noRoundFound);
           return;
@@ -222,7 +290,7 @@ export function ChainlinkProofStudio({
           }),
         );
       } else {
-        const matched = await scanTouchRound(
+        const result = await scanTouchRoundDetailed(
           reader,
           latest,
           observationStart,
@@ -232,37 +300,54 @@ export function ChainlinkProofStudio({
           undefined,
           controller.signal,
         );
-        if (!matched) {
+        if (!isCurrent()) return;
+        if (result.status === "found") {
+          setRoundIdInput(result.round.roundId.toString());
+          setNextRoundIdInput("0");
+          setIsTouchClaim(true);
+          setFoundMessage(
+            formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
+              roundId: result.round.roundId.toString(),
+              answer: formatAnswer(result.round.answer),
+              updatedAt: formatUtcTimestamp(result.round.updatedAt),
+            }),
+          );
+        } else if (result.status === "truncated") {
+          setSearchError(
+            formatTemplate(dict.resolvers.chainlinkPrice.touchScanTruncated, {
+              count: result.inspected,
+              roundId: result.stoppedAtRoundId.toString(),
+            }),
+          );
+        } else {
           setSearchError(dict.resolvers.chainlinkPrice.noRoundFound);
-          return;
         }
-        setRoundIdInput(matched.roundId.toString());
-        setNextRoundIdInput("0");
-        setIsTouchClaim(true);
-        setFoundMessage(
-          formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
-            roundId: matched.roundId.toString(),
-            answer: formatAnswer(matched.answer),
-            updatedAt: formatUtcTimestamp(matched.updatedAt),
-          }),
-        );
       }
-    } catch {
-      if (!controller.signal.aborted) {
-        setSearchError(dict.resolvers.chainlinkPrice.noRoundFound);
+    } catch (error) {
+      if (isCurrent()) {
+        setSearchError(decodeOpenBetError(error, kind, dict));
       }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
-        setSearching(false);
+        if (searchIdRef.current === runId) setSearching(false);
       }
     }
   };
 
   const handleCancelSearch = () => {
+    searchIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setSearching(false);
+  };
+
+  const handleSwitchNetwork = async () => {
+    try {
+      await switchChainAsync({ chainId });
+    } catch {
+      // Keep the studio gated; the wallet surfaces any chain-switch rejection.
+    }
   };
 
   const handleSelectNoTouch = () => {
@@ -277,7 +362,9 @@ export function ChainlinkProofStudio({
   const handleSubmit = async () => {
     setTxError(null);
     setTxSuccess(false);
-    if (!canSubmit || parsedRoundId === null || parsedNextRoundId === null) return;
+    if (!canSubmit || writeDisabled || walletChainMismatch || parsedRoundId === null || parsedNextRoundId === null) {
+      return;
+    }
     if (!address || !walletClient || !publicClient) {
       setTxError(dict.wallet.connect);
       return;
@@ -326,6 +413,33 @@ export function ChainlinkProofStudio({
       description={dict.resolvers.chainlinkPrice.proofHelperDescription}
     >
       <div className="space-y-4">
+        {isConnected && walletChainMismatch ? (
+          <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+            <div className="space-y-2">
+              <p>
+                {connectedChainUnsupported
+                  ? dict.wallet.unsupportedChain
+                  : formatTemplate(dict.wallet.networkMismatchDescription, {
+                      chain: expectedChainName,
+                    })}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchExpected}: ${expectedChainName} (${chainId})`}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchConnected}: ${connectedChainLabel} (${walletChainId ?? "?"})`}
+              </p>
+              <button
+                type="button"
+                disabled={switchingChain}
+                onClick={() => void handleSwitchNetwork()}
+                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+              >
+                {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
+              </button>
+            </div>
+          </InlineAlert>
+        ) : null}
         <dl>
           <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
             {dict.resolvers.chainlinkPrice.modes[modeKey]}

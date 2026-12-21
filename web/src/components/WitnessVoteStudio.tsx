@@ -2,11 +2,12 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
-import { useAccount, usePublicClient, useWalletClient } from "wagmi";
+import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 import type { Address } from "viem";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { getSupportedChain } from "../config/chains";
 import { formatTemplate } from "../i18n";
 import {
   aggregateWitnessVotes,
@@ -36,6 +37,7 @@ import {
 
 export interface WitnessVoteStudioProps {
   kind: "core" | "pool";
+  chainId: number;
   /** OpenBetCore for 1v1 bets, OpenBetPool for pools. */
   coreAddress: Address;
   resolverAddress: Address;
@@ -46,6 +48,7 @@ export interface WitnessVoteStudioProps {
   resolveDeadline: bigint;
   chainNow: bigint | null;
   multisigConfig: MultisigConfig;
+  writeDisabled?: boolean;
   onResolved: () => void | Promise<void>;
 }
 
@@ -118,6 +121,7 @@ function parsePastedTickets(text: string): WitnessVoteTicket[] {
 
 export function WitnessVoteStudio({
   kind,
+  chainId,
   coreAddress,
   resolverAddress,
   marketId,
@@ -127,14 +131,28 @@ export function WitnessVoteStudio({
   resolveDeadline,
   chainNow,
   multisigConfig,
+  writeDisabled = false,
   onResolved,
 }: WitnessVoteStudioProps) {
   const { dict } = useI18n();
-  const { activeChainId } = useDeploymentOverride();
-  const { refreshChainTimestamp } = useChainTimestamp(activeChainId);
-  const { address } = useAccount();
-  const publicClient = usePublicClient({ chainId: activeChainId });
+  const { walletChainId } = useDeploymentOverride();
+  const { refreshChainTimestamp } = useChainTimestamp(chainId);
+  const { address, isConnected } = useAccount();
+  const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
+  const publicClient = usePublicClient({ chainId });
   const { data: walletClient } = useWalletClient();
+  const expectedChain = getSupportedChain(chainId);
+  const expectedChainName = expectedChain?.name ?? `#${chainId}`;
+  const walletChainMismatch = isConnected && walletChainId !== chainId;
+  const connectedChainUnsupported =
+    isConnected &&
+    (walletChainId === null || !getSupportedChain(walletChainId));
+  const connectedChainLabel =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : `#${chainId}`;
 
   const [voteOutcome, setVoteOutcome] = useState(1);
   const [tickets, setTickets] = useState<WitnessVoteTicket[]>([]);
@@ -147,8 +165,11 @@ export function WitnessVoteStudio({
   const [erc6492Warning, setErc6492Warning] = useState(false);
   const [signing, setSigning] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [stakedBySigner, setStakedBySigner] = useState<Record<string, boolean>>({});
+  const [stakedBySigner, setStakedBySigner] = useState<
+    Record<string, boolean | "unknown">
+  >({});
   const [checkingStakes, setCheckingStakes] = useState(false);
+  const [stakeCheckNonce, setStakeCheckNonce] = useState(0);
 
   const connected = address ? parseAddressField(address) : null;
   const isWitness = connected
@@ -177,9 +198,10 @@ export function WitnessVoteStudio({
       setCheckingStakes(false);
       return;
     }
+    setStakedBySigner({});
     setCheckingStakes(true);
     void (async () => {
-      const next: Record<string, boolean> = {};
+      const next: Record<string, boolean | "unknown"> = {};
       await Promise.all(
         uniqueSigners.map(async (signer) => {
           try {
@@ -199,7 +221,9 @@ export function WitnessVoteStudio({
                   });
             next[signer.toLowerCase()] = Boolean(staked);
           } catch {
-            next[signer.toLowerCase()] = false;
+            // Fail closed: an RPC failure must never let a staked witness slip
+            // into a resolution proof.
+            next[signer.toLowerCase()] = "unknown";
           }
         }),
       );
@@ -211,25 +235,29 @@ export function WitnessVoteStudio({
     return () => {
       cancelled = true;
     };
-  }, [publicClient, uniqueSigners, kind, coreAddress, marketId]);
+  }, [publicClient, uniqueSigners, kind, coreAddress, marketId, stakeCheckNonce]);
 
   const stakedSignerSet = useMemo(() => {
     const set = new Set<string>();
-    for (const [signer, staked] of Object.entries(stakedBySigner)) {
-      if (staked) set.add(signer);
+    for (const [signer, status] of Object.entries(stakedBySigner)) {
+      if (status === true || status === "unknown") set.add(signer);
     }
     return set;
   }, [stakedBySigner]);
 
+  const stakeCheckError =
+    multisigConfig.forbidStakedWitness &&
+    Object.values(stakedBySigner).some((status) => status === "unknown");
+
   const target = useMemo(
     () => ({
-      chainId: activeChainId,
+      chainId,
       resolver: resolverAddress,
       core: coreAddress,
       marketId,
       outcome: voteOutcome,
     }),
-    [activeChainId, resolverAddress, coreAddress, marketId, voteOutcome],
+    [chainId, resolverAddress, coreAddress, marketId, voteOutcome],
   );
 
   const proof = useMemo(
@@ -240,7 +268,7 @@ export function WitnessVoteStudio({
   const eligibleCount = useMemo(() => {
     const matching = new Set<string>();
     for (const ticket of tickets) {
-      if (ticket.chainId !== activeChainId) continue;
+      if (ticket.chainId !== chainId) continue;
       if (ticket.outcome !== voteOutcome) continue;
       if (ticket.resolver.toLowerCase() !== resolverAddress.toLowerCase()) continue;
       if (ticket.core.toLowerCase() !== coreAddress.toLowerCase()) continue;
@@ -263,7 +291,7 @@ export function WitnessVoteStudio({
     return matching.size;
   }, [
     tickets,
-    activeChainId,
+    chainId,
     voteOutcome,
     resolverAddress,
     coreAddress,
@@ -285,7 +313,9 @@ export function WitnessVoteStudio({
     chainNow !== null &&
     !submitting &&
     !signing &&
-    !(multisigConfig.forbidStakedWitness && checkingStakes);
+    !writeDisabled &&
+    !walletChainMismatch &&
+    !(multisigConfig.forbidStakedWitness && (checkingStakes || stakeCheckError));
 
   const handleSign = async () => {
     setSignError(null);
@@ -305,7 +335,7 @@ export function WitnessVoteStudio({
     setSigning(true);
     try {
       const typed = buildWitnessVoteTypedData({
-        chainId: activeChainId,
+        chainId,
         resolverAddress,
         coreAddress,
         marketId,
@@ -325,7 +355,7 @@ export function WitnessVoteStudio({
         return;
       }
       const ticket: WitnessVoteTicket = {
-        chainId: activeChainId,
+        chainId,
         resolver: resolverAddress,
         core: coreAddress,
         marketId: marketId.toString(),
@@ -351,16 +381,40 @@ export function WitnessVoteStudio({
     }
   };
 
-  const handleImport = () => {
+  const handleImport = async () => {
     setImportError(null);
     try {
       const parsed = parsePastedTickets(pastedVotes);
       for (const ticket of parsed) {
-        if (ticket.chainId !== activeChainId) throw new Error("wrong-chain");
+        if (ticket.chainId !== chainId) throw new Error("wrong-chain");
         if (ticket.resolver.toLowerCase() !== resolverAddress.toLowerCase()) throw new Error("wrong-resolver");
         if (ticket.core.toLowerCase() !== coreAddress.toLowerCase()) throw new Error("wrong-core");
         if (ticket.marketId !== marketId.toString()) throw new Error("wrong-market");
         if (ticket.outcome < 0 || ticket.outcome > numOutcomes) throw new Error("wrong-outcome");
+        const authorizedWitness = multisigConfig.witnesses.some(
+          (witness) => witness.toLowerCase() === ticket.signer.toLowerCase(),
+        );
+        if (!authorizedWitness) throw new Error("not-witness");
+        if (parseSignatureHex(ticket.signature) === null) throw new Error("invalid-sig");
+        if (publicClient) {
+          const typed = buildWitnessVoteTypedData({
+            chainId: ticket.chainId,
+            resolverAddress: ticket.resolver,
+            coreAddress: ticket.core,
+            marketId: BigInt(ticket.marketId),
+            outcome: ticket.outcome,
+          });
+          const valid = await publicClient.verifyTypedData({
+            address: ticket.signer,
+            domain: typed.domain,
+            types: typed.types,
+            primaryType: typed.primaryType,
+            message: typed.message,
+            signature: ticket.signature,
+          });
+          // Reject forged tickets before they can overwrite a valid witness vote.
+          if (!valid) throw new Error("invalid-sig");
+        }
       }
       setTickets((previous) => {
         const next = previous.slice();
@@ -395,6 +449,7 @@ export function WitnessVoteStudio({
     setTxError(null);
     setTxSuccess(false);
     if (!proof) return;
+    if (writeDisabled || walletChainMismatch) return;
     if (!address || !walletClient || !publicClient) {
       setTxError(dict.wallet.connect);
       return;
@@ -438,6 +493,14 @@ export function WitnessVoteStudio({
       ? dict.resolvers.socialMultisig.signedVote
       : dict.resolvers.socialMultisig.unsignedVote;
 
+  const handleSwitchNetwork = async () => {
+    try {
+      await switchChainAsync({ chainId });
+    } catch {
+      // Keep the studio gated; the wallet surfaces any chain-switch rejection.
+    }
+  };
+
   const visibleStakedHints = tickets
     .map((ticket) => ticket.signer)
     .filter(
@@ -458,6 +521,33 @@ export function WitnessVoteStudio({
       }
     >
       <div className="space-y-5">
+        {isConnected && walletChainMismatch ? (
+          <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+            <div className="space-y-2">
+              <p>
+                {connectedChainUnsupported
+                  ? dict.wallet.unsupportedChain
+                  : formatTemplate(dict.wallet.networkMismatchDescription, {
+                      chain: expectedChainName,
+                    })}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchExpected}: ${expectedChainName} (${chainId})`}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchConnected}: ${connectedChainLabel} (${walletChainId ?? "?"})`}
+              </p>
+              <button
+                type="button"
+                disabled={switchingChain}
+                onClick={() => void handleSwitchNetwork()}
+                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+              >
+                {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
+              </button>
+            </div>
+          </InlineAlert>
+        ) : null}
         <div className="space-y-3">
           <Field label={dict.resolvers.socialMultisig.voteOutcomeLabel}>
             <select
@@ -553,7 +643,7 @@ export function WitnessVoteStudio({
               className={`${INPUT_CLASS} font-mono-tabular`}
             />
           </Field>
-          <button type="button" onClick={handleImport} className={SMALL_BUTTON_CLASS}>
+          <button type="button" onClick={() => void handleImport()} className={SMALL_BUTTON_CLASS}>
             {dict.resolvers.socialMultisig.importVotes}
           </button>
 
@@ -594,6 +684,21 @@ export function WitnessVoteStudio({
                 );
               })}
             </ul>
+          ) : null}
+
+          {stakeCheckError ? (
+            <InlineAlert tone="strong">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>{dict.resolvers.socialMultisig.stakeCheckErrorNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setStakeCheckNonce((value) => value + 1)}
+                  className={SMALL_BUTTON_CLASS}
+                >
+                  {dict.common.retry}
+                </button>
+              </div>
+            </InlineAlert>
           ) : null}
 
           {visibleStakedHints.map((signer) => (

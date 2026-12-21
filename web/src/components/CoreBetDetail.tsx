@@ -8,8 +8,10 @@ import { zeroAddress } from "viem";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { getSupportedChain } from "../config/chains";
 import {
+  classifyPriceFeed,
   classifyResolver,
   resolveDeployment,
+  verifyMarketContract,
   type ResolverClassification,
 } from "../config/deployments";
 import { formatTemplate } from "../i18n";
@@ -38,10 +40,14 @@ import {
   useTokenInfo,
 } from "./hooks";
 import {
+  canWriteAgainstMarketContract,
+  formatChainlinkFeedSymbol,
   formatUtcTimestamp,
   parseAddressField,
   parseDateTimeLocalToTimestamp,
   parseSignatureHex,
+  shouldShowManualPayloadInput,
+  syncRecipientOnAccountChange,
   timestampToDateTimeLocal,
 } from "./guards";
 import { ensureErc20Allowance, isContractDeployed, waitForSuccessfulReceipt } from "./tx";
@@ -82,11 +88,12 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   const { dict } = useI18n();
   const {
     activeChainId,
+    walletChainId,
     resolvedDeployment,
     overrides,
   } = useDeploymentOverride();
   const { chainNow, refreshChainTimestamp } = useChainTimestamp(activeChainId);
-  const { address } = useAccount();
+  const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: market.chainId });
   const { data: walletClient } = useWalletClient();
@@ -101,8 +108,27 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
 
   const marketChain = getSupportedChain(market.chainId);
   const supportedChain = Boolean(marketChain);
-  const mismatch = market.chainId !== activeChainId;
+  const marketChainName = marketChain?.name ?? `#${market.chainId}`;
+  const effectiveConnectedChainId = walletChainId ?? activeChainId;
+  const mismatch = isConnected
+    ? walletChainId !== market.chainId
+    : market.chainId !== activeChainId;
+  const connectedChainUnsupported =
+    isConnected &&
+    (walletChainId === null || !getSupportedChain(walletChainId));
+  const connectedChainName =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : (getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`);
   const connected = address ? parseAddressField(address) : null;
+  const contractVerification = verifyMarketContract(
+    "core",
+    market.contract,
+    marketDeployment,
+  );
+  const unverifiedMarketContract = contractVerification === "unverified-contract";
 
   const { bet, isLoading: betLoading, isError: betError, refresh: refreshBet } = useCoreBet(
     market.chainId,
@@ -130,6 +156,8 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   const [cachedPayload, setCachedPayload] = useState<string | null>(null);
   const [userPayload, setUserPayload] = useState("");
   const [customResolverAck, setCustomResolverAck] = useState(false);
+  const [unverifiedContractAck, setUnverifiedContractAck] = useState(false);
+  const [unverifiedFeedAck, setUnverifiedFeedAck] = useState(false);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -148,10 +176,12 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     setCachedPayload(null);
     setUserPayload("");
     setCustomResolverAck(false);
+    setUnverifiedContractAck(false);
+    setUnverifiedFeedAck(false);
     setActionError(null);
     setActionSuccess(null);
-    setCancelRecipient(connected ?? "");
-    setClaimRecipient(connected ?? "");
+    setCancelRecipient(syncRecipientOnAccountChange(connected));
+    setClaimRecipient(syncRecipientOnAccountChange(connected));
     setMakerSig("");
     setTakerSig("");
     setMutualErc6492(false);
@@ -166,8 +196,8 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   }, [market.chainId, market.kind, market.contract, market.id]);
 
   useEffect(() => {
-    setCancelRecipient(connected ?? "");
-    setClaimRecipient(connected ?? "");
+    setCancelRecipient(syncRecipientOnAccountChange(connected));
+    setClaimRecipient(syncRecipientOnAccountChange(connected));
   }, [connected]);
 
   useEffect(() => {
@@ -179,7 +209,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
-  const effectivePayload = rawUrlPayload ?? typedPayload ?? cachedPayload;
+  const effectivePayload = typedPayload ?? rawUrlPayload ?? cachedPayload;
   const termsVerification = useMemo(
     () =>
       bet
@@ -187,6 +217,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         : { status: "missing-payload" as const, envelope: null },
     [bet, effectivePayload],
   );
+  const showPayloadInput = shouldShowManualPayloadInput({
+    rawUrlPayload,
+    status: termsVerification.status,
+    userPayload,
+  });
 
   const termsStatusLabel =
     termsVerification.status === "verified"
@@ -228,22 +263,58 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   }, [bet, classification]);
 
   const feed = useChainlinkFeed(chainlinkConfig?.priceFeed ?? null, market.chainId);
+  const feedClassification = useMemo(
+    () =>
+      chainlinkConfig
+        ? classifyPriceFeed(market.chainId, chainlinkConfig.priceFeed, marketDeployment)
+        : null,
+    [chainlinkConfig, market.chainId, marketDeployment],
+  );
+  const feedMatchesConfig = Boolean(
+    chainlinkConfig &&
+      feed.feedAddress?.toLowerCase() === chainlinkConfig.priceFeed.toLowerCase(),
+  );
+  const feedReady = Boolean(chainlinkConfig && feedMatchesConfig && !feed.isLoading);
+  const feedDecimals = feedReady ? feed.decimals : null;
+  const feedUnverified = Boolean(
+    chainlinkConfig && feedClassification && !feedClassification.verified,
+  );
+  const feedSymbol = chainlinkConfig
+    ? formatChainlinkFeedSymbol({
+        classification:
+          feedClassification ?? { verified: false, pair: null, source: "unverified" },
+        feedAddress: chainlinkConfig.priceFeed,
+        feedSymbol: feedReady ? feed.symbol : "",
+        feedDescription: feedReady ? feed.description : "",
+      })
+    : "";
+  const unverifiedFeedConfirmed = !feedUnverified || unverifiedFeedAck;
+  const unverifiedContractConfirmed = canWriteAgainstMarketContract(
+    contractVerification,
+    unverifiedContractAck,
+  );
+  const chainlinkMetadataReady =
+    classification !== "chainlink-price" || chainlinkConfig === null || feedReady;
 
   const chainlinkDerivedLabels = useMemo(() => {
-    if (!chainlinkConfig || feed.decimals === null) return null;
+    if (!chainlinkConfig || feedDecimals === null) return null;
     try {
       return deriveChainlinkOutcomeLabels(
         chainlinkConfig,
-        feed.decimals,
-        feed.symbol || feed.description,
+        feedDecimals,
+        feedSymbol,
         dict,
       );
     } catch {
       return null;
     }
-  }, [chainlinkConfig, feed.decimals, feed.symbol, feed.description, dict]);
+  }, [chainlinkConfig, feedDecimals, feedSymbol, dict]);
 
-  const writeBlocked = mismatch || !supportedChain || chainNow === null;
+  const writeBlocked =
+    mismatch ||
+    !supportedChain ||
+    chainNow === null ||
+    !unverifiedContractConfirmed;
 
   const refreshAfterTx = async () => {
     refreshBet();
@@ -287,19 +358,29 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
         {mismatch ? (
           <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-            <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: marketChain?.name ?? `#${market.chainId}`,
-              })}
-            </p>
-            <button
-              type="button"
-              disabled={switchingChain}
-              onClick={() => void handleSwitchNetwork()}
-              className="mt-2 border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-            >
-              {dict.wallet.networkMismatchAction}
-            </button>
+            <div className="space-y-2">
+              <p>
+                {connectedChainUnsupported
+                  ? dict.wallet.unsupportedChain
+                  : formatTemplate(dict.wallet.networkMismatchDescription, {
+                      chain: marketChainName,
+                    })}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
+              </p>
+              <button
+                type="button"
+                disabled={switchingChain}
+                onClick={() => void handleSwitchNetwork()}
+                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+              >
+                {dict.wallet.networkMismatchAction}
+              </button>
+            </div>
           </InlineAlert>
         ) : null}
       </div>
@@ -317,8 +398,10 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           ? dict.core.outcomeLabels.TAKER_WINS
           : dict.common.none;
 
-  const decimals = tokenInfo.decimals;
-  const tokenSymbol = tokenInfo.symbol ?? "";
+  const tokenMatchesBet = tokenInfo.token?.toLowerCase() === bet.token.toLowerCase();
+  const tokenReady = tokenMatchesBet && !tokenInfo.isLoading;
+  const decimals = tokenReady ? tokenInfo.decimals : null;
+  const tokenSymbol = tokenReady ? (tokenInfo.symbol ?? "") : "";
   const formatStake = (amount: bigint): string =>
     decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim()
@@ -387,6 +470,8 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient) return;
     if (writeBlocked) return;
     if (customResolverConfirmed === false) return;
+    if (!unverifiedFeedConfirmed || !chainlinkMetadataReady) return;
+    if (!tokenReady || tokenInfo.isLoading) return;
     setPendingAction("accept");
     try {
       await ensureErc20Allowance({
@@ -565,6 +650,10 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     isMaker ||
     designatedMismatch ||
     !customResolverConfirmed ||
+    !unverifiedFeedConfirmed ||
+    !chainlinkMetadataReady ||
+    tokenInfo.isLoading ||
+    !tokenReady ||
     tokenInfo.balance === null ||
     tokenInfo.balance < bet.takerStake ||
     tokenInfo.isError;
@@ -605,7 +694,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>{classificationLabel(classification, dict)}</StatusPill>
+          <StatusPill>
+            {unverifiedMarketContract
+              ? dict.wallet.unverifiedContractBadge
+              : classificationLabel(classification, dict)}
+          </StatusPill>
         </div>
       </div>
 
@@ -613,15 +706,17 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
           <div className="space-y-2">
             <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: marketChain?.name ?? `#${market.chainId}`,
-              })}
+              {connectedChainUnsupported
+                ? dict.wallet.unsupportedChain
+                : formatTemplate(dict.wallet.networkMismatchDescription, {
+                    chain: marketChainName,
+                  })}
             </p>
             <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${marketChain?.name ?? `#${market.chainId}`} (${market.chainId})`}
+              {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
             </p>
             <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`} (${activeChainId})`}
+              {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
             </p>
             <button
               type="button"
@@ -637,6 +732,39 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
 
       {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
       {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+
+      {unverifiedMarketContract ? (
+        <Card
+          className="border-2 border-[var(--border-strong)]"
+          title={
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle aria-hidden className="h-4 w-4" />
+              {dict.wallet.unverifiedContractTitle}
+            </span>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <p>{dict.wallet.unverifiedContractDescription}</p>
+            <dl>
+              <DataRow label={dict.common.contractAddress}>
+                <span className="break-all font-mono-tabular">{market.contract}</span>
+              </DataRow>
+              <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
+                {marketDeployment.contracts?.core ?? dict.wallet.unverifiedContractNoCanonical}
+              </DataRow>
+            </dl>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={unverifiedContractAck}
+                onChange={(event) => setUnverifiedContractAck(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.wallet.unverifiedContractCheckbox}</span>
+            </label>
+          </div>
+        </Card>
+      ) : null}
 
       {classification === "custom-unknown" ? (
         <Card
@@ -673,16 +801,27 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       >
         <div className="space-y-3">
           <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
-          {termsVerification.status === "missing-payload" ? (
+          {showPayloadInput ? (
             <Field label={dict.terms.payloadLabel}>
-              <input
-                type="text"
-                value={userPayload}
-                onChange={(event) => setUserPayload(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={userPayload}
+                  onChange={(event) => setUserPayload(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                {userPayload.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setUserPayload("")}
+                    className={`${SMALL_BUTTON_CLASS} shrink-0`}
+                  >
+                    {dict.terms.clearPayload}
+                  </button>
+                ) : null}
+              </div>
             </Field>
           ) : null}
           {termsVerification.envelope &&
@@ -694,7 +833,8 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                   {termsVerification.envelope.description}
                 </p>
               ) : null}
-              {termsVerification.envelope.outcomes &&
+              {classification !== "chainlink-price" &&
+              termsVerification.envelope.outcomes &&
               termsVerification.envelope.outcomes.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
                   {termsVerification.envelope.outcomes.map((outcome, index) => (
@@ -727,13 +867,16 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       <Card title={dict.core.detailTitle}>
         <dl>
           <DataRow label={dict.core.betIdLabel}>{market.id.toString()}</DataRow>
+          <DataRow label={dict.common.contractAddress}>
+            <span className="break-all">{market.contract}</span>
+          </DataRow>
           <DataRow label={dict.core.makerLabel}>{bet.maker}</DataRow>
           <DataRow label={dict.core.takerLabel}>
             {bet.taker === zeroAddress ? dict.core.openLinkLabel : bet.taker}
           </DataRow>
           <DataRow label={dict.common.token}>
-            {tokenInfo.symbol && tokenInfo.decimals !== null
-              ? `${tokenInfo.symbol} · ${bet.token}`
+            {tokenSymbol && decimals !== null
+              ? `${tokenSymbol} · ${bet.token}`
               : bet.token}
           </DataRow>
           <DataRow label={dict.core.makerStakeLabel}>{formatStake(bet.makerStake)}</DataRow>
@@ -751,7 +894,9 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
             <div className="space-y-1">
               <span className="break-all">{bet.resolver}</span>
               <span className="block text-xs text-[var(--muted)]">
-                {classificationLabel(classification, dict)}
+                {unverifiedMarketContract
+                  ? dict.wallet.unverifiedContractBadge
+                  : classificationLabel(classification, dict)}
               </span>
             </div>
           </DataRow>
@@ -769,6 +914,15 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       {chainlinkConfig ? (
         <Card
           title={dict.resolvers.chainlinkPrice.title}
+          badge={
+            feedClassification ? (
+              <StatusPill>
+                {feedClassification.verified
+                  ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                  : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+              </StatusPill>
+            ) : null
+          }
           description={
             dict.resolvers.chainlinkPrice.modeDescriptions[
               CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
@@ -780,16 +934,16 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
               {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
             </DataRow>
             <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              {chainlinkConfig.priceFeed}
+              <span className="break-all font-mono-tabular">{chainlinkConfig.priceFeed}</span>
             </DataRow>
-            {feed.decimals !== null ? (
+            {feedDecimals !== null ? (
               <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
-                {`${feed.symbol} · ${feed.decimals}`}
+                {`${feedSymbol} · ${feedDecimals}`}
               </DataRow>
             ) : null}
             <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-              {feed.decimals !== null
-                ? formatTokenAmount(chainlinkConfig.targetPrice, feed.decimals)
+              {feedDecimals !== null
+                ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
                 : chainlinkConfig.targetPrice.toString()}
             </DataRow>
             {chainlinkDerivedLabels ? (
@@ -803,6 +957,38 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
               </>
             ) : null}
           </dl>
+        </Card>
+      ) : null}
+
+      {chainlinkConfig && feedUnverified ? (
+        <Card
+          className="border-2 border-[var(--border-strong)]"
+          title={
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle aria-hidden className="h-4 w-4" />
+              {dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+            </span>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <p>{dict.resolvers.chainlinkPrice.unverifiedFeedDescription}</p>
+            <dl>
+              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                <span className="break-all font-mono-tabular">
+                  {chainlinkConfig.priceFeed}
+                </span>
+              </DataRow>
+            </dl>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={unverifiedFeedAck}
+                onChange={(event) => setUnverifiedFeedAck(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}</span>
+            </label>
+          </div>
         </Card>
       ) : null}
 
@@ -862,6 +1048,16 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                 {classification === "custom-unknown" && !customResolverAck ? (
                   <p className="text-xs text-[var(--muted)]">
                     {dict.resolvers.custom.confirmCheckbox}
+                  </p>
+                ) : null}
+                {chainlinkConfig && !unverifiedFeedConfirmed ? (
+                  <p className="text-xs text-[var(--muted)]">
+                    {dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
+                  </p>
+                ) : null}
+                {!unverifiedContractConfirmed ? (
+                  <p className="text-xs text-[var(--muted)]">
+                    {dict.wallet.unverifiedContractCheckbox}
                   </p>
                 ) : null}
                 <button
@@ -986,6 +1182,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
             classification === "social-multisig" && multisigConfig ? (
               <WitnessVoteStudio
                 kind="core"
+                chainId={market.chainId}
                 coreAddress={market.contract}
                 resolverAddress={bet.resolver}
                 marketId={market.id}
@@ -995,11 +1192,13 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                 resolveDeadline={bet.resolveDeadline}
                 chainNow={chainNow}
                 multisigConfig={multisigConfig}
+                writeDisabled={!unverifiedContractConfirmed}
                 onResolved={refreshAfterTx}
               />
             ) : classification === "chainlink-price" && chainlinkConfig ? (
               <ChainlinkProofStudio
                 kind="core"
+                chainId={market.chainId}
                 coreAddress={market.contract}
                 marketId={market.id}
                 expiry={bet.expiry}
@@ -1007,8 +1206,9 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                 observationStart={bet.lockedAt}
                 chainNow={chainNow}
                 chainlinkConfig={chainlinkConfig}
-                feedDecimals={feed.decimals}
-                feedSymbol={feed.symbol || feed.description}
+                feedDecimals={feedDecimals}
+                feedSymbol={feedSymbol}
+                writeDisabled={!unverifiedContractConfirmed}
                 onResolved={refreshAfterTx}
               />
             ) : classification === "custom-unknown" ? (

@@ -13,6 +13,7 @@ import { parseIntegerBigInt } from "./guards";
 import {
   Card,
   Field,
+  InlineAlert,
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
   SECONDARY_BUTTON_CLASS,
@@ -57,9 +58,10 @@ export function MarketExplorer() {
   const [page, setPage] = useState(0);
   const [counts, setCounts] = useState<{ bets: bigint; pools: bigint }>({ bets: 0n, pools: 0n });
   const [countsLoaded, setCountsLoaded] = useState(false);
+  const [countsError, setCountsError] = useState(false);
   const [items, setItems] = useState<ExplorerItem[]>([]);
+  const [itemsError, setItemsError] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
-  const [isError, setIsError] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
   const [jumpKind, setJumpKind] = useState<JumpKind>("core");
   const [jumpId, setJumpId] = useState("");
@@ -72,6 +74,7 @@ export function MarketExplorer() {
   useEffect(() => {
     let cancelled = false;
     setCountsLoaded(false);
+    setCountsError(false);
     if (!publicClient) {
       setCounts({ bets: 0n, pools: 0n });
       setCountsLoaded(true);
@@ -81,22 +84,18 @@ export function MarketExplorer() {
       try {
         const [nextBetId, nextPoolId] = await Promise.all([
           coreAddress
-            ? publicClient
-                .readContract({
-                  address: coreAddress,
-                  abi: OpenBetCoreABI,
-                  functionName: "nextBetId",
-                })
-                .catch(() => 1n)
+            ? publicClient.readContract({
+                address: coreAddress,
+                abi: OpenBetCoreABI,
+                functionName: "nextBetId",
+              })
             : Promise.resolve(1n),
           poolAddress
-            ? publicClient
-                .readContract({
-                  address: poolAddress,
-                  abi: OpenBetPoolABI,
-                  functionName: "nextPoolId",
-                })
-                .catch(() => 1n)
+            ? publicClient.readContract({
+                address: poolAddress,
+                abi: OpenBetPoolABI,
+                functionName: "nextPoolId",
+              })
             : Promise.resolve(1n),
         ]);
         if (!cancelled) {
@@ -105,12 +104,13 @@ export function MarketExplorer() {
             pools: nextPoolId > 1n ? nextPoolId - 1n : 0n,
           });
           setCountsLoaded(true);
+          setCountsError(false);
         }
       } catch {
         if (!cancelled) {
           setCounts({ bets: 0n, pools: 0n });
           setCountsLoaded(true);
-          setIsError(true);
+          setCountsError(true);
         }
       }
     })();
@@ -118,6 +118,8 @@ export function MarketExplorer() {
       cancelled = true;
     };
   }, [publicClient, activeChainId, coreAddress, poolAddress, refreshKey]);
+
+  const isError = countsError || itemsError;
 
   const totalCount =
     filter === "core"
@@ -166,11 +168,11 @@ export function MarketExplorer() {
     if (pageIds.bets.length === 0 && pageIds.pools.length === 0) {
       setItems([]);
       setIsLoading(false);
-      setIsError(false);
+      setItemsError(false);
       return;
     }
     setIsLoading(true);
-    setIsError(false);
+    setItemsError(false);
     void (async () => {
       try {
         const results: ExplorerItem[] = [];
@@ -234,7 +236,7 @@ export function MarketExplorer() {
         if (!cancelled) {
           setItems([]);
           setIsLoading(false);
-          setIsError(true);
+          setItemsError(true);
         }
       }
     })();
@@ -422,9 +424,19 @@ export function MarketExplorer() {
           {dict.common.loading}
         </div>
       ) : isError ? (
-        <p className="border border-[var(--border-strong)] px-4 py-3 text-sm">
-          {dict.common.notFound}
-        </p>
+        <InlineAlert tone="strong">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>{dict.common.rpcError}</span>
+            <button
+              type="button"
+              onClick={() => setRefreshKey((value) => value + 1)}
+              className={SMALL_BUTTON_CLASS}
+            >
+              <RefreshCw aria-hidden className="h-3.5 w-3.5" />
+              {dict.common.retry}
+            </button>
+          </div>
+        </InlineAlert>
       ) : items.length === 0 ? (
         <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-6 text-center text-sm text-[var(--muted)]">
           {dict.common.notFound}

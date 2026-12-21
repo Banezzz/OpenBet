@@ -3,9 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { parseEventLogs, zeroAddress } from "viem";
 import type { Address } from "viem";
-import { useAccount, usePublicClient, useWalletClient } from "wagmi";
+import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { getSupportedChain } from "../config/chains";
 import {
   buildMarketQuery,
   computeCoreImpliedOdds,
@@ -61,14 +62,27 @@ export function CoreDesk() {
   const { dict } = useI18n();
   const {
     activeChainId,
+    walletChainId,
     resolvedDeployment,
   } = useDeploymentOverride();
   const { refreshChainTimestamp, chainNow } = useChainTimestamp(activeChainId);
-  const { address } = useAccount();
+  const { address, isConnected } = useAccount();
+  const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: activeChainId });
   const { data: walletClient } = useWalletClient();
 
   const connected = address ? parseAddressField(address) : null;
+  const walletChainMismatch = isConnected && walletChainId !== activeChainId;
+  const activeChainName = getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`;
+  const connectedChainName =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : activeChainName;
+  const connectedChainUnsupported =
+    isConnected &&
+    (walletChainId === null || !getSupportedChain(walletChainId));
   const coreAddress = resolvedDeployment.contracts?.core ?? null;
   const samples = resolvedDeployment.samples;
 
@@ -116,7 +130,11 @@ export function CoreDesk() {
     coreAddress ?? undefined,
     activeChainId,
   );
-  const decimals = tokenInfo.decimals;
+  const tokenMatchesInput = Boolean(
+    tokenAddress && tokenInfo.token?.toLowerCase() === tokenAddress.toLowerCase(),
+  );
+  const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
+  const decimals = tokenReady ? tokenInfo.decimals : null;
 
   const makerStake =
     decimals !== null && makerStakeInput.trim() !== ""
@@ -213,8 +231,11 @@ export function CoreDesk() {
       connected &&
       publicClient &&
       walletClient &&
+      !walletChainMismatch &&
       tokenAddress &&
       decimals !== null &&
+      tokenReady &&
+      !tokenInfo.isLoading &&
       !tokenInfo.isError &&
       makerStake !== null &&
       makerStake > 0n &&
@@ -231,6 +252,15 @@ export function CoreDesk() {
       !insufficientBalance &&
       !pending,
   );
+
+  const handleSwitchNetwork = async () => {
+    setError(null);
+    try {
+      await switchChainAsync({ chainId: activeChainId });
+    } catch (err) {
+      setError(decodeOpenBetError(err, "core", dict));
+    }
+  };
 
   const handleSubmit = async () => {
     setError(null);
@@ -348,6 +378,34 @@ export function CoreDesk() {
         <p className="mt-1 text-sm text-[var(--muted)]">{dict.core.createDescription}</p>
       </div>
 
+      {isConnected && walletChainMismatch ? (
+        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+          <div className="space-y-2">
+            <p>
+              {connectedChainUnsupported
+                ? dict.wallet.unsupportedChain
+                : formatTemplate(dict.wallet.networkMismatchDescription, {
+                    chain: activeChainName,
+                  })}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchExpected}: ${activeChainName} (${activeChainId})`}
+            </p>
+            <p className="font-mono-tabular text-xs">
+              {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${walletChainId ?? "?"})`}
+            </p>
+            <button
+              type="button"
+              disabled={switchingChain}
+              onClick={() => void handleSwitchNetwork()}
+              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+            >
+              {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
+            </button>
+          </div>
+        </InlineAlert>
+      ) : null}
+
       {!coreAddress ? (
         <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
       ) : null}
@@ -358,7 +416,7 @@ export function CoreDesk() {
             <Field
               label={dict.common.token}
               hint={
-                tokenInfo.symbol && decimals !== null
+                tokenReady && tokenInfo.symbol && decimals !== null
                   ? `${tokenInfo.symbol} · ${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`
                   : undefined
               }
@@ -396,7 +454,12 @@ export function CoreDesk() {
                   ) : null}
                 </div>
               ) : null}
-              {tokenAddress && decimals !== null && !tokenInfo.isError ? (
+              {tokenAddress && !tokenInfo.isError && (tokenInfo.isLoading || !tokenMatchesInput) ? (
+                <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                  <Spinner />
+                  {dict.common.loading}
+                </p>
+              ) : tokenAddress && tokenReady && decimals !== null && !tokenInfo.isError ? (
                 <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
                   <p className="flex flex-wrap gap-3 font-mono-tabular">
                     <span>{tokenInfo.symbol ?? ""}</span>
@@ -413,11 +476,6 @@ export function CoreDesk() {
                     </p>
                   ) : null}
                 </div>
-              ) : tokenInfo.isLoading ? (
-                <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                  <Spinner />
-                  {dict.common.loading}
-                </p>
               ) : null}
             </div>
           </div>

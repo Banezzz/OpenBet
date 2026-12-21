@@ -9,8 +9,10 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
 import {
+  classifyPriceFeed,
   classifyResolver,
   resolveDeployment,
+  verifyMarketContract,
   type ResolverClassification,
 } from "../config/deployments";
 import { formatTemplate } from "../i18n";
@@ -41,13 +43,17 @@ import {
 } from "./hooks";
 import {
   buildPoolOutcomeLabels,
+  canWriteAgainstMarketContract,
   formatBpsDecimal,
   formatBpsPercent,
+  formatChainlinkFeedSymbol,
   formatUtcTimestamp,
   parseAddressField,
   parseDateTimeLocalToTimestamp,
   parseSignatureHex,
   preValidatePoolInvite,
+  shouldShowManualPayloadInput,
+  syncRecipientOnAccountChange,
   timestampToDateTimeLocal,
 } from "./guards";
 import { ensureErc20Allowance, isContractDeployed, waitForSuccessfulReceipt } from "./tx";
@@ -110,9 +116,9 @@ function invitePrecheckMessage(
 
 export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const { dict } = useI18n();
-  const { activeChainId, resolvedDeployment, overrides } = useDeploymentOverride();
+  const { activeChainId, walletChainId, resolvedDeployment, overrides } = useDeploymentOverride();
   const { chainNow, refreshChainTimestamp } = useChainTimestamp(activeChainId);
-  const { address } = useAccount();
+  const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: market.chainId });
   const { data: walletClient } = useWalletClient();
@@ -127,8 +133,27 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
 
   const marketChain = getSupportedChain(market.chainId);
   const supportedChain = Boolean(marketChain);
-  const mismatch = market.chainId !== activeChainId;
+  const marketChainName = marketChain?.name ?? `#${market.chainId}`;
+  const effectiveConnectedChainId = walletChainId ?? activeChainId;
+  const mismatch = isConnected
+    ? walletChainId !== market.chainId
+    : market.chainId !== activeChainId;
+  const connectedChainUnsupported =
+    isConnected &&
+    (walletChainId === null || !getSupportedChain(walletChainId));
+  const connectedChainName =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : (getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`);
   const connected = address ? parseAddressField(address) : null;
+  const contractVerification = verifyMarketContract(
+    "pool",
+    market.contract,
+    marketDeployment,
+  );
+  const unverifiedMarketContract = contractVerification === "unverified-contract";
 
   const {
     pool,
@@ -156,6 +181,8 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const [cachedPayload, setCachedPayload] = useState<string | null>(null);
   const [userPayload, setUserPayload] = useState("");
   const [customResolverAck, setCustomResolverAck] = useState(false);
+  const [unverifiedContractAck, setUnverifiedContractAck] = useState(false);
+  const [unverifiedFeedAck, setUnverifiedFeedAck] = useState(false);
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
@@ -181,11 +208,13 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     setCachedPayload(null);
     setUserPayload("");
     setCustomResolverAck(false);
+    setUnverifiedContractAck(false);
+    setUnverifiedFeedAck(false);
     setActionError(null);
     setActionSuccess(null);
     setSelectedOutcome(1);
     setBetAmountInput("");
-    setClaimRecipient(connected ?? "");
+    setClaimRecipient(syncRecipientOnAccountChange(connected));
     setInviteBettorInput("");
     setInviteSignature("");
     setInviteErc6492(false);
@@ -213,7 +242,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   ]);
 
   useEffect(() => {
-    if (connected) setClaimRecipient((previous) => (previous === "" ? connected : previous));
+    setClaimRecipient(syncRecipientOnAccountChange(connected));
   }, [connected]);
 
   useEffect(() => {
@@ -225,7 +254,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
-  const effectivePayload = rawUrlPayload ?? typedPayload ?? cachedPayload;
+  const effectivePayload = typedPayload ?? rawUrlPayload ?? cachedPayload;
   const termsVerification = useMemo(
     () =>
       pool
@@ -233,6 +262,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         : { status: "missing-payload" as const, envelope: null },
     [pool, effectivePayload],
   );
+  const showPayloadInput = shouldShowManualPayloadInput({
+    rawUrlPayload,
+    status: termsVerification.status,
+    userPayload,
+  });
 
   const termsStatusLabel =
     termsVerification.status === "verified"
@@ -274,8 +308,41 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   }, [pool, classification]);
 
   const feed = useChainlinkFeed(chainlinkConfig?.priceFeed ?? null, market.chainId);
+  const feedClassification = useMemo(
+    () =>
+      chainlinkConfig
+        ? classifyPriceFeed(market.chainId, chainlinkConfig.priceFeed, marketDeployment)
+        : null,
+    [chainlinkConfig, market.chainId, marketDeployment],
+  );
+  const feedMatchesConfig = Boolean(
+    chainlinkConfig &&
+      feed.feedAddress?.toLowerCase() === chainlinkConfig.priceFeed.toLowerCase(),
+  );
+  const feedReady = Boolean(chainlinkConfig && feedMatchesConfig && !feed.isLoading);
+  const feedDecimals = feedReady ? feed.decimals : null;
+  const feedUnverified = Boolean(
+    chainlinkConfig && feedClassification && !feedClassification.verified,
+  );
+  const feedSymbol = chainlinkConfig
+    ? formatChainlinkFeedSymbol({
+        classification:
+          feedClassification ?? { verified: false, pair: null, source: "unverified" },
+        feedAddress: chainlinkConfig.priceFeed,
+        feedSymbol: feedReady ? feed.symbol : "",
+        feedDescription: feedReady ? feed.description : "",
+      })
+    : "";
+  const unverifiedFeedConfirmed = !feedUnverified || unverifiedFeedAck;
+  const unverifiedContractConfirmed = canWriteAgainstMarketContract(
+    contractVerification,
+    unverifiedContractAck,
+  );
+  const chainlinkMetadataReady =
+    classification !== "chainlink-price" || chainlinkConfig === null || feedReady;
 
   const termsOutcomes =
+    classification !== "chainlink-price" &&
     termsVerification.status !== "mismatch" &&
     termsVerification.envelope?.outcomes &&
     termsVerification.envelope.outcomes.length === (pool?.numOutcomes ?? -1)
@@ -288,8 +355,8 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       numOutcomes: pool.numOutcomes,
       resolverClass: classification,
       chainlinkConfig,
-      feedDecimals: feed.decimals,
-      feedSymbol: feed.symbol || feed.description,
+      feedDecimals,
+      feedSymbol,
       termsOutcomes,
       dict,
     });
@@ -297,9 +364,8 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     pool,
     classification,
     chainlinkConfig,
-    feed.decimals,
-    feed.symbol,
-    feed.description,
+    feedDecimals,
+    feedSymbol,
     termsOutcomes,
     dict,
   ]);
@@ -309,7 +375,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     return outcomeLabels[outcome - 1] ?? formatTemplate(dict.pool.outcomeLabel, { index: outcome });
   };
 
-  const writeBlocked = mismatch || !supportedChain || chainNow === null;
+  const writeBlocked =
+    mismatch ||
+    !supportedChain ||
+    chainNow === null ||
+    !unverifiedContractConfirmed;
 
   const refreshAfterTx = async () => {
     refreshPool();
@@ -327,9 +397,14 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     }
   };
 
+  const tokenMatchesPool = Boolean(
+    pool && tokenInfo.token?.toLowerCase() === pool.token.toLowerCase(),
+  );
+  const tokenReady = tokenMatchesPool && !tokenInfo.isLoading;
+  const tokenDecimals = tokenReady ? tokenInfo.decimals : null;
   const parsedBetAmount =
-    pool && tokenInfo.decimals !== null && betAmountInput.trim() !== ""
-      ? parseTokenAmount(betAmountInput, tokenInfo.decimals)
+    pool && tokenDecimals !== null && betAmountInput.trim() !== ""
+      ? parseTokenAmount(betAmountInput, tokenDecimals)
       : null;
 
   const currentOutcomeIndex = selectedOutcome - 1;
@@ -403,12 +478,16 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       connected &&
       publicClient &&
       walletClient &&
-      tokenInfo.decimals !== null &&
+      tokenDecimals !== null &&
+      tokenReady &&
+      !tokenInfo.isLoading &&
       !tokenInfo.isError &&
       parsedBetAmount !== null &&
       parsedBetAmount > 0n &&
       !maxStakeExceeded &&
       customResolverConfirmed &&
+      unverifiedFeedConfirmed &&
+      chainlinkMetadataReady &&
       (!gateRequired || invitePrecheck?.ok === true) &&
       (chainNow !== null && chainNow < pool.bettingCloseTime) &&
       (tokenInfo.balance === null || tokenInfo.balance >= parsedBetAmount) &&
@@ -641,19 +720,29 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
         {mismatch ? (
           <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-            <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: marketChain?.name ?? `#${market.chainId}`,
-              })}
-            </p>
-            <button
-              type="button"
-              disabled={switchingChain}
-              onClick={() => void handleSwitchNetwork()}
-              className="mt-2 border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-            >
-              {dict.wallet.networkMismatchAction}
-            </button>
+            <div className="space-y-2">
+              <p>
+                {connectedChainUnsupported
+                  ? dict.wallet.unsupportedChain
+                  : formatTemplate(dict.wallet.networkMismatchDescription, {
+                      chain: marketChainName,
+                    })}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
+              </p>
+              <button
+                type="button"
+                disabled={switchingChain}
+                onClick={() => void handleSwitchNetwork()}
+                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+              >
+                {dict.wallet.networkMismatchAction}
+              </button>
+            </div>
           </InlineAlert>
         ) : null}
       </div>
@@ -665,8 +754,8 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const finalOutcomeLabel =
     pool.finalOutcome === 0 ? dict.core.outcomeLabels.VOID : outcomeLabelAt(pool.finalOutcome);
 
-  const decimals = tokenInfo.decimals;
-  const tokenSymbol = tokenInfo.symbol ?? "";
+  const decimals = tokenDecimals;
+  const tokenSymbol = tokenReady ? (tokenInfo.symbol ?? "") : "";
   const formatAmount = (amount: bigint): string =>
     decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim()
@@ -712,7 +801,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>{classificationLabel(classification, dict)}</StatusPill>
+          <StatusPill>
+            {unverifiedMarketContract
+              ? dict.wallet.unverifiedContractBadge
+              : classificationLabel(classification, dict)}
+          </StatusPill>
         </div>
       </div>
 
@@ -720,15 +813,17 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
           <div className="space-y-2">
             <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: marketChain?.name ?? `#${market.chainId}`,
-              })}
+              {connectedChainUnsupported
+                ? dict.wallet.unsupportedChain
+                : formatTemplate(dict.wallet.networkMismatchDescription, {
+                    chain: marketChainName,
+                  })}
             </p>
             <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${marketChain?.name ?? `#${market.chainId}`} (${market.chainId})`}
+              {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
             </p>
             <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`} (${activeChainId})`}
+              {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
             </p>
             <button
               type="button"
@@ -744,6 +839,39 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
 
       {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
       {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+
+      {unverifiedMarketContract ? (
+        <Card
+          className="border-2 border-[var(--border-strong)]"
+          title={
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle aria-hidden className="h-4 w-4" />
+              {dict.wallet.unverifiedContractTitle}
+            </span>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <p>{dict.wallet.unverifiedContractDescription}</p>
+            <dl>
+              <DataRow label={dict.common.contractAddress}>
+                <span className="break-all font-mono-tabular">{market.contract}</span>
+              </DataRow>
+              <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
+                {marketDeployment.contracts?.pool ?? dict.wallet.unverifiedContractNoCanonical}
+              </DataRow>
+            </dl>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={unverifiedContractAck}
+                onChange={(event) => setUnverifiedContractAck(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.wallet.unverifiedContractCheckbox}</span>
+            </label>
+          </div>
+        </Card>
+      ) : null}
 
       {classification === "custom-unknown" ? (
         <Card
@@ -777,16 +905,27 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       <Card title={dict.terms.title} badge={<StatusPill>{termsStatusLabel}</StatusPill>}>
         <div className="space-y-3">
           <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
-          {termsVerification.status === "missing-payload" ? (
+          {showPayloadInput ? (
             <Field label={dict.terms.payloadLabel}>
-              <input
-                type="text"
-                value={userPayload}
-                onChange={(event) => setUserPayload(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={userPayload}
+                  onChange={(event) => setUserPayload(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                {userPayload.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setUserPayload("")}
+                    className={`${SMALL_BUTTON_CLASS} shrink-0`}
+                  >
+                    {dict.terms.clearPayload}
+                  </button>
+                ) : null}
+              </div>
             </Field>
           ) : null}
           {termsVerification.envelope &&
@@ -798,7 +937,8 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                   {termsVerification.envelope.description}
                 </p>
               ) : null}
-              {termsVerification.envelope.outcomes &&
+              {classification !== "chainlink-price" &&
+              termsVerification.envelope.outcomes &&
               termsVerification.envelope.outcomes.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5">
                   {termsVerification.envelope.outcomes.map((outcome, index) => (
@@ -828,17 +968,22 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       <Card title={dict.pool.detailTitle}>
         <dl>
           <DataRow label={dict.pool.poolIdLabel}>{market.id.toString()}</DataRow>
+          <DataRow label={dict.common.contractAddress}>
+            <span className="break-all">{market.contract}</span>
+          </DataRow>
           <DataRow label={dict.pool.creatorLabel}>{pool.creator}</DataRow>
           <DataRow label={dict.common.token}>
-            {tokenInfo.symbol && tokenInfo.decimals !== null
-              ? `${tokenInfo.symbol} · ${pool.token}`
+            {tokenSymbol && decimals !== null
+              ? `${tokenSymbol} · ${pool.token}`
               : pool.token}
           </DataRow>
           <DataRow label={dict.common.resolver}>
             <div className="space-y-1">
               <span className="break-all">{pool.resolver}</span>
               <span className="block text-xs text-[var(--muted)]">
-                {classificationLabel(classification, dict)}
+                {unverifiedMarketContract
+                  ? dict.wallet.unverifiedContractBadge
+                  : classificationLabel(classification, dict)}
               </span>
             </div>
           </DataRow>
@@ -877,6 +1022,15 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       {chainlinkConfig ? (
         <Card
           title={dict.resolvers.chainlinkPrice.title}
+          badge={
+            feedClassification ? (
+              <StatusPill>
+                {feedClassification.verified
+                  ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                  : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+              </StatusPill>
+            ) : null
+          }
           description={
             dict.resolvers.chainlinkPrice.modeDescriptions[
               CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
@@ -888,16 +1042,16 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
             </DataRow>
             <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              {chainlinkConfig.priceFeed}
+              <span className="break-all font-mono-tabular">{chainlinkConfig.priceFeed}</span>
             </DataRow>
-            {feed.decimals !== null ? (
+            {feedDecimals !== null ? (
               <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
-                {`${feed.symbol} · ${feed.decimals}`}
+                {`${feedSymbol} · ${feedDecimals}`}
               </DataRow>
             ) : null}
             <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-              {feed.decimals !== null
-                ? formatTokenAmount(chainlinkConfig.targetPrice, feed.decimals)
+              {feedDecimals !== null
+                ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
                 : chainlinkConfig.targetPrice.toString()}
             </DataRow>
             <DataRow label={formatTemplate(dict.pool.outcomeLabel, { index: 1 })}>
@@ -907,6 +1061,38 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               {outcomeLabelAt(2)}
             </DataRow>
           </dl>
+        </Card>
+      ) : null}
+
+      {chainlinkConfig && feedUnverified ? (
+        <Card
+          className="border-2 border-[var(--border-strong)]"
+          title={
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle aria-hidden className="h-4 w-4" />
+              {dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+            </span>
+          }
+        >
+          <div className="space-y-3 text-sm">
+            <p>{dict.resolvers.chainlinkPrice.unverifiedFeedDescription}</p>
+            <dl>
+              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                <span className="break-all font-mono-tabular">
+                  {chainlinkConfig.priceFeed}
+                </span>
+              </DataRow>
+            </dl>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={unverifiedFeedAck}
+                onChange={(event) => setUnverifiedFeedAck(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}</span>
+            </label>
+          </div>
         </Card>
       ) : null}
 
@@ -998,6 +1184,16 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               {classification === "custom-unknown" && !customResolverAck ? (
                 <p className="text-xs text-[var(--muted)]">
                   {dict.resolvers.custom.confirmCheckbox}
+                </p>
+              ) : null}
+              {chainlinkConfig && !unverifiedFeedConfirmed ? (
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
+                </p>
+              ) : null}
+              {!unverifiedContractConfirmed ? (
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.wallet.unverifiedContractCheckbox}
                 </p>
               ) : null}
               <div className="grid gap-4 sm:grid-cols-2">
@@ -1225,6 +1421,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
             classification === "social-multisig" && multisigConfig ? (
               <WitnessVoteStudio
                 kind="pool"
+                chainId={market.chainId}
                 coreAddress={market.contract}
                 resolverAddress={pool.resolver}
                 marketId={market.id}
@@ -1234,11 +1431,13 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                 resolveDeadline={pool.resolveDeadline}
                 chainNow={chainNow}
                 multisigConfig={multisigConfig}
+                writeDisabled={!unverifiedContractConfirmed}
                 onResolved={refreshAfterTx}
               />
             ) : classification === "chainlink-price" && chainlinkConfig ? (
               <ChainlinkProofStudio
                 kind="pool"
+                chainId={market.chainId}
                 coreAddress={market.contract}
                 marketId={market.id}
                 expiry={pool.expiry}
@@ -1246,8 +1445,9 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                 observationStart={pool.bettingCloseTime}
                 chainNow={chainNow}
                 chainlinkConfig={chainlinkConfig}
-                feedDecimals={feed.decimals}
-                feedSymbol={feed.symbol || feed.description}
+                feedDecimals={feedDecimals}
+                feedSymbol={feedSymbol}
+                writeDisabled={!unverifiedContractConfirmed}
                 onResolved={refreshAfterTx}
               />
             ) : classification === "custom-unknown" ? (
