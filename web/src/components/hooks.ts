@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { usePublicClient } from "wagmi";
 import type { Address } from "viem";
 
@@ -41,10 +41,16 @@ export function useTokenInfo(
   });
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
+  const queryRef = useRef<{
+    token: string | null;
+    owner: string | null;
+    spender: string | null;
+  }>({ token: null, owner: null, spender: null });
 
   useEffect(() => {
     let cancelled = false;
     if (!publicClient || !token) {
+      queryRef.current = { token: null, owner: null, spender: null };
       setState({
         token: null,
         symbol: null,
@@ -57,7 +63,40 @@ export function useTokenInfo(
       return;
     }
 
-    setState((previous) => ({ ...previous, token, isLoading: true, isError: false }));
+    const tokenKey = token.toLowerCase();
+    const ownerKey = owner ? owner.toLowerCase() : null;
+    const spenderKey = spender ? spender.toLowerCase() : null;
+    const previousQuery = queryRef.current;
+    const tokenChanged = previousQuery.token !== tokenKey;
+    const ownerOrSpenderChanged =
+      previousQuery.owner !== ownerKey || previousQuery.spender !== spenderKey;
+    queryRef.current = { token: tokenKey, owner: ownerKey, spender: spenderKey };
+
+    if (tokenChanged) {
+      // Never expose the previous token's metadata while the new token loads;
+      // stale decimals would mis-scale stake inputs by orders of magnitude.
+      setState({
+        token,
+        symbol: null,
+        decimals: null,
+        balance: null,
+        allowance: null,
+        isLoading: true,
+        isError: false,
+      });
+    } else if (ownerOrSpenderChanged) {
+      setState((previous) => ({
+        ...previous,
+        token,
+        balance: null,
+        allowance: null,
+        isLoading: true,
+        isError: false,
+      }));
+    } else {
+      setState((previous) => ({ ...previous, token, isLoading: true, isError: false }));
+    }
+
     void (async () => {
       try {
         const [symbolResult, decimalsResult] = await Promise.all([
@@ -158,10 +197,12 @@ export function useChainlinkFeed(feedAddress: Address | null, chainId?: number):
   });
 
   const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
+  const feedRef = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     if (!publicClient || !feedAddress) {
+      feedRef.current = null;
       setState({
         feedAddress: null,
         description: "",
@@ -174,7 +215,25 @@ export function useChainlinkFeed(feedAddress: Address | null, chainId?: number):
       return;
     }
 
-    setState((previous) => ({ ...previous, feedAddress, isLoading: true, isError: false }));
+    const feedKey = feedAddress.toLowerCase();
+    const feedChanged = feedRef.current !== feedKey;
+    feedRef.current = feedKey;
+    if (feedChanged) {
+      // Clear metadata immediately when the feed address changes so a stale
+      // decimals/description pair cannot be used for the newly entered feed.
+      setState({
+        feedAddress,
+        description: "",
+        symbol: "",
+        decimals: null,
+        latestRound: null,
+        isLoading: true,
+        isError: false,
+      });
+    } else {
+      setState((previous) => ({ ...previous, feedAddress, isLoading: true, isError: false }));
+    }
+
     void (async () => {
       try {
         const [descriptionResult, decimalsResult, latestResult] = await Promise.all([

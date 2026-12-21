@@ -3,6 +3,7 @@
 import { useEffect, useMemo } from "react";
 import { Plus, Trash2 } from "lucide-react";
 
+import { classifyPriceFeed } from "../config/deployments";
 import { formatTemplate } from "../i18n";
 import {
   MAX_MULTISIG_WITNESSES,
@@ -30,6 +31,7 @@ import {
   INPUT_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
+  StatusPill,
 } from "./ui";
 
 const PRICE_MODES: PriceMode[] = [
@@ -61,6 +63,14 @@ export function ResolverConfigForm({
   const feedAddress =
     state.kind === "chainlinkPrice" ? parseAddressField(state.priceFeed) : null;
   const feed = useChainlinkFeed(feedAddress, activeChainId);
+  const feedMatchesInput = Boolean(
+    feedAddress && feed.feedAddress?.toLowerCase() === feedAddress.toLowerCase(),
+  );
+  const feedReady = Boolean(feedAddress && feedMatchesInput && !feed.isLoading);
+  const feedDecimals = feedReady ? feed.decimals : null;
+  const feedClassification = feedAddress
+    ? classifyPriceFeed(activeChainId, feedAddress, resolvedDeployment)
+    : null;
 
   const resolution = useMemo(
     () =>
@@ -69,9 +79,9 @@ export function ResolverConfigForm({
         expiry,
         resolveDeadline,
         resolvedDeployment,
-        feedDecimals: feed.decimals,
+        feedDecimals,
       }),
-    [state, numOutcomes, expiry, resolveDeadline, resolvedDeployment, feed.decimals],
+    [state, numOutcomes, expiry, resolveDeadline, resolvedDeployment, feedDecimals],
   );
 
   const resolutionKey = useMemo(
@@ -145,7 +155,8 @@ export function ResolverConfigForm({
             : null;
 
   const errorText =
-    resolution.errorCode === "feedUnavailable" && feed.isLoading
+    resolution.errorCode === "feedUnavailable" &&
+    (feed.isLoading || (feedAddress !== null && !feedMatchesInput))
       ? dict.common.loading
       : resolverErrorMessage(resolution.errorCode, resolution.errorDetail, dict);
 
@@ -302,16 +313,28 @@ export function ResolverConfigForm({
             </Field>
 
             <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
-              {feed.isLoading ? (
+              {feedAddress && feedClassification ? (
+                <p className="flex flex-wrap items-center gap-2">
+                  <span className="text-[var(--muted)]">
+                    {dict.resolvers.chainlinkPrice.feedAddressLabel}:{" "}
+                  </span>
+                  <StatusPill>
+                    {feedClassification.verified
+                      ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                      : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+                  </StatusPill>
+                </p>
+              ) : null}
+              {feedAddress && (feed.isLoading || !feedMatchesInput) ? (
                 <p className="flex items-center gap-2 text-[var(--muted)]">
                   <Spinner />
                   {dict.common.loading}
                 </p>
               ) : null}
-              {!feed.isLoading && feed.isError ? (
+              {!feed.isLoading && feedMatchesInput && feed.isError ? (
                 <p className="text-[var(--muted)]">{dict.common.invalidInput}</p>
               ) : null}
-              {!feed.isLoading && !feed.isError && feed.decimals !== null ? (
+              {feedReady && !feed.isError && feedDecimals !== null ? (
                 <>
                   <p>
                     <span className="text-[var(--muted)]">
@@ -323,18 +346,23 @@ export function ResolverConfigForm({
                     <span className="text-[var(--muted)]">
                       {dict.resolvers.chainlinkPrice.decimalsLabel}:{" "}
                     </span>
-                    <span className="font-mono-tabular">{feed.decimals}</span>
+                    <span className="font-mono-tabular">{feedDecimals}</span>
                   </p>
                   {feed.latestRound ? (
                     <p className="font-mono-tabular text-[var(--muted)]">
                       {formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
                         roundId: feed.latestRound.roundId.toString(),
-                        answer: formatTokenAmount(feed.latestRound.answer, feed.decimals),
+                        answer: formatTokenAmount(feed.latestRound.answer, feedDecimals),
                         updatedAt: formatUtcTimestamp(feed.latestRound.updatedAt),
                       })}
                     </p>
                   ) : null}
                 </>
+              ) : null}
+              {feedAddress && feedClassification && !feedClassification.verified ? (
+                <p className="text-[var(--muted)]">
+                  {dict.resolvers.chainlinkPrice.unverifiedFeedDescription}
+                </p>
               ) : null}
             </div>
 

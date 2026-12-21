@@ -1,6 +1,6 @@
 "use client";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   useCallback,
@@ -16,6 +16,7 @@ import {
   createConfig,
   http,
   injected,
+  useAccount,
   useChainId,
   usePublicClient,
 } from "wagmi";
@@ -23,6 +24,7 @@ import {
 import {
   SUPPORTED_CHAINS,
   getChainRpcUrl,
+  isSupportedChainId,
   type SupportedChainId,
 } from "../config/chains";
 import {
@@ -216,6 +218,8 @@ export interface DeploymentBytecodeStatus {
 
 export interface DeploymentOverrideContextValue {
   activeChainId: number;
+  walletChainId: number | null;
+  walletOnUnsupportedChain: boolean;
   overrides: RuntimeDeploymentOverrides;
   resolvedDeployment: ResolvedDeployment;
   setChainOverride: (chainId: number, contracts: ChainContracts) => void;
@@ -228,7 +232,17 @@ const DeploymentOverrideContext = createContext<DeploymentOverrideContextValue |
 
 function DeploymentOverrideProvider({ children }: { children: ReactNode }) {
   const activeChainId = useChainId();
+  const {
+    address: connectedAddress,
+    chainId: rawWalletChainId,
+    isConnected,
+  } = useAccount();
+  const queryClient = useQueryClient();
   const publicClient = usePublicClient({ chainId: activeChainId });
+  const walletChainId = isConnected ? (rawWalletChainId ?? null) : null;
+  const walletOnUnsupportedChain =
+    isConnected &&
+    (rawWalletChainId === undefined || !isSupportedChainId(rawWalletChainId));
   const [overrides, setOverrides] = useState<Record<string, Partial<ChainContracts>>>({});
   const [recheckNonce, setRecheckNonce] = useState(0);
   const [bytecodeStatus, setBytecodeStatus] = useState<DeploymentBytecodeStatus>({
@@ -248,6 +262,14 @@ function DeploymentOverrideProvider({ children }: { children: ReactNode }) {
       // Ignore corrupt storage entries and fall back to configured deployments.
     }
   }, []);
+
+  // wagmi caches walletClient/connectorClient per chain; switching the browser
+  // wallet away from an unsupported chain must invalidate those queries so
+  // useWalletClient recovers without a full page reload.
+  useEffect(() => {
+    void queryClient.invalidateQueries({ queryKey: ["walletClient"] });
+    void queryClient.invalidateQueries({ queryKey: ["connectorClient"] });
+  }, [queryClient, isConnected, connectedAddress, rawWalletChainId, activeChainId]);
 
   const persistOverrides = useCallback(
     (next: Record<string, Partial<ChainContracts>>) => {
@@ -343,6 +365,8 @@ function DeploymentOverrideProvider({ children }: { children: ReactNode }) {
   const value = useMemo<DeploymentOverrideContextValue>(
     () => ({
       activeChainId,
+      walletChainId,
+      walletOnUnsupportedChain,
       overrides,
       resolvedDeployment,
       setChainOverride,
@@ -352,6 +376,8 @@ function DeploymentOverrideProvider({ children }: { children: ReactNode }) {
     }),
     [
       activeChainId,
+      walletChainId,
+      walletOnUnsupportedChain,
       overrides,
       resolvedDeployment,
       setChainOverride,
@@ -395,13 +421,7 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
     if (!publicClient) return;
     try {
       const block = await publicClient.getBlock();
-      setState((previous) =>
-        previous.chainId === activeChainId &&
-        previous.chainNow !== null &&
-        previous.chainNow > block.timestamp
-          ? previous
-          : { chainId: activeChainId, chainNow: block.timestamp },
-      );
+      setState({ chainId: activeChainId, chainNow: block.timestamp });
     } catch {
       // Keep ticking from the last known block timestamp when the RPC is unavailable.
     }
@@ -409,6 +429,7 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
+    const isLocalAnvil = activeChainId === 31337;
     setState({ chainId: activeChainId, chainNow: null });
 
     const fetchLatest = async () => {
@@ -416,13 +437,9 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
       try {
         const block = await publicClient.getBlock();
         if (!cancelled) {
-          setState((previous) =>
-            previous.chainId === activeChainId &&
-            previous.chainNow !== null &&
-            previous.chainNow > block.timestamp
-              ? previous
-              : { chainId: activeChainId, chainNow: block.timestamp },
-          );
+          // Chain block.timestamp is authoritative; never keep a locally ticked
+          // value that has drifted ahead of the actual chain clock.
+          setState({ chainId: activeChainId, chainNow: block.timestamp });
         }
       } catch {
         // Keep previous state; the local tick will continue once loaded.
@@ -431,21 +448,26 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 
     void fetchLatest();
 
-    const tickTimer = window.setInterval(() => {
-      setState((previous) =>
-        previous.chainId === activeChainId && previous.chainNow !== null
-          ? { chainId: previous.chainId, chainNow: previous.chainNow + 1n }
-          : previous,
-      );
-    }, 1000);
+    const tickTimer = isLocalAnvil
+      ? null
+      : window.setInterval(() => {
+          setState((previous) =>
+            previous.chainId === activeChainId && previous.chainNow !== null
+              ? { chainId: previous.chainId, chainNow: previous.chainNow + 1n }
+              : previous,
+          );
+        }, 1000);
 
-    const refreshTimer = window.setInterval(() => {
-      void fetchLatest();
-    }, 15000);
+    const refreshTimer = window.setInterval(
+      () => {
+        void fetchLatest();
+      },
+      isLocalAnvil ? 4000 : 15000,
+    );
 
     return () => {
       cancelled = true;
-      window.clearInterval(tickTimer);
+      if (tickTimer !== null) window.clearInterval(tickTimer);
       window.clearInterval(refreshTimer);
     };
   }, [publicClient, activeChainId]);

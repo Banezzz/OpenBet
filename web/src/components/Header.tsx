@@ -77,6 +77,8 @@ export function Header() {
   const { theme, setTheme } = useTheme();
   const {
     activeChainId,
+    walletChainId,
+    walletOnUnsupportedChain,
     resolvedDeployment,
     clearChainOverride,
     bytecodeStatus,
@@ -114,6 +116,17 @@ export function Header() {
     setChainMenuOpen(false);
     try {
       await switchChainAsync({ chainId: nextChainId });
+    } catch (error) {
+      setHeaderError(decodeOpenBetError(error, "core", dict));
+    }
+  };
+
+  const handleSwitchToActiveChain = async () => {
+    setHeaderError(null);
+    try {
+      await switchChainAsync({
+        chainId: activeChainId as (typeof SUPPORTED_CHAINS)[number]["id"],
+      });
     } catch (error) {
       setHeaderError(decodeOpenBetError(error, "core", dict));
     }
@@ -227,9 +240,21 @@ export function Header() {
                   setChainMenuOpen((open) => !open);
                   setWalletMenuOpen(false);
                 }}
-                className="inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg)] hover:border-[var(--border-strong)]"
+                className={`inline-flex items-center gap-1.5 border bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg)] ${
+                  walletOnUnsupportedChain
+                    ? "border-[var(--border-strong)] font-semibold"
+                    : "border-[var(--border)] hover:border-[var(--border-strong)]"
+                }`}
               >
+                {walletOnUnsupportedChain ? (
+                  <AlertTriangle aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                ) : null}
                 <span className="font-mono-tabular">{chain ? chain.name : `#${activeChainId}`}</span>
+                {walletOnUnsupportedChain ? (
+                  <span className="font-mono-tabular text-[var(--muted)]">
+                    {`· #${walletChainId ?? "?"}`}
+                  </span>
+                ) : null}
                 <ChevronDown aria-hidden className="h-3 w-3" />
               </button>
               {chainMenuOpen ? (
@@ -320,6 +345,29 @@ export function Header() {
             </div>
           </div>
         </div>
+
+        {isConnected && walletOnUnsupportedChain ? (
+          <div className="border-t-2 border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2.5">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex min-w-0 items-start gap-2">
+                <AlertTriangle aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="min-w-0">
+                  <p className="font-semibold">{dict.wallet.unsupportedChain}</p>
+                  <p className="font-mono-tabular text-[var(--muted)]">
+                    {`${dict.wallet.networkMismatchConnected}: #${walletChainId ?? "?"} · ${dict.wallet.networkMismatchExpected}: ${chain?.name ?? `#${activeChainId}`} (${activeChainId})`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSwitchToActiveChain()}
+                className="border border-[var(--border-strong)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg)]"
+              >
+                {dict.wallet.networkMismatchAction}
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {headerError ? (
           <div className="border-t border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2 text-xs">

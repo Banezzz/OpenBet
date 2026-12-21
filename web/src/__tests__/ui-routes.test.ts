@@ -12,12 +12,22 @@ import {
   type ChainlinkConfig,
 } from "../lib";
 import { formatTemplate, getDictionary, LOCALES } from "../i18n";
-import { resolveDeployment } from "../config/deployments";
 import {
+  classifyPriceFeed,
+  resolveDeployment,
+  verifyMarketContract,
+} from "../config/deployments";
+import {
+  canWriteAgainstMarketContract,
   createInitialResolverFormState,
   buildPoolOutcomeLabels,
+  formatChainlinkFeedSymbol,
+  parseSignatureHex,
   preValidatePoolInvite,
+  requiresUnverifiedContractAck,
   resolveResolverForm,
+  shouldShowManualPayloadInput,
+  syncRecipientOnAccountChange,
   validateMarketTimeline,
 } from "../components/guards";
 import { resolveMarketRoute } from "../components/market-routing";
@@ -128,6 +138,17 @@ describe("pool invite link pre-validation", () => {
     });
     expect(atBoundary.ok).toBe(true);
     expect(atBoundary.code).toBe("ok");
+  });
+
+  it("rejects odd-length hex signatures such as 0x1 everywhere", () => {
+    expect(parseSignatureHex("0x1")).toBeNull();
+    expect(parseSignatureHex("0x123")).toBeNull();
+    expect(parseSignatureHex("0x")).toBeNull();
+    expect(parseSignatureHex("0x1234")).toBe("0x1234");
+    expect(parseSignatureHex(" 0x1234 ")).toBe("0x1234");
+    expect(preValidatePoolInvite({ ...base, inviteSig: "0x1" }).code).toBe(
+      "invalid-signature",
+    );
   });
 
   it("blocks wrong bettor, expired invite, malformed signature, and missing wallet", () => {
@@ -251,6 +272,162 @@ describe("Chainlink outcome label anti-spoofing", () => {
       formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
       formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
     ]);
+  });
+});
+
+describe("market contract drainer protection", () => {
+  const deploymentEnv = {
+    NEXT_PUBLIC_OPENBET_CHAIN_ID: "8453",
+    NEXT_PUBLIC_OPENBET_CORE_ADDRESS: CORE,
+    NEXT_PUBLIC_OPENBET_POOL_ADDRESS: POOL,
+    NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS: SOCIAL,
+    NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS: CHAINLINK,
+  };
+  const deployment = resolveDeployment(8453, {}, deploymentEnv);
+
+  it("accepts canonical deployment contracts and flags drainer deep links as unverified", () => {
+    expect(verifyMarketContract("core", CORE, deployment)).toBe("canonical");
+    expect(verifyMarketContract("pool", POOL, deployment)).toBe("canonical");
+    expect(verifyMarketContract("core", OTHER, deployment)).toBe("unverified-contract");
+    expect(verifyMarketContract("pool", OTHER, deployment)).toBe("unverified-contract");
+    expect(verifyMarketContract("core", CORE.toLowerCase(), deployment)).toBe("canonical");
+    expect(
+      verifyMarketContract("core", CORE, resolveDeployment(137, {}, deploymentEnv)),
+    ).toBe("unverified-contract");
+    expect(
+      verifyMarketContract("pool", POOL, resolveDeployment(8453, {}, {})),
+    ).toBe("unverified-contract");
+  });
+
+  it("gates every write behind explicit acknowledgment for unverified contracts", () => {
+    expect(canWriteAgainstMarketContract("canonical", false)).toBe(true);
+    expect(canWriteAgainstMarketContract("custom-override", false)).toBe(true);
+    expect(canWriteAgainstMarketContract("unverified-contract", false)).toBe(false);
+    expect(canWriteAgainstMarketContract("unverified-contract", true)).toBe(true);
+    expect(requiresUnverifiedContractAck("unverified-contract")).toBe(true);
+    expect(requiresUnverifiedContractAck("canonical")).toBe(false);
+  });
+});
+
+describe("Chainlink price feed classification and anti-spoofing", () => {
+  const deploymentEnv = {
+    NEXT_PUBLIC_OPENBET_CHAIN_ID: "8453",
+    NEXT_PUBLIC_OPENBET_CORE_ADDRESS: CORE,
+    NEXT_PUBLIC_OPENBET_POOL_ADDRESS: POOL,
+    NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS: SOCIAL,
+    NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS: CHAINLINK,
+  };
+  const deployment = resolveDeployment(8453, {}, deploymentEnv);
+  const officialFeed = getAddress("0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70");
+  const config: ChainlinkConfig = {
+    priceFeed: FEED,
+    targetPrice: 300_000_000_000n,
+    mode: PRICE_MODE.EXPIRY_GTE,
+    maxStaleness: 3600n,
+    touchChallengeWindow: 0n,
+  };
+
+  it("classifies curated feeds as verified and arbitrary feeds as unverified", () => {
+    expect(classifyPriceFeed(8453, officialFeed, deployment)).toEqual({
+      verified: true,
+      pair: "ETH / USD",
+      source: "official",
+    });
+    const unknown = classifyPriceFeed(8453, FEED, deployment);
+    expect(unknown.verified).toBe(false);
+    expect(unknown.pair).toBeNull();
+    expect(unknown.source).toBe("unverified");
+  });
+
+  it("prefixes unverified feed symbols with the shortened feed address", () => {
+    const dict = getDictionary("en");
+    const verified = classifyPriceFeed(8453, officialFeed, deployment);
+    const unverified = classifyPriceFeed(8453, FEED, deployment);
+
+    const verifiedSymbol = formatChainlinkFeedSymbol({
+      classification: verified,
+      feedAddress: officialFeed,
+      feedSymbol: "FAKE",
+      feedDescription: "SPOOF",
+    });
+    expect(verifiedSymbol).toBe("ETH / USD");
+
+    const spoofedSymbol = formatChainlinkFeedSymbol({
+      classification: unverified,
+      feedAddress: FEED,
+      feedSymbol: "FAKE",
+      feedDescription: "ETH / USD",
+    });
+    expect(spoofedSymbol).not.toBe("ETH / USD");
+    expect(spoofedSymbol.startsWith("0x6666")).toBe(true);
+    expect(spoofedSymbol).toContain("ETH / USD");
+
+    const labels = buildPoolOutcomeLabels({
+      numOutcomes: 2,
+      resolverClass: "chainlink-price",
+      chainlinkConfig: config,
+      feedDecimals: 8,
+      feedSymbol: spoofedSymbol,
+      termsOutcomes: ["SPOOF_YES", "SPOOF_NO"],
+      dict,
+    });
+    const officialLabels = deriveChainlinkOutcomeLabels(config, 8, "ETH / USD", dict);
+    expect(labels[0]).toContain(spoofedSymbol);
+    expect(labels[0]).not.toContain("SPOOF");
+    expect(labels[0]).not.toBe(officialLabels.outcome1);
+  });
+});
+
+describe("claim recipient sync on wallet switch", () => {
+  it("resets claimRecipient to the active wallet when switching Wallet A to Wallet B", () => {
+    const walletA = addr("aa");
+    const walletB = addr("bb");
+    let recipient = syncRecipientOnAccountChange(walletA);
+    expect(recipient).toBe(walletA);
+    recipient = syncRecipientOnAccountChange(walletB);
+    expect(recipient).toBe(walletB);
+    expect(recipient).not.toBe(walletA);
+    expect(syncRecipientOnAccountChange(null)).toBe("");
+  });
+});
+
+describe("manual terms payload input visibility", () => {
+  it("stays mounted across missing-payload and mismatch states while typing", () => {
+    expect(
+      shouldShowManualPayloadInput({
+        rawUrlPayload: null,
+        status: "missing-payload",
+        userPayload: "",
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowManualPayloadInput({
+        rawUrlPayload: null,
+        status: "mismatch",
+        userPayload: "e",
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowManualPayloadInput({
+        rawUrlPayload: null,
+        status: "mismatch",
+        userPayload: "eyJ2IjoxfQ",
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowManualPayloadInput({
+        rawUrlPayload: "eyJ2IjoxfQ",
+        status: "verified",
+        userPayload: "",
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowManualPayloadInput({
+        rawUrlPayload: "bad",
+        status: "mismatch",
+        userPayload: "",
+      }),
+    ).toBe(true);
   });
 });
 

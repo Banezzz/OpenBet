@@ -141,6 +141,11 @@ export function ContractSettingsModal({
   const wethAddress = parseAddressField(wethInput);
   const feedAddress = open ? parseAddressField(feedInput) : null;
   const feed = useChainlinkFeed(feedAddress, activeChainId);
+  const feedMatchesInput = Boolean(
+    feedAddress && feed.feedAddress?.toLowerCase() === feedAddress.toLowerCase(),
+  );
+  const feedReady = Boolean(feedAddress && feedMatchesInput && !feed.isLoading);
+  const feedDecimals = feedReady ? feed.decimals : null;
 
   const missingKeys = useMemo(
     () => new Set(bytecodeStatus.missing.map((item) => item.key)),
@@ -219,8 +224,12 @@ export function ContractSettingsModal({
   const handlePushRound = async () => {
     setFaucetError(null);
     setLastTxHash(null);
-    if (!feedAddress || feed.decimals === null) {
-      setFaucetError(dict.common.invalidInput);
+    if (!feedAddress || !feedReady || feedDecimals === null) {
+      setFaucetError(
+        feedAddress && (feed.isLoading || !feedMatchesInput)
+          ? dict.common.loading
+          : dict.common.invalidInput,
+      );
       return;
     }
     if (!address) {
@@ -231,7 +240,7 @@ export function ContractSettingsModal({
       setFaucetError(dict.wallet.connect);
       return;
     }
-    const parsedPrice = parseTokenAmount(priceInput, feed.decimals);
+    const parsedPrice = parseTokenAmount(priceInput, feedDecimals);
     if (parsedPrice === null || parsedPrice <= 0n || parsedPrice > MAX_INT256) {
       setFaucetError(dict.common.invalidInput);
       return;
@@ -474,9 +483,11 @@ export function ContractSettingsModal({
                   />
                 </Field>
                 <div className="space-y-1 text-xs text-[var(--muted)]">
-                  {feed.isLoading ? <p>{dict.common.loading}</p> : null}
-                  {feed.isError ? <p>{dict.common.invalidInput}</p> : null}
-                  {feed.decimals !== null ? (
+                  {feedAddress && (feed.isLoading || !feedMatchesInput) ? (
+                    <p>{dict.common.loading}</p>
+                  ) : null}
+                  {feedReady && feed.isError ? <p>{dict.common.invalidInput}</p> : null}
+                  {feedReady && feedDecimals !== null ? (
                     <>
                       <p>
                         <span>{dict.resolvers.chainlinkPrice.feedSymbolLabel}: </span>
@@ -484,15 +495,15 @@ export function ContractSettingsModal({
                       </p>
                       <p>
                         <span>{dict.resolvers.chainlinkPrice.decimalsLabel}: </span>
-                        <span className="font-mono-tabular">{feed.decimals}</span>
+                        <span className="font-mono-tabular">{feedDecimals}</span>
                       </p>
                     </>
                   ) : null}
-                  {feed.latestRound && feed.decimals !== null ? (
+                  {feedReady && feed.latestRound && feedDecimals !== null ? (
                     <p className="font-mono-tabular">
                       {formatTemplate(dict.resolvers.chainlinkPrice.foundRound, {
                         roundId: feed.latestRound.roundId.toString(),
-                        answer: formatTokenAmount(feed.latestRound.answer, feed.decimals),
+                        answer: formatTokenAmount(feed.latestRound.answer, feedDecimals),
                         updatedAt: formatUtcTimestamp(feed.latestRound.updatedAt),
                       })}
                     </p>
@@ -515,7 +526,8 @@ export function ContractSettingsModal({
                     !walletClient ||
                     !publicClient ||
                     !feedAddress ||
-                    feed.decimals === null
+                    !feedReady ||
+                    feedDecimals === null
                   }
                   onClick={() => void handlePushRound()}
                   className={PRIMARY_BUTTON_CLASS}

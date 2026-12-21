@@ -1,7 +1,6 @@
 import {
   getAddress,
   isAddress,
-  isHex,
   zeroAddress,
   type Address,
   type Hex,
@@ -9,6 +8,8 @@ import {
 
 import type {
   DeploymentSamples,
+  MarketContractVerification,
+  PriceFeedClassification,
   ResolvedDeployment,
   ResolverClassification,
 } from "../config/deployments";
@@ -20,6 +21,7 @@ import {
   PRICE_MODE,
   encodeChainlinkConfig,
   encodeMultisigConfig,
+  isByteHex,
   validateChainlinkConfig,
   validateMultisigConfig,
   type ChainlinkConfig,
@@ -28,7 +30,11 @@ import {
 } from "../lib/codecs";
 import type { DeadlineBufferStatus } from "../lib/math";
 import { evaluateDeadlineBuffer, parseTokenAmount } from "../lib/math";
-import { deriveChainlinkOutcomeLabels, sanitizeDisplayText } from "../lib/links";
+import {
+  deriveChainlinkOutcomeLabels,
+  sanitizeDisplayText,
+  type TermsVerificationStatus,
+} from "../lib/links";
 
 const MAX_UINT256 = (1n << 256n) - 1n;
 
@@ -73,8 +79,72 @@ export function parseUint80Input(value: string): bigint | null {
 
 export function parseSignatureHex(value: string): Hex | null {
   const trimmed = value.trim();
-  if (!trimmed || !isHex(trimmed) || trimmed.length <= 2) return null;
-  return trimmed as Hex;
+  if (!trimmed) return null;
+  return isByteHex(trimmed, { allowEmpty: false }) ? trimmed : null;
+}
+
+/**
+ * Always resets the refund/claim recipient to the active wallet when the
+ * connected account changes so switching wallets cannot leave a previously
+ * connected address as the destination.
+ */
+export function syncRecipientOnAccountChange(
+  connected: string | null | undefined,
+): string {
+  return connected ?? "";
+}
+
+/** True when a URL-supplied market contract does not match the resolved deployment. */
+export function requiresUnverifiedContractAck(
+  verification: MarketContractVerification,
+): boolean {
+  return verification === "unverified-contract";
+}
+
+/** Write/approval gate: unverified market contracts require explicit acknowledgment. */
+export function canWriteAgainstMarketContract(
+  verification: MarketContractVerification,
+  acknowledged: boolean,
+): boolean {
+  return verification !== "unverified-contract" || acknowledged;
+}
+
+/**
+ * Formats the feed symbol used in protocol-derived outcome labels. Unverified
+ * feeds are always prefixed with their shortened address so attacker-controlled
+ * metadata cannot impersonate a curated pair name like "ETH / USD".
+ */
+export function formatChainlinkFeedSymbol(input: {
+  classification: PriceFeedClassification;
+  feedAddress: string | null | undefined;
+  feedSymbol?: string | null;
+  feedDescription?: string | null;
+}): string {
+  if (input.classification.verified) {
+    return input.classification.pair ?? input.feedSymbol ?? input.feedDescription ?? "";
+  }
+  const shortAddress = shortenAddress(input.feedAddress ?? "");
+  const description = input.feedDescription?.trim();
+  if (shortAddress && description) return `${shortAddress} (${description})`;
+  if (shortAddress) return shortAddress;
+  return description ?? "";
+}
+
+/**
+ * Keeps the manual terms payload input mounted while the user types across
+ * missing-payload and mismatch states, and also when a URL-supplied payload
+ * mismatches the on-chain hash.
+ */
+export function shouldShowManualPayloadInput(input: {
+  rawUrlPayload: string | null;
+  status: TermsVerificationStatus;
+  userPayload: string;
+}): boolean {
+  if (input.userPayload.length > 0) return true;
+  if (input.rawUrlPayload !== null) {
+    return input.status === "mismatch";
+  }
+  return input.status === "missing-payload" || input.status === "mismatch";
 }
 
 export function formatBpsDecimal(bps: bigint, suffix = "x"): string {
