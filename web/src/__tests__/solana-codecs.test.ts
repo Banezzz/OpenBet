@@ -117,7 +117,15 @@ import {
   resolveSolanaDeployment,
   verifySolanaProgram,
 } from "../config/solana";
-import { detectSolanaWallets, signSolanaMessage } from "../solana/wallet";
+import {
+  createLegacyWalletTransactionAdapter,
+  detectSolanaWallets,
+  signAndSendSolanaTransaction,
+  signLegacyTransactionPacket,
+  signSolanaMessage,
+  SolanaWalletError,
+  type LegacyWalletTransactionAdapter,
+} from "../solana/wallet";
 
 const PROGRAM_ID = "Bet1111111111111111111111111111111111111111";
 const MAKER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
@@ -1552,7 +1560,7 @@ describe("ed25519 verify instruction and legacy transaction compilation", () => 
       bytesToHex(pubkeyToBytes(BLOCKHASH)),
     );
 
-    // Decode instruction account index lists to confirm ascending order + program index.
+    // Decode instruction account index lists to confirm positional order + program index.
     let offset = 4 + keyCount * 32 + 32;
     const instructionCount = message[offset];
     offset += 1;
@@ -1587,15 +1595,54 @@ describe("ed25519 verify instruction and legacy transaction compilation", () => 
     expect(programIndices[0]).toBe(compiled.accountKeys.indexOf(ED25519_PROGRAM_ID));
     expect(programIndices[1]).toBe(compiled.accountKeys.indexOf(PROGRAM_ID));
     expect(programIndices[2]).toBe(compiled.accountKeys.indexOf(PROGRAM_ID));
-    for (const indices of accountIndexLists) {
-      expect([...indices].sort((a, b) => a - b)).toEqual(indices);
-      expect(new Set(indices).size).toBe(indices.length);
-    }
+    expect(accountIndexLists[0]).toEqual([]);
+    expect(accountIndexLists[1].map((index) => compiled.accountKeys[index])).toEqual(
+      voteIx.keys.map((key) => key.pubkey),
+    );
     // ResolveBet reuses the writable tally and dedupes bet_pda.
     expect(accountIndexLists[2].map((index) => compiled.accountKeys[index])).toEqual([
       betPda,
       tallyPda,
     ]);
+  });
+
+  it("preserves duplicate account positions when the payer is also a direct witness signer", () => {
+    const betPda = deriveBetPda(PROGRAM_ID, MAKER, 11n);
+    const tallyPda = deriveTallyPda(PROGRAM_ID, betPda, 1);
+    const voteIx = buildRecordWitnessVotesInstruction({
+      programId: PROGRAM_ID,
+      payer: TAKER,
+      marketPda: betPda,
+      tallyPda,
+      directWitnessSigners: [TAKER],
+      args: { marketKind: "Core", outcome: 1, ed25519IxIndex: null },
+    });
+    const compiled = compileLegacyTransactionMessage({
+      feePayer: TAKER,
+      recentBlockhash: BLOCKHASH,
+      instructions: [voteIx],
+    });
+
+    expect(compiled.accountKeys.filter((key) => key === TAKER)).toHaveLength(1);
+    expect(compiled.accountKeys[0]).toBe(TAKER);
+    expect(compiled.signersOrder).toEqual([TAKER]);
+    expect(compiled.requiredSignatures).toBe(1);
+
+    const message = compiled.messageBytes;
+    let offset = 4 + compiled.accountKeys.length * 32 + 32;
+    expect(message[offset]).toBe(1);
+    offset += 1;
+    expect(message[offset]).toBe(compiled.accountKeys.indexOf(PROGRAM_ID));
+    offset += 1;
+    const accountCount = message[offset];
+    offset += 1;
+    const accountIndices = Array.from(message.subarray(offset, offset + accountCount));
+    expect(accountCount).toBe(voteIx.keys.length);
+    expect(accountIndices[0]).toBe(0);
+    expect(accountIndices[4]).toBe(0);
+    expect(accountIndices).toEqual(
+      voteIx.keys.map((key) => compiled.accountKeys.indexOf(key.pubkey)),
+    );
   });
 
   it("rejects transactions larger than 1232 bytes", () => {
@@ -2228,5 +2275,80 @@ describe("injected Solana wallet helpers", () => {
       verifySolanaOffchainSignature(signer.pubkey, "OpenBet Solana v1 - WitnessVote", signed.signatureBase58),
     ).toBe(true);
     await expect(disconnectSolanaWallet(provider)).resolves.toBeUndefined();
+  });
+
+  it("wraps unsigned packets in a VersionedTransaction-compatible legacy adapter", () => {
+    const packet = new Uint8Array([1, 2, 3]);
+    const adapter = createLegacyWalletTransactionAdapter(packet, 2);
+    expect(adapter.version).toBe("legacy");
+    expect(adapter.signatures).toHaveLength(2);
+    expect(adapter.signatures.every((signature) => signature.length === 64)).toBe(true);
+    expect(Array.from(adapter.serialize())).toEqual([1, 2, 3]);
+    const copy = adapter.serialize();
+    copy[0] = 9;
+    expect(Array.from(adapter.serialize())).toEqual([1, 2, 3]);
+    expect(Array.from(packet)).toEqual([1, 2, 3]);
+
+    expect(() => createLegacyWalletTransactionAdapter(new Uint8Array(0))).toThrow(SolanaWalletError);
+    expect(
+      () => createLegacyWalletTransactionAdapter(new Uint8Array(PACKET_DATA_SIZE + 1)),
+    ).toThrow(SolanaWalletError);
+  });
+
+  it("extracts signed transaction packets from each wallet response shape", async () => {
+    const unsigned = new Uint8Array([1, 2, 3, 4]);
+    const signed = new Uint8Array([9, 9, 9, 9]);
+    const seen: { current: LegacyWalletTransactionAdapter | null } = { current: null };
+    const providerFor = (response: unknown) => ({
+      async connect() {
+        return {};
+      },
+      async disconnect() {},
+      async signTransaction(transaction: unknown) {
+        seen.current = transaction as LegacyWalletTransactionAdapter;
+        return response;
+      },
+    });
+
+    await expect(signLegacyTransactionPacket(providerFor(signed), unsigned)).resolves.toBe(signed);
+    expect(seen.current?.version).toBe("legacy");
+    expect(seen.current?.signatures).toHaveLength(1);
+    expect(Array.from(seen.current?.serialize() ?? [])).toEqual([1, 2, 3, 4]);
+
+    await expect(
+      signLegacyTransactionPacket(providerFor({ serialize: () => signed }), unsigned),
+    ).resolves.toBe(signed);
+    await expect(
+      signLegacyTransactionPacket(providerFor({ rawTransaction: signed }), unsigned),
+    ).resolves.toBe(signed);
+    await expect(
+      signLegacyTransactionPacket(providerFor({ mystery: true }), unsigned),
+    ).rejects.toThrow(/unsupported signed transaction payload/);
+    await expect(
+      signLegacyTransactionPacket(providerFor(new Uint8Array(0)), unsigned),
+    ).rejects.toThrow(/invalid size/);
+  });
+
+  it("wraps raw Uint8Array packets for signAndSendTransaction providers", async () => {
+    const packet = new Uint8Array([5, 6, 7]);
+    const seen: { current: LegacyWalletTransactionAdapter | null } = { current: null };
+    const signatureBytes = new Uint8Array(64).fill(3);
+    const signature = await signAndSendSolanaTransaction(
+      {
+        async connect() {
+          return {};
+        },
+        async disconnect() {},
+        async signAndSendTransaction(transaction: unknown) {
+          seen.current = transaction as LegacyWalletTransactionAdapter;
+          return { signature: signatureBytes };
+        },
+      },
+      packet,
+    );
+    expect(seen.current?.version).toBe("legacy");
+    expect(seen.current?.signatures).toHaveLength(1);
+    expect(Array.from(seen.current?.serialize() ?? [])).toEqual([5, 6, 7]);
+    expect(signature).toBe(encodeBase58(signatureBytes));
   });
 });

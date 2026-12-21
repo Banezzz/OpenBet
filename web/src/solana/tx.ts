@@ -222,12 +222,16 @@ export function compileLegacyTransactionMessage(
   const instructionPayloads: Uint8Array[] = [];
   for (const instruction of params.instructions) {
     const programId = requirePubkey(instruction.programId, "instruction programId");
-    const indices = new Set<number>();
+    const accountIndices: number[] = [];
     for (const key of instruction.keys) {
-      indices.add(indexByKey.get(requirePubkey(key.pubkey, "instruction account"))!);
+      const accountKey = requirePubkey(key.pubkey, "instruction account");
+      const accountIndex = indexByKey.get(accountKey);
+      if (accountIndex === undefined) {
+        throw new SolanaCodecError(`Instruction account missing from account keys: ${accountKey}`);
+      }
+      accountIndices.push(accountIndex);
     }
-    const sortedIndices = [...indices].sort((a, b) => a - b);
-    if (sortedIndices.length > 255) {
+    if (accountIndices.length > 255) {
       throw new SolanaCodecError("Legacy transaction instructions support at most 255 accounts");
     }
     if (instruction.data.length > 0xffff) {
@@ -240,8 +244,8 @@ export function compileLegacyTransactionMessage(
     instructionPayloads.push(
       concatBytes([
         new Uint8Array([programIndex]),
-        encodeShortVec(sortedIndices.length),
-        new Uint8Array(sortedIndices),
+        encodeShortVec(accountIndices.length),
+        new Uint8Array(accountIndices),
         encodeShortVec(instruction.data.length),
         instruction.data,
       ]),

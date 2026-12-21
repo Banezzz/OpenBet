@@ -21,13 +21,28 @@ import {
   type SolanaRuntimeDeploymentOverride,
 } from "../../config/solana";
 import { parseSolanaPubkey } from "../../solana/base58";
-import { SolanaRpcClient, type ProgramImmutabilityReport } from "../../solana/rpc";
+import {
+  SolanaBlockhashExpiredError,
+  SolanaRpcClient,
+  SolanaRpcError,
+  SolanaTransactionError,
+  type ProgramImmutabilityReport,
+  type SendAndConfirmResult,
+} from "../../solana/rpc";
+import {
+  compileLegacyTransactionMessage,
+  serializeLegacyTransactionPacket,
+  type SolanaInstruction,
+} from "../../solana/tx";
 import {
   connectSolanaWallet,
+  createLegacyWalletTransactionAdapter,
   detectSolanaWallets,
   disconnectSolanaWallet,
   signAndSendSolanaTransaction,
+  signLegacyTransactionPacket,
   signSolanaMessage,
+  SolanaWalletError,
   type DetectedSolanaWallet,
   type SignedSolanaMessage,
   type SolanaWalletId,
@@ -82,6 +97,7 @@ export interface SolanaContextValue {
   refreshProgramImmutability: () => Promise<void>;
   solanaClockNow: bigint | null;
   refreshSolanaClock: () => Promise<void>;
+  submitInstructions: (instructions: readonly SolanaInstruction[]) => Promise<SendAndConfirmResult>;
   solanaWallet: SolanaWalletContextValue;
 }
 
@@ -150,6 +166,32 @@ function errorStatus(
   };
 }
 
+interface SolanaClockState {
+  cluster: SolanaCluster;
+  now: bigint | null;
+  lastPolled: bigint | null;
+}
+
+function reconcileClockState(
+  previous: SolanaClockState,
+  cluster: SolanaCluster,
+  polledNow: bigint,
+): SolanaClockState {
+  if (
+    previous.cluster !== cluster ||
+    previous.now === null ||
+    previous.lastPolled === null ||
+    polledNow !== previous.lastPolled
+  ) {
+    return { cluster, now: polledNow, lastPolled: polledNow };
+  }
+  return {
+    cluster,
+    now: previous.now >= polledNow ? previous.now : polledNow,
+    lastPolled: polledNow,
+  };
+}
+
 export function SolanaProvider({ children }: { children: ReactNode }) {
   const [chainFamily, setChainFamilyState] = useState<ChainFamily>("evm");
   const [activeCluster, setActiveClusterState] = useState<SolanaCluster>(defaultClusterFromEnv);
@@ -159,10 +201,11 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   const [programImmutabilityByKey, setProgramImmutabilityByKey] = useState<
     Record<string, SolanaProgramImmutabilityStatus>
   >({});
-  const [clockState, setClockState] = useState<{
-    cluster: SolanaCluster;
-    now: bigint | null;
-  }>({ cluster: defaultClusterFromEnv(), now: null });
+  const [clockState, setClockState] = useState<SolanaClockState>({
+    cluster: defaultClusterFromEnv(),
+    now: null,
+    lastPolled: null,
+  });
 
   const [wallets, setWallets] = useState<DetectedSolanaWallet[]>([]);
   const [selectedWalletId, setSelectedWalletId] = useState<SolanaWalletId | null>(null);
@@ -346,13 +389,15 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   // Authoritative Clock sysvar polling with a 1s local interpolation tick.
   useEffect(() => {
     let cancelled = false;
-    setClockState({ cluster: activeCluster, now: null });
+    setClockState({ cluster: activeCluster, now: null, lastPolled: null });
     const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(activeCluster) });
 
     const refresh = async () => {
       try {
-        const now = await clusterRpc.getClockUnixTimestamp();
-        if (!cancelled) setClockState({ cluster: activeCluster, now });
+        const polledNow = await clusterRpc.getClockUnixTimestamp();
+        if (!cancelled) {
+          setClockState((previous) => reconcileClockState(previous, activeCluster, polledNow));
+        }
       } catch {
         // Keep ticking from the last authoritative clock timestamp.
       }
@@ -363,7 +408,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
     const tickTimer = window.setInterval(() => {
       setClockState((previous) =>
         previous.cluster === activeCluster && previous.now !== null
-          ? { cluster: activeCluster, now: previous.now + 1n }
+          ? { ...previous, now: previous.now + 1n }
           : previous,
       );
     }, 1000);
@@ -384,8 +429,8 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   const refreshSolanaClock = useCallback(async () => {
     try {
       const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(activeCluster) });
-      const now = await clusterRpc.getClockUnixTimestamp();
-      setClockState({ cluster: activeCluster, now });
+      const polledNow = await clusterRpc.getClockUnixTimestamp();
+      setClockState((previous) => reconcileClockState(previous, activeCluster, polledNow));
     } catch {
       // Keep the last known timestamp when the RPC is unavailable.
     }
@@ -460,6 +505,83 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
     [selectedWallet],
   );
 
+  const submitInstructions = useCallback(
+    async (instructions: readonly SolanaInstruction[]): Promise<SendAndConfirmResult> => {
+      if (publicKey === null || selectedWallet === null) {
+        throw new SolanaWalletError("No Solana wallet connected");
+      }
+      const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash();
+      const compiled = compileLegacyTransactionMessage({
+        feePayer: publicKey,
+        recentBlockhash: blockhash,
+        instructions,
+      });
+      if (compiled.requiredSignatures !== 1 || compiled.signersOrder[0] !== publicKey) {
+        throw new SolanaWalletError(
+          "Transaction requires additional signers beyond the connected wallet",
+        );
+      }
+      const unsignedPacket = serializeLegacyTransactionPacket(compiled.messageBytes, [
+        new Uint8Array(64),
+      ]);
+
+      if (typeof selectedWallet.provider.signTransaction === "function") {
+        const signedPacket = await signLegacyTransactionPacket(
+          selectedWallet.provider,
+          unsignedPacket,
+          1,
+        );
+        const confirmed = await rpc.sendAndConfirmWithBlockhashExpiry({
+          transaction: signedPacket,
+          lastValidBlockHeight,
+        });
+        void refreshSolanaClock();
+        return confirmed;
+      }
+
+      const signature = await signAndSendSolanaTransaction(
+        selectedWallet.provider,
+        createLegacyWalletTransactionAdapter(unsignedPacket, 1),
+      );
+      const startedAt = Date.now();
+      for (;;) {
+        const [status] = await rpc.getSignatureStatuses([signature], false);
+        if (status) {
+          if (status.err !== null && status.err !== undefined) {
+            throw new SolanaTransactionError(signature, JSON.stringify(status.err));
+          }
+          if (
+            status.confirmationStatus === "confirmed" ||
+            status.confirmationStatus === "finalized"
+          ) {
+            void refreshSolanaClock();
+            return {
+              signature,
+              confirmationStatus: status.confirmationStatus,
+              slot: status.slot || null,
+            };
+          }
+        }
+        const landed =
+          status !== null &&
+          status !== undefined &&
+          status.err === null &&
+          status.confirmationStatus !== null;
+        const blockHeight = await rpc.getBlockHeight();
+        if (!landed && blockHeight > lastValidBlockHeight) {
+          throw new SolanaBlockhashExpiredError(signature, lastValidBlockHeight, blockHeight);
+        }
+        if (Date.now() - startedAt > 90_000) {
+          throw new SolanaRpcError(
+            `Timed out after 90000ms waiting for transaction ${signature} to be confirmed`,
+          );
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 500));
+      }
+    },
+    [publicKey, selectedWallet, rpc, refreshSolanaClock],
+  );
+
   const solanaWallet = useMemo<SolanaWalletContextValue>(
     () => ({
       publicKey,
@@ -506,6 +628,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       refreshProgramImmutability,
       solanaClockNow: clockState.cluster === activeCluster ? clockState.now : null,
       refreshSolanaClock,
+      submitInstructions,
       solanaWallet,
     }),
     [
@@ -526,6 +649,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       refreshProgramImmutability,
       clockState,
       refreshSolanaClock,
+      submitInstructions,
       solanaWallet,
     ],
   );
