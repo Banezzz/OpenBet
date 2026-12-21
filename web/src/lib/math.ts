@@ -8,6 +8,7 @@ export const MIN_HOURS = 3600n;
 export const TOUCH_TIGHT_BUFFER = 4n * MIN_HOURS;
 export const EXPIRY_TIGHT_BUFFER = 2n * MIN_HOURS;
 export const DEFAULT_MAX_TOUCH_SCAN = 1024;
+export const MAX_CONSECUTIVE_HOLE_SKIPS = 256;
 
 const TOKEN_DECIMALS_MAX = 255;
 
@@ -405,7 +406,24 @@ async function findLatestRoundAtOrBefore(
     const mid = (low + high) >> 1n;
     const data = await readRound(buildPhaseRoundId(phase, mid));
     if (!data) {
-      high = mid - 1n;
+      // A missing/zero round id is a hole, not proof that every higher round is
+      // also past the timestamp. Probe upward within the current search window.
+      let probe = mid + 1n;
+      let probeData: ChainlinkRoundData | null = null;
+      while (probe <= high) {
+        throwIfAborted(signal);
+        probeData = await readRound(buildPhaseRoundId(phase, probe));
+        if (probeData) break;
+        probe += 1n;
+      }
+      if (!probeData) {
+        high = mid - 1n;
+      } else if (probeData.updatedAt <= timestamp) {
+        foundAgg = probe;
+        low = probe + 1n;
+      } else {
+        high = mid - 1n;
+      }
     } else if (data.updatedAt <= timestamp) {
       foundAgg = mid;
       low = mid + 1n;
@@ -581,7 +599,31 @@ export async function scanTouchRoundDetailed(
     const phase = current.roundId >> 64n;
     const agg = current.roundId & MAX_UINT64;
     if (agg > 1n) {
-      current = await reader(current.roundId - 1n);
+      let nextAgg = agg - 1n;
+      let nextRound: ChainlinkRoundData | null = null;
+      let holeSkips = 0;
+      while (nextAgg > 0n) {
+        throwIfAborted(signal);
+        nextRound = await reader(buildPhaseRoundId(phase, nextAgg));
+        if (nextRound) break;
+        nextAgg -= 1n;
+        holeSkips += 1;
+        if (nextAgg === 0n) break;
+        if (holeSkips >= MAX_CONSECUTIVE_HOLE_SKIPS) {
+          return {
+            status: "truncated",
+            inspected,
+            stoppedAtRoundId: buildPhaseRoundId(phase, nextAgg),
+          };
+        }
+      }
+      if (nextRound) {
+        current = nextRound;
+      } else if (phase > 0n) {
+        current = await findLastRoundInPhase(reader, phase - 1n, signal);
+      } else {
+        current = null;
+      }
     } else if (phase > 0n) {
       current = await findLastRoundInPhase(reader, phase - 1n, signal);
     } else {

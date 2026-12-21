@@ -248,7 +248,7 @@ export const KNOWN_CHAINLINK_PRICE_FEEDS: Readonly<Record<number, readonly Known
   ],
   11155420: [
     { address: "0x61Ec26aA57019C486B10502285c5A3D4A4750AD7", pair: "ETH / USD" },
-    { address: "0x31997222792d34a62135a8cB25769000E755928c", pair: "BTC / USD" },
+    { address: "0x31997222792d34A62135a8Cb25769000E755928c", pair: "BTC / USD" },
   ],
   11155111: [
     { address: "0x694AA1769357215DE4FAC081bf1f309aDC325306", pair: "ETH / USD" },

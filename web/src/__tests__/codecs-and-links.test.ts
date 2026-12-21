@@ -4,12 +4,15 @@ import {
   encodeAbiParameters,
   encodeErrorResult,
   getAddress,
+  isAddress,
   keccak256,
   toBytes,
   zeroHash,
   type Address,
   type Hex,
+  type PublicClient,
 } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 
 import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
 import { IERC20ErrorsABI } from "../abi/IERC20Errors";
@@ -17,6 +20,7 @@ import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { SUPPORTED_CHAINS, getChainRpcUrl, getSupportedChain } from "../config/chains";
 import {
+  KNOWN_CHAINLINK_PRICE_FEEDS,
   classifyPriceFeed,
   classifyResolver,
   resolveDeployment,
@@ -41,6 +45,7 @@ import {
 } from "../lib/codecs";
 import {
   ERC6492_MAGIC_BYTES,
+  SECP256K1_N,
   aggregateWitnessVotes,
   buildMutualResolveTypedData,
   buildPoolInviteTypedData,
@@ -49,6 +54,8 @@ import {
   hashPoolInviteTypedData,
   hashWitnessVoteTypedData,
   inspectAndUnwrapSignature,
+  isValidLowSEcdsaSignatureShape,
+  verifyOnChainCompatibleTypedSignature,
   type WitnessVoteTicket,
 } from "../lib/eip712";
 import { decodeOpenBetError } from "../lib/errors";
@@ -542,6 +549,154 @@ describe("ERC-6492 inspection and anti-DoS witness aggregation", () => {
       outcome: 1,
       signers: [W1],
       signatures: ["0x1234"],
+    });
+  });
+});
+
+describe("on-chain compatible signature verification", () => {
+  const ACCOUNT_KEY =
+    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as const;
+  const account = privateKeyToAccount(ACCOUNT_KEY);
+  const voteParams = {
+    chainId: 8453,
+    resolverAddress: SOCIAL,
+    coreAddress: CORE,
+    marketId: 7n,
+    outcome: 1,
+  };
+  const digest = hashWitnessVoteTypedData(voteParams);
+  const typed = buildWitnessVoteTypedData(voteParams);
+
+  const makeWrapped = (innerSignature: Hex) => {
+    const body = encodeAbiParameters(
+      [{ type: "address" }, { type: "bytes" }, { type: "bytes" }],
+      [addr("9a"), "0x12345678" as Hex, innerSignature],
+    );
+    return `${body}${ERC6492_MAGIC_BYTES.slice(2)}` as Hex;
+  };
+
+  const makeClient = (options: {
+    bytecode?: Hex;
+    isValidSignature?: (call: any) => Promise<Hex>;
+  }): { client: PublicClient; calls: any[] } => {
+    const calls: any[] = [];
+    const client = {
+      getBytecode: async () => options.bytecode,
+      readContract: async (call: any) => {
+        calls.push(call);
+        if (!options.isValidSignature) throw new Error("unexpected readContract");
+        return options.isValidSignature(call);
+      },
+    } as unknown as PublicClient;
+    return { client, calls };
+  };
+
+  const malleate = (signature: Hex): Hex => {
+    const raw = signature.slice(2);
+    const r = raw.slice(0, 64);
+    const s = BigInt(`0x${raw.slice(64, 128)}`);
+    const v = Number.parseInt(raw.slice(128, 130), 16);
+    const highS = SECP256K1_N - s;
+    const flippedV = v === 27 ? 28 : 27;
+    return `0x${r}${highS.toString(16).padStart(64, "0")}${flippedV
+      .toString(16)
+      .padStart(2, "0")}` as Hex;
+  };
+
+  it("accepts a canonical low-s EOA signature and rejects the malleated high-s copy", async () => {
+    const signature = await account.signTypedData({
+      domain: typed.domain,
+      types: typed.types,
+      primaryType: typed.primaryType,
+      message: typed.message,
+    });
+    expect(signature.length).toBe(132);
+    expect(isValidLowSEcdsaSignatureShape(signature)).toBe(true);
+
+    const { client } = makeClient({ bytecode: undefined });
+    const valid = await verifyOnChainCompatibleTypedSignature({
+      publicClient: client,
+      signer: account.address,
+      digest,
+      signature,
+    });
+    expect(valid).toEqual({
+      valid: true,
+      unwrappedSignature: signature,
+      undeployedErc6492: false,
+    });
+
+    const highS = malleate(signature);
+    expect(highS).not.toBe(signature);
+    expect(isValidLowSEcdsaSignatureShape(highS)).toBe(false);
+    const malleated = await verifyOnChainCompatibleTypedSignature({
+      publicClient: client,
+      signer: account.address,
+      digest,
+      signature: highS,
+    });
+    expect(malleated).toEqual({
+      valid: false,
+      unwrappedSignature: highS,
+      undeployedErc6492: false,
+    });
+
+    // 64-byte compact signatures and non-{27,28} v values are rejected as well.
+    expect(isValidLowSEcdsaSignatureShape(signature.slice(0, 130) as Hex)).toBe(false);
+    expect(isValidLowSEcdsaSignatureShape(`${signature.slice(0, 130)}01` as Hex)).toBe(false);
+  });
+
+  it("rejects undeployed ERC-6492 signatures and unwraps deployed ERC-1271 signatures", async () => {
+    const innerSig = `0x${"ab".repeat(65)}` as Hex;
+    const wrapped = makeWrapped(innerSig);
+
+    const undeployed = makeClient({ bytecode: undefined });
+    const undeployedResult = await verifyOnChainCompatibleTypedSignature({
+      publicClient: undeployed.client,
+      signer: account.address,
+      digest,
+      signature: wrapped,
+    });
+    expect(undeployedResult).toEqual({
+      valid: false,
+      unwrappedSignature: wrapped,
+      undeployedErc6492: true,
+    });
+    expect(undeployed.calls).toHaveLength(0);
+
+    const smartSigner = addr("9b");
+    let returnValue: Hex = "0x1626ba7e";
+    const smart = makeClient({
+      bytecode: "0x6080",
+      isValidSignature: async () => returnValue,
+    });
+    const smartResult = await verifyOnChainCompatibleTypedSignature({
+      publicClient: smart.client,
+      signer: smartSigner,
+      digest,
+      signature: wrapped,
+    });
+    expect(smartResult).toEqual({
+      valid: true,
+      unwrappedSignature: innerSig,
+      undeployedErc6492: false,
+    });
+    expect(smart.calls).toHaveLength(1);
+    expect(smart.calls[0].address).toBe(smartSigner);
+    expect(smart.calls[0].functionName).toBe("isValidSignature");
+    expect(smart.calls[0].args).toEqual([digest, innerSig]);
+
+    returnValue = "0xffffffff";
+    const invalidSmart = await verifyOnChainCompatibleTypedSignature({
+      publicClient: smart.client,
+      signer: smartSigner,
+      digest,
+      signature: wrapped,
+    });
+    expect(invalidSmart).toEqual({
+      valid: false,
+      unwrappedSignature: innerSig,
+      undeployedErc6492: false,
     });
   });
 });
@@ -1087,6 +1242,43 @@ describe("bigint math, uint80 phase helpers, Chainlink scanners", () => {
     expect(matched?.answer).toBe(150n);
   });
 
+  it("finds an expiry anchor above a missing round id hole in the intra-phase binary search", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    for (let i = 1n; i <= 8n; i += 1n) {
+      rounds.set(i.toString(), { roundId: i, answer: 100n, updatedAt: i * 10n });
+    }
+    // Round 9 is missing (a zero-round hole).
+    rounds.set("10", { roundId: 10n, answer: 105n, updatedAt: 95n });
+    rounds.set("11", { roundId: 11n, answer: 150n, updatedAt: 150n });
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+
+    const anchor = await findExpiryAnchorRound(reader, rounds.get("11")!, 100n, 3600n, 200n);
+    expect(anchor?.roundId).toBe(10n);
+    expect(anchor?.nextRoundId).toBe(11n);
+    expect(anchor?.anchor.updatedAt).toBe(95n);
+
+    const touch = await scanTouchRoundDetailed(reader, rounds.get("11")!, 0n, 100n, 105n, 2);
+    expect(touch.status).toBe("found");
+    if (touch.status === "found") {
+      expect(touch.round.roundId).toBe(10n);
+    }
+  });
+
+  it("skips missing round ids while walking backwards in touch scans", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    rounds.set("1", { roundId: 1n, answer: 150n, updatedAt: 100n });
+    // Round 2 is missing between round 3 and the touching round 1.
+    rounds.set("3", { roundId: 3n, answer: 80n, updatedAt: 300n });
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+
+    const outcome = await scanTouchRoundDetailed(reader, rounds.get("3")!, 50n, 320n, 140n, 2);
+    expect(outcome.status).toBe("found");
+    if (outcome.status === "found") {
+      expect(outcome.round.roundId).toBe(1n);
+      expect(outcome.inspected).toBe(2);
+    }
+  });
+
   it("evaluates expiry and touch deadline buffers", () => {
     const day = 24n * 3600n;
     expect(evaluateDeadlineBuffer("expiry", 1000n, 0n, 1000n)).toBe("invalid");
@@ -1101,6 +1293,18 @@ describe("bigint math, uint80 phase helpers, Chainlink scanners", () => {
     expect(evaluateDeadlineBuffer("touch", expiry, window, expiry + window + 4n * 3600n - 1n)).toBe("tight-buffer");
     expect(evaluateDeadlineBuffer("touch", expiry, window, expiry + window + 4n * 3600n)).toBe("healthy");
     expect(evaluateDeadlineBuffer("touch", expiry, window, expiry + day)).toBe("healthy");
+  });
+});
+
+describe("known Chainlink price feed checksums", () => {
+  it("stores every curated feed with a valid EIP-55 checksummed address", () => {
+    for (const [chainId, entries] of Object.entries(KNOWN_CHAINLINK_PRICE_FEEDS)) {
+      expect(entries.length).toBeGreaterThan(0);
+      for (const entry of entries) {
+        expect(isAddress(entry.address), `${chainId}:${entry.pair}`).toBe(true);
+        expect(getAddress(entry.address), `${chainId}:${entry.pair}`).toBe(entry.address);
+      }
+    }
   });
 });
 

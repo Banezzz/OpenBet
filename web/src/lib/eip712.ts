@@ -4,12 +4,15 @@ import {
   hashTypedData,
   isAddress,
   isHex,
+  recoverAddress,
   size,
   zeroAddress,
   type Address,
   type Hex,
+  type PublicClient,
 } from "viem";
 
+import { IERC1271ABI } from "../abi/IERC1271";
 import {
   isByteHex,
   validateMultisigConfig,
@@ -282,6 +285,120 @@ export function inspectAndUnwrapSignature(
     };
   } catch (error) {
     throw new Error("Malformed ERC-6492 wrapped signature", { cause: error });
+  }
+}
+
+export const SECP256K1_N =
+  0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+export const SECP256K1_HALF_N =
+  0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+const IERC1271_MAGIC_VALUE = "0x1626ba7e";
+
+/**
+ * Matches OpenZeppelin v5 ECDSA.tryRecover's low-s, 65-byte, v-in-{27,28}
+ * signature requirements for EOA witnesses.
+ */
+export function isValidLowSEcdsaSignatureShape(signature: Hex): boolean {
+  if (typeof signature !== "string" || !/^0x[0-9a-fA-F]{130}$/.test(signature)) {
+    return false;
+  }
+  const r = BigInt(`0x${signature.slice(2, 66)}`);
+  const s = BigInt(`0x${signature.slice(66, 130)}`);
+  const v = Number.parseInt(signature.slice(130, 132), 16);
+  return (
+    r > 0n &&
+    r < SECP256K1_N &&
+    s > 0n &&
+    s <= SECP256K1_HALF_N &&
+    (v === 27 || v === 28)
+  );
+}
+
+export interface OnChainCompatibleSignatureResult {
+  valid: boolean;
+  unwrappedSignature: Hex;
+  undeployedErc6492: boolean;
+}
+
+/**
+ * Verifies a typed-data signature with the same acceptance rules as
+ * OpenZeppelin v5 SignatureChecker.isValidSignatureNow:
+ *   - undeployed counterfactual ERC-6492 wallets are rejected,
+ *   - deployed smart wallets must return the IERC1271 magic value from the
+ *     unwrapped inner signature,
+ *   - EOAs must produce a canonical 65-byte low-s ECDSA signature with v 27/28.
+ */
+export async function verifyOnChainCompatibleTypedSignature(params: {
+  publicClient: PublicClient;
+  signer: Address;
+  digest: Hex;
+  signature: Hex;
+}): Promise<OnChainCompatibleSignatureResult> {
+  const { publicClient, signer, digest, signature } = params;
+
+  let deployed = false;
+  try {
+    const bytecode = await publicClient.getBytecode({ address: signer });
+    deployed = Boolean(bytecode && bytecode !== "0x");
+  } catch {
+    deployed = false;
+  }
+
+  const inspected = inspectAndUnwrapSignature(signature, deployed);
+  if (inspected.status === "undeployed-erc6492") {
+    return {
+      valid: false,
+      unwrappedSignature: signature,
+      undeployedErc6492: true,
+    };
+  }
+
+  const rawSignature = inspected.unwrappedSignature;
+
+  if (deployed) {
+    let valid = false;
+    try {
+      const result = await publicClient.readContract({
+        address: signer,
+        abi: IERC1271ABI,
+        functionName: "isValidSignature",
+        args: [digest, rawSignature],
+      });
+      valid =
+        typeof result === "string" &&
+        result.toLowerCase() === IERC1271_MAGIC_VALUE;
+    } catch {
+      valid = false;
+    }
+    return {
+      valid,
+      unwrappedSignature: rawSignature,
+      undeployedErc6492: false,
+    };
+  }
+
+  if (!isValidLowSEcdsaSignatureShape(rawSignature)) {
+    return {
+      valid: false,
+      unwrappedSignature: rawSignature,
+      undeployedErc6492: false,
+    };
+  }
+
+  try {
+    const recovered = await recoverAddress({ hash: digest, signature: rawSignature });
+    return {
+      valid: recovered.toLowerCase() === signer.toLowerCase(),
+      unwrappedSignature: rawSignature,
+      undeployedErc6492: false,
+    };
+  } catch {
+    return {
+      valid: false,
+      unwrappedSignature: rawSignature,
+      undeployedErc6492: false,
+    };
   }
 }
 
