@@ -31,6 +31,7 @@ export const ko: TranslationDictionary = {
     retry: "재시도",
     share: "공유",
     address: "주소",
+    contractAddress: "컨트랙트 주소",
     amount: "수량",
     status: "상태",
     deadline: "마감 시간",
@@ -46,6 +47,7 @@ export const ko: TranslationDictionary = {
     viewOnExplorer: "익스플로러에서 보기",
     invalidInput: "잘못된 입력",
     notFound: "찾을 수 없음",
+    rpcError: "네트워크 RPC에서 데이터를 불러오지 못했습니다. 네트워크 연결을 확인하고 다시 시도하세요.",
   },
   theme: {
     label: "테마",
@@ -69,6 +71,13 @@ export const ko: TranslationDictionary = {
     networkMismatchConnected: "연결된 네트워크",
     networkMismatchAction: "필요한 네트워크로 전환",
     unsupportedChain: "이 네트워크는 OpenBet v1에서 지원되지 않습니다.",
+    unverifiedContractTitle: "검증되지 않은 시장 컨트랙트",
+    unverifiedContractDescription:
+      "이 링크의 컨트랙트 주소가 이 체인에 구성된 정규 배포와 일치하지 않습니다. 이 주소로 보낸 트랜잭션이나 토큰 승인은 악의적일 수 있으며 자금을 탈취당할 수 있습니다.",
+    unverifiedContractCanonicalLabel: "구성된 정규 컨트랙트",
+    unverifiedContractNoCanonical: "이 체인에는 정규 컨트랙트가 구성되어 있지 않습니다.",
+    unverifiedContractCheckbox: "위험을 이해하며 이 검증되지 않은 컨트랙트와 거래하겠습니다.",
+    unverifiedContractBadge: "검증되지 않은 컨트랙트",
     customOverrideBannerDescription:
       "{chain}에서 사용자 지정 컨트랙트 주소가 활성화되어 있습니다. 모든 트랜잭션은 이 재정의 주소만 사용합니다.",
     customOverrideBannerTitle: "사용자 지정 컨트랙트 재정의 활성화됨",
@@ -117,6 +126,8 @@ export const ko: TranslationDictionary = {
       stakedWitnessExcludedBadge: "스테이킹된 증인 제외됨",
       stakedWitnessExcludedHint:
         "스테이킹된 증인 {signer}을(를) 제외했습니다. 이 투표는 증명에 포함될 수 없습니다.",
+      stakeCheckErrorNotice:
+        "수집된 서명자의 스테이킹 여부를 확인하지 못했습니다. RPC 요청이 성공할 때까지 스테이크 검사는 fail-closed로 유지됩니다.",
       earlyResolveDisabledNotice:
         "이 시장에서는 조기 정산이 비활성화되어 있습니다. 만료까지 기다리세요.",
       erc6492WarningTitle: "카운터팩추얼 스마트 지갑 감지됨",
@@ -130,6 +141,13 @@ export const ko: TranslationDictionary = {
       feedAddressLabel: "가격 피드 주소",
       feedSymbolLabel: "피드 심볼",
       decimalsLabel: "피드 소수 자릿수",
+      verifiedFeedBadge: "검증된 가격 피드",
+      unverifiedFeedTitle: "검증되지 않은 Chainlink 가격 피드",
+      unverifiedFeedDescription:
+        "이 시장의 가격 피드는 이 체인의 공식 피드 목록에 없습니다. 사용자 지정 또는 위조된 피드는 임의의 가격과 결과를 보고할 수 있습니다. 피드 컨트랙트를 신뢰하는 경우에만 계속하세요.",
+      unverifiedFeedBadge: "검증되지 않은 피드",
+      unverifiedFeedCheckbox:
+        "위험을 이해하며 이 검증되지 않은 가격 피드로 베팅을 수락하거나 배치하겠습니다.",
       targetPriceLabel: "목표 가격",
       maxStalenessLabel: "최대 가격 신선도(초)",
       maxStalenessHint: "최소 60초. 더 오래된 라운드는 stale로 거부됩니다.",
@@ -179,6 +197,8 @@ export const ko: TranslationDictionary = {
       findRoundAction: "라운드 찾기",
       searchingRound: "Chainlink 라운드 검색 중...",
       noRoundFound: "조건에 맞는 Chainlink 라운드를 찾지 못했습니다.",
+      touchScanTruncated:
+        "자동 스캔이 윈도우 내 {count}개 라운드를 라운드 #{roundId}까지 검사했지만 터치를 찾지 못했습니다. 더 이전 라운드가 목표에 터치했다면 해당 라운드 ID를 수동으로 입력하세요.",
       foundRound: "라운드 #{roundId} 발견: 가격 {answer}(updatedAt {updatedAt})",
       submitProofAction: "증명 제출",
       sequencerUptimeNote:
@@ -384,6 +404,7 @@ export const ko: TranslationDictionary = {
     hashLabel: "termsHash",
     copyPayload: "페이로드 복사",
     copyHash: "termsHash 복사",
+    clearPayload: "지우기",
     verificationStates: {
       verified: "검증됨",
       mismatch: "해시 불일치",

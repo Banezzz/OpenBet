@@ -31,6 +31,7 @@ export const zhCN: TranslationDictionary = {
     retry: "重试",
     share: "分享",
     address: "地址",
+    contractAddress: "合约地址",
     amount: "数量",
     status: "状态",
     deadline: "截止时间",
@@ -46,6 +47,7 @@ export const zhCN: TranslationDictionary = {
     viewOnExplorer: "在区块浏览器查看",
     invalidInput: "输入无效",
     notFound: "未找到",
+    rpcError: "从网络 RPC 加载数据失败。请检查网络连接并重试。",
   },
   theme: {
     label: "主题",
@@ -68,6 +70,13 @@ export const zhCN: TranslationDictionary = {
     networkMismatchConnected: "当前网络",
     networkMismatchAction: "切换到所需网络",
     unsupportedChain: "OpenBet v1 暂不支持此网络。",
+    unverifiedContractTitle: "未验证的市场合约",
+    unverifiedContractDescription:
+      "此链接中的合约地址与当前链已配置的规范部署不匹配。向该地址发送交易或代币授权可能是恶意操作，并可能盗取您的资金。",
+    unverifiedContractCanonicalLabel: "已配置的规范合约",
+    unverifiedContractNoCanonical: "此链未配置规范合约。",
+    unverifiedContractCheckbox: "我了解风险并希望与此未验证合约交互。",
+    unverifiedContractBadge: "未验证合约",
     customOverrideBannerDescription:
       "当前在 {chain} 上启用了自定义合约地址。所有交易仅会使用这些覆盖地址。",
     customOverrideBannerTitle: "自定义合约地址覆盖已启用",
@@ -115,6 +124,8 @@ export const zhCN: TranslationDictionary = {
       missingVotes: "还需收集 {remaining} 份见证人签名以达到法定人数。",
       stakedWitnessExcludedBadge: "已排除有下注的见证人",
       stakedWitnessExcludedHint: "已排除有下注的见证人 {signer}，其投票无法纳入证明。",
+      stakeCheckErrorNotice:
+        "无法验证已收集签名者是否下注。在 RPC 请求成功之前，下注检查将保持故障关闭。",
       earlyResolveDisabledNotice: "此市场已禁用提前裁决，请等待至到期时间。",
       erc6492WarningTitle: "检测到反事实智能钱包",
       erc6492WarningDescription:
@@ -127,6 +138,12 @@ export const zhCN: TranslationDictionary = {
       feedAddressLabel: "价格源地址",
       feedSymbolLabel: "价格源符号",
       decimalsLabel: "价格源精度",
+      verifiedFeedBadge: "已验证价格源",
+      unverifiedFeedTitle: "未验证的 Chainlink 价格源",
+      unverifiedFeedDescription:
+        "此市场的价格源不在当前链的官方价格源列表中。自定义或被伪造的价格源可报告任意价格与结果；仅在您信任该价格源合约时才继续。",
+      unverifiedFeedBadge: "未验证价格源",
+      unverifiedFeedCheckbox: "我了解风险并希望使用此未验证价格源接单或下注。",
       targetPriceLabel: "目标价格",
       maxStalenessLabel: "最大价格陈旧时间（秒）",
       maxStalenessHint: "至少 60 秒。超过该时间的轮次会被判定为过期并拒绝。",
@@ -176,6 +193,8 @@ export const zhCN: TranslationDictionary = {
       findRoundAction: "查找轮次",
       searchingRound: "正在搜索 Chainlink 轮次...",
       noRoundFound: "未找到符合条件的 Chainlink 轮次。",
+      touchScanTruncated:
+        "自动扫描检查了窗口内的 {count} 个轮次，向下扫描至轮次 #{roundId} 仍未找到触碰。若更早的轮次曾触碰目标价，请手动输入其轮次 ID。",
       foundRound: "找到轮次 #{roundId}：价格 {answer}（updatedAt {updatedAt}）",
       submitProofAction: "提交证明",
       sequencerUptimeNote:
@@ -375,6 +394,7 @@ export const zhCN: TranslationDictionary = {
     hashLabel: "termsHash",
     copyPayload: "复制载荷",
     copyHash: "复制 termsHash",
+    clearPayload: "清空",
     verificationStates: {
       verified: "已验证",
       mismatch: "哈希不匹配",

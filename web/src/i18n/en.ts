@@ -31,6 +31,7 @@ export const en: TranslationDictionary = {
     retry: "Retry",
     share: "Share",
     address: "Address",
+    contractAddress: "Contract address",
     amount: "Amount",
     status: "Status",
     deadline: "Deadline",
@@ -46,6 +47,7 @@ export const en: TranslationDictionary = {
     viewOnExplorer: "View on explorer",
     invalidInput: "Invalid input",
     notFound: "Not found",
+    rpcError: "Failed to load data from the network RPC. Check the network connection and retry.",
   },
   theme: {
     label: "Theme",
@@ -69,6 +71,14 @@ export const en: TranslationDictionary = {
     networkMismatchConnected: "Connected network",
     networkMismatchAction: "Switch to required network",
     unsupportedChain: "This network is not supported by OpenBet v1.",
+    unverifiedContractTitle: "Unverified market contract",
+    unverifiedContractDescription:
+      "The contract address in this link does not match the configured canonical deployment for this chain. Transactions and token approvals sent to it may be malicious and could steal your funds.",
+    unverifiedContractCanonicalLabel: "Configured canonical contract",
+    unverifiedContractNoCanonical: "No canonical contract is configured for this chain.",
+    unverifiedContractCheckbox:
+      "I understand the risk and want to transact with this unverified contract.",
+    unverifiedContractBadge: "Unverified contract",
     customOverrideBannerDescription:
       "Custom contract addresses are active for {chain}. Only these override addresses are used for transactions.",
     customOverrideBannerTitle: "Custom contract override active",
@@ -117,6 +127,8 @@ export const en: TranslationDictionary = {
       stakedWitnessExcludedBadge: "Staked witness excluded",
       stakedWitnessExcludedHint:
         "Excluded staked witness {signer}; their vote cannot be included in the proof.",
+      stakeCheckErrorNotice:
+        "Could not verify whether collected signers have a stake. Stake checks are fail-closed until the RPC request succeeds.",
       earlyResolveDisabledNotice: "Early resolution is disabled for this market; wait until expiry.",
       erc6492WarningTitle: "Counterfactual smart wallet detected",
       erc6492WarningDescription:
@@ -129,6 +141,13 @@ export const en: TranslationDictionary = {
       feedAddressLabel: "Price feed address",
       feedSymbolLabel: "Feed symbol",
       decimalsLabel: "Feed decimals",
+      verifiedFeedBadge: "Verified price feed",
+      unverifiedFeedTitle: "Unverified Chainlink price feed",
+      unverifiedFeedDescription:
+        "This market's price feed is not in the curated official feed list for this chain. A custom or spoofed feed can report arbitrary prices and outcomes; only continue if you trust the feed contract.",
+      unverifiedFeedBadge: "Unverified feed",
+      unverifiedFeedCheckbox:
+        "I understand the risk and want to accept or place bets using this unverified price feed.",
       targetPriceLabel: "Target price",
       maxStalenessLabel: "Max price staleness (seconds)",
       maxStalenessHint: "Minimum 60 seconds. Older rounds are rejected as stale.",
@@ -178,6 +197,8 @@ export const en: TranslationDictionary = {
       findRoundAction: "Find round",
       searchingRound: "Searching Chainlink rounds...",
       noRoundFound: "No qualifying Chainlink round was found.",
+      touchScanTruncated:
+        "Automatic scan inspected {count} in-window rounds down to round #{roundId} without finding a touch. If an earlier round touched the target, enter its round ID manually.",
       foundRound: "Found round #{roundId}: answer {answer} (updatedAt {updatedAt})",
       submitProofAction: "Submit proof",
       sequencerUptimeNote:
@@ -379,6 +400,7 @@ export const en: TranslationDictionary = {
     hashLabel: "termsHash",
     copyPayload: "Copy payload",
     copyHash: "Copy termsHash",
+    clearPayload: "Clear",
     verificationStates: {
       verified: "Verified",
       mismatch: "Hash mismatch",

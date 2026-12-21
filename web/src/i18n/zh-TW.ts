@@ -31,6 +31,7 @@ export const zhTW: TranslationDictionary = {
     retry: "重試",
     share: "分享",
     address: "地址",
+    contractAddress: "合約地址",
     amount: "數量",
     status: "狀態",
     deadline: "截止時間",
@@ -46,6 +47,7 @@ export const zhTW: TranslationDictionary = {
     viewOnExplorer: "在區塊瀏覽器查看",
     invalidInput: "輸入無效",
     notFound: "找不到",
+    rpcError: "從網路 RPC 載入資料失敗。請檢查網路連線並重試。",
   },
   theme: {
     label: "主題",
@@ -68,6 +70,13 @@ export const zhTW: TranslationDictionary = {
     networkMismatchConnected: "目前網路",
     networkMismatchAction: "切換至所需網路",
     unsupportedChain: "OpenBet v1 暫不支援此網路。",
+    unverifiedContractTitle: "未驗證的市場合約",
+    unverifiedContractDescription:
+      "此連結中的合約地址與目前鏈已設定的規範部署不相符。向該地址發送交易或代幣授權可能是惡意操作，並可能盜取您的資金。",
+    unverifiedContractCanonicalLabel: "已設定的規範合約",
+    unverifiedContractNoCanonical: "此鏈未設定規範合約。",
+    unverifiedContractCheckbox: "我了解風險並希望與此未驗證合約互動。",
+    unverifiedContractBadge: "未驗證合約",
     customOverrideBannerDescription:
       "目前在 {chain} 上啟用了自訂合約地址。所有交易僅會使用這些覆寫地址。",
     customOverrideBannerTitle: "自訂合約地址覆寫已啟用",
@@ -115,6 +124,8 @@ export const zhTW: TranslationDictionary = {
       missingVotes: "還需收集 {remaining} 份見證人簽章以達到法定人數。",
       stakedWitnessExcludedBadge: "已排除有下注的見證人",
       stakedWitnessExcludedHint: "已排除有下注的見證人 {signer}，其投票無法納入證明。",
+      stakeCheckErrorNotice:
+        "無法驗證已收集簽署者是否下注。在 RPC 請求成功之前，下注檢查將維持故障關閉。",
       earlyResolveDisabledNotice: "此市場已停用提前裁決，請等待至到期時間。",
       erc6492WarningTitle: "偵測到反事實智慧錢包",
       erc6492WarningDescription:
@@ -127,6 +138,12 @@ export const zhTW: TranslationDictionary = {
       feedAddressLabel: "價格來源地址",
       feedSymbolLabel: "價格來源符號",
       decimalsLabel: "價格來源精度",
+      verifiedFeedBadge: "已驗證價格來源",
+      unverifiedFeedTitle: "未驗證的 Chainlink 價格來源",
+      unverifiedFeedDescription:
+        "此市場的價格來源不在目前鏈的官方價格來源清單中。自訂或被偽造的價格來源可回報任意價格與結果；僅在您信任該價格來源合約時才繼續。",
+      unverifiedFeedBadge: "未驗證價格來源",
+      unverifiedFeedCheckbox: "我了解風險並希望使用此未驗證價格來源接單或下注。",
       targetPriceLabel: "目標價格",
       maxStalenessLabel: "最大價格陳舊時間（秒）",
       maxStalenessHint: "至少 60 秒。超過該時間的輪次會被判定為過期並拒絕。",
@@ -176,6 +193,8 @@ export const zhTW: TranslationDictionary = {
       findRoundAction: "尋找輪次",
       searchingRound: "正在搜尋 Chainlink 輪次...",
       noRoundFound: "找不到符合條件的 Chainlink 輪次。",
+      touchScanTruncated:
+        "自動掃描檢查了視窗內的 {count} 個輪次，向下掃描至輪次 #{roundId} 仍未找到觸碰。若更早的輪次曾觸碰目標價，請手動輸入其輪次 ID。",
       foundRound: "找到輪次 #{roundId}：價格 {answer}（updatedAt {updatedAt}）",
       submitProofAction: "提交證明",
       sequencerUptimeNote:
@@ -375,6 +394,7 @@ export const zhTW: TranslationDictionary = {
     hashLabel: "termsHash",
     copyPayload: "複製載荷",
     copyHash: "複製 termsHash",
+    clearPayload: "清除",
     verificationStates: {
       verified: "已驗證",
       mismatch: "雜湊不符",

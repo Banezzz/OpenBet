@@ -31,6 +31,7 @@ export const ja: TranslationDictionary = {
     retry: "再試行",
     share: "共有",
     address: "アドレス",
+    contractAddress: "コントラクトアドレス",
     amount: "数量",
     status: "ステータス",
     deadline: "締切",
@@ -46,6 +47,8 @@ export const ja: TranslationDictionary = {
     viewOnExplorer: "エクスプローラーで表示",
     invalidInput: "入力が無効です",
     notFound: "見つかりません",
+    rpcError:
+      "ネットワーク RPC からのデータ読み込みに失敗しました。ネットワーク接続を確認して再試行してください。",
   },
   theme: {
     label: "テーマ",
@@ -69,6 +72,13 @@ export const ja: TranslationDictionary = {
     networkMismatchConnected: "接続中のネットワーク",
     networkMismatchAction: "必要なネットワークに切り替え",
     unsupportedChain: "このネットワークは OpenBet v1 ではサポートされていません。",
+    unverifiedContractTitle: "未検証の市場コントラクト",
+    unverifiedContractDescription:
+      "このリンクのコントラクトアドレスは、このチェーンに設定された正規デプロイ先と一致しません。このアドレスへのトランザクションやトークン承認は悪意あるもので、資金を盗まれる可能性があります。",
+    unverifiedContractCanonicalLabel: "設定済みの正規コントラクト",
+    unverifiedContractNoCanonical: "このチェーンには正規コントラクトが設定されていません。",
+    unverifiedContractCheckbox: "リスクを理解し、この未検証コントラクトと取引します。",
+    unverifiedContractBadge: "未検証コントラクト",
     customOverrideBannerDescription:
       "{chain} ではカスタムコントラクトアドレスが有効です。トランザクションはこのオーバーライド先のみを使用します。",
     customOverrideBannerTitle: "カスタムコントラクトオーバーライドが有効です",
@@ -117,6 +127,8 @@ export const ja: TranslationDictionary = {
       stakedWitnessExcludedBadge: "ステーク済み証人を除外",
       stakedWitnessExcludedHint:
         "ステーク済みの証人 {signer} を除外しました。この投票はプルーフに含められません。",
+      stakeCheckErrorNotice:
+        "収集した署名者がステーク済みかどうかを検証できませんでした。RPC リクエストが成功するまで、ステーク検査はフェイルクローズで維持されます。",
       earlyResolveDisabledNotice: "この市場では早期決済が無効です。満期までお待ちください。",
       erc6492WarningTitle: "カウンターファクチュアルスマートウォレットを検出",
       erc6492WarningDescription:
@@ -129,6 +141,13 @@ export const ja: TranslationDictionary = {
       feedAddressLabel: "価格フィードアドレス",
       feedSymbolLabel: "フィードシンボル",
       decimalsLabel: "フィード小数桁",
+      verifiedFeedBadge: "検証済み価格フィード",
+      unverifiedFeedTitle: "未検証の Chainlink 価格フィード",
+      unverifiedFeedDescription:
+        "この市場の価格フィードは、このチェーンの公式フィード一覧にありません。カスタムまたは偽装されたフィードは任意の価格と結果を報告する可能性があります。フィードコントラクトを信頼できる場合のみ続行してください。",
+      unverifiedFeedBadge: "未検証フィード",
+      unverifiedFeedCheckbox:
+        "リスクを理解し、この未検証価格フィードでベットを承諾または配置します。",
       targetPriceLabel: "目標価格",
       maxStalenessLabel: "最大価格鮮度（秒）",
       maxStalenessHint: "60 秒以上。それより古いラウンドは stale として拒否されます。",
@@ -178,6 +197,8 @@ export const ja: TranslationDictionary = {
       findRoundAction: "ラウンドを検索",
       searchingRound: "Chainlink ラウンドを検索中...",
       noRoundFound: "条件を満たす Chainlink ラウンドが見つかりませんでした。",
+      touchScanTruncated:
+        "自動スキャンはウィンドウ内の {count} ラウンドをラウンド #{roundId} まで調べましたが、タッチは見つかりませんでした。より早いラウンドが目標にタッチしていた場合は、そのラウンド ID を手動で入力してください。",
       foundRound: "ラウンド #{roundId} を検出: 価格 {answer}（updatedAt {updatedAt}）",
       submitProofAction: "プルーフを送信",
       sequencerUptimeNote:
@@ -386,6 +407,7 @@ export const ja: TranslationDictionary = {
     hashLabel: "termsHash",
     copyPayload: "ペイロードをコピー",
     copyHash: "termsHash をコピー",
+    clearPayload: "クリア",
     verificationStates: {
       verified: "検証済み",
       mismatch: "ハッシュ不一致",

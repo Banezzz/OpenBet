@@ -135,6 +135,7 @@ export interface TranslationDictionary {
     retry: string;
     share: string;
     address: string;
+    contractAddress: string;
     amount: string;
     status: string;
     deadline: string;
@@ -150,6 +151,7 @@ export interface TranslationDictionary {
     viewOnExplorer: string;
     invalidInput: string;
     notFound: string;
+    rpcError: string;
   };
   theme: {
     label: string;
@@ -173,6 +175,12 @@ export interface TranslationDictionary {
     networkMismatchConnected: string;
     networkMismatchAction: string;
     unsupportedChain: string;
+    unverifiedContractTitle: string;
+    unverifiedContractDescription: string;
+    unverifiedContractCanonicalLabel: string;
+    unverifiedContractNoCanonical: string;
+    unverifiedContractCheckbox: string;
+    unverifiedContractBadge: string;
     /** Placeholder: {chain} */
     customOverrideBannerDescription: string;
     customOverrideBannerTitle: string;
@@ -220,6 +228,7 @@ export interface TranslationDictionary {
       stakedWitnessExcludedBadge: string;
       /** Placeholder: {signer} */
       stakedWitnessExcludedHint: string;
+      stakeCheckErrorNotice: string;
       earlyResolveDisabledNotice: string;
       erc6492WarningTitle: string;
       erc6492WarningDescription: string;
@@ -230,6 +239,11 @@ export interface TranslationDictionary {
       feedAddressLabel: string;
       feedSymbolLabel: string;
       decimalsLabel: string;
+      verifiedFeedBadge: string;
+      unverifiedFeedTitle: string;
+      unverifiedFeedDescription: string;
+      unverifiedFeedBadge: string;
+      unverifiedFeedCheckbox: string;
       targetPriceLabel: string;
       maxStalenessLabel: string;
       maxStalenessHint: string;
@@ -266,6 +280,8 @@ export interface TranslationDictionary {
       findRoundAction: string;
       searchingRound: string;
       noRoundFound: string;
+      /** Placeholders: {count}, {roundId} */
+      touchScanTruncated: string;
       /** Placeholders: {roundId}, {answer}, {updatedAt} */
       foundRound: string;
       submitProofAction: string;
@@ -462,6 +478,7 @@ export interface TranslationDictionary {
     hashLabel: string;
     copyPayload: string;
     copyHash: string;
+    clearPayload: string;
     verificationStates: {
       verified: string;
       mismatch: string;
