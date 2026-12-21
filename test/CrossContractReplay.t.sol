@@ -162,7 +162,7 @@ contract CrossContractReplayTest is Test {
         pool.placeBet(poolId, 2, 7 ether, 0, "");
     }
 
-    function _proof(address coreAddr, uint256 marketId, uint8 outcome) internal returns (bytes memory) {
+    function _proof(address coreAddr, uint256 marketId, uint8 outcome) internal view returns (bytes memory) {
         bytes32 digest = resolver.hashWitnessVote(coreAddr, marketId, outcome);
         (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(PK1, digest);
         (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(PK2, digest);

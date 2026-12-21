@@ -279,7 +279,7 @@ contract OpenBetCoreInvariantTest is StdInvariant, Test {
     }
 
     /// @notice Core ERC-20 balance always covers every unpaid obligation across all bets.
-    function invariant_solvencyAndNetLockedBalance() public {
+    function invariant_solvencyAndNetLockedBalance() public view {
         uint256 nextBet = core.nextBetId();
         uint256 obligations;
         uint256 ghostOutstanding;
@@ -316,7 +316,7 @@ contract OpenBetCoreInvariantTest is StdInvariant, Test {
     }
 
     /// @notice A bet can never pay out more than was actually deposited into it.
-    function invariant_perBetPayoutNeverExceedsDeposited() public {
+    function invariant_perBetPayoutNeverExceedsDeposited() public view {
         uint256 nextBet = core.nextBetId();
         for (uint256 betId = 1; betId < nextBet; ++betId) {
             uint256 deposited = handler.betDeposited(betId);

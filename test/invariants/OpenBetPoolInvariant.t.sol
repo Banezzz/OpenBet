@@ -293,7 +293,7 @@ contract OpenBetPoolInvariantTest is StdInvariant, Test {
     }
 
     /// @notice Pool stake accounting is consistent across outcomes, users, and token balance.
-    function invariant_poolAccountingIdentity() public {
+    function invariant_poolAccountingIdentity() public view {
         uint256 nextPool = pool.nextPoolId();
         uint256 actorCount = handler.ACTOR_COUNT();
         uint256 expectedPoolBalance;

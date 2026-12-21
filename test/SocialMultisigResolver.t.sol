@@ -72,7 +72,7 @@ contract SocialMultisigResolverTest is Test {
     // EIP-712 helpers
     // -------------------------------------------------------------------------
 
-    function test_DomainSeparatorAndHashWitnessVoteMatchManualEip712() public {
+    function test_DomainSeparatorAndHashWitnessVoteMatchManualEip712() public view {
         bytes32 expectedDomain = keccak256(
             abi.encode(
                 EIP712_DOMAIN_TYPEHASH,
@@ -538,7 +538,7 @@ contract SocialMultisigResolverTest is Test {
         return abi.encode(BetTypes.MultisigProof({outcome: outcome, signers: signers, signatures: signatures}));
     }
 
-    function _sign(uint256 pk, bytes32 digest) internal returns (bytes memory) {
+    function _sign(uint256 pk, bytes32 digest) internal pure returns (bytes memory) {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
         return abi.encodePacked(r, s, v);
     }
