@@ -97,7 +97,11 @@ export interface SolanaContextValue {
   refreshProgramImmutability: () => Promise<void>;
   solanaClockNow: bigint | null;
   refreshSolanaClock: () => Promise<void>;
-  submitInstructions: (instructions: readonly SolanaInstruction[]) => Promise<SendAndConfirmResult>;
+  getRpcForCluster: (cluster?: SolanaCluster) => SolanaRpcClient;
+  submitInstructions: (
+    instructions: readonly SolanaInstruction[],
+    options?: { cluster?: SolanaCluster },
+  ) => Promise<SendAndConfirmResult>;
   solanaWallet: SolanaWalletContextValue;
 }
 
@@ -121,6 +125,21 @@ export function deriveChainFamilyFromQuery(
   if (params.has("cluster") || params.has("program") || params.has("market")) return "solana";
   if (params.has("chain") || params.has("contract") || params.has("id")) return "evm";
   return null;
+}
+
+export function deriveSolanaClusterFromQuery(
+  input: string | URLSearchParams,
+): SolanaCluster | null {
+  const params =
+    typeof input === "string"
+      ? new URLSearchParams(input.startsWith("?") ? input.slice(1) : input)
+      : input;
+  if (params.has("chain") || params.has("contract") || params.has("id")) {
+    return null;
+  }
+  if (deriveChainFamilyFromQuery(params) !== "solana") return null;
+  const rawCluster = params.get("cluster");
+  return isSolanaCluster(rawCluster) ? rawCluster : null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -222,12 +241,24 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const setActiveCluster = useCallback((cluster: SolanaCluster) => {
+    if (!isSolanaCluster(cluster)) return;
+    setActiveClusterState(cluster);
+    try {
+      window.localStorage.setItem(CLUSTER_STORAGE_KEY, cluster);
+    } catch {
+      // Storage may be unavailable in private browsing modes.
+    }
+  }, []);
+
   const syncChainFamilyFromQuery = useCallback(
     (query: string | URLSearchParams) => {
       const family = deriveChainFamilyFromQuery(query);
       if (family !== null) setChainFamily(family);
+      const urlCluster = deriveSolanaClusterFromQuery(query);
+      if (urlCluster !== null) setActiveCluster(urlCluster);
     },
-    [setChainFamily],
+    [setChainFamily, setActiveCluster],
   );
 
   // Hydrate persisted family/cluster/overrides and apply URL deep-link family.
@@ -262,17 +293,11 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         // Ignore storage write failures.
       }
     }
-  }, []);
-
-  const setActiveCluster = useCallback((cluster: SolanaCluster) => {
-    if (!isSolanaCluster(cluster)) return;
-    setActiveClusterState(cluster);
-    try {
-      window.localStorage.setItem(CLUSTER_STORAGE_KEY, cluster);
-    } catch {
-      // Storage may be unavailable in private browsing modes.
+    const clusterFromUrl = deriveSolanaClusterFromQuery(window.location.search);
+    if (clusterFromUrl !== null) {
+      setActiveCluster(clusterFromUrl);
     }
-  }, []);
+  }, [setActiveCluster]);
 
   const persistOverrides = useCallback(
     (next: Record<string, SolanaRuntimeDeploymentOverride>) => {
@@ -325,6 +350,14 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   const rpc = useMemo(
     () => new SolanaRpcClient({ url: getSolanaRpcUrl(activeCluster) }),
     [activeCluster],
+  );
+
+  const getRpcForCluster = useCallback(
+    (cluster?: SolanaCluster): SolanaRpcClient => {
+      if (cluster === undefined || cluster === activeCluster) return rpc;
+      return new SolanaRpcClient({ url: getSolanaRpcUrl(cluster) });
+    },
+    [activeCluster, rpc],
   );
 
   const inspectProgram = useCallback(
@@ -506,11 +539,20 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   );
 
   const submitInstructions = useCallback(
-    async (instructions: readonly SolanaInstruction[]): Promise<SendAndConfirmResult> => {
+    async (
+      instructions: readonly SolanaInstruction[],
+      options?: { cluster?: SolanaCluster },
+    ): Promise<SendAndConfirmResult> => {
+      if (options?.cluster !== undefined && options.cluster !== activeCluster) {
+        throw new SolanaWalletError(
+          `Cluster mismatch: market is on ${options.cluster} but active cluster is ${activeCluster}`,
+        );
+      }
       if (publicKey === null || selectedWallet === null) {
         throw new SolanaWalletError("No Solana wallet connected");
       }
-      const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash();
+      const targetRpc = options?.cluster ? getRpcForCluster(options.cluster) : rpc;
+      const { blockhash, lastValidBlockHeight } = await targetRpc.getLatestBlockhash();
       const compiled = compileLegacyTransactionMessage({
         feePayer: publicKey,
         recentBlockhash: blockhash,
@@ -531,7 +573,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
           unsignedPacket,
           1,
         );
-        const confirmed = await rpc.sendAndConfirmWithBlockhashExpiry({
+        const confirmed = await targetRpc.sendAndConfirmWithBlockhashExpiry({
           transaction: signedPacket,
           lastValidBlockHeight,
         });
@@ -545,7 +587,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       );
       const startedAt = Date.now();
       for (;;) {
-        const [status] = await rpc.getSignatureStatuses([signature], false);
+        const [status] = await targetRpc.getSignatureStatuses([signature], false);
         if (status) {
           if (status.err !== null && status.err !== undefined) {
             throw new SolanaTransactionError(signature, JSON.stringify(status.err));
@@ -567,7 +609,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
           status !== undefined &&
           status.err === null &&
           status.confirmationStatus !== null;
-        const blockHeight = await rpc.getBlockHeight();
+        const blockHeight = await targetRpc.getBlockHeight();
         if (!landed && blockHeight > lastValidBlockHeight) {
           throw new SolanaBlockhashExpiredError(signature, lastValidBlockHeight, blockHeight);
         }
@@ -579,7 +621,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         await new Promise<void>((resolve) => setTimeout(resolve, 500));
       }
     },
-    [publicKey, selectedWallet, rpc, refreshSolanaClock],
+    [activeCluster, getRpcForCluster, publicKey, selectedWallet, rpc, refreshSolanaClock],
   );
 
   const solanaWallet = useMemo<SolanaWalletContextValue>(
@@ -628,6 +670,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       refreshProgramImmutability,
       solanaClockNow: clockState.cluster === activeCluster ? clockState.now : null,
       refreshSolanaClock,
+      getRpcForCluster,
       submitInstructions,
       solanaWallet,
     }),
@@ -649,6 +692,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       refreshProgramImmutability,
       clockState,
       refreshSolanaClock,
+      getRpcForCluster,
       submitInstructions,
       solanaWallet,
     ],
@@ -661,4 +705,98 @@ export function useSolana(): SolanaContextValue {
   const value = useContext(SolanaContext);
   if (!value) throw new Error("useSolana must be used within Providers");
   return value;
+}
+
+export function useSolanaClock(targetCluster?: SolanaCluster): {
+  clockNow: bigint | null;
+  refreshClock: () => Promise<void>;
+} {
+  const ctx = useSolana();
+  const effectiveCluster = targetCluster ?? ctx.activeCluster;
+  const usingActiveCluster = effectiveCluster === ctx.activeCluster;
+  const [localClockState, setLocalClockState] = useState<SolanaClockState>({
+    cluster: effectiveCluster,
+    now: null,
+    lastPolled: null,
+  });
+
+  useEffect(() => {
+    if (usingActiveCluster) {
+      setLocalClockState((previous) =>
+        previous.cluster === effectiveCluster &&
+        previous.now === null &&
+        previous.lastPolled === null
+          ? previous
+          : { cluster: effectiveCluster, now: null, lastPolled: null },
+      );
+      return;
+    }
+    let cancelled = false;
+    setLocalClockState({
+      cluster: effectiveCluster,
+      now: null,
+      lastPolled: null,
+    });
+    const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(effectiveCluster) });
+
+    const refresh = async () => {
+      try {
+        const polledNow = await clusterRpc.getClockUnixTimestamp();
+        if (!cancelled) {
+          setLocalClockState((previous) =>
+            reconcileClockState(previous, effectiveCluster, polledNow),
+          );
+        }
+      } catch {
+        // Keep ticking from the last authoritative clock timestamp.
+      }
+    };
+
+    void refresh();
+
+    const tickTimer = window.setInterval(() => {
+      setLocalClockState((previous) =>
+        previous.cluster === effectiveCluster && previous.now !== null
+          ? { ...previous, now: previous.now + 1n }
+          : previous,
+      );
+    }, 1000);
+    const refreshTimer = window.setInterval(
+      () => {
+        void refresh();
+      },
+      effectiveCluster === "localnet" ? 4000 : 15000,
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(tickTimer);
+      window.clearInterval(refreshTimer);
+    };
+  }, [effectiveCluster, usingActiveCluster]);
+
+  const refreshExternalClock = useCallback(async () => {
+    try {
+      const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(effectiveCluster) });
+      const polledNow = await clusterRpc.getClockUnixTimestamp();
+      setLocalClockState((previous) =>
+        reconcileClockState(previous, effectiveCluster, polledNow),
+      );
+    } catch {
+      // Keep the last known timestamp when the RPC is unavailable.
+    }
+  }, [effectiveCluster]);
+
+  if (usingActiveCluster) {
+    return {
+      clockNow: ctx.solanaClockNow,
+      refreshClock: ctx.refreshSolanaClock,
+    };
+  }
+
+  return {
+    clockNow:
+      localClockState.cluster === effectiveCluster ? localClockState.now : null,
+    refreshClock: refreshExternalClock,
+  };
 }

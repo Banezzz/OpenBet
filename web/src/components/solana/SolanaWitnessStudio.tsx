@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Trash2 } from "lucide-react";
 
+import { getSolanaRpcUrl, type SolanaCluster } from "../../config/solana";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
   decodeBase58,
@@ -29,6 +30,7 @@ import {
   extractSolanaOpenBetErrorCode,
 } from "../../solana/errors";
 import { derivePositionPda, deriveTallyPda } from "../../solana/pda";
+import { SolanaRpcClient } from "../../solana/rpc";
 import {
   buildEd25519VerifyInstruction,
   chunkWitnessVotes,
@@ -49,6 +51,7 @@ import {
   Spinner,
   StatusPill,
 } from "../ui";
+import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 
 export interface SolanaWitnessStudioProps {
@@ -67,6 +70,8 @@ export interface SolanaWitnessStudioProps {
   outcomeLabels: readonly string[];
   writeAllowed: boolean;
   onResolved?: () => void;
+  cluster?: SolanaCluster;
+  marketStatus?: "Open" | "Locked" | "Resolved" | "Cancelled";
 }
 
 function popcount(mask: number): number {
@@ -144,15 +149,54 @@ function parsePastedWitnessTickets(text: string): SolanaWitnessVoteTicket[] {
   return lines.map((line) => parseSolanaWitnessVoteTicket(line));
 }
 
-function describeError(error: unknown, dict: TranslationDictionary): string {
+function describeError(
+  error: unknown,
+  dict: TranslationDictionary,
+  programId: string,
+): string {
   if (extractSolanaOpenBetErrorCode(error) !== null) {
-    return decodeSolanaOpenBetError(error, dict);
+    return decodeSolanaOpenBetError(error, dict, programId);
   }
   if (error instanceof Error && error.message.trim().length > 0) {
     return error.message;
   }
-  return decodeSolanaOpenBetError(error, dict);
+  return decodeSolanaOpenBetError(error, dict, programId);
 }
+
+type SolanaClockHook = (targetCluster?: SolanaCluster) => {
+  clockNow: bigint | null;
+  refreshClock: () => Promise<void>;
+};
+
+const useSolanaClockSafe: SolanaClockHook = (() => {
+  let actual: SolanaClockHook | null = null;
+  try {
+    const candidate = (SolanaProviderModule as unknown as Record<string, unknown>)
+      .useSolanaClock;
+    if (typeof candidate === "function") {
+      actual = candidate as SolanaClockHook;
+    }
+  } catch {
+    actual = null;
+  }
+  return (targetCluster?: SolanaCluster) => {
+    if (actual !== null) {
+      try {
+        return actual(targetCluster);
+      } catch {
+        // Partial provider mocks can expose the real hook without a provider.
+      }
+    }
+    const ctx = useSolana();
+    return {
+      clockNow: ctx.solanaClockNow ?? null,
+      refreshClock:
+        typeof ctx.refreshSolanaClock === "function"
+          ? ctx.refreshSolanaClock
+          : async () => {},
+    };
+  };
+})();
 
 export function SolanaWitnessStudio({
   programId,
@@ -167,10 +211,22 @@ export function SolanaWitnessStudio({
   outcomeLabels,
   writeAllowed,
   onResolved,
+  cluster,
+  marketStatus,
 }: SolanaWitnessStudioProps) {
   const { dict } = useI18n();
-  const { rpc, solanaClockNow, submitInstructions, solanaWallet, activeCluster } =
-    useSolana();
+  const solana = useSolana();
+  const { rpc, submitInstructions, solanaWallet, activeCluster } = solana;
+  const targetCluster = cluster ?? activeCluster;
+  const clusterRpc =
+    typeof solana.getRpcForCluster === "function"
+      ? solana.getRpcForCluster(targetCluster)
+      : targetCluster === activeCluster
+        ? rpc
+        : new SolanaRpcClient({ url: getSolanaRpcUrl(targetCluster) });
+  const { clockNow: solanaClockNow } = useSolanaClockSafe(cluster);
+  const isTerminalMarket =
+    marketStatus === "Resolved" || marketStatus === "Cancelled";
 
   const connectedRaw = solanaWallet?.publicKey ?? null;
   const connected = useMemo(
@@ -241,7 +297,10 @@ export function SolanaWitnessStudio({
     setWitnessSetFrozen(null);
     void (async () => {
       try {
-        const set = await rpc.getWitnessSetAccount(resolver.config.witnessSet);
+        const set = await clusterRpc.getWitnessSetAccount(
+          resolver.config.witnessSet,
+          programId,
+        );
         if (cancelled) return;
         if (set === null) {
           setWitnesses([]);
@@ -258,7 +317,7 @@ export function SolanaWitnessStudio({
         if (cancelled) return;
         setWitnesses([]);
         setWitnessSetFrozen(null);
-        setWitnessesError(decodeSolanaOpenBetError(error, dict));
+        setWitnessesError(decodeSolanaOpenBetError(error, dict, programId));
       } finally {
         if (!cancelled) setWitnessesLoading(false);
       }
@@ -266,9 +325,9 @@ export function SolanaWitnessStudio({
     return () => {
       cancelled = true;
     };
-    // resolverKey covers all resolver config fields; rpc changes with activeCluster.
+    // resolverKey covers all resolver config fields; clusterRpc follows targetCluster.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [resolverKey, activeCluster]);
+  }, [resolverKey, targetCluster, programId]);
 
   // Load the selected outcome's VoteTallyAccount.
   useEffect(() => {
@@ -278,7 +337,7 @@ export function SolanaWitnessStudio({
     setTallyLoading(true);
     void (async () => {
       try {
-        const result = await rpc.getVoteTallyAccount(
+        const result = await clusterRpc.getVoteTallyAccount(
           programId,
           marketPda,
           selectedOutcome,
@@ -288,7 +347,7 @@ export function SolanaWitnessStudio({
       } catch (error) {
         if (cancelled) return;
         setTally(null);
-        setTallyError(decodeSolanaOpenBetError(error, dict));
+        setTallyError(decodeSolanaOpenBetError(error, dict, programId));
       } finally {
         if (!cancelled) setTallyLoading(false);
       }
@@ -297,7 +356,7 @@ export function SolanaWitnessStudio({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [programId, marketPda, selectedOutcome, activeCluster, tallyRefreshKey]);
+  }, [programId, marketPda, selectedOutcome, targetCluster, tallyRefreshKey]);
 
   // Switching outcomes invalidates signatures collected for the old message.
   useEffect(() => {
@@ -310,8 +369,8 @@ export function SolanaWitnessStudio({
   }, [selectedOutcome, programId, marketPda, createdSlot]);
 
   useEffect(() => {
-    setCloseDestination(connected ?? "");
-  }, [connected]);
+    setCloseDestination(connectedRaw ?? "");
+  }, [connectedRaw]);
 
   const seenMask = tally?.seenMask ?? 0;
   const seenCount = popcount(seenMask);
@@ -479,7 +538,7 @@ export function SolanaWitnessStudio({
       } else {
         let totalStake: bigint;
         try {
-          totalStake = await rpc.getPoolPositionTotalStake(
+          totalStake = await clusterRpc.getPoolPositionTotalStake(
             programId,
             marketPda,
             signer,
@@ -561,10 +620,10 @@ export function SolanaWitnessStudio({
       } catch (error) {
         // Keep the signed ticket copyable even if the connected witness is
         // currently excluded from the batch (e.g. staked witness).
-        setSignError(describeError(error, dict));
+        setSignError(describeError(error, dict, programId));
       }
     } catch (error) {
-      setSignError(describeError(error, dict));
+      setSignError(describeError(error, dict, programId));
     } finally {
       setSigning(false);
     }
@@ -600,7 +659,7 @@ export function SolanaWitnessStudio({
       if (forbidStakedWitness && marketKind === "Pool") {
         let totalStake: bigint;
         try {
-          totalStake = await rpc.getPoolPositionTotalStake(
+          totalStake = await clusterRpc.getPoolPositionTotalStake(
             programId,
             marketPda,
             connected,
@@ -638,7 +697,7 @@ export function SolanaWitnessStudio({
       if (reachesThreshold) {
         instructions.push(buildResolveInstruction(selectedOutcome));
       }
-      await submitInstructions(instructions);
+      await submitInstructions(instructions, cluster ? { cluster } : undefined);
       refreshTally();
       if (reachesThreshold) {
         setResolvedLocally(true);
@@ -648,7 +707,7 @@ export function SolanaWitnessStudio({
         setTxSuccess(dict.solana.witness.directSuccess);
       }
     } catch (error) {
-      setTxError(describeError(error, dict));
+      setTxError(describeError(error, dict, programId));
     } finally {
       setSubmitting(false);
     }
@@ -703,7 +762,7 @@ export function SolanaWitnessStudio({
           instructions.push(buildResolveInstruction(selectedOutcome));
           resolved = true;
         }
-        await submitInstructions(instructions);
+        await submitInstructions(instructions, cluster ? { cluster } : undefined);
         // Committed votes are now on-chain; drop them from the pending batch.
         setCollectedTickets((previous) =>
           previous.filter(
@@ -725,7 +784,7 @@ export function SolanaWitnessStudio({
       }
     } catch (error) {
       refreshTally();
-      setTxError(describeError(error, dict));
+      setTxError(describeError(error, dict, programId));
     } finally {
       setSubmitting(false);
     }
@@ -737,13 +796,16 @@ export function SolanaWitnessStudio({
     if (!canResolveExisting || connected === null || !tallyPda) return;
     setSubmitting(true);
     try {
-      await submitInstructions([buildResolveInstruction(selectedOutcome)]);
+      await submitInstructions(
+        [buildResolveInstruction(selectedOutcome)],
+        cluster ? { cluster } : undefined,
+      );
       refreshTally();
       setResolvedLocally(true);
       setTxSuccess(dict.solana.witness.resolveSuccess);
       await onResolved?.();
     } catch (error) {
-      setTxError(describeError(error, dict));
+      setTxError(describeError(error, dict, programId));
     } finally {
       setSubmitting(false);
     }
@@ -752,11 +814,9 @@ export function SolanaWitnessStudio({
   const destinationValue =
     closeDestination.trim().length > 0
       ? closeDestination
-      : connected ?? "";
+      : connectedRaw ?? "";
   const showCloseTally =
-    tally !== null &&
-    connected !== null &&
-    (resolvedLocally || tally.payer === connected);
+    isTerminalMarket || (resolvedLocally && marketStatus === undefined);
 
   const handleCloseTally = async () => {
     setTxError(null);
@@ -765,6 +825,7 @@ export function SolanaWitnessStudio({
       setTxError(dict.solana.tx.notConnected);
       return;
     }
+    if (tally === null || tally.payer !== connected) return;
     if (!tallyPda) return;
     const trimmed = destinationValue.trim();
     const destination =
@@ -775,19 +836,22 @@ export function SolanaWitnessStudio({
     }
     setClosing(true);
     try {
-      await submitInstructions([
-        buildCloseVoteTallyInstruction({
-          programId,
-          payer: connected,
-          marketPda,
-          tallyPda,
-          destinationLamports: destination,
-        }),
-      ]);
+      await submitInstructions(
+        [
+          buildCloseVoteTallyInstruction({
+            programId,
+            payer: connected,
+            marketPda,
+            tallyPda,
+            destinationLamports: destination,
+          }),
+        ],
+        cluster ? { cluster } : undefined,
+      );
       refreshTally();
       setTxSuccess(dict.solana.witness.closeTallySuccess);
     } catch (error) {
-      setTxError(describeError(error, dict));
+      setTxError(describeError(error, dict, programId));
     } finally {
       setClosing(false);
     }
@@ -897,36 +961,39 @@ export function SolanaWitnessStudio({
           </ul>
         </div>
 
-        <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
-          <div>
-            <p className="text-sm font-semibold">
-              {dict.solana.witness.directTitle}
-            </p>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              {dict.solana.witness.directDescription}
-            </p>
+        {!isTerminalMarket ? (
+          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div>
+              <p className="text-sm font-semibold">
+                {dict.solana.witness.directTitle}
+              </p>
+              <p className="mt-1 text-xs text-[var(--muted)]">
+                {dict.solana.witness.directDescription}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleDirectVote()}
+              disabled={directDisabled}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {submitting ? <Spinner /> : null}
+              {dict.solana.witness.directAction}
+            </button>
+            {connected !== null && connectedIndex < 0 && witnessDataReady ? (
+              <p className="text-xs">{dict.errors.solana.NotAWitness}</p>
+            ) : null}
+            {connected !== null && connectedRecorded ? (
+              <p className="text-xs">{dict.errors.solana.DuplicateSigner}</p>
+            ) : null}
+            {connected !== null && coreParticipantConflict ? (
+              <p className="text-xs">{dict.errors.solana.StakedWitnessForbidden}</p>
+            ) : null}
           </div>
-          <button
-            type="button"
-            onClick={() => void handleDirectVote()}
-            disabled={directDisabled}
-            className={PRIMARY_BUTTON_CLASS}
-          >
-            {submitting ? <Spinner /> : null}
-            {dict.solana.witness.directAction}
-          </button>
-          {connected !== null && connectedIndex < 0 && witnessDataReady ? (
-            <p className="text-xs">{dict.errors.solana.NotAWitness}</p>
-          ) : null}
-          {connected !== null && connectedRecorded ? (
-            <p className="text-xs">{dict.errors.solana.DuplicateSigner}</p>
-          ) : null}
-          {connected !== null && coreParticipantConflict ? (
-            <p className="text-xs">{dict.errors.solana.StakedWitnessForbidden}</p>
-          ) : null}
-        </div>
+        ) : null}
 
-        <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+        {!isTerminalMarket ? (
+          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
           <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
             {dict.solana.witness.batchingHint}
           </p>
@@ -1029,7 +1096,8 @@ export function SolanaWitnessStudio({
               </button>
             ) : null}
           </div>
-        </div>
+          </div>
+        ) : null}
 
         {showCloseTally ? (
           <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
@@ -1047,6 +1115,7 @@ export function SolanaWitnessStudio({
             >
               <input
                 type="text"
+                name="destinationLamports"
                 value={destinationValue}
                 onChange={(event) => setCloseDestination(event.target.value)}
                 spellCheck={false}
@@ -1057,7 +1126,13 @@ export function SolanaWitnessStudio({
             <button
               type="button"
               onClick={() => void handleCloseTally()}
-              disabled={!writeAllowed || closing || connected === null}
+              disabled={
+                !writeAllowed ||
+                closing ||
+                connected === null ||
+                tally === null ||
+                tally.payer !== connected
+              }
               className={SECONDARY_BUTTON_CLASS}
             >
               {closing ? <Spinner /> : null}

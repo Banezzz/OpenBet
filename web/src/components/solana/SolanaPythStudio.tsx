@@ -6,6 +6,8 @@ import { Search } from "lucide-react";
 import {
   PYTH_SOLANA_RECEIVER_PROGRAM_ID,
   classifyPythFeed,
+  getSolanaRpcUrl,
+  type SolanaCluster,
 } from "../../config/solana";
 import { formatPythPrice } from "../../lib/links";
 import { parseSolanaPubkey } from "../../solana/base58";
@@ -21,6 +23,7 @@ import {
   type PythConfig,
 } from "../../solana/codecs";
 import { decodeSolanaOpenBetError } from "../../solana/errors";
+import { SolanaRpcClient } from "../../solana/rpc";
 import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
 import {
@@ -34,8 +37,11 @@ import {
   Spinner,
   StatusPill,
 } from "../ui";
+import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 import { formatPythFeedSymbol } from "./solana-view-helpers";
+
+const MAX_INT64 = (1n << 63n) - 1n;
 
 export interface SolanaPythStudioProps {
   programId: string;
@@ -48,7 +54,95 @@ export interface SolanaPythStudioProps {
   outcomeLabels: { outcome1: string; outcome2: string };
   writeAllowed: boolean;
   onResolved?: () => void;
+  cluster?: SolanaCluster;
 }
+
+function normalizePythFeedId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  const body =
+    trimmed.startsWith("0x") || trimmed.startsWith("0X")
+      ? trimmed.slice(2)
+      : trimmed;
+  if (!/^[0-9a-fA-F]{64}$/.test(body)) return null;
+  return `0x${body.toLowerCase()}`;
+}
+
+/**
+ * Validates every invariant enforced by the on-chain `parse_price_update_v2`
+ * helper. Any failure must fail closed: no crossing-anchor claim, no touch
+ * claim, and no submit.
+ */
+export function isValidPythPriceUpdateForConfig(
+  decoded: PriceUpdateV2Data,
+  config: PythConfig,
+): boolean {
+  if (decoded === null || decoded === undefined || typeof decoded !== "object") {
+    return false;
+  }
+  const expectedFeed = normalizePythFeedId(config.feedId);
+  const actualFeed = normalizePythFeedId(decoded.feedId);
+  if (
+    expectedFeed === null ||
+    actualFeed === null ||
+    expectedFeed !== actualFeed
+  ) {
+    return false;
+  }
+  const decodedExpo =
+    (decoded as { exponent?: number }).exponent ??
+    (decoded as { expo?: number }).expo;
+  if (typeof decodedExpo !== "number" || decodedExpo !== config.expectedExpo) {
+    return false;
+  }
+  if (!(decoded.conf <= config.maxConf)) return false;
+  if (!(decoded.price > 0n)) return false;
+  if (!(decoded.prevPublishTime > 0n)) return false;
+  if (
+    config.maxStaleness < 0n ||
+    config.maxStaleness > MAX_INT64 ||
+    config.touchChallengeWindow < 0n ||
+    config.touchChallengeWindow > MAX_INT64
+  ) {
+    return false;
+  }
+  return true;
+}
+
+type SolanaClockHook = (targetCluster?: SolanaCluster) => {
+  clockNow: bigint | null;
+  refreshClock: () => Promise<void>;
+};
+
+const useSolanaClockSafe: SolanaClockHook = (() => {
+  let actual: SolanaClockHook | null = null;
+  try {
+    const candidate = (SolanaProviderModule as unknown as Record<string, unknown>)
+      .useSolanaClock;
+    if (typeof candidate === "function") {
+      actual = candidate as SolanaClockHook;
+    }
+  } catch {
+    actual = null;
+  }
+  return (targetCluster?: SolanaCluster) => {
+    if (actual !== null) {
+      try {
+        return actual(targetCluster);
+      } catch {
+        // Partial provider mocks can expose the real hook without a provider.
+      }
+    }
+    const ctx = useSolana();
+    return {
+      clockNow: ctx.solanaClockNow ?? null,
+      refreshClock:
+        typeof ctx.refreshSolanaClock === "function"
+          ? ctx.refreshSolanaClock
+          : async () => {},
+    };
+  };
+})();
 
 function resolveExpiryPrediction(
   config: PythConfig,
@@ -81,9 +175,19 @@ export function SolanaPythStudio({
   outcomeLabels,
   writeAllowed,
   onResolved,
+  cluster,
 }: SolanaPythStudioProps) {
   const { dict } = useI18n();
-  const { rpc, submitInstructions, solanaClockNow, solanaWallet } = useSolana();
+  const solana = useSolana();
+  const { rpc, submitInstructions, solanaWallet, activeCluster } = solana;
+  const targetCluster = cluster ?? activeCluster;
+  const clusterRpc =
+    typeof solana.getRpcForCluster === "function"
+      ? solana.getRpcForCluster(targetCluster)
+      : targetCluster === activeCluster
+        ? rpc
+        : new SolanaRpcClient({ url: getSolanaRpcUrl(targetCluster) });
+  const { clockNow: solanaClockNow } = useSolanaClockSafe(cluster);
 
   const [priceUpdateAccount, setPriceUpdateAccount] = useState("");
   const [inspecting, setInspecting] = useState(false);
@@ -97,6 +201,20 @@ export function SolanaPythStudio({
   const parsedAccount = parseSolanaPubkey(priceUpdateAccount);
   const isTouchMode = config.mode === "TouchGte" || config.mode === "TouchLte";
   const isExpiryMode = !isTouchMode;
+  const isNoTouchMode = isTouchMode && !isTouchClaim;
+  const inspectedValid =
+    inspected !== null && isValidPythPriceUpdateForConfig(inspected, config);
+  const inspectedExpo =
+    inspected !== null
+      ? (inspected as { exponent?: number }).exponent ?? inspected.expo
+      : null;
+  const inspectedDisplayExpo = inspectedExpo ?? inspected?.expo;
+  const canFormatInspected =
+    inspected !== null &&
+    typeof inspected.price === "bigint" &&
+    typeof inspected.conf === "bigint" &&
+    typeof inspectedDisplayExpo === "number" &&
+    Number.isInteger(inspectedDisplayExpo);
   const expiryNotReached =
     isExpiryMode && solanaClockNow !== null && solanaClockNow < expiry;
   const deadlinePassed =
@@ -105,7 +223,7 @@ export function SolanaPythStudio({
   const feedSymbol = formatPythFeedSymbol(config.feedId).label;
 
   const crossingAnchorValid =
-    inspected !== null && isExpiryMode
+    inspected !== null && inspectedValid && isExpiryMode
       ? isValidExpiryCrossingAnchor({
           prevPublishTime: inspected.prevPublishTime,
           publishTime: inspected.publishTime,
@@ -114,23 +232,29 @@ export function SolanaPythStudio({
         })
       : false;
   const predictedOutcome =
-    inspected !== null && isExpiryMode
+    inspected !== null && inspectedValid && isExpiryMode
       ? resolveExpiryPrediction(config, inspected.price)
       : null;
   const touchWindowValid =
-    inspected !== null && isTouchMode
+    inspected !== null && inspectedValid && isTouchMode
       ? inspected.publishTime >= observationStart &&
         inspected.publishTime <= expiry
       : false;
   const touchConditionMet =
-    inspected !== null && isTouchMode
+    inspected !== null && inspectedValid && isTouchMode
       ? formatTouchCondition(config, inspected.price)
       : false;
+  const touchChallengeWindowValid =
+    config.touchChallengeWindow >= 0n &&
+    config.touchChallengeWindow <= MAX_INT64;
+  const challengeEnd = expiry + config.touchChallengeWindow;
   const noTouchReady =
-    isTouchMode &&
-    !isTouchClaim &&
+    isNoTouchMode &&
+    touchChallengeWindowValid &&
     solanaClockNow !== null &&
-    solanaClockNow >= expiry + config.touchChallengeWindow;
+    solanaClockNow >= expiry &&
+    solanaClockNow >= challengeEnd &&
+    solanaClockNow <= resolveDeadline;
 
   const handleInspect = async () => {
     setInspectError(null);
@@ -144,7 +268,7 @@ export function SolanaPythStudio({
     }
     setInspecting(true);
     try {
-      const info = await rpc.getAccountInfo(parsed);
+      const info = await clusterRpc.getAccountInfo(parsed);
       if (
         info === null ||
         info.owner !== PYTH_SOLANA_RECEIVER_PROGRAM_ID ||
@@ -155,6 +279,11 @@ export function SolanaPythStudio({
         return;
       }
       const decoded = decodePriceUpdateV2(info.data);
+      if (!isValidPythPriceUpdateForConfig(decoded, config)) {
+        setInspected(null);
+        setInspectError(dict.errors.solana.InvalidPythAccount);
+        return;
+      }
       setInspected(decoded);
     } catch {
       setInspected(null);
@@ -164,32 +293,48 @@ export function SolanaPythStudio({
     }
   };
 
-  const proofValidForMode =
-    inspected !== null &&
-    parsedAccount !== null &&
-    (isExpiryMode
-      ? crossingAnchorValid
-      : isTouchClaim
-        ? touchWindowValid && touchConditionMet
-        : true);
+  const walletPublicKey =
+    typeof solanaWallet?.publicKey === "string" &&
+    solanaWallet.publicKey.length > 0
+      ? solanaWallet.publicKey
+      : null;
+  const proofValidForMode = isNoTouchMode
+    ? true
+    : inspected !== null &&
+      inspectedValid &&
+      parsedAccount !== null &&
+      (isExpiryMode
+        ? crossingAnchorValid
+        : touchWindowValid && touchConditionMet);
 
-  const canSubmit =
-    writeAllowed &&
-    !submitting &&
-    proofValidForMode &&
-    solanaClockNow !== null &&
-    !deadlinePassed &&
-    !expiryNotReached &&
-    (isTouchMode && !isTouchClaim ? noTouchReady : true);
+  const canSubmit = isNoTouchMode
+    ? writeAllowed &&
+      !submitting &&
+      walletPublicKey !== null &&
+      solanaClockNow !== null &&
+      solanaClockNow >= expiry &&
+      solanaClockNow >= challengeEnd &&
+      solanaClockNow <= resolveDeadline &&
+      noTouchReady
+    : writeAllowed &&
+      !submitting &&
+      proofValidForMode &&
+      solanaClockNow !== null &&
+      !deadlinePassed &&
+      !expiryNotReached;
 
   const handleSubmit = async () => {
     setTxError(null);
     setTxSuccess(false);
-    if (!canSubmit || parsedAccount === null) return;
-    if (!solanaWallet?.publicKey) {
+    if (!canSubmit) return;
+    if (walletPublicKey === null) {
       setTxError(dict.solana.tx.notConnected);
       return;
     }
+    const proofAccount = isNoTouchMode
+      ? parseSolanaPubkey(priceUpdateAccount) ?? marketPda
+      : parsedAccount;
+    if (proofAccount === null) return;
     const outcomeOrFlag = isExpiryMode ? 0 : isTouchClaim ? 1 : 0;
     setSubmitting(true);
     try {
@@ -198,20 +343,20 @@ export function SolanaPythStudio({
           ? buildResolveBetInstruction({
               programId,
               betPda: marketPda,
-              proofAccount: parsedAccount,
+              proofAccount,
               args: { outcomeOrFlag },
             })
           : buildResolvePoolInstruction({
               programId,
               poolPda: marketPda,
-              proofAccount: parsedAccount,
+              proofAccount,
               args: { outcomeOrFlag },
             });
-      await submitInstructions([instruction]);
+      await submitInstructions([instruction], cluster ? { cluster } : undefined);
       setTxSuccess(true);
       await onResolved?.();
     } catch (error) {
-      setTxError(decodeSolanaOpenBetError(error, dict));
+      setTxError(decodeSolanaOpenBetError(error, dict, programId));
     } finally {
       setSubmitting(false);
     }
@@ -294,7 +439,9 @@ export function SolanaPythStudio({
             </div>
             {!isTouchClaim && !noTouchReady ? (
               <InlineAlert tone="plain">
-                {dict.errors.solana.TouchChallengeWindowActive}
+                {touchChallengeWindowValid
+                  ? dict.errors.solana.TouchChallengeWindowActive
+                  : dict.errors.solana.InvalidPythConfig}
               </InlineAlert>
             ) : null}
           </div>
@@ -339,23 +486,37 @@ export function SolanaPythStudio({
           <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
             <dl>
               <DataRow label={dict.solana.pyth.observedPriceLabel}>
-                {formatPythPrice(inspected.price, inspected.expo)}
+                {canFormatInspected
+                  ? formatPythPrice(inspected.price, inspectedDisplayExpo as number)
+                  : String(inspected.price ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.observedConfLabel}>
-                {`${formatPythPrice(inspected.conf, inspected.expo)} (${inspected.conf.toString()})`}
+                {canFormatInspected
+                  ? `${formatPythPrice(inspected.conf, inspectedDisplayExpo as number)} (${String(inspected.conf)})`
+                  : String(inspected.conf ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.observedExpoLabel}>
-                {String(inspected.expo)}
+                {String(inspectedDisplayExpo ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.publishTimeLabel}>
-                {`${formatUtcTimestamp(inspected.publishTime)} (${inspected.publishTime.toString()})`}
+                {inspected.publishTime !== null &&
+                inspected.publishTime !== undefined
+                  ? `${formatUtcTimestamp(inspected.publishTime)} (${String(inspected.publishTime)})`
+                  : ""}
               </DataRow>
               <DataRow label={dict.solana.pyth.prevPublishTimeLabel}>
-                {`${formatUtcTimestamp(inspected.prevPublishTime)} (${inspected.prevPublishTime.toString()})`}
+                {inspected.prevPublishTime !== null &&
+                inspected.prevPublishTime !== undefined
+                  ? `${formatUtcTimestamp(inspected.prevPublishTime)} (${String(inspected.prevPublishTime)})`
+                  : ""}
               </DataRow>
             </dl>
 
-            {isExpiryMode ? (
+            {!inspectedValid ? (
+              <InlineAlert tone="strong">
+                {dict.errors.solana.InvalidPythAccount}
+              </InlineAlert>
+            ) : isExpiryMode ? (
               <div className="space-y-2">
                 <InlineAlert tone="plain">
                   {crossingAnchorValid

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import {
   classifyPythFeed,
+  getSolanaRpcUrl,
   type SolanaCluster,
   type SolanaProgramVerification,
 } from "../../config/solana";
@@ -21,7 +22,7 @@ import {
   type ResolverSpec,
 } from "../../solana/codecs";
 import { deriveAssociatedTokenAddress } from "../../solana/pda";
-import type { SplTokenAccountBalance } from "../../solana/rpc";
+import { SolanaRpcClient, type SplTokenAccountBalance } from "../../solana/rpc";
 import { shortenAddress } from "../guards";
 import { useSolana, type SolanaProgramImmutabilityStatus } from "./SolanaProvider";
 
@@ -108,6 +109,7 @@ export function reduceSolanaRecipientAtaState(
 
 export interface SolanaMarketGateInput {
   cluster: SolanaCluster;
+  activeCluster?: SolanaCluster;
   programVerification: SolanaProgramVerification;
   unverifiedProgramAck: boolean;
   programImmutability: SolanaProgramImmutabilityStatus | null;
@@ -141,12 +143,19 @@ export function requiresUpgradeableProgramAck(
       immutability.rpcError !== null ||
       !immutability.exists ||
       !immutability.executable ||
-      immutability.upgradeAuthority !== null)
+      !immutability.isImmutable)
   );
 }
 
 /** Fail-closed write gate covering program, immutability, and Pyth feed risks. */
 export function canWriteAgainstSolanaMarket(input: SolanaMarketGateInput): boolean {
+  if (
+    input.activeCluster !== undefined &&
+    input.activeCluster !== input.cluster
+  ) {
+    return false;
+  }
+
   if (
     input.programVerification === "unverified-program" &&
     !input.unverifiedProgramAck
@@ -168,12 +177,19 @@ export function canWriteAgainstSolanaMarket(input: SolanaMarketGateInput): boole
     if (
       immutability === null ||
       immutability.checking ||
-      immutability.rpcError !== null
+      immutability.rpcError !== null ||
+      !immutability.exists ||
+      !immutability.executable
     ) {
       return false;
     }
-    if (immutability.upgradeAuthority !== null && !input.upgradeableProgramAck) {
-      return false;
+    if (!immutability.isImmutable) {
+      if (immutability.upgradeAuthority === null) {
+        return false;
+      }
+      if (!input.upgradeableProgramAck) {
+        return false;
+      }
     }
   }
 
@@ -504,16 +520,53 @@ const EMPTY_SPL_MINT_STATE: SplMintInternalState = {
 };
 
 /**
+ * Picks a single SPL token account that can cover `requiredAmount`. The
+ * owner's derived ATA wins when funded; otherwise the highest funded account
+ * is selected, or null when no single account covers the amount.
+ */
+export function selectSplFundingTokenAccount(
+  accounts: readonly SplTokenAccountBalance[],
+  derivedAta: string | null,
+  requiredAmount: bigint,
+): string | null {
+  if (requiredAmount <= 0n) return null;
+  if (derivedAta !== null) {
+    const derivedEntry = accounts.find(
+      (entry) =>
+        entry.tokenAccount === derivedAta && entry.amount >= requiredAmount,
+    );
+    if (derivedEntry) return derivedAta;
+  }
+  let highest: SplTokenAccountBalance | null = null;
+  for (const entry of accounts) {
+    if (entry.amount < requiredAmount) continue;
+    if (highest === null || entry.amount > highest.amount) {
+      highest = entry;
+    }
+  }
+  return highest?.tokenAccount ?? null;
+}
+
+/**
  * Reads live Classic SPL mint metadata (and, when `ownerPubkey` is connected,
  * the owner's aggregated token balance/accounts). Any change to `mintInput`,
- * `ownerPubkey`, or `activeCluster` immediately clears stale metadata so a
- * previous mint's decimals can never mis-scale stake inputs.
+ * `ownerPubkey`, or the resolved target cluster immediately clears stale
+ * metadata so a previous mint's decimals can never mis-scale stake inputs.
  */
 export function useSplMintState(
   mintInput: string,
   ownerPubkey: string | null,
+  targetCluster?: SolanaCluster,
 ): SolanaSplMintState {
-  const { rpc, activeCluster } = useSolana();
+  const solana = useSolana();
+  const { rpc, activeCluster } = solana;
+  const cluster = targetCluster ?? activeCluster;
+  const clusterRpc =
+    typeof solana.getRpcForCluster === "function"
+      ? solana.getRpcForCluster(cluster)
+      : cluster === activeCluster
+        ? rpc
+        : new SolanaRpcClient({ url: getSolanaRpcUrl(cluster) });
   const [refreshKey, setRefreshKey] = useState(0);
   const [state, setState] = useState<SplMintInternalState>(EMPTY_SPL_MINT_STATE);
 
@@ -532,19 +585,42 @@ export function useSplMintState(
     void (async () => {
       try {
         if (owner !== null) {
-          const result = await rpc.getSplMintAndBalance(mint, owner);
+          const result = await clusterRpc.getSplMintAndBalance(mint, owner);
           if (cancelled) return;
+          let derivedAta: string | null = null;
+          try {
+            derivedAta = deriveAssociatedTokenAddress(owner, mint);
+          } catch {
+            derivedAta = null;
+          }
+          const derivedEntry =
+            derivedAta !== null
+              ? result.accounts.find(
+                  (entry) =>
+                    entry.tokenAccount === derivedAta && entry.amount > 0n,
+                )
+              : undefined;
+          let highest: SplTokenAccountBalance | null = null;
+          for (const entry of result.accounts) {
+            if (highest === null || entry.amount > highest.amount) {
+              highest = entry;
+            }
+          }
           setState({
             mint: result.mint,
             decimals: result.decimals,
             totalAmount: result.totalAmount,
-            primaryTokenAccount: result.accounts[0]?.tokenAccount ?? null,
+            primaryTokenAccount:
+              derivedEntry?.tokenAccount ??
+              highest?.tokenAccount ??
+              result.accounts[0]?.tokenAccount ??
+              null,
             accounts: result.accounts,
             isLoading: false,
             error: null,
           });
         } else {
-          const info = await rpc.getSplMint(mint);
+          const info = await clusterRpc.getSplMint(mint);
           if (cancelled) return;
           setState({
             mint: info.mint,
@@ -568,7 +644,7 @@ export function useSplMintState(
     return () => {
       cancelled = true;
     };
-  }, [mintInput, ownerPubkey, activeCluster, refreshKey]);
+  }, [mintInput, ownerPubkey, activeCluster, cluster, refreshKey]);
 
   return {
     parsedMint,

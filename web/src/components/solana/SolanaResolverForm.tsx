@@ -8,7 +8,7 @@ import {
   PYTH_SOLANA_RECEIVER_PROGRAM_ID,
   classifyPythFeed,
 } from "../../config/solana";
-import { formatTemplate } from "../../i18n";
+import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import { formatPythPrice } from "../../lib/links";
 import { parseTokenAmount } from "../../lib/math";
 import { parseSolanaPubkey } from "../../solana/base58";
@@ -96,6 +96,7 @@ export interface SolanaResolverResolutionContext {
   numOutcomes: number;
   expiry: bigint | null;
   resolveDeadline: bigint | null;
+  dict?: TranslationDictionary;
 }
 
 export function createInitialSolanaResolverFormState(): SolanaResolverFormState {
@@ -257,6 +258,18 @@ function failure(errorMessage: string): SolanaResolverResolution {
     resolver: null,
     errorMessage,
   };
+}
+
+const INVALID_PYTH_CONFIG_FALLBACK =
+  "The Pyth price configuration is invalid (target, confidence, staleness, or window).";
+
+function invalidPythConfigFailure(
+  context: SolanaResolverResolutionContext,
+): SolanaResolverResolution {
+  return failure(
+    context.dict?.errors.solana.InvalidPythConfig ??
+      INVALID_PYTH_CONFIG_FALLBACK,
+  );
 }
 
 /**
@@ -421,6 +434,9 @@ export function resolveSolanaResolverForm(
   }
 
   const maxStaleness = parseUintBigInt(state.maxStaleness);
+  if (maxStaleness !== null && maxStaleness > MAX_INT64) {
+    return invalidPythConfigFailure(context);
+  }
   if (
     maxStaleness === null ||
     maxStaleness < 60n ||
@@ -429,19 +445,22 @@ export function resolveSolanaResolverForm(
     return failure("The maximum price staleness must be at least 60 seconds.");
   }
 
+  const parsedTouchWindow = parseUintBigInt(state.touchChallengeWindow);
+  if (parsedTouchWindow !== null && parsedTouchWindow > MAX_INT64) {
+    return invalidPythConfigFailure(context);
+  }
   let touchChallengeWindow = 0n;
   if (isTouchMode(mode)) {
-    const parsedWindow = parseUintBigInt(state.touchChallengeWindow);
     if (
-      parsedWindow === null ||
-      parsedWindow < 3600n ||
-      parsedWindow > MAX_UINT64
+      parsedTouchWindow === null ||
+      parsedTouchWindow < 3600n ||
+      parsedTouchWindow > MAX_UINT64
     ) {
       return failure(
         "The touch challenge window is invalid for the selected mode or deadline.",
       );
     }
-    touchChallengeWindow = parsedWindow;
+    touchChallengeWindow = parsedTouchWindow;
   }
   if (expiry + touchChallengeWindow > resolveDeadline) {
     return failure(
@@ -518,8 +537,9 @@ export function SolanaResolverForm({
         numOutcomes,
         expiry,
         resolveDeadline,
+        dict,
       }),
-    [value, numOutcomes, expiry, resolveDeadline],
+    [value, numOutcomes, expiry, resolveDeadline, dict],
   );
 
   const resolutionKey = useMemo(
@@ -614,7 +634,10 @@ export function SolanaResolverForm({
     }
     setInspectingSet(true);
     try {
-      const set = await rpc.getWitnessSetAccount(pda);
+      const set =
+        programId !== null
+          ? await rpc.getWitnessSetAccount(pda, programId)
+          : await rpc.getWitnessSetAccount(pda);
       if (set === null) {
         setSetInspectError(dict.common.notFound);
         return;
@@ -635,7 +658,7 @@ export function SolanaResolverForm({
         )}`,
       );
     } catch (error) {
-      setSetInspectError(decodeSolanaOpenBetError(error, dict));
+      setSetInspectError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
     } finally {
       setInspectingSet(false);
     }
@@ -686,7 +709,7 @@ export function SolanaResolverForm({
         context.seed,
       );
     } catch (error) {
-      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      setBuilderError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
       return;
     }
     setBuilderBusy(true);
@@ -710,7 +733,7 @@ export function SolanaResolverForm({
       });
       setBuilderNotice(dict.solana.tx.success);
     } catch (error) {
-      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      setBuilderError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
     } finally {
       setBuilderBusy(false);
     }
@@ -734,7 +757,7 @@ export function SolanaResolverForm({
         context.seed,
       );
     } catch (error) {
-      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      setBuilderError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
       return;
     }
     setBuilderBusy(true);
@@ -758,7 +781,7 @@ export function SolanaResolverForm({
       });
       setBuilderNotice(dict.solana.tx.success);
     } catch (error) {
-      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      setBuilderError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
     } finally {
       setBuilderBusy(false);
     }
@@ -815,7 +838,7 @@ export function SolanaResolverForm({
       });
       setBuilderNotice(dict.solana.witness.frozenLabel);
     } catch (error) {
-      setBuilderError(decodeSolanaOpenBetError(error, dict));
+      setBuilderError(decodeSolanaOpenBetError(error, dict, programId ?? undefined));
     } finally {
       setBuilderBusy(false);
     }
