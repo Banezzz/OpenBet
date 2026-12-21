@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -113,6 +113,26 @@ function writeBroadcastFile(
   const filePath = path.join(dir, "run-latest.json");
   fs.writeFileSync(filePath, JSON.stringify(broadcast, null, 2), "utf8");
   return filePath;
+}
+
+function runSyncCli(
+  args: string[],
+  cwd: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [SCRIPT_PATH, ...args], { cwd });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("close", (code) => resolve({ code: code ?? -1, stdout, stderr }));
+  });
 }
 
 function checksummedContracts() {
@@ -385,6 +405,141 @@ describe("sync-deployment", () => {
     expect(merged["10"]).toEqual(existingChain10);
     expect(merged["8453"]).toEqual(baseRun.entry);
     expect(() => mergeDeploymentRegistry([], 8453, baseRun.entry)).toThrow(/JSON object/i);
+  });
+
+  it("rejects symlinked ancestor directories for broadcast inputs and registry outputs", () => {
+    const repoRoot = makeTempRepo();
+    const outsideRoot = makeTempRepo();
+    const outsideBroadcastDir = path.join(outsideRoot, "broadcast");
+    const outsideRunDir = path.join(outsideBroadcastDir, "DeployOpenBet.s.sol", "8453");
+    fs.mkdirSync(outsideRunDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(outsideRunDir, "run-latest.json"),
+      JSON.stringify(makeBroadcast(8453), null, 2),
+      "utf8",
+    );
+    fs.symlinkSync(outsideBroadcastDir, path.join(repoRoot, "broadcast"));
+
+    expect(() =>
+      syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" }),
+    ).toThrow(/symbolic link/i);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+
+    const repoRoot2 = makeTempRepo();
+    const outsideWebDir = path.join(makeTempRepo(), "web");
+    fs.mkdirSync(path.join(outsideWebDir, "src", "config"), { recursive: true });
+    writeBroadcastFile(repoRoot2, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    fs.symlinkSync(outsideWebDir, path.join(repoRoot2, "web"));
+
+    expect(() =>
+      syncDeployment({ repoRoot: repoRoot2, chainId: 8453, script: "DeployOpenBet.s.sol" }),
+    ).toThrow(/symbolic link/i);
+    expect(fs.existsSync(path.join(outsideWebDir, "src", "config", "deployments.json"))).toBe(false);
+    expect(fs.existsSync(path.join(repoRoot2, "deployments", "8453.json"))).toBe(false);
+  });
+
+  it.skipIf(typeof process.getuid === "function" && process.getuid() === 0)(
+    "rolls back canonical output when staging the registry fails",
+    () => {
+      const repoRoot = makeTempRepo();
+      writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+      const configDir = path.join(repoRoot, "web", "src", "config");
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.chmodSync(configDir, 0o555);
+
+      try {
+        expect(() =>
+          syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" }),
+        ).toThrow();
+        expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+        expect(fs.existsSync(path.join(repoRoot, "deployments", ".sync-deployment.lock"))).toBe(false);
+        expect(fs.readdirSync(path.join(repoRoot, "deployments"))).toEqual([]);
+      } finally {
+        fs.chmodSync(configDir, 0o755);
+      }
+
+      const priorRepoRoot = makeTempRepo();
+      writeBroadcastFile(priorRepoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+      const priorDeploymentsDir = path.join(priorRepoRoot, "deployments");
+      fs.mkdirSync(priorDeploymentsDir, { recursive: true });
+      const priorCanonicalPath = path.join(priorDeploymentsDir, "8453.json");
+      const priorContent = '{"chainId":8453,"marker":"prior"}\n';
+      fs.writeFileSync(priorCanonicalPath, priorContent, "utf8");
+      const priorConfigDir = path.join(priorRepoRoot, "web", "src", "config");
+      fs.mkdirSync(priorConfigDir, { recursive: true });
+      fs.chmodSync(priorConfigDir, 0o555);
+
+      try {
+        expect(() =>
+          syncDeployment({ repoRoot: priorRepoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" }),
+        ).toThrow();
+        expect(fs.readFileSync(priorCanonicalPath, "utf8")).toBe(priorContent);
+        expect(fs.existsSync(path.join(priorConfigDir, "deployments.json"))).toBe(false);
+        expect(fs.existsSync(path.join(priorDeploymentsDir, ".sync-deployment.lock"))).toBe(false);
+      } finally {
+        fs.chmodSync(priorConfigDir, 0o755);
+      }
+    },
+  );
+
+  it("serializes concurrent multi-chain syncs and releases the lock", async () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+
+    const [baseRun, opRun] = await Promise.all([
+      runSyncCli(["--repo-root", repoRoot, "--chain", "8453", "--script", "DeployOpenBet.s.sol"], repoRoot),
+      runSyncCli(["--repo-root", repoRoot, "--chain", "10", "--script", "DeployOpenBet.s.sol"], repoRoot),
+    ]);
+    expect(baseRun.code, baseRun.stderr).toBe(0);
+    expect(opRun.code, opRun.stderr).toBe(0);
+
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(Object.keys(registry).sort()).toEqual(["10", "8453"]);
+    expect(registry["8453"].contracts).toEqual(checksummedContracts());
+    expect(registry["10"].contracts).toEqual(checksummedContracts());
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "10.json"))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", ".sync-deployment.lock"))).toBe(false);
+  });
+
+  it("recovers from a stale lock left by a dead process", () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    const lockPath = path.join(deploymentsDir, ".sync-deployment.lock");
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({ pid: 999999, createdAt: Date.now() - 60_000 })}\n`,
+      "utf8",
+    );
+
+    const result = syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" });
+    expect(result.chainId).toBe(8453);
+    expect(fs.existsSync(lockPath)).toBe(false);
+    const registry = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
+    expect(registry["8453"]).toEqual(result.entry);
+  });
+
+  it("rejects CREATE transactions without hash or contractAddress instead of matching by receipt order", () => {
+    const broadcast = makeBroadcast(8453);
+    for (const tx of broadcast.transactions) {
+      delete tx.hash;
+      delete tx.contractAddress;
+    }
+    broadcast.receipts = [...broadcast.receipts].reverse();
+    expect(() => parseBroadcastDeployment(broadcast)).toThrow(
+      /missing both transaction hash and contractAddress/i,
+    );
+
+    const addressOnly = makeBroadcast(8453);
+    for (const tx of addressOnly.transactions) {
+      delete tx.hash;
+    }
+    addressOnly.receipts = [...addressOnly.receipts].reverse();
+    expect(parseBroadcastDeployment(addressOnly).contracts).toEqual(checksummedContracts());
   });
 
   it("builds deterministic sorted JSON and validates broadcast chain consistency", () => {

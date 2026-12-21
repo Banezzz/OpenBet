@@ -69,7 +69,7 @@ function isCreateTransaction(tx) {
   return type === "CREATE" || type === "CREATE2";
 }
 
-function findMatchingReceipt(tx, index, receipts) {
+function findMatchingReceipt(tx, receipts, label) {
   const txHash =
     typeof tx.hash === "string" && tx.hash.length > 0
       ? tx.hash
@@ -97,15 +97,13 @@ function findMatchingReceipt(tx, index, receipts) {
     );
   }
 
-  if (Number.isInteger(index) && index >= 0 && index < receipts.length && isPlainObject(receipts[index])) {
-    return receipts[index];
-  }
-
-  return undefined;
+  throw new Error(
+    `CREATE transaction for ${label} is missing both transaction hash and contractAddress`,
+  );
 }
 
-function validateCreateTransaction(tx, index, receipts, label) {
-  const receipt = findMatchingReceipt(tx, index, receipts);
+function validateCreateTransaction(tx, receipts, label) {
+  const receipt = findMatchingReceipt(tx, receipts, label);
   if (!receipt) {
     throw new Error(`Missing matching receipt for ${label} CREATE transaction`);
   }
@@ -141,12 +139,12 @@ function extractMocks(transactions, receipts) {
   const tokenAddresses = [];
   const feedAddresses = [];
 
-  transactions.forEach((tx, index) => {
+  transactions.forEach((tx) => {
     if (!isCreateTransaction(tx)) return;
     if (tx.contractName === MOCK_TOKEN_CONTRACT) {
-      tokenAddresses.push(validateCreateTransaction(tx, index, receipts, MOCK_TOKEN_CONTRACT));
+      tokenAddresses.push(validateCreateTransaction(tx, receipts, MOCK_TOKEN_CONTRACT));
     } else if (tx.contractName === MOCK_PRICE_FEED_CONTRACT) {
-      feedAddresses.push(validateCreateTransaction(tx, index, receipts, MOCK_PRICE_FEED_CONTRACT));
+      feedAddresses.push(validateCreateTransaction(tx, receipts, MOCK_PRICE_FEED_CONTRACT));
     }
   });
 
@@ -191,19 +189,19 @@ export function parseBroadcastDeployment(broadcast, { chainId: expectedChainId }
   const contracts = {};
   for (const { contractName, key } of REQUIRED_CONTRACTS) {
     const matching = [];
-    broadcast.transactions.forEach((tx, index) => {
+    for (const tx of broadcast.transactions) {
       if (isCreateTransaction(tx) && tx.contractName === contractName) {
-        matching.push({ tx, index });
+        matching.push(tx);
       }
-    });
+    }
 
     if (matching.length === 0) {
       throw new Error(`Broadcast is missing a CREATE/CREATE2 transaction for ${contractName}`);
     }
 
     let address = null;
-    for (const { tx, index } of matching) {
-      address = validateCreateTransaction(tx, index, broadcast.receipts, contractName);
+    for (const tx of matching) {
+      address = validateCreateTransaction(tx, broadcast.receipts, contractName);
     }
     contracts[key] = address;
   }
@@ -309,29 +307,67 @@ export function stringifySortedJson(value) {
   return `${JSON.stringify(sortJsonValue(value), null, 2)}\n`;
 }
 
-function assertNotSymlink(targetPath, label) {
-  let stat;
+const SYNC_LOCK_FILE = ".sync-deployment.lock";
+const SYNC_LOCK_TIMEOUT_MS = 5000;
+const SYNC_LOCK_STALE_MS = 30_000;
+const SYNC_LOCK_POLL_MS = 25;
+
+function lstatIfExists(targetPath) {
   try {
-    stat = fs.lstatSync(targetPath);
+    return fs.lstatSync(targetPath);
   } catch (error) {
-    if (error && error.code === "ENOENT") return;
+    if (error && error.code === "ENOENT") return null;
     throw error;
-  }
-  if (stat.isSymbolicLink()) {
-    throw new Error(`${label} must not be a symbolic link: ${targetPath}`);
   }
 }
 
-function readJsonFile(filePath, label) {
-  assertNotSymlink(filePath, label);
-  let stat;
-  try {
-    stat = fs.lstatSync(filePath);
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      throw new Error(`${label} not found: ${filePath}`);
+function assertNoSymlinkChain(rootDir, targetPath, label) {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+
+  const rootStat = lstatIfExists(resolvedRoot);
+  if (rootStat && rootStat.isSymbolicLink()) {
+    throw new Error(`${label} must not traverse a symbolic link: ${resolvedRoot}`);
+  }
+
+  const rel = path.relative(resolvedRoot, resolvedTarget);
+  if (rel === "") return;
+  if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+    let current = resolvedRoot;
+    for (const segment of rel.split(path.sep).filter(Boolean)) {
+      current = path.join(current, segment);
+      const stat = lstatIfExists(current);
+      if (!stat) break;
+      if (stat.isSymbolicLink()) {
+        throw new Error(`${label} must not traverse a symbolic link: ${current}`);
+      }
     }
-    throw error;
+    return;
+  }
+
+  // Targets explicitly outside the repo root still reject symlinked leaves and
+  // their two nearest ancestors without inspecting OS-level symlinks above tmpdir.
+  const candidates = [
+    resolvedTarget,
+    path.dirname(resolvedTarget),
+    path.dirname(path.dirname(resolvedTarget)),
+  ];
+  for (const candidate of candidates) {
+    const stat = lstatIfExists(candidate);
+    if (stat && stat.isSymbolicLink()) {
+      throw new Error(`${label} must not traverse a symbolic link: ${candidate}`);
+    }
+  }
+}
+
+function readJsonFile(filePath, label, repoRoot) {
+  assertNoSymlinkChain(repoRoot, filePath, label);
+  const stat = lstatIfExists(filePath);
+  if (!stat) {
+    throw new Error(`${label} not found: ${filePath}`);
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`${label} must not traverse a symbolic link: ${filePath}`);
   }
   if (!stat.isFile()) {
     throw new Error(`${label} is not a regular file: ${filePath}`);
@@ -350,10 +386,10 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function writeJsonAtomic(targetPath, content) {
-  assertNotSymlink(targetPath, "Output file");
+function stageTempFile(targetPath, content, repoRoot) {
+  assertNoSymlinkChain(repoRoot, targetPath, "Output file");
   const directory = path.dirname(targetPath);
-  assertNotSymlink(directory, "Output directory");
+  assertNoSymlinkChain(repoRoot, directory, "Output directory");
   fs.mkdirSync(directory, { recursive: true });
   const tempPath = path.join(
     directory,
@@ -361,12 +397,220 @@ function writeJsonAtomic(targetPath, content) {
   );
   try {
     fs.writeFileSync(tempPath, content, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    return tempPath;
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup; preserve the original error.
+    }
+    throw error;
+  }
+}
+
+function writeJsonAtomic(targetPath, content, repoRoot) {
+  assertNoSymlinkChain(repoRoot, targetPath, "Output file");
+  const tempPath = stageTempFile(targetPath, content, repoRoot);
+  try {
     fs.renameSync(tempPath, targetPath);
   } catch (error) {
     try {
       fs.rmSync(tempPath, { force: true });
     } catch {
       // Best-effort cleanup; preserve the original error.
+    }
+    throw error;
+  }
+}
+
+function sleepSync(ms) {
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(signal, 0, 0, ms);
+}
+
+function readLockMetadata(lockPath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    if (!isPlainObject(parsed)) return null;
+    const pid =
+      typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0
+        ? parsed.pid
+        : null;
+    const createdAt =
+      typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
+        ? parsed.createdAt
+        : null;
+    if (pid === null) return null;
+    return { pid, createdAt };
+  } catch {
+    return null;
+  }
+}
+
+function isProcessMissing(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return Boolean(error && error.code === "ESRCH");
+  }
+}
+
+function acquireSyncLock(lockPath, label) {
+  const deadline = Date.now() + SYNC_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockPath, "wx", 0o600);
+      try {
+        fs.writeSync(fd, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`);
+        fs.closeSync(fd);
+      } catch (error) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close failure while cleaning up.
+        }
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // Preserve the original write error.
+        }
+        throw error;
+      }
+      return;
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") throw error;
+
+      const stat = lstatIfExists(lockPath);
+      if (!stat) continue;
+      if (stat.isSymbolicLink()) {
+        throw new Error(`${label} must not traverse a symbolic link: ${lockPath}`);
+      }
+
+      const metadata = readLockMetadata(lockPath);
+      const createdAt = metadata?.createdAt ?? stat.mtimeMs;
+      const age = Date.now() - Math.min(createdAt, stat.mtimeMs);
+      if (age > SYNC_LOCK_STALE_MS && metadata && isProcessMissing(metadata.pid)) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch (removeError) {
+          if (!removeError || removeError.code !== "ENOENT") throw removeError;
+        }
+        continue;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out after ${SYNC_LOCK_TIMEOUT_MS}ms waiting for sync lock: ${lockPath}`);
+      }
+      sleepSync(SYNC_LOCK_POLL_MS);
+    }
+  }
+}
+
+function withSyncLock(lockPath, label, fn) {
+  acquireSyncLock(lockPath, label);
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // Best-effort lock release; preserve the critical-section result or error.
+    }
+  }
+}
+
+function readExistingRegistry(registryPath, repoRoot) {
+  assertNoSymlinkChain(repoRoot, path.dirname(registryPath), "Registry directory");
+  assertNoSymlinkChain(repoRoot, registryPath, "Deployment registry");
+  const stat = lstatIfExists(registryPath);
+  if (!stat) return {};
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Deployment registry must not traverse a symbolic link: ${registryPath}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`Deployment registry is not a regular file: ${registryPath}`);
+  }
+  const parsedRegistry = readJsonFile(registryPath, "Deployment registry", repoRoot);
+  if (!isPlainObject(parsedRegistry)) {
+    throw new Error(`Deployment registry must contain a JSON object keyed by chainId: ${registryPath}`);
+  }
+  return parsedRegistry;
+}
+
+function writeCanonicalAndRegistry({
+  canonicalPath,
+  canonicalContent,
+  registryPath,
+  registryContent,
+  repoRoot,
+}) {
+  assertNoSymlinkChain(repoRoot, canonicalPath, "Canonical deployment file");
+  assertNoSymlinkChain(repoRoot, path.dirname(canonicalPath), "Deployments directory");
+  assertNoSymlinkChain(repoRoot, registryPath, "Deployment registry");
+  assertNoSymlinkChain(repoRoot, path.dirname(registryPath), "Registry directory");
+
+  let hadPreviousCanonical = false;
+  let previousCanonicalBytes = null;
+  const existingCanonicalStat = lstatIfExists(canonicalPath);
+  if (existingCanonicalStat) {
+    if (existingCanonicalStat.isSymbolicLink()) {
+      throw new Error(`Canonical deployment file must not traverse a symbolic link: ${canonicalPath}`);
+    }
+    if (!existingCanonicalStat.isFile()) {
+      throw new Error(`Canonical deployment file is not a regular file: ${canonicalPath}`);
+    }
+    hadPreviousCanonical = true;
+    previousCanonicalBytes = fs.readFileSync(canonicalPath);
+  }
+
+  const canonicalTmp = stageTempFile(canonicalPath, canonicalContent, repoRoot);
+  let registryTmp;
+  try {
+    registryTmp = stageTempFile(registryPath, registryContent, repoRoot);
+  } catch (error) {
+    try {
+      fs.rmSync(canonicalTmp, { force: true });
+    } catch {
+      // Preserve the original staging error.
+    }
+    throw error;
+  }
+
+  try {
+    fs.renameSync(canonicalTmp, canonicalPath);
+  } catch (error) {
+    try {
+      fs.rmSync(canonicalTmp, { force: true });
+    } catch {
+      // Preserve the original rename error.
+    }
+    try {
+      fs.rmSync(registryTmp, { force: true });
+    } catch {
+      // Preserve the original rename error.
+    }
+    throw error;
+  }
+
+  try {
+    fs.renameSync(registryTmp, registryPath);
+  } catch (error) {
+    try {
+      fs.rmSync(registryTmp, { force: true });
+    } catch {
+      // Preserve the original rename error.
+    }
+    try {
+      if (hadPreviousCanonical && previousCanonicalBytes !== null) {
+        writeJsonAtomic(canonicalPath, previousCanonicalBytes, repoRoot);
+      } else {
+        fs.rmSync(canonicalPath, { force: true });
+      }
+    } catch (rollbackError) {
+      if (error && typeof error === "object" && error.cause === undefined) {
+        error.cause = rollbackError;
+      }
     }
     throw error;
   }
@@ -393,7 +637,11 @@ function resolveBroadcastPath({ repoRoot, broadcastPath, chainId, script }) {
     if (typeof broadcastPath !== "string" || broadcastPath.length === 0) {
       throw new Error("--broadcast requires a file path");
     }
-    return path.isAbsolute(broadcastPath) ? broadcastPath : path.resolve(process.cwd(), broadcastPath);
+    const resolved = path.isAbsolute(broadcastPath)
+      ? path.resolve(broadcastPath)
+      : path.resolve(process.cwd(), broadcastPath);
+    assertNoSymlinkChain(repoRoot, resolved, "Broadcast input");
+    return resolved;
   }
 
   if (chainId !== undefined && chainId !== null) {
@@ -403,6 +651,7 @@ function resolveBroadcastPath({ repoRoot, broadcastPath, chainId, script }) {
     for (const candidate of candidates) {
       const candidatePath = path.join(repoRoot, "broadcast", candidate, String(normalizedChainId), "run-latest.json");
       attempted.push(candidatePath);
+      assertNoSymlinkChain(repoRoot, candidatePath, "Broadcast input");
       let stat;
       try {
         stat = fs.lstatSync(candidatePath);
@@ -411,7 +660,7 @@ function resolveBroadcastPath({ repoRoot, broadcastPath, chainId, script }) {
         throw error;
       }
       if (stat.isSymbolicLink()) {
-        throw new Error(`Broadcast input must not be a symbolic link: ${candidatePath}`);
+        throw new Error(`Broadcast input must not traverse a symbolic link: ${candidatePath}`);
       }
       if (!stat.isFile()) continue;
       return candidatePath;
@@ -438,8 +687,8 @@ export function syncDeployment(options = {}) {
     script: options.script,
   });
 
-  assertNotSymlink(broadcastPath, "Broadcast input");
-  const broadcast = readJsonFile(broadcastPath, "Broadcast input");
+  assertNoSymlinkChain(repoRoot, broadcastPath, "Broadcast input");
+  const broadcast = readJsonFile(broadcastPath, "Broadcast input", repoRoot);
 
   const explicitChainId =
     options.chainId === undefined || options.chainId === null ? null : normalizeChainId(options.chainId);
@@ -458,31 +707,16 @@ export function syncDeployment(options = {}) {
   const registryPath = path.resolve(repoRoot, options.registryPath ?? "web/src/config/deployments.json");
   const canonicalPath = path.join(deploymentsDir, `${chainId}.json`);
 
-  assertNotSymlink(deploymentsDir, "Deployments directory");
-  assertNotSymlink(path.dirname(registryPath), "Registry directory");
-  assertNotSymlink(canonicalPath, "Canonical deployment file");
-  assertNotSymlink(registryPath, "Deployment registry");
+  // Validate every output path component before creating directories or writing anything.
+  assertNoSymlinkChain(repoRoot, deploymentsDir, "Deployments directory");
+  assertNoSymlinkChain(repoRoot, canonicalPath, "Canonical deployment file");
+  assertNoSymlinkChain(repoRoot, path.dirname(registryPath), "Registry directory");
+  assertNoSymlinkChain(repoRoot, registryPath, "Deployment registry");
 
-  let existingRegistry = {};
-  let registryStat;
-  try {
-    registryStat = fs.lstatSync(registryPath);
-  } catch (error) {
-    if (!error || error.code !== "ENOENT") throw error;
-  }
-  if (registryStat) {
-    if (registryStat.isSymbolicLink()) {
-      throw new Error(`Deployment registry must not be a symbolic link: ${registryPath}`);
-    }
-    if (!registryStat.isFile()) {
-      throw new Error(`Deployment registry is not a regular file: ${registryPath}`);
-    }
-    const parsedRegistry = readJsonFile(registryPath, "Deployment registry");
-    if (!isPlainObject(parsedRegistry)) {
-      throw new Error(`Deployment registry must contain a JSON object keyed by chainId: ${registryPath}`);
-    }
-    existingRegistry = parsedRegistry;
-  }
+  fs.mkdirSync(deploymentsDir, { recursive: true });
+  fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+
+  const lockPath = path.join(deploymentsDir, SYNC_LOCK_FILE);
 
   const updatedAt =
     options.updatedAt instanceof Date
@@ -498,17 +732,28 @@ export function syncDeployment(options = {}) {
     mockPriceFeed: parsed.mockPriceFeed,
     updatedAt,
   });
-
-  const mergedRegistry = mergeDeploymentRegistry(existingRegistry, chainId, entry);
   const canonicalContent = stringifySortedJson(entry);
-  const registryContent = stringifySortedJson(mergedRegistry);
 
-  assertNotSymlink(deploymentsDir, "Deployments directory");
-  assertNotSymlink(path.dirname(registryPath), "Registry directory");
-  fs.mkdirSync(deploymentsDir, { recursive: true });
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true });
-  writeJsonAtomic(canonicalPath, canonicalContent);
-  writeJsonAtomic(registryPath, registryContent);
+  const mergedRegistry = withSyncLock(lockPath, "Sync lock", () => {
+    assertNoSymlinkChain(repoRoot, deploymentsDir, "Deployments directory");
+    assertNoSymlinkChain(repoRoot, canonicalPath, "Canonical deployment file");
+    assertNoSymlinkChain(repoRoot, path.dirname(registryPath), "Registry directory");
+    assertNoSymlinkChain(repoRoot, registryPath, "Deployment registry");
+
+    // Read and merge inside the exclusive lock so concurrent chain syncs serialize
+    // cleanly and preserve each other's entries.
+    const existingRegistry = readExistingRegistry(registryPath, repoRoot);
+    const merged = mergeDeploymentRegistry(existingRegistry, chainId, entry);
+    const registryContent = stringifySortedJson(merged);
+    writeCanonicalAndRegistry({
+      canonicalPath,
+      canonicalContent,
+      registryPath,
+      registryContent,
+      repoRoot,
+    });
+    return merged;
+  });
 
   return {
     chainId,

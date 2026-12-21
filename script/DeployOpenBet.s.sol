@@ -106,7 +106,8 @@ contract DeployOpenBet is Script {
     }
 
     /// @dev Fails fast before deploying an immutable ChainlinkPriceResolver that would point at
-    ///      an EOA or a feed that reverts / has never started.
+    ///      an EOA, a feed that reverts / has never started, or a non-sequencer feed (such as a
+    ///      price feed whose `answer` is outside the Chainlink sequencer status domain {0, 1}).
     function _assertSequencerFeedHealthy(address feed) internal view {
         if (feed == address(0)) return;
         if (vm.envOr("SKIP_SEQUENCER_PREFLIGHT", false)) return;
@@ -118,8 +119,13 @@ contract DeployOpenBet is Script {
         (bool ok, bytes memory returnData) = feed.staticcall(abi.encodeCall(AggregatorV3Interface.latestRoundData, ()));
         if (!ok || returnData.length < 160) revert SequencerFeedCallFailed(feed);
 
-        try AggregatorV3Interface(feed).latestRoundData() returns (uint80, int256, uint256 startedAt, uint256, uint80) {
-            if (startedAt == 0) revert SequencerFeedCallFailed(feed);
+        try AggregatorV3Interface(feed).latestRoundData() returns (
+            uint80, int256 answer, uint256 startedAt, uint256, uint80
+        ) {
+            // L2 sequencer uptime feeds only report 0 (up) or 1 (down). Rejecting other
+            // answers prevents accidentally wiring a price feed (e.g. ETH/USD 3000e8) that
+            // would permanently revert resolution with SequencerDown().
+            if (startedAt == 0 || (answer != 0 && answer != 1)) revert SequencerFeedCallFailed(feed);
         } catch {
             revert SequencerFeedCallFailed(feed);
         }

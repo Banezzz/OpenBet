@@ -168,6 +168,39 @@ contract DeployOpenBetTest is Test {
         vm.expectRevert(abi.encodeWithSelector(DeployOpenBet.SequencerFeedCallFailed.selector, address(uninitialized)));
         deployer.deployWithFeed(address(uninitialized));
 
+        // Valid sequencer statuses: 0 = up, 1 = down, both with startedAt > 0.
+        MockSequencerUptimeFeed sequencerUp = new MockSequencerUptimeFeed();
+        sequencerUp.setStatus(0, block.timestamp);
+        DeployOpenBet.DeploymentResult memory upRes = deployer.deployWithFeed(address(sequencerUp));
+        assertEq(upRes.sequencerUptimeFeed, address(sequencerUp));
+        assertEq(
+            address(ChainlinkPriceResolver(upRes.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()),
+            address(sequencerUp)
+        );
+
+        MockSequencerUptimeFeed sequencerDown = new MockSequencerUptimeFeed();
+        sequencerDown.setStatus(1, block.timestamp);
+        DeployOpenBet.DeploymentResult memory downRes = deployer.deployWithFeed(address(sequencerDown));
+        assertEq(downRes.sequencerUptimeFeed, address(sequencerDown));
+
+        // Accidentally passing a price feed (e.g. ETH/USD answer = 3000e8) must be rejected.
+        MockSequencerUptimeFeed priceFeedAsSequencer = new MockSequencerUptimeFeed();
+        priceFeedAsSequencer.setStatus(int256(3000e8), block.timestamp);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployOpenBet.SequencerFeedCallFailed.selector, address(priceFeedAsSequencer)
+            )
+        );
+        deployer.deployWithFeed(address(priceFeedAsSequencer));
+
+        // Negative answers are also outside the sequencer status domain.
+        MockSequencerUptimeFeed negativeAnswer = new MockSequencerUptimeFeed();
+        negativeAnswer.setStatus(-1, block.timestamp);
+        vm.expectRevert(
+            abi.encodeWithSelector(DeployOpenBet.SequencerFeedCallFailed.selector, address(negativeAnswer))
+        );
+        deployer.deployWithFeed(address(negativeAnswer));
+
         // Explicit skip bypasses the preflight only (still useful for dry runs / test fixtures).
         vm.setEnv("SKIP_SEQUENCER_PREFLIGHT", "true");
         DeployOpenBet.DeploymentResult memory res = deployer.deployWithFeed(eoa);
