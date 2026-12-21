@@ -30,7 +30,7 @@ All program accounts start with an **8-byte ASCII magic discriminator**:
 | `WitnessSetAccount` | `*b"OBWSETv1"` | `["witness_set", creator, &set_seed_le_u64]` | Never once `frozen == true` |
 | `BetAccount` | `*b"OBBET1v1"` | `["bet", maker, &bet_seed_le_u64]` | Never (permanent tombstone prevents seed replay) |
 | `PoolAccount` | `*b"OBPOOLv1"` | `["pool", creator, &pool_seed_le_u64]` | Never (permanent tombstone prevents seed replay) |
-| `PoolPositionAccount` | `*b"OBPOS1v1"` | `["position", pool_pda, bettor]` | Yes, via `CloseClaimedPosition` ONLY when `pool.status == Resolved && position.claimed` |
+| `PoolPositionAccount` | `*b"OBPOS1v1"` | `["position", pool_pda, bettor]` | Yes, via `CloseClaimedPosition` ONLY when `pool.status == Resolved` and either `position.claimed` or `compute_pool_payout(pool, position) == 0` |
 | `VoteTallyAccount` | `*b"OBTALYv1"` | `["tally", market_pda, &[outcome]]` | Yes, via `CloseVoteTally` ONLY when market is `Resolved` or `Cancelled` |
 | `BetVault` (SPL Token Account) | SPL `165B` | `["bet_vault", bet_pda]`, authority PDA `["bet_auth", bet_pda]` | Managed by program |
 | `PoolVault` (SPL Token Account) | SPL `165B` | `["pool_vault", pool_pda]`, authority PDA `["pool_auth", pool_pda]` | Managed by program |
@@ -71,8 +71,8 @@ pub struct PythConfig {
     pub expected_expo: i32,            // Must match live PriceUpdateV2 at creation & resolution
     pub max_conf: u64,                 // > 0; requires PriceUpdateV2.conf <= max_conf
     pub mode: PriceMode,
-    pub max_staleness: u64,            // >= 60 seconds
-    pub touch_challenge_window: u64,   // 0 for Expiry*; >= 3600 for Touch*, expiry + window <= resolve_deadline
+    pub max_staleness: u64,            // >= 60 seconds and <= i64::MAX as u64
+    pub touch_challenge_window: u64,   // 0 for Expiry*; >= 3600 and <= i64::MAX as u64 for Touch*, checked expiry + window <= resolve_deadline
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -221,7 +221,7 @@ When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1
    - Under `#[cfg(feature = "test-oracle")]` ONLY (never enabled in `cargo build-sbf --no-default-features`!), also accepts deterministic test oracle owner `PythTest11111111111111111111111111111111111`.
 2. **Exact Binary Validation (`PriceUpdateV2`)**:
    - `oracle_account.owner` matches trusted Pyth Receiver ID.
-   - `data.len() >= 133` (`8` disc + `32` write_authority + `1` Full tag + `32` feed_id + `8` price + `8` conf + `4` expo + `8` publish_time + `8` prev_publish_time + `8` ema_price + `8` ema_conf + `8` posted_slot = `133` bytes).
+   - `data.len() >= 133` (`PRICE_UPDATE_V2_MIN_LEN = 133`). Upstream `pyth_solana_receiver_sdk::price_update::PriceUpdateV2::LEN == 134` (`8` Anchor discriminator + `32` write_authority + `2` worst-case `VerificationLevel` + `84` `PriceFeedMessage` + `8` posted_slot), where `PriceFeedMessage` is `84` bytes including `ema_price: i64` and `ema_conf: u64`. `VerificationLevel::Full` serializes as a 1-byte tag `[1]`, yielding the actual `133`-byte Borsh payload (`8 + 32 + 1 + 84 + 8 = 133`), so the minimum accepted length is `133`.
    - `data[0..8] == [34, 241, 35, 99, 157, 126, 244, 205]` (`sha256("account:PriceUpdateV2")[..8]`).
    - **`data[40] == 1` (`VerificationLevel::Full`)** — rejects `0` (`Partial { num_signatures }`) immediately!
    - `feed_id = data[41..73]` == `config.feed_id`.
@@ -231,20 +231,21 @@ When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1
    - `publish_time = i64::from_le_bytes(data[93..101])`.
    - `prev_publish_time = i64::from_le_bytes(data[101..109])` > `0`.
 3. **Mode Semantics**:
-   - **Creation Preflight (`CreateBet` / `CreatePool`)**: requires passing a live `Full` `PriceUpdateV2` account matching `feed_id`, `expected_expo`, `price > 0`, `conf <= max_conf`, and `publish_time >= clock.unix_timestamp - (max_staleness as i64)` so honeypot markets with impossible `expected_expo` / `max_conf = 0` / dead `feed_id` fail at creation!
+   - **Static Config Validation**: `max_staleness` and `touch_challenge_window` are converted with `i64::try_from` (`duration_u64_to_i64`), so any value `> i64::MAX as u64` is rejected immediately at creation with `InvalidPythConfig` (preventing `u64 -> i64` signed truncation wraparound). All subsequent timestamp arithmetic uses `checked_add` / `checked_sub` on `i64`.
+   - **Creation Preflight (`CreateBet` / `CreatePool`)**: requires passing a live `Full` `PriceUpdateV2` account matching `feed_id`, `expected_expo`, `price > 0`, `conf <= max_conf`, and `publish_time >= clock.unix_timestamp - max_staleness` (with checked `i64::try_from(config.max_staleness)` and `checked_sub`) so honeypot markets with impossible `expected_expo` / `max_conf = 0` / dead `feed_id` fail at creation!
    - **`ExpiryGte` / `ExpiryLte`**:
      - Requires `clock.unix_timestamp >= expiry` (and `<= resolve_deadline`, plus `>= betting_close_time` on Pool).
-     - **Unique Crossing Anchor**: requires `prev_publish_time < expiry && expiry <= publish_time && publish_time <= expiry + (config.max_staleness as i64)`.
+     - **Unique Crossing Anchor**: requires `prev_publish_time < expiry && expiry <= publish_time && publish_time <= expiry + max_staleness` (with checked `i64::try_from(config.max_staleness)` and `checked_add`).
      - Outcome: `ExpiryGte`: `if price >= target_price { 1 } else { 2 }`; `ExpiryLte`: `if price <= target_price { 1 } else { 2 }`.
    - **`TouchGte` / `TouchLte`**:
      - When `is_touch_claim == true`: requires `observation_start <= publish_time && publish_time <= expiry` (`observation_start = bet.locked_at` for Core, `pool.betting_close_time` for Pool) and touch condition met (`price >= target_price` for `TouchGte`, `price <= target_price` for `TouchLte`) -> returns `1`.
-     - When `is_touch_claim == false`: requires `clock.unix_timestamp >= expiry + (config.touch_challenge_window as i64)` -> returns `2` (no oracle account read needed at no-touch settlement since creation preflight already proved feed configuration validity!).
+     - When `is_touch_claim == false`: requires `clock.unix_timestamp >= expiry` first (else `ExpiryNotReached`), then `clock.unix_timestamp >= expiry + touch_challenge_window` (with checked `i64::try_from(config.touch_challenge_window)` and `checked_add`; else `TouchChallengeWindowActive`) -> returns `2` (no oracle account read needed at no-touch settlement since creation preflight already proved feed configuration validity!).
 
 ---
 
-## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=16`)
+## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=19`)
 
-All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=16` followed by Borsh payload fields in exact declaration order):
+All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=19` followed by Borsh payload fields in exact declaration order):
 
 ```rust
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -443,7 +444,10 @@ pub enum OpenBetInstruction {
     ///   [7] token_program
     ClaimPool,
 
-    /// Tag 18 — Close Claimed PoolPositionAccount to Reclaim Rent (`pool.status == Resolved && position.claimed == true`)
+    /// Tag 18 — Close PoolPositionAccount to Reclaim Rent
+    /// Requires `pool.status == Resolved` and `position.claimed || compute_pool_payout(pool, position) == 0`:
+    /// unclaimed positive-payout positions (winners and unclaimed VOID-pool bettors) are rejected with `InvalidStatus`,
+    /// while claimed winners and zero-payout losing bettors can reclaim 100% of the position's rent lamports.
     /// Accounts: [0] bettor (signer), [1] pool_pda, [2] position_pda (writable), [3] destination_lamports (writable)
     CloseClaimedPosition,
 

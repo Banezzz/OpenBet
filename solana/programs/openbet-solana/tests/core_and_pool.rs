@@ -1038,14 +1038,21 @@ fn pool_multi_outcome_split_bets_cas_max_stake_and_claims() {
         .expect("close position");
     assert_eq!(env.svm.lamports(&dest.pubkey()), dest_before + pos_lamports);
     assert!(env.svm.account(&b1.position).is_none());
-    // b3 never claimed -> cannot close.
-    assert_eq!(
-        env.svm.execute(
+    // b3 never claimed, but payout == 0 -> allowed to close and reclaim rent.
+    let b3_lamports = env.svm.lamports(&b3.position);
+    let dest_before_b3 = env.svm.lamports(&dest.pubkey());
+    env.svm
+        .execute(
             &close_claimed_position_ix(b3.key.pubkey(), pdas.pool, b3.position, dest.pubkey()),
             &[&b3.key],
-        ),
-        Err(err_code(OpenBetSolanaError::InvalidStatus))
+        )
+        .expect("close losing position");
+    assert_eq!(
+        env.svm.lamports(&dest.pubkey()),
+        dest_before_b3 + b3_lamports
     );
+    assert_eq!(env.svm.lamports(&b3.position), 0);
+    assert!(env.svm.account(&b3.position).is_none());
     // Destination == source rejected.
     assert_eq!(
         env.svm.execute(
@@ -1067,6 +1074,169 @@ fn pool_multi_outcome_split_bets_cas_max_stake_and_claims() {
         .expect("close tally");
     assert_eq!(env.svm.lamports(&tally_dest.pubkey()), 1 + tally_lamports);
     assert!(env.svm.account(&tally2).is_none());
+}
+
+#[test]
+fn pool_close_position_blocks_unclaimed_winner_and_lets_loser_reclaim_rent() {
+    let witness = TestKey::new(21);
+    let params = PoolParams {
+        num_outcomes: 2,
+        pool_seed: 16,
+        resolver: single_witness_resolver(witness.pubkey(), false),
+        ..default_pool_params(single_witness_resolver(witness.pubkey(), false))
+    };
+    let (mut env, _creator, pdas) = setup_pool(&params, None);
+    let mint = env.mint;
+
+    let winner = add_bettor(&mut env, &pdas.pool, 91, 1_000);
+    let loser = add_bettor(&mut env, &pdas.pool, 92, 1_000);
+    place(
+        &mut env,
+        &pdas,
+        mint,
+        &winner,
+        1,
+        300,
+        None,
+        0,
+        None,
+        vec![],
+        &[&winner.key],
+    )
+    .expect("winner bet");
+    place(
+        &mut env,
+        &pdas,
+        mint,
+        &loser,
+        2,
+        700,
+        None,
+        0,
+        None,
+        vec![],
+        &[&loser.key],
+    )
+    .expect("loser bet");
+
+    // Resolve to outcome 1 after expiry via the single witness.
+    env.svm.advance(5_000);
+    let payer = TestKey::new(60);
+    env.svm.add_system_account(payer.pubkey(), DEFAULT_LAMPORTS);
+    let tally1 = tally_pda(&pdas.pool, 1).0;
+    env.svm
+        .execute(
+            &record_witness_votes_ix(
+                payer.pubkey(),
+                pdas.pool,
+                tally1,
+                2,
+                1,
+                None,
+                vec![signer(witness.pubkey())],
+            ),
+            &[&payer, &witness],
+        )
+        .expect("vote");
+    env.svm
+        .execute(&resolve_pool_ix(pdas.pool, tally1, 1), &[&payer])
+        .expect("resolve pool");
+    {
+        let pool = env.svm.account(&pdas.pool).unwrap();
+        assert_eq!(pool.data[11], 2); // Resolved
+        assert_eq!(pool.data[14], 1); // final_outcome = 1
+    }
+
+    let dest = TestKey::new(70);
+    env.svm.add_system_account(dest.pubkey(), 1);
+
+    // 1. Unclaimed winner A (payout 1_000 > 0) cannot close yet.
+    let winner_lamports = env.svm.lamports(&winner.position);
+    assert!(winner_lamports > 0);
+    assert_eq!(
+        env.svm.execute(
+            &close_claimed_position_ix(
+                winner.key.pubkey(),
+                pdas.pool,
+                winner.position,
+                dest.pubkey(),
+            ),
+            &[&winner.key],
+        ),
+        Err(err_code(OpenBetSolanaError::InvalidStatus))
+    );
+    assert_eq!(env.svm.lamports(&winner.position), winner_lamports);
+
+    // 2. Loser B has payout 0, remains unclaimed after NothingToClaim, and can close.
+    let loser_recipient = env.fund_token_account(loser.key.pubkey(), 0);
+    assert_eq!(
+        env.svm.execute(
+            &claim_pool_ix(
+                loser.key.pubkey(),
+                &pdas,
+                loser.position,
+                mint,
+                loser_recipient,
+            ),
+            &[&loser.key],
+        ),
+        Err(err_code(OpenBetSolanaError::NothingToClaim))
+    );
+    let loser_lamports = env.svm.lamports(&loser.position);
+    assert!(loser_lamports > 0);
+    let dest_before_loser = env.svm.lamports(&dest.pubkey());
+    env.svm
+        .execute(
+            &close_claimed_position_ix(
+                loser.key.pubkey(),
+                pdas.pool,
+                loser.position,
+                dest.pubkey(),
+            ),
+            &[&loser.key],
+        )
+        .expect("close losing position");
+    assert_eq!(
+        env.svm.lamports(&dest.pubkey()),
+        dest_before_loser + loser_lamports
+    );
+    assert_eq!(env.svm.lamports(&loser.position), 0);
+    assert!(env.svm.account(&loser.position).is_none());
+
+    // 3. Winner A claims the full pool, then closes to reclaim rent.
+    let winner_recipient = env.fund_token_account(winner.key.pubkey(), 0);
+    env.svm
+        .execute(
+            &claim_pool_ix(
+                winner.key.pubkey(),
+                &pdas,
+                winner.position,
+                mint,
+                winner_recipient,
+            ),
+            &[&winner.key],
+        )
+        .expect("winner claim");
+    assert_eq!(env.svm.token_amount(&winner_recipient), 1_000);
+    assert_eq!(env.svm.token_amount(&pdas.vault), 0);
+    let dest_before_winner = env.svm.lamports(&dest.pubkey());
+    env.svm
+        .execute(
+            &close_claimed_position_ix(
+                winner.key.pubkey(),
+                pdas.pool,
+                winner.position,
+                dest.pubkey(),
+            ),
+            &[&winner.key],
+        )
+        .expect("winner close");
+    assert_eq!(
+        env.svm.lamports(&dest.pubkey()),
+        dest_before_winner + winner_lamports
+    );
+    assert_eq!(env.svm.lamports(&winner.position), 0);
+    assert!(env.svm.account(&winner.position).is_none());
 }
 
 #[test]

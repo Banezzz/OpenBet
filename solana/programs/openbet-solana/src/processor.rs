@@ -1738,17 +1738,31 @@ fn trigger_timeout_void_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> P
 // Tag 17 — ClaimPool
 // ---------------------------------------------------------------------------
 
-/// Floor-division pari-mutuel payout: `floor(win_stake * total_pool / win_pool)`.
+/// Floor-division pari-mutuel payout for a resolved pool position.
+///
+/// `VOID` refunds `total_stake`; non-`VOID` pools pay
+/// `floor(win_stake * total_pool / win_pool)`, or `0` for losing positions.
 fn compute_pool_payout(
-    win_stake: u64,
-    total_pool: u64,
-    win_pool: u64,
+    pool: &PoolAccount,
+    position: &PoolPositionAccount,
 ) -> Result<u64, ProgramError> {
+    if pool.final_outcome == OUTCOME_VOID {
+        return Ok(position.total_stake);
+    }
+    if pool.final_outcome > pool.num_outcomes {
+        return Err(OpenBetSolanaError::InvalidOutcome.into());
+    }
+    let win_index = (pool.final_outcome - 1) as usize;
+    let win_stake = position.outcome_stakes[win_index];
+    if win_stake == 0 {
+        return Ok(0);
+    }
+    let win_pool = pool.outcome_pools[win_index];
     if win_pool == 0 {
-        return Err(OpenBetSolanaError::NothingToClaim.into());
+        return Ok(0);
     }
     let numerator = (win_stake as u128)
-        .checked_mul(total_pool as u128)
+        .checked_mul(pool.total_pool as u128)
         .ok_or(OpenBetSolanaError::AmountOverflow)?;
     let payout = numerator / (win_pool as u128);
     u64::try_from(payout).map_err(|_| OpenBetSolanaError::AmountOverflow.into())
@@ -1796,19 +1810,7 @@ fn claim_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(OpenBetSolanaError::AlreadyClaimed.into());
     }
 
-    let payout = if pool.final_outcome == OUTCOME_VOID {
-        position.total_stake
-    } else {
-        if pool.final_outcome > pool.num_outcomes {
-            return Err(OpenBetSolanaError::InvalidOutcome.into());
-        }
-        let win_index = (pool.final_outcome - 1) as usize;
-        let win_stake = position.outcome_stakes[win_index];
-        if win_stake == 0 {
-            return Err(OpenBetSolanaError::NothingToClaim.into());
-        }
-        compute_pool_payout(win_stake, pool.total_pool, pool.outcome_pools[win_index])?
-    };
+    let payout = compute_pool_payout(&pool, &position)?;
     if payout == 0 {
         return Err(OpenBetSolanaError::NothingToClaim.into());
     }
@@ -1849,15 +1851,16 @@ fn close_claimed_position(program_id: &Pubkey, accounts: &[AccountInfo]) -> Prog
     }
     verify_pool_pda(program_id, pool_info, &pool)?;
     let position = PoolPositionAccount::try_from_account_box(position_info, program_id)?;
-    if !position.claimed {
-        return Err(OpenBetSolanaError::InvalidStatus.into());
-    }
     let (expected_position, _) = derive_position_pda(program_id, pool_info.key, bettor.key);
     if position_info.key != &expected_position
         || position.pool != *pool_info.key
         || position.bettor != *bettor.key
     {
         return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    let payout = compute_pool_payout(&pool, &position)?;
+    if !position.claimed && payout > 0 {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
     }
     close_pda_account(position_info, destination_info)
 }

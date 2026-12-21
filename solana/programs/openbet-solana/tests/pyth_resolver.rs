@@ -519,6 +519,82 @@ fn pyth_expiry_gte_unique_crossing_anchor() {
 
 const EXPIREY_DELTA: i64 = EXPIRY - NOW;
 
+#[test]
+fn pyth_config_rejects_signed_truncation_values() {
+    let mut env = Env::new();
+    let maker = TestKey::new(11);
+    let maker_ata = env.fund_token_account(maker.pubkey(), 10_000);
+    let taker = TestKey::new(12);
+    let creator = TestKey::new(41);
+    let good_oracle = add_oracle(&mut env, 95, TARGET + 1, NOW - 10, NOW - 100);
+
+    let bad_configs: Vec<(&str, PythConfig)> = vec![
+        (
+            "touch_challenge_window = 0xC000_0000_0000_0000",
+            PythConfig {
+                touch_challenge_window: 0xC000_0000_0000_0000,
+                ..touch_config(PriceMode::TouchGte)
+            },
+        ),
+        (
+            "touch_challenge_window = (-86_400i64) as u64",
+            PythConfig {
+                touch_challenge_window: (-86_400i64) as u64,
+                ..touch_config(PriceMode::TouchLte)
+            },
+        ),
+        (
+            "max_staleness = u64::MAX",
+            PythConfig {
+                max_staleness: u64::MAX,
+                ..touch_config(PriceMode::TouchGte)
+            },
+        ),
+        (
+            "max_staleness = (i64::MAX as u64) + 1",
+            PythConfig {
+                max_staleness: (i64::MAX as u64) + 1,
+                ..expiry_config(PriceMode::ExpiryGte)
+            },
+        ),
+        (
+            "touch_challenge_window = (i64::MAX as u64) + 1",
+            PythConfig {
+                touch_challenge_window: (i64::MAX as u64) + 1,
+                ..touch_config(PriceMode::TouchGte)
+            },
+        ),
+    ];
+
+    for (index, (name, config)) in bad_configs.iter().enumerate() {
+        let mut bet = base_bet_params(taker.pubkey(), *config);
+        bet.bet_seed = 500 + index as u64;
+        assert_eq!(
+            try_create_bet_with_oracle(&mut env, &maker, maker_ata, &bet, Some(good_oracle)),
+            Err(err_code(OpenBetSolanaError::InvalidPythConfig)),
+            "CreateBet expected InvalidPythConfig for case: {name}"
+        );
+
+        let mut pool = pool_params(*config);
+        pool.pool_seed = 600 + index as u64;
+        let pdas = pool_pdas(&creator.pubkey(), pool.pool_seed);
+        assert_eq!(
+            env.svm.execute(
+                &create_pool_ix(
+                    env.mint,
+                    creator.pubkey(),
+                    &pdas,
+                    &pool,
+                    Some(readonly(good_oracle)),
+                ),
+                &[&creator],
+            ),
+            Err(err_code(OpenBetSolanaError::InvalidPythConfig)),
+            "CreatePool expected InvalidPythConfig for case: {name}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Touch modes
 // ---------------------------------------------------------------------------
@@ -528,6 +604,13 @@ fn pyth_touch_gte_early_touch_prepublish_and_no_touch_window() {
     // Accept at NOW + 100 so observation_start = locked_at = NOW + 100.
     let (mut env, maker, _taker, pdas) = setup_pyth_bet(touch_config(PriceMode::TouchGte), 1, 100);
     assert_eq!(env.svm.unix_timestamp, NOW + 100);
+
+    // No-touch claim before expiry -> ExpiryNotReached (checked before challenge window).
+    assert_eq!(
+        env.svm
+            .execute(&resolve_bet_ix(pdas.bet, pdas.bet, 0), &[&maker]),
+        Err(err_code(OpenBetSolanaError::ExpiryNotReached))
+    );
 
     // Pre-observation spike (publish_time < locked_at) is rejected even if price touched.
     let pre_spike = add_oracle(&mut env, 40, TARGET + 10, NOW + 50, NOW + 10);

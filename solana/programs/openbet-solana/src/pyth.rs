@@ -55,8 +55,14 @@ fn is_trusted_oracle_owner(owner: &Pubkey) -> bool {
     owner == &PYTH_RECEIVER_PROGRAM_ID
 }
 
+fn duration_u64_to_i64(seconds: u64) -> Result<i64, ProgramError> {
+    i64::try_from(seconds).map_err(|_| OpenBetSolanaError::InvalidPythConfig.into())
+}
+
 /// Validate static `PythConfig` invariants at market creation.
 pub fn validate_pyth_config(config: &PythConfig) -> Result<(), ProgramError> {
+    let _ = duration_u64_to_i64(config.max_staleness)?;
+    let _ = duration_u64_to_i64(config.touch_challenge_window)?;
     if config.target_price <= 0 || config.max_conf == 0 || config.max_staleness < MIN_MAX_STALENESS
     {
         return Err(OpenBetSolanaError::InvalidPythConfig.into());
@@ -148,8 +154,9 @@ pub fn validate_pyth_config_and_preflight(
 ) -> Result<PriceUpdateV2, ProgramError> {
     validate_pyth_config(config)?;
     let update = parse_price_update_v2(oracle_info, config)?;
+    let max_staleness = duration_u64_to_i64(config.max_staleness)?;
     let oldest_allowed = clock_unix_timestamp
-        .checked_sub(config.max_staleness as i64)
+        .checked_sub(max_staleness)
         .ok_or(OpenBetSolanaError::InvalidPythConfig)?;
     if update.publish_time < oldest_allowed {
         return Err(OpenBetSolanaError::InvalidPythAccount.into());
@@ -164,8 +171,9 @@ pub fn validate_touch_window_fits_deadline(
     resolve_deadline: i64,
 ) -> Result<(), ProgramError> {
     if config.mode.is_touch() {
+        let touch_challenge_window = duration_u64_to_i64(config.touch_challenge_window)?;
         let window_end = expiry
-            .checked_add(config.touch_challenge_window as i64)
+            .checked_add(touch_challenge_window)
             .ok_or(OpenBetSolanaError::InvalidPythConfig)?;
         if window_end > resolve_deadline {
             return Err(OpenBetSolanaError::InvalidPythConfig.into());
@@ -188,8 +196,8 @@ fn touch_condition_met(config: &PythConfig, price: i64) -> bool {
 ///   `prev_publish_time < expiry <= publish_time <= expiry + max_staleness`.
 /// * `Touch*` with `is_touch_claim == true`: requires the published price to be
 ///   inside `[observation_start, expiry]` and to satisfy the touch condition.
-/// * `Touch*` with `is_touch_claim == false`: requires
-///   `clock >= expiry + touch_challenge_window` (no oracle read needed).
+/// * `Touch*` with `is_touch_claim == false`: requires `clock >= expiry`
+///   and `clock >= expiry + touch_challenge_window` (no oracle read needed).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_pyth_resolution(
     config: &PythConfig,
@@ -206,8 +214,9 @@ pub fn verify_pyth_resolution(
                 return Err(OpenBetSolanaError::ExpiryNotReached.into());
             }
             let update = parse_price_update_v2(oracle_info, config)?;
+            let max_staleness = duration_u64_to_i64(config.max_staleness)?;
             let window_end = expiry
-                .checked_add(config.max_staleness as i64)
+                .checked_add(max_staleness)
                 .ok_or(OpenBetSolanaError::InvalidPythConfig)?;
             if !(update.prev_publish_time < expiry
                 && expiry <= update.publish_time
@@ -232,8 +241,12 @@ pub fn verify_pyth_resolution(
                 }
                 Ok(1)
             } else {
+                if clock_unix_timestamp < expiry {
+                    return Err(OpenBetSolanaError::ExpiryNotReached.into());
+                }
+                let touch_challenge_window = duration_u64_to_i64(config.touch_challenge_window)?;
                 let challenge_end = expiry
-                    .checked_add(config.touch_challenge_window as i64)
+                    .checked_add(touch_challenge_window)
                     .ok_or(OpenBetSolanaError::InvalidPythConfig)?;
                 if clock_unix_timestamp < challenge_end {
                     return Err(OpenBetSolanaError::TouchChallengeWindowActive.into());
