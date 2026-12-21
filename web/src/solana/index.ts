@@ -12,5 +12,6 @@ export * from "./base58";
 export * from "./pda";
 export * from "./tx";
 export * from "./codecs";
+export * from "./errors";
 export * from "./rpc";
 export * from "./wallet";
