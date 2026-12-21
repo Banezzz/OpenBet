@@ -7,7 +7,7 @@ export const MAX_UINT16 = 0xffffn;
 export const MIN_HOURS = 3600n;
 export const TOUCH_TIGHT_BUFFER = 4n * MIN_HOURS;
 export const EXPIRY_TIGHT_BUFFER = 2n * MIN_HOURS;
-export const DEFAULT_MAX_TOUCH_SCAN = 256;
+export const DEFAULT_MAX_TOUCH_SCAN = 1024;
 
 const TOKEN_DECIMALS_MAX = 255;
 
@@ -264,12 +264,9 @@ function createCachedReader(readRound: ReadChainlinkRound): CachedRoundReader {
   return async (roundId: bigint): Promise<ChainlinkRoundData | null> => {
     const cached = cache.get(roundId);
     if (cached !== undefined) return cached;
-    let raw: ChainlinkRoundResult = null;
-    try {
-      raw = await readRound(roundId);
-    } catch {
-      raw = null;
-    }
+    // Unexpected errors (RPC outages, aborts) must propagate and must never be
+    // cached as if the round were simply missing.
+    const raw = await readRound(roundId);
     const normalized = normalizeRoundData(raw, roundId);
     cache.set(roundId, normalized);
     return normalized;
@@ -309,6 +306,7 @@ async function findLastRoundInPhase(
 ): Promise<ChainlinkRoundData | null> {
   throwIfAborted(signal);
   const first = await readRound(buildPhaseRoundId(phaseId, 1n));
+  throwIfAborted(signal);
   if (!first) return null;
 
   let lo = 1n;
@@ -339,13 +337,89 @@ async function findLastRoundInPhase(
     else hi = mid;
   }
 
-  return readRound(buildPhaseRoundId(phaseId, lo));
+  const last = await readRound(buildPhaseRoundId(phaseId, lo));
+  throwIfAborted(signal);
+  return last;
 }
 
-async function detectPhaseStart(readRound: CachedRoundReader, latestPhase: bigint): Promise<bigint> {
+async function detectPhaseStart(
+  readRound: CachedRoundReader,
+  latestPhase: bigint,
+  signal?: AbortSignal,
+): Promise<bigint> {
+  throwIfAborted(signal);
   if (latestPhase === 0n) return 0n;
   const phaseZeroFirst = await readRound(1n);
+  throwIfAborted(signal);
   return phaseZeroFirst ? 0n : 1n;
+}
+
+/**
+ * Locates the latest existing round whose `updatedAt` is at or before
+ * `timestamp`, using O(log N) phase + intra-phase binary searches.
+ */
+async function findLatestRoundAtOrBefore(
+  readRound: CachedRoundReader,
+  latest: ChainlinkRoundData,
+  timestamp: bigint,
+  signal?: AbortSignal,
+): Promise<ChainlinkRoundData | null> {
+  throwIfAborted(signal);
+  if (latest.updatedAt <= timestamp) return latest;
+
+  const latestPhase = latest.roundId >> 64n;
+  const latestAgg = latest.roundId & MAX_UINT64;
+  const phaseStart = await detectPhaseStart(readRound, latestPhase, signal);
+  throwIfAborted(signal);
+  const firstRound = await readPhaseFirstRound(readRound, phaseStart);
+  throwIfAborted(signal);
+  if (!firstRound || firstRound.updatedAt > timestamp) return null;
+
+  let loPhase = phaseStart;
+  let hiPhase = latestPhase;
+  while (loPhase < hiPhase) {
+    throwIfAborted(signal);
+    const mid = (loPhase + hiPhase + 1n) >> 1n;
+    const first = await readPhaseFirstRound(readRound, mid);
+    if (first && first.updatedAt <= timestamp) loPhase = mid;
+    else hiPhase = mid - 1n;
+  }
+  throwIfAborted(signal);
+  const phase = loPhase;
+
+  let lastAgg: bigint;
+  if (phase === latestPhase) {
+    lastAgg = latestAgg;
+  } else {
+    const lastRound = await findLastRoundInPhase(readRound, phase, signal);
+    throwIfAborted(signal);
+    if (!lastRound) return null;
+    lastAgg = lastRound.roundId & MAX_UINT64;
+  }
+
+  let foundAgg = 0n;
+  let low = 1n;
+  let high = lastAgg;
+  while (low <= high) {
+    throwIfAborted(signal);
+    const mid = (low + high) >> 1n;
+    const data = await readRound(buildPhaseRoundId(phase, mid));
+    if (!data) {
+      high = mid - 1n;
+    } else if (data.updatedAt <= timestamp) {
+      foundAgg = mid;
+      low = mid + 1n;
+    } else {
+      high = mid - 1n;
+    }
+  }
+  throwIfAborted(signal);
+  if (foundAgg === 0n) return null;
+
+  const found = await readRound(buildPhaseRoundId(phase, foundAgg));
+  throwIfAborted(signal);
+  if (!found || found.updatedAt > timestamp) return null;
+  return found;
 }
 
 /**
@@ -361,7 +435,9 @@ export async function findExpiryAnchorRound(
   expiry: bigint,
   maxStaleness: bigint,
   chainNow: bigint,
+  signal?: AbortSignal,
 ): Promise<ExpiryAnchorResult | null> {
+  throwIfAborted(signal);
   if (expiry < 0n || maxStaleness < 0n || chainNow < 0n) {
     throw new RangeError("expiry, maxStaleness, and chainNow must be non-negative");
   }
@@ -369,6 +445,7 @@ export async function findExpiryAnchorRound(
 
   const reader = createCachedReader(readRound);
   const latest = await resolveLatestRound(latestRound, reader);
+  throwIfAborted(signal);
   if (!latest) return null;
 
   // Latest round is at or before expiry: contract Case A (nextRoundId = 0).
@@ -376,6 +453,7 @@ export async function findExpiryAnchorRound(
     if (latest.answer <= 0n) return null;
     if (expiry - latest.updatedAt > maxStaleness) return null;
     if (chainNow <= expiry) return null;
+    throwIfAborted(signal);
     return {
       roundId: latest.roundId,
       nextRoundId: 0n,
@@ -385,65 +463,30 @@ export async function findExpiryAnchorRound(
     };
   }
 
-  // Latest round is beyond expiry: locate the latest phase whose first round is <= expiry.
-  const latestPhase = latest.roundId >> 64n;
-  const latestAgg = latest.roundId & MAX_UINT64;
-  const phaseStart = await detectPhaseStart(reader, latestPhase);
-  const firstRound = await readPhaseFirstRound(reader, phaseStart);
-  if (!firstRound || firstRound.updatedAt > expiry) return null;
-
-  let loPhase = phaseStart;
-  let hiPhase = latestPhase;
-  while (loPhase < hiPhase) {
-    const mid = (loPhase + hiPhase + 1n) >> 1n;
-    const first = await readPhaseFirstRound(reader, mid);
-    if (first && first.updatedAt <= expiry) loPhase = mid;
-    else hiPhase = mid - 1n;
-  }
-  const phase = loPhase;
-
-  let lastAgg: bigint;
-  if (phase === latestPhase) {
-    lastAgg = latestAgg;
-  } else {
-    const lastRound = await findLastRoundInPhase(reader, phase);
-    if (!lastRound) return null;
-    lastAgg = lastRound.roundId & MAX_UINT64;
-  }
-
-  let foundAgg = 0n;
-  let low = 1n;
-  let high = lastAgg;
-  while (low <= high) {
-    const mid = (low + high) >> 1n;
-    const data = await reader(buildPhaseRoundId(phase, mid));
-    if (!data) {
-      high = mid - 1n;
-    } else if (data.updatedAt <= expiry) {
-      foundAgg = mid;
-      low = mid + 1n;
-    } else {
-      high = mid - 1n;
-    }
-  }
-  if (foundAgg === 0n) return null;
-
-  const anchorId = buildPhaseRoundId(phase, foundAgg);
-  const anchor = await reader(anchorId);
-  if (!anchor || anchor.updatedAt > expiry || anchor.answer <= 0n) return null;
+  // Latest round is beyond expiry: locate the latest phase/round whose updatedAt <= expiry.
+  const anchor = await findLatestRoundAtOrBefore(reader, latest, expiry, signal);
+  if (!anchor || anchor.answer <= 0n) return null;
   if (expiry - anchor.updatedAt > maxStaleness) return null;
+
+  const anchorId = anchor.roundId;
+  const phase = anchorId >> 64n;
+  const foundAgg = anchorId & MAX_UINT64;
 
   let next: ChainlinkRoundData | null = null;
   let samePhaseNext: ChainlinkRoundData | null = null;
+  throwIfAborted(signal);
   if (foundAgg < MAX_UINT64) {
     samePhaseNext = await reader(anchorId + 1n);
+    throwIfAborted(signal);
     if (samePhaseNext && samePhaseNext.updatedAt > expiry) {
       next = samePhaseNext;
     }
   }
 
   if (!next && phase < MAX_UINT16) {
+    throwIfAborted(signal);
     const nextPhaseFirst = await readPhaseFirstRound(reader, phase + 1n);
+    throwIfAborted(signal);
     // Contract cross-phase migration requires roundId + 1 to be missing (or updatedAt == 0).
     if (!samePhaseNext && nextPhaseFirst && nextPhaseFirst.updatedAt > expiry) {
       next = nextPhaseFirst;
@@ -451,6 +494,7 @@ export async function findExpiryAnchorRound(
   }
 
   if (!next) return null;
+  throwIfAborted(signal);
   return {
     roundId: anchorId,
     nextRoundId: next.roundId,
@@ -458,6 +502,95 @@ export async function findExpiryAnchorRound(
     next,
     isLatest: false,
   };
+}
+
+export type TouchScanOutcome =
+  | { status: "found"; round: ChainlinkRoundData; inspected: number }
+  | { status: "not-found"; inspected: number }
+  | { status: "truncated"; inspected: number; stoppedAtRoundId: bigint };
+
+/**
+ * Scans backwards from the latest Chainlink round to find a round whose
+ * updatedAt lies in [observationStart, expiry] and satisfies the touch
+ * condition (mode 2 = TOUCH_GTE: answer >= targetPrice; mode 3 = TOUCH_LTE:
+ * answer <= targetPrice), reporting whether the bounded scan was truncated.
+ */
+export async function scanTouchRoundDetailed(
+  readRound: ReadChainlinkRound,
+  latestRound: bigint | ChainlinkRoundData | ChainlinkRoundTuple,
+  observationStart: bigint,
+  expiry: bigint,
+  targetPrice: bigint,
+  mode: 2 | 3,
+  maxScan: number = DEFAULT_MAX_TOUCH_SCAN,
+  signal?: AbortSignal,
+): Promise<TouchScanOutcome> {
+  if (mode !== 2 && mode !== 3) {
+    throw new RangeError("mode must be 2 (TOUCH_GTE) or 3 (TOUCH_LTE)");
+  }
+  if (observationStart < 0n || expiry < 0n || targetPrice < 0n) {
+    throw new RangeError("observationStart, expiry, and targetPrice must be non-negative");
+  }
+  if (observationStart > expiry) return { status: "not-found", inspected: 0 };
+  if (!Number.isInteger(maxScan) || maxScan < 0) {
+    throw new RangeError("maxScan must be a non-negative integer");
+  }
+  throwIfAborted(signal);
+
+  const reader = createCachedReader(readRound);
+  const latest = await resolveLatestRound(latestRound, reader);
+  throwIfAborted(signal);
+  if (!latest) return { status: "not-found", inspected: 0 };
+  if (latest.updatedAt < observationStart) return { status: "not-found", inspected: 0 };
+
+  // Fast-forward past post-expiry rounds via binary search instead of spending
+  // the bounded scan budget one-by-one on rounds after expiry.
+  const startRound =
+    latest.updatedAt <= expiry
+      ? latest
+      : await findLatestRoundAtOrBefore(reader, latest, expiry, signal);
+  throwIfAborted(signal);
+  if (!startRound || startRound.updatedAt < observationStart) {
+    return { status: "not-found", inspected: 0 };
+  }
+
+  let current: ChainlinkRoundData | null = startRound;
+  let inspected = 0;
+  if (maxScan === 0) {
+    return { status: "truncated", inspected: 0, stoppedAtRoundId: current.roundId };
+  }
+
+  while (current !== null) {
+    throwIfAborted(signal);
+    if (current.updatedAt < observationStart) {
+      return { status: "not-found", inspected };
+    }
+    if (inspected >= maxScan) {
+      return { status: "truncated", inspected, stoppedAtRoundId: current.roundId };
+    }
+    inspected += 1;
+
+    if (current.updatedAt <= expiry && current.answer > 0n) {
+      const touched =
+        mode === 2 ? current.answer >= targetPrice : current.answer <= targetPrice;
+      if (touched) {
+        return { status: "found", round: current, inspected };
+      }
+    }
+
+    const phase = current.roundId >> 64n;
+    const agg = current.roundId & MAX_UINT64;
+    if (agg > 1n) {
+      current = await reader(current.roundId - 1n);
+    } else if (phase > 0n) {
+      current = await findLastRoundInPhase(reader, phase - 1n, signal);
+    } else {
+      current = null;
+    }
+  }
+
+  throwIfAborted(signal);
+  return { status: "not-found", inspected };
 }
 
 /**
@@ -487,41 +620,18 @@ export async function scanTouchRound(
     throw new RangeError("maxScan must be a non-negative integer");
   }
   if (maxScan === 0) return null;
-  throwIfAborted(signal);
 
-  const reader = createCachedReader(readRound);
-  const latest = await resolveLatestRound(latestRound, reader);
-  if (!latest) return null;
-  if (latest.updatedAt < observationStart) return null;
-
-  let current: ChainlinkRoundData | null = latest;
-  let inspected = 0;
-  while (current && inspected < maxScan) {
-    throwIfAborted(signal);
-    inspected += 1;
-
-    if (current.updatedAt < observationStart) break;
-    if (current.updatedAt <= expiry && current.answer > 0n) {
-      const touched =
-        mode === 2 ? current.answer >= targetPrice : current.answer <= targetPrice;
-      if (touched) return current;
-    }
-
-    const phase = current.roundId >> 64n;
-    const agg = current.roundId & MAX_UINT64;
-    if (agg > 1n) {
-      current = await reader(current.roundId - 1n);
-    } else if (phase > 0n) {
-      const previousPhaseLast = await findLastRoundInPhase(reader, phase - 1n, signal);
-      if (!previousPhaseLast) break;
-      if (previousPhaseLast.updatedAt < observationStart) break;
-      current = previousPhaseLast;
-    } else {
-      break;
-    }
-  }
-
-  return null;
+  const outcome = await scanTouchRoundDetailed(
+    readRound,
+    latestRound,
+    observationStart,
+    expiry,
+    targetPrice,
+    mode,
+    maxScan,
+    signal,
+  );
+  return outcome.status === "found" ? outcome.round : null;
 }
 
 export type DeadlineBufferStatus = "invalid" | "zero-buffer" | "tight-buffer" | "healthy";

@@ -16,7 +16,13 @@ import { IERC20ErrorsABI } from "../abi/IERC20Errors";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { SUPPORTED_CHAINS, getChainRpcUrl, getSupportedChain } from "../config/chains";
-import { classifyResolver, resolveDeployment, type DeploymentRegistry } from "../config/deployments";
+import {
+  classifyPriceFeed,
+  classifyResolver,
+  resolveDeployment,
+  verifyMarketContract,
+  type DeploymentRegistry,
+} from "../config/deployments";
 import {
   MAX_UINT80,
   PRICE_MODE,
@@ -28,6 +34,8 @@ import {
   encodeChainlinkProof,
   encodeMultisigConfig,
   encodeMultisigProof,
+  isByteHex,
+  validateMultisigProof,
   type ChainlinkConfig,
   type MultisigConfig,
 } from "../lib/codecs";
@@ -45,6 +53,7 @@ import {
 } from "../lib/eip712";
 import { decodeOpenBetError } from "../lib/errors";
 import {
+  DEFAULT_MAX_TOUCH_SCAN,
   buildMarketQuery,
   buildPhaseRoundId,
   computeCoreImpliedOdds as computeCoreImpliedOddsForTest,
@@ -59,6 +68,7 @@ import {
   parseTokenAmount,
   sanitizeDisplayText,
   scanTouchRound,
+  scanTouchRoundDetailed,
   splitPhaseRoundId,
   verifyTermsPayload,
   type ChainlinkRoundData,
@@ -212,6 +222,79 @@ describe("Solidity-exact ABI codecs", () => {
     expect(decodeChainlinkProof(encoded)).toEqual(proof);
     expect(() => encodeChainlinkProof({ ...proof, roundId: MAX_UINT80 + 1n })).toThrow();
     expect(() => encodeChainlinkProof({ ...proof, nextRoundId: -1n })).toThrow();
+  });
+
+  it("matches the Solidity golden vectors from test_GoldenVectorsForFrontendCodecs", () => {
+    const encodedConfig = encodeMultisigConfig({
+      witnesses: [addr("11"), addr("22")],
+      threshold: 2,
+      allowEarlyResolve: true,
+      forbidStakedWitness: true,
+    });
+    expect(encodedConfig.toLowerCase()).toBe(
+      "0x00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000200000000000000000000000011111111111111111111111111111111111111110000000000000000000000002222222222222222222222222222222222222222",
+    );
+    expect(keccak256(encodedConfig)).toBe(
+      "0x3d1538083e90dcc97ff9df230f69f965efac05f9652295f910b9e5db440b7cf7",
+    );
+
+    const encodedProof = encodeMultisigProof({
+      outcome: 1,
+      signers: [addr("11")],
+      signatures: ["0x1234"],
+    });
+    expect(encodedProof.toLowerCase()).toBe(
+      "0x00000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000006000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000100000000000000000000000011111111111111111111111111111111111111110000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000021234000000000000000000000000000000000000000000000000000000000000",
+    );
+    expect(keccak256(encodedProof)).toBe(
+      "0x22039fdcd3d5a70c179f6f8555341446465133e0d199122db18145975d7ba210",
+    );
+
+    const encodedChainlinkConfig = encodeChainlinkConfig({
+      priceFeed: addr("33"),
+      targetPrice: 300_000_000_000n,
+      mode: 2,
+      maxStaleness: 300n,
+      touchChallengeWindow: 3600n,
+    });
+    expect(encodedChainlinkConfig.toLowerCase()).toBe(
+      "0x000000000000000000000000333333333333333333333333333333333333333300000000000000000000000000000000000000000000000000000045d964b8000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000012c0000000000000000000000000000000000000000000000000000000000000e10",
+    );
+    expect(keccak256(encodedChainlinkConfig)).toBe(
+      "0x872d68476a4b996b080b5b3a699e4b0f4aead1bc6a7f3933896169a07ba5eed1",
+    );
+
+    const encodedChainlinkProof = encodeChainlinkProof({
+      isTouchClaim: true,
+      roundId: (1n << 64n) | 42n,
+      nextRoundId: (2n << 64n) | 1n,
+    });
+    expect(encodedChainlinkProof.toLowerCase()).toBe(
+      "0x0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000001000000000000002a0000000000000000000000000000000000000000000000020000000000000001",
+    );
+    expect(keccak256(encodedChainlinkProof)).toBe(
+      "0x45d8144beca2798620868e8377da25a521f8aac86633fcf4a554cb90e2eb274b",
+    );
+  });
+
+  it("enforces even-length non-empty byte hex in isByteHex and validateMultisigProof", () => {
+    expect(isByteHex("0x1234")).toBe(true);
+    expect(isByteHex("0x")).toBe(false);
+    expect(isByteHex("0x", { allowEmpty: true })).toBe(true);
+    expect(isByteHex("0x1")).toBe(false);
+    expect(isByteHex("0x1", { allowEmpty: true })).toBe(false);
+    expect(isByteHex("1234")).toBe(false);
+    expect(isByteHex(0x1234)).toBe(false);
+
+    expect(() =>
+      validateMultisigProof({ outcome: 1, signers: [W1], signatures: ["0x1" as Hex] }),
+    ).toThrow();
+    expect(() =>
+      validateMultisigProof({ outcome: 1, signers: [W1], signatures: ["0x" as Hex] }),
+    ).toThrow();
+    expect(
+      validateMultisigProof({ outcome: 1, signers: [W1], signatures: ["0xABCD" as Hex] }),
+    ).toEqual({ outcome: 1, signers: [W1], signatures: ["0xabcd"] });
   });
 });
 
@@ -433,6 +516,33 @@ describe("ERC-6492 inspection and anti-DoS witness aggregation", () => {
       W4.toLowerCase(),
     ]);
     expect(aggregateWitnessVotes(baseConfig, target, votes, allButOneStaked)).toBeNull();
+  });
+
+  it("ignores odd-length and empty witness vote signatures", () => {
+    const config: MultisigConfig = {
+      witnesses: [W1],
+      threshold: 1,
+      allowEarlyResolve: false,
+      forbidStakedWitness: false,
+    };
+    const target = { chainId: 8453, resolver: SOCIAL, core: CORE, marketId: 1n, outcome: 1 };
+    const voteWith = (signature: Hex): WitnessVoteTicket => ({
+      chainId: 8453,
+      resolver: SOCIAL,
+      core: CORE,
+      marketId: "1",
+      outcome: 1,
+      signer: W1,
+      signature,
+    });
+
+    expect(aggregateWitnessVotes(config, target, [voteWith("0x1" as Hex)])).toBeNull();
+    expect(aggregateWitnessVotes(config, target, [voteWith("0x" as Hex)])).toBeNull();
+    expect(aggregateWitnessVotes(config, target, [voteWith("0x1234" as Hex)])).toEqual({
+      outcome: 1,
+      signers: [W1],
+      signatures: ["0x1234"],
+    });
   });
 });
 
@@ -860,12 +970,99 @@ describe("bigint math, uint80 phase helpers, Chainlink scanners", () => {
     expect(await scanTouchRound(reader, latest, 310n, 340n, 110n, 2)).toBeNull();
     expect(await scanTouchRound(reader, latest, 100n, 300n, 500n, 2)).toBeNull();
     expect(await scanTouchRound(reader, latest, 100n, 300n, 110n, 2, 0)).toBeNull();
-    expect(await scanTouchRound(reader, latest, 100n, 300n, 110n, 2, 2)).toBeNull();
+    // Fast-forwarding starts at the latest in-window round; with no touch in the
+    // two-round budget the bounded scan is truncated and returns null.
+    expect(await scanTouchRound(reader, latest, 100n, 300n, 130n, 2, 2)).toBeNull();
     await expect(scanTouchRound(reader, latest, 100n, 300n, 110n, 4 as 2)).rejects.toThrow();
 
     const controller = new AbortController();
     controller.abort();
     await expect(scanTouchRound(reader, latest, 100n, 300n, 110n, 2, 10, controller.signal)).rejects.toThrow();
+  });
+
+  it("fast-forwards past post-expiry rounds and finds an early touch within maxScan", async () => {
+    expect(DEFAULT_MAX_TOUCH_SCAN).toBe(1024);
+
+    const rounds = new Map<string, ChainlinkRoundData>();
+    rounds.set("1", { roundId: 1n, answer: 100n, updatedAt: 100n });
+    for (let i = 2n; i <= 501n; i += 1n) {
+      rounds.set(i.toString(), { roundId: i, answer: 100n, updatedAt: 500n + (i - 1n) });
+    }
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+    const latest = rounds.get("501")!;
+
+    const outcome = await scanTouchRoundDetailed(reader, latest, 50n, 500n, 100n, 2, 10);
+    expect(outcome).toEqual({
+      status: "found",
+      round: { roundId: 1n, answer: 100n, updatedAt: 100n },
+      inspected: 1,
+    });
+    const matched = await scanTouchRound(reader, latest, 50n, 500n, 100n, 2, 10);
+    expect(matched?.roundId).toBe(1n);
+  });
+
+  it("reports truncated touch scans instead of silently missing in-window rounds", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    for (let i = 1n; i <= 5n; i += 1n) {
+      rounds.set(i.toString(), { roundId: i, answer: 50n, updatedAt: i * 50n });
+    }
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+    const latest = rounds.get("5")!;
+
+    const truncated = await scanTouchRoundDetailed(reader, latest, 100n, 300n, 999n, 2, 2);
+    expect(truncated).toEqual({ status: "truncated", inspected: 2, stoppedAtRoundId: 3n });
+    expect(await scanTouchRound(reader, latest, 100n, 300n, 999n, 2, 2)).toBeNull();
+
+    const zeroBudget = await scanTouchRoundDetailed(reader, latest, 100n, 300n, 999n, 2, 0);
+    expect(zeroBudget).toEqual({ status: "truncated", inspected: 0, stoppedAtRoundId: 5n });
+    expect(await scanTouchRound(reader, latest, 100n, 300n, 999n, 2, 0)).toBeNull();
+
+    const exhausted = await scanTouchRoundDetailed(reader, latest, 100n, 300n, 999n, 2, 10);
+    expect(exhausted).toEqual({ status: "not-found", inspected: 4 });
+  });
+
+  it("propagates RPC errors and honors AbortSignal in Chainlink scanners", async () => {
+    const rounds = new Map<string, ChainlinkRoundData>();
+    for (let i = 1n; i <= 5n; i += 1n) {
+      rounds.set(i.toString(), { roundId: i, answer: 100n, updatedAt: i * 100n });
+    }
+    const latest = rounds.get("5")!;
+    const reader = async (id: bigint) => rounds.get(id.toString()) ?? null;
+
+    const outage = new Error("RPC timeout");
+    const failingReader = async (): Promise<ChainlinkRoundData | null> => {
+      throw outage;
+    };
+    await expect(scanTouchRoundDetailed(failingReader, latest, 100n, 300n, 110n, 2)).rejects.toThrow(
+      "RPC timeout",
+    );
+    await expect(scanTouchRound(failingReader, latest, 100n, 300n, 110n, 2)).rejects.toThrow(
+      "RPC timeout",
+    );
+    await expect(
+      findExpiryAnchorRound(failingReader, latest, 350n, 3600n, 400n),
+    ).rejects.toThrow("RPC timeout");
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("aborted-before-anchor"));
+    await expect(
+      findExpiryAnchorRound(reader, latest, 350n, 3600n, 400n, aborted.signal),
+    ).rejects.toThrow("aborted-before-anchor");
+    await expect(
+      scanTouchRoundDetailed(reader, latest, 100n, 300n, 110n, 2, 10, aborted.signal),
+    ).rejects.toThrow("aborted-before-anchor");
+
+    const midScan = new AbortController();
+    let readCalls = 0;
+    const abortingReader = async (id: bigint) => {
+      readCalls += 1;
+      if (readCalls === 2) midScan.abort(new Error("aborted-mid-anchor"));
+      return rounds.get(id.toString()) ?? null;
+    };
+    await expect(
+      findExpiryAnchorRound(abortingReader, latest, 350n, 3600n, 400n, midScan.signal),
+    ).rejects.toThrow("aborted-mid-anchor");
+    expect(readCalls).toBeLessThan(5);
   });
 
   it("scans touch rounds across a phase boundary backwards", async () => {
@@ -913,6 +1110,8 @@ describe("chain config and deployment precedence", () => {
       8453, 42161, 10, 1, 84532, 421614, 11155420, 11155111, 31337,
     ]);
     expect(getSupportedChain(8453)?.name).toBe("Base");
+    expect(getSupportedChain(1)?.name).toBe("Ethereum");
+    expect(getSupportedChain(1)?.id).toBe(1);
     expect(getSupportedChain(31337)?.id).toBe(31337);
     expect(getSupportedChain(999999)).toBeUndefined();
 
@@ -920,6 +1119,10 @@ describe("chain config and deployment precedence", () => {
       "https://rpc.example",
     );
     expect(getChainRpcUrl(8453, {})).toBe("https://mainnet.base.org");
+    expect(getChainRpcUrl(1, { NEXT_PUBLIC_RPC_URL_1: "  https://eth.rpc.example  " })).toBe(
+      "https://eth.rpc.example",
+    );
+    expect(getChainRpcUrl(1, {})).toMatch(/^https:\/\//);
     expect(getChainRpcUrl(31337, {})).toBe("http://127.0.0.1:8545");
     expect(() => getChainRpcUrl(999999, {})).toThrow();
   });
@@ -1054,6 +1257,104 @@ describe("chain config and deployment precedence", () => {
     expect(classifyResolver(`${SOCIAL.slice(0, -1)}0`, resolved)).toBe("custom-unknown");
     expect(classifyResolver(SOCIAL, resolveDeployment(10, {}, {}))).toBe("custom-unknown");
     expect(classifyResolver(null, resolved)).toBe("custom-unknown");
+  });
+
+  it("verifies market contracts and classifies Chainlink price feeds", () => {
+    const canonical = resolveDeployment(
+      8453,
+      {},
+      {},
+      {
+        "8453": {
+          contracts: {
+            core: CORE,
+            pool: POOL,
+            socialMultisigResolver: SOCIAL,
+            chainlinkPriceResolver: CHAINLINK,
+          },
+        },
+      },
+    );
+    expect(verifyMarketContract("core", CORE, canonical)).toBe("canonical");
+    expect(verifyMarketContract("pool", POOL.toLowerCase(), canonical)).toBe("canonical");
+    expect(verifyMarketContract("core", POOL, canonical)).toBe("unverified-contract");
+    expect(verifyMarketContract("core", "  ", canonical)).toBe("unverified-contract");
+    expect(verifyMarketContract("core", CORE, resolveDeployment(10, {}, {}))).toBe(
+      "unverified-contract",
+    );
+
+    const customOverride = resolveDeployment(
+      8453,
+      {
+        8453: {
+          core: CORE,
+          pool: POOL,
+          socialMultisigResolver: SOCIAL,
+          chainlinkPriceResolver: CHAINLINK,
+        },
+      },
+      {},
+    );
+    expect(verifyMarketContract("core", CORE, customOverride)).toBe("custom-override");
+    expect(verifyMarketContract("pool", POOL, customOverride)).toBe("custom-override");
+
+    expect(classifyPriceFeed(1, "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419")).toEqual({
+      verified: true,
+      pair: "ETH / USD",
+      source: "official",
+    });
+    expect(classifyPriceFeed(1, "0xf4030086522a5beea4988f8ca5b36dbc97bee88c")).toEqual({
+      verified: true,
+      pair: "BTC / USD",
+      source: "official",
+    });
+    expect(classifyPriceFeed(8453, "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70")).toEqual({
+      verified: true,
+      pair: "ETH / USD",
+      source: "official",
+    });
+    expect(classifyPriceFeed(1, W1)).toEqual({ verified: false, pair: null, source: "unverified" });
+
+    const registryWithSamples: DeploymentRegistry = {
+      "10": {
+        contracts: {
+          core: CORE_B,
+          pool: POOL_B,
+          socialMultisigResolver: SOCIAL_B,
+          chainlinkPriceResolver: CHAINLINK_B,
+        },
+        samples: { ethUsdFeed: W1 },
+      },
+    };
+    const withSample = resolveDeployment(10, {}, {}, registryWithSamples);
+    expect(classifyPriceFeed(10, W1, withSample)).toEqual({
+      verified: true,
+      pair: "ETH / USD",
+      source: "deployment-sample",
+    });
+    expect(classifyPriceFeed(8453, W1, withSample)).toEqual({
+      verified: false,
+      pair: null,
+      source: "unverified",
+    });
+    expect(
+      classifyPriceFeed(
+        10,
+        W1,
+        resolveDeployment(
+          10,
+          {
+            10: {
+              core: CORE_B,
+              pool: POOL_B,
+              socialMultisigResolver: SOCIAL_B,
+              chainlinkPriceResolver: CHAINLINK_B,
+            },
+          },
+          {},
+        ),
+      ),
+    ).toEqual({ verified: false, pair: null, source: "unverified" });
   });
 });
 

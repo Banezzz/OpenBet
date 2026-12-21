@@ -21,6 +21,16 @@ export const MAX_UINT80 = (1n << 80n) - 1n;
 export const MIN_INT256 = -(1n << 255n);
 export const MAX_INT256 = (1n << 255n) - 1n;
 
+/**
+ * True only for 0x-prefixed byte-aligned hex strings. `allowEmpty` permits the
+ * empty byte string "0x" (for zero-length bytes fields); otherwise at least one
+ * full byte is required. Odd-length hex such as "0x1" is always rejected.
+ */
+export function isByteHex(value: unknown, options: { allowEmpty?: boolean } = {}): value is Hex {
+  if (typeof value !== "string" || !isHex(value) || value.length % 2 !== 0) return false;
+  return options.allowEmpty ? value.length >= 2 : value.length >= 4;
+}
+
 export type PriceMode = 0 | 1 | 2 | 3;
 
 export const PRICE_MODE = {
@@ -168,8 +178,8 @@ export function validateMultisigProof(proof: MultisigProof): MultisigProof {
   }
   const signers = proof.signers.map((signer, index) => normalizeAddress(signer, `signers[${index}]`));
   const signatures = proof.signatures.map((signature, index) => {
-    if (typeof signature !== "string" || !isHex(signature)) {
-      throw new Error(`signatures[${index}] must be a hex string`);
+    if (!isByteHex(signature, { allowEmpty: false })) {
+      throw new Error(`signatures[${index}] must be a non-empty even-length hex string`);
     }
     return signature.toLowerCase() as Hex;
   });

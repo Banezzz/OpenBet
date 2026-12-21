@@ -10,7 +10,12 @@ import {
   type Hex,
 } from "viem";
 
-import { validateMultisigConfig, type MultisigConfig, type MultisigProof } from "./codecs";
+import {
+  isByteHex,
+  validateMultisigConfig,
+  type MultisigConfig,
+  type MultisigProof,
+} from "./codecs";
 
 const MAX_UINT8 = 255;
 const MAX_UINT256 = (1n << 256n) - 1n;
@@ -359,8 +364,7 @@ export function aggregateWitnessVotes(
     if (vote.outcome !== targetOutcome) continue;
     const voteMarketId = tryCanonicalVoteMarketId(vote.marketId);
     if (voteMarketId === null || voteMarketId !== targetMarketId) continue;
-    if (typeof vote.signature !== "string" || !isHex(vote.signature)) continue;
-    if (vote.signature.length <= 2) continue;
+    if (!isByteHex(vote.signature, { allowEmpty: false })) continue;
 
     const signerKey = vote.signer.toLowerCase();
     if (!voteBySigner.has(signerKey)) {
