@@ -1,0 +1,10 @@
+# Foundry build artifacts & caches
+out/
+cache/
+broadcast/
+
+# Local environment & OS files
+.env
+.env.*
+.DS_Store
+*.log
