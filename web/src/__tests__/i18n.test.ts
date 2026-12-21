@@ -1,0 +1,169 @@
+import { describe, expect, it } from "vitest";
+
+import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
+import { IERC20ErrorsABI } from "../abi/IERC20Errors";
+import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
+import {
+  LOCALES,
+  dictionaries,
+  formatTemplate,
+  getDictionary,
+  normalizeLocale,
+  type Locale,
+  type TranslationDictionary,
+} from "../i18n";
+import { en } from "../i18n/en";
+import { ja } from "../i18n/ja";
+import { ko } from "../i18n/ko";
+import { zhCN } from "../i18n/zh-CN";
+import { zhTW } from "../i18n/zh-TW";
+
+function collectLeaves(value: unknown, prefix = ""): Map<string, string> {
+  const leaves = new Map<string, string>();
+  if (typeof value === "string") {
+    leaves.set(prefix, value);
+    return leaves;
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Expected string or object at ${prefix || "<root>"}`);
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    for (const [leafPath, leafValue] of collectLeaves(child, path)) {
+      leaves.set(leafPath, leafValue);
+    }
+  }
+  return leaves;
+}
+
+function placeholders(template: string): string[] {
+  return Array.from(template.matchAll(/\{([A-Za-z0-9_]+)\}/g), (match) => match[1]).sort();
+}
+
+const ALL_DICTIONARIES: Array<[Locale, TranslationDictionary]> = [
+  ["zh-CN", zhCN],
+  ["zh-TW", zhTW],
+  ["en", en],
+  ["ja", ja],
+  ["ko", ko],
+];
+
+describe("i18n dictionaries", () => {
+  it("exposes all five locales with native labels", () => {
+    expect(LOCALES).toEqual([
+      { code: "zh-CN", nativeLabel: "简体中文" },
+      { code: "zh-TW", nativeLabel: "繁體中文" },
+      { code: "en", nativeLabel: "English" },
+      { code: "ja", nativeLabel: "日本語" },
+      { code: "ko", nativeLabel: "한국어" },
+    ]);
+    for (const locale of LOCALES) {
+      expect(getDictionary(locale.code).meta.localeName).toBe(locale.nativeLabel);
+      expect(dictionaries[locale.code]).toBe(getDictionary(locale.code));
+    }
+  });
+
+  it("keeps identical deep key trees across all five languages", () => {
+    const reference = collectLeaves(en);
+    const referenceKeys = Array.from(reference.keys()).sort();
+
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      const leaves = collectLeaves(dict);
+      expect(Array.from(leaves.keys()).sort(), `key tree mismatch for ${locale}`).toEqual(referenceKeys);
+    }
+  });
+
+  it("contains no empty strings and preserves placeholder parity", () => {
+    const reference = collectLeaves(en);
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      const leaves = collectLeaves(dict);
+      for (const [path, value] of leaves) {
+        expect(value.trim().length, `${locale}:${path} must not be empty`).toBeGreaterThan(0);
+        expect(
+          placeholders(value),
+          `${locale}:${path} placeholders differ from English`,
+        ).toEqual(placeholders(reference.get(path) ?? ""));
+      }
+    }
+  });
+
+  it("localizes every custom error declared in the contract ABIs", () => {
+    const abis = [
+      OpenBetCoreABI,
+      OpenBetPoolABI,
+      SocialMultisigResolverABI,
+      ChainlinkPriceResolverABI,
+      IERC20ErrorsABI,
+    ];
+    const errorNames = new Set<string>();
+    for (const abi of abis) {
+      for (const item of abi) {
+        if (item.type === "error") errorNames.add(item.name);
+      }
+    }
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      const errors = dict.errors as unknown as Record<string, string>;
+      for (const name of errorNames) {
+        expect(typeof errors[name], `${locale} missing error translation for ${name}`).toBe("string");
+        expect(errors[name].trim().length).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe("normalizeLocale", () => {
+  it.each([
+    ["zh-TW", "zh-TW"],
+    ["zh-HK", "zh-TW"],
+    ["zh-MO", "zh-TW"],
+    ["zh-Hant", "zh-TW"],
+    ["zh-Hant-TW", "zh-TW"],
+    ["zh-Hant-HK", "zh-TW"],
+    ["zh_TW", "zh-TW"],
+    [" zh-hk ", "zh-TW"],
+    ["zh-CN", "zh-CN"],
+    ["zh", "zh-CN"],
+    ["zh-Hans", "zh-CN"],
+    ["zh-SG", "zh-CN"],
+    ["ja", "ja"],
+    ["ja-JP", "ja"],
+    ["ko", "ko"],
+    ["ko-KR", "ko"],
+    ["en", "en"],
+    ["en-US", "en"],
+    ["fr-FR", "en"],
+    ["de-DE", "en"],
+    ["", "en"],
+    ["   ", "en"],
+    [null, "en"],
+    [undefined, "en"],
+  ] as const)("maps %s to %s", (input, expected) => {
+    expect(normalizeLocale(input)).toBe(expected);
+  });
+
+  it("returns a usable dictionary for any input", () => {
+    expect(getDictionary("zh-HK").meta.localeName).toBe("繁體中文");
+    expect(getDictionary("ja-JP").meta.localeName).toBe("日本語");
+    expect(getDictionary("fr-FR").meta.localeName).toBe("English");
+    expect(getDictionary(undefined).meta.localeName).toBe("English");
+  });
+});
+
+describe("formatTemplate", () => {
+  it("interpolates string, number, and bigint values", () => {
+    expect(
+      formatTemplate("Round #{roundId}: {answer} at {updatedAt}", {
+        roundId: 42n,
+        answer: 123,
+        updatedAt: "now",
+      }),
+    ).toBe("Round #42: 123 at now");
+  });
+
+  it("leaves unknown placeholders untouched and supports repeated placeholders", () => {
+    expect(formatTemplate("{a}-{a}-{missing}", { a: "x" })).toBe("x-x-{missing}");
+    expect(formatTemplate("no placeholders", { a: 1 })).toBe("no placeholders");
+  });
+});
