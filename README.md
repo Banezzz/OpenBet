@@ -146,3 +146,24 @@ When working in an offline environment, pass `--offline` to Foundry commands and
 forge build --offline --sizes --out "$TMPDIR/ob-out" --cache-path "$TMPDIR/ob-cache"
 forge test --offline -vvv --out "$TMPDIR/ob-out" --cache-path "$TMPDIR/ob-cache"
 ```
+
+## Deployment & Web Frontend (`web/`)
+
+See [DEPLOYMENT.md](./DEPLOYMENT.md) for the complete end-to-end contract deployment and frontend integration runbook (Local Anvil full-stack setup, L2 mainnet/testnet deployment with official Chainlink Sequencer Uptime Feeds, receipt-verified manifest sync, and static export hosting).
+
+- **Foundry Deployment Scripts**:
+  - `script/DeployOpenBet.s.sol`: Deploys `OpenBetCore`, `OpenBetPool`, `SocialMultisigResolver`, and `ChainlinkPriceResolver` with chain-aware L2 Sequencer Uptime Feed resolution and live preflight checks.
+  - `script/DeployLocalDev.s.sol`: One-command local Anvil playground deploying the 4 OpenBet contracts plus mintable 6-decimal `mUSDC`, 18-decimal `mWETH`, and a programmable `ETH / USD` `AggregatorV3Interface` price feed.
+  - `web/scripts/sync-deployment.mjs`: Extracts confirmed (`status == 0x1`) contract addresses from Foundry `broadcast/` receipts into `deployments/<chainId>.json` and merges them non-destructively into `web/src/config/deployments.json`.
+- **Minimalist Monochrome Web Application (`web/`)**:
+  - Built with Next.js (`output: "export"` static SPA), TypeScript, `wagmi` / `viem`, and Tailwind CSS.
+  - Supports **Light / Dark / System** monochrome themes and instant **5-language switching** (`简体中文`, `繁體中文`, `English`, `日本語`, `한국어`).
+  - Covers 1v1 `OpenBetCore` and multi-outcome `OpenBetPool` creation, EIP-712 off-chain studios (`MutualResolve`, `PoolInvite`, core-agnostic `WitnessVote` with ERC-6492 unwrapping and anti-DoS staked-witness filtering), `uint80` `bigint` Chainlink round search, non-spoofable Chainlink outcome labels, and pull-payment `claim`.
+
+```bash
+cd web
+npm ci
+npm run typecheck
+npm test
+npm run build
+```

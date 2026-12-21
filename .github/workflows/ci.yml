@@ -11,22 +11,62 @@ permissions:
 
 jobs:
   foundry:
-    name: Foundry Build, Sizes & Tests
+    name: Foundry Build, ABI Parity, Sizes & Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: nightly
 
-      - name: Check formatting
+      - name: Check Solidity formatting
         run: forge fmt --check
 
       - name: Build contracts & check EIP-170 sizes
         run: forge build --sizes
 
-      - name: Run unit, fuzz, and invariant tests
+      - name: Verify frontend ABI parity against Foundry artifacts
+        run: node web/scripts/sync-abi.mjs --check
+
+      - name: Run unit, deployment, fuzz, and invariant tests
         run: forge test -vvv
+
+  web:
+    name: Web Typecheck, Unit Tests & Static Export
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build static export (root & subpath)
+        run: |
+          npm run build
+          rm -rf .next out
+          NEXT_PUBLIC_BASE_PATH=/OpenBet npm run build
