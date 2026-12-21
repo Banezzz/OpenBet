@@ -326,6 +326,8 @@ Reference variable list (see `web/.env.example`):
 
 Custom RPC variables are chain-keyed (`NEXT_PUBLIC_RPC_URL_<CHAIN_ID>`) and override the default transport for that chain without affecting contract address resolution.
 
+Solana has an equivalent cluster-scoped hierarchy (`NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER`, `NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID`, `NEXT_PUBLIC_SOLANA_RPC_URL_*`) backed by the `web/src/config/solana-deployments.json` registry; see [Section 6.6](#66-solana-frontend-configuration-hierarchy-next_public_openbet_solana_).
+
 Address overrides should be valid 20-byte non-zero EIP-55 checksummed addresses. `localStorage` overrides are convenient during development but are not shared across users; production deployments must be synced into `web/src/config/deployments.json` and committed.
 
 ## 5. Static Export Hosting
@@ -365,3 +367,199 @@ Any `NEXT_PUBLIC_*` environment variable (including `NEXT_PUBLIC_BASE_PATH` and 
 - `NEXT_PUBLIC_BASE_PATH` sets both Next.js `basePath` and `assetPrefix`, so do not add a leading path rewrite elsewhere.
 
 Because the export is fully static, there are no server-side API routes or runtime environment variables. Deployments, addresses, and RPC overrides must be resolved in the browser from the committed registry, build-time `NEXT_PUBLIC_*` values, or the runtime `localStorage` override drawer.
+
+---
+
+## 6. Solana Deployment & Dual-Stack Frontend Integration
+
+OpenBet Solana v1 (`solana/programs/openbet-solana`) is a native, adminless, immutable Solana program that brings the same zero-fee `1v1 Core` and pari-mutuel `Pool` protocol to Solana. This section is the deployment and integration runbook; the full on-chain specification (PDA seeds, Borsh layouts, error codes, Pyth rules) lives in [`solana/SPEC.md`](solana/SPEC.md).
+
+### 6.1 Architecture & invariants
+
+- **Adminless & immutable**: no admin key, no pause switch, no protocol fee, no emergency withdrawal. A mainnet program MUST be finalized (`ProgramData.upgrade_authority_address == None`). Both `web/scripts/sync-solana-deployment.mjs` (hard-enforced for `mainnet-beta`) and the web app (live `BPFLoaderUpgradeable` `ProgramData` inspection) flag any non-null upgrade authority.
+- **Classic SPL Token safety boundary**: every mint, source token account, PDA vault, and claim recipient must be owned by the Classic SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`). Token-2022 accounts are rejected, structurally eliminating `TransferFee`, `PermanentDelegate`, `TransferHook` reentrancy, `Pausable`, `DefaultAccountState::Frozen`, and `ConfidentialTransfer`. Deposits use `TransferChecked` plus an exact vault balance delta assertion; payouts are pull-based (Checks-Effects-Interactions) and may route to any initialized Classic SPL token account of the market mint other than the vault itself.
+- **SBF 4096-byte stack safety & pre-funded PDA DoS immunity**: large accounts are heap-boxed (`Box<T>`), and PDA initialization tops up only `rent_minimum.saturating_sub(current_lamports)`, so a 1-lamport pre-funding grief cannot brick any market, position, tally, or witness-set account.
+- **Full `1..=32` M-of-N multisig inside `1232`-byte packets**: inline witness lists (`1..=16`) and reusable frozen `WitnessSetAccount`s (`1..=32`, built via `InitWitnessSet` + `AppendWitnesses` + `FreezeWitnessSet`) both fit the Solana packet limit. Smart-wallet / Squads / hardware-wallet flows are supported through sequential on-chain consent (`ApproveMutualResolveBet`) and multi-transaction witness voting (`VoteTallyAccount` + `RecordWitnessVotes`).
+- **Pure-TypeScript zero-CVE SDK**: the frontend consumes the program through `web/src/solana/` (Base58, PDA derivation, compact-u16 legacy transactions, `Ed25519SigVerify` encoding, Borsh codecs, JSON-RPC, injected wallets). It has **no** `@solana/web3.js` dependency, avoiding `bigint-buffer` (`CVE-2025-3194`); `web/package.json` gains no new packages (`@noble/curves/ed25519` and `@noble/hashes/sha2` are already installed).
+
+### 6.2 Prerequisites
+
+- Agave CLI (`solana`, `solana-keygen`, `cargo build-sbf`) with the SBF toolchain installed.
+- Node 22 LTS for the web app and the receipt sync:
+  ```bash
+  export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+  node --version # v22.x
+  ```
+- Optionally `npm --prefix web install` once, so `web/scripts/sync-solana-deployment.mjs` can resolve its shared JSON serializer dependency.
+
+`solana/scripts/deploy-solana.sh` builds with `cargo build-sbf --manifest-path solana/programs/openbet-solana/Cargo.toml --no-default-features`. The `--no-default-features` flag is mandatory: it excludes the `test-oracle` feature (deterministic test `PythTest111...` oracle owner), which must never be enabled in a deployable artifact.
+
+### 6.3 Local `solana-test-validator` playground
+
+```bash
+# Terminal 1 — disposable local validator
+solana-test-validator --reset --rpc-port 8899
+
+# Terminal 2 — build, deploy, verify, receipt, and sync in one step
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+solana config set --url http://127.0.0.1:8899
+solana airdrop 100
+solana/scripts/deploy-solana.sh --cluster localnet
+```
+
+What happens on `localnet`:
+
+1. `cargo build-sbf ... --no-default-features` produces `solana/target/deploy/openbet_solana.so`.
+2. If `solana/deploy-keys/openbet-localnet-keypair.json` does not exist, a disposable keypair is generated there. The shared default `solana/target/deploy/openbet_solana-keypair.json` is tolerated on `localnet` only.
+3. `solana program deploy --output json` deploys the program (upgradeable by default; `--final` is optional on localnet).
+4. `solana program show <PROGRAM_ID> --output json` and JSON-RPC `getGenesisHash` / `getAccountInfo` verify `executable === true`, read `lastDeployedInSlot`, `dataLen`, and the upgrade authority.
+5. The SHA-256 of the deployed `.so` is computed and the confirmed receipt is written to `solana/target/deploy/receipt-localnet.json`.
+6. `node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-localnet.json` validates the receipt and writes `deployments/solana-localnet.json` plus the `localnet` entry in `web/src/config/solana-deployments.json`.
+
+Then run the frontend against localnet:
+
+```bash
+NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER=localnet \
+NEXT_PUBLIC_SOLANA_RPC_URL_LOCALNET=http://127.0.0.1:8899 \
+npm --prefix web run dev
+```
+
+`localnet` manifests are disposable. `solana-test-validator --reset` wipes the chain, so re-run `deploy-solana.sh --cluster localnet` after every reset; do not commit localnet manifests unless you intentionally need a shared fixture.
+
+Useful environment switches for local iteration: `SKIP_BUILD=true` (reuse an existing `.so`), `SKIP_SYNC=true` (write the receipt only), `RECEIPT_PATH=<path>` (override the receipt location), and `SOLANA_BIN` / `KEYGEN_BIN` / `CARGO_BIN` / `NODE_BIN` (alternate tool binaries).
+
+### 6.4 Devnet and immutable `mainnet-beta` deployment
+
+Create a **distinct cluster-specific keypair** for each cluster. `deploy-solana.sh` refuses the shared `solana/target/deploy/openbet_solana-keypair.json` (and anything else inside `solana/target/deploy/`) on `devnet` and `mainnet-beta`, so a `programId` can never be reused across clusters. Keep deploy keys out of the repository; prefer hardware wallets / offline custody for `mainnet-beta` (`solana-keygen new --no-bip39-passphrase -o solana/deploy-keys/openbet-mainnet-beta-keypair.json`).
+
+```bash
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+
+# --- Devnet ---
+solana airdrop 5 --url https://api.devnet.solana.com
+solana/scripts/deploy-solana.sh \
+  --cluster devnet \
+  --rpc-url https://api.devnet.solana.com
+
+# --- Mainnet-beta: --final is mandatory ---
+solana/scripts/deploy-solana.sh \
+  --cluster mainnet-beta \
+  --rpc-url https://<your-mainnet-rpc> \
+  --final
+```
+
+`--final` passes `--final` to `solana program deploy`, which clears `ProgramData.upgrade_authority_address`. If a program was deployed without `--final` (only possible on `mainnet-beta` by explicitly setting `ALLOW_UPGRADEABLE_NON_MAINNET=true`, or on devnet/localnet), finalize it in place and re-sync:
+
+```bash
+solana program set-upgrade-authority <PROGRAM_ID> --final --url <RPC_URL>
+node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-mainnet-beta.json
+```
+
+`sync-solana-deployment.mjs` **refuses** to publish a `mainnet-beta` receipt whose `upgradeAuthority` is non-null (`Refusing to publish an upgradeable mainnet-beta program`). The deploy script writes the receipt and then invokes the sync; when the sync rejects an unfinalized mainnet program the script exits non-zero and prints the `set-upgrade-authority ... --final` remediation command. `ALLOW_UPGRADEABLE_NON_MAINNET=true` never bypasses the sync invariant — it only lets the deployment transaction complete so the operator can finalize it afterwards.
+
+Review and commit both files produced by a successful sync:
+
+- `deployments/solana-<cluster>.json` — canonical per-cluster manifest.
+- `web/src/config/solana-deployments.json` — multi-cluster registry keyed by `localnet` | `devnet` | `mainnet-beta` (other clusters preserved).
+
+#### Receipt → manifest handoff
+
+```text
+cargo build-sbf --no-default-features
+  │
+  ▼
+solana program deploy --output json [--final]
+  │
+  ├─ solana program show <PROGRAM_ID> --output json
+  ├─ JSON-RPC getGenesisHash + getAccountInfo (executable === true)
+  ├─ SHA-256 of solana/target/deploy/openbet_solana.so
+  │
+  ▼
+solana/target/deploy/receipt-<cluster>.json
+  { cluster, programId, deploymentSignature, slot, executable: true,
+    dataLen, upgradeAuthority, genesisHash, binarySha256, deployedAt }
+  │
+  ▼
+node web/scripts/sync-solana-deployment.mjs --receipt <receipt>
+  │
+  ├─ validates the receipt (confirmed only; mainnet-beta must be immutable)
+  ├─ rejects cross-cluster programId reuse
+  ├─ rejects symlinked receipts/outputs/ancestors
+  ├─ atomic lock (.sync-solana-deployment.lock) + dual temp-file commit + rollback
+  │
+  ├─ writes deployments/solana-<cluster>.json
+  └─ merges web/src/config/solana-deployments.json
+```
+
+Never copy a `programId` from console logs: the receipt + sync path is the only supported writer for the Solana manifests.
+
+### 6.5 Pyth `PriceUpdateV2` resolution semantics
+
+Pyth markets resolve against the trusted receiver program `PYTH_SOLANA_RECEIVER_PROGRAM_ID = rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ` (`solana/SPEC.md` §4). Under `cargo build-sbf --no-default-features` the deterministic test oracle owner is not compiled in.
+
+- **Exact binary validation**: the oracle account owner must be the Pyth receiver, the account must be at least `133` bytes, the Anchor discriminator must equal `sha256("account:PriceUpdateV2")[..8]`, and **`data[40]` must equal `1` (`VerificationLevel::Full`)**. `0` (`Partial`) is rejected immediately — never resolve against a partially verified update.
+- **Creation preflight**: `CreateBet` / `CreatePool` require a live `Full` `PriceUpdateV2` matching `feed_id` and `expected_expo`, with `price > 0`, `conf <= max_conf`, and `publish_time >= clock - max_staleness`. Honeypot markets with an impossible `expected_expo`, `max_conf = 0`, or a dead feed id fail at creation.
+- **`ExpiryGte` / `ExpiryLte` unique crossing anchor**: resolution requires `prev_publish_time < expiry && expiry <= publish_time && publish_time <= expiry + max_staleness`. A single feed update can therefore anchor exactly one expiry; the outcome is `ExpiryGte ? (price >= target ? 1 : 2) : (price <= target ? 1 : 2)`.
+- **`TouchGte` / `TouchLte`**: a touch claim requires `observation_start <= publish_time <= expiry` (`observation_start` is `locked_at` for Core and `betting_close_time` for Pool) and the touch condition (`price >= target` for `TouchGte`, `price <= target` for `TouchLte`). A no-touch claim is only valid at `clock >= expiry + touch_challenge_window`; `touch_challenge_window` must be at least 1 hour and `resolve_deadline >= expiry + touch_challenge_window` (size the resolve deadline with real submission margin — equality leaves zero buffer and a missed window forces a `VOID`).
+
+The SDK mirrors these rules client-side so the UI can preflight markets and label feeds before asking for a signature:
+
+- `decodePriceUpdateV2(data)` — decodes a `133`-byte `Full` update and throws on `Partial` / malformed data.
+- `isValidExpiryCrossingAnchor({ prevPublishTime, publishTime, expiry, maxStaleness })`, `resolveExpiryOutcome(...)`, `isTouchConditionMet(...)`.
+- `classifyPythFeed(feedIdHex)` — returns `{ verified, pair }` against the curated official universal feed ids:
+  - `ETH / USD` — `0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace`
+  - `BTC / USD` — `0xe62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43`
+  - `SOL / USD` — `0xef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d`
+  Any other 32-byte feed id is valid on-chain but classified `{ verified: false, pair: null }`, so the UI can warn before a user commits funds to an uncurated feed.
+
+Operator guidance for `resolveDeadline`: for `Expiry*` markets, cover at least one expected feed publication interval plus confirmation margin; for `Touch*` markets, always set `resolveDeadline` strictly greater than `expiry + touchChallengeWindow` by an operational margin.
+
+### 6.6 Solana frontend configuration hierarchy (`NEXT_PUBLIC_OPENBET_SOLANA_*`)
+
+The Solana program id is resolved per cluster with the exact same 4-tier precedence as the EVM contracts (highest first):
+
+1. **`localStorage` runtime override drawer** — per-browser override (`programId`, optional `upgradeAuthority`) for local testing, staged program swaps, or incident hotfixes without rebuilding. Overrides are flagged as custom overrides (`source: "runtime-override"`, `isCustomOverride: true`).
+2. **Cluster-scoped `NEXT_PUBLIC_OPENBET_SOLANA_*` environment variables** — applied **only when `NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER` matches the active cluster**, so one build cannot leak a program id into another cluster:
+   ```dotenv
+   NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER=devnet
+   NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID=DT2fY4s3YqLpck2HsRCPkgirdB43xqmSyKEQo7EYjNDy
+   ```
+3. **Committed registry `web/src/config/solana-deployments.json`** — generated by `node web/scripts/sync-solana-deployment.mjs`; one entry per cluster with `programId`, `upgradeAuthority`, `dataLen`, `binarySha256`, `genesisHash`, and timestamps. This is the shared source of truth.
+4. **Unconfigured** — no program id for the cluster: the UI cannot transact against Solana until the cluster is deployed and synced (or a runtime override is entered).
+
+Reference variables (also in `web/.env.example`):
+
+| Variable | Purpose |
+| --- | --- |
+| `NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER` | Cluster that `NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID` applies to (`mainnet-beta`, `devnet`, or `localnet`) |
+| `NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID` | Overrides the resolved program id when `NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER` matches |
+| `NEXT_PUBLIC_SOLANA_RPC_URL_MAINNET_BETA` | Custom RPC endpoint for `mainnet-beta` (defaults to `https://api.mainnet-beta.solana.com`) |
+| `NEXT_PUBLIC_SOLANA_RPC_URL_DEVNET` | Custom RPC endpoint for `devnet` (defaults to `https://api.devnet.solana.com`) |
+| `NEXT_PUBLIC_SOLANA_RPC_URL_LOCALNET` | Custom RPC endpoint for `localnet` (defaults to `http://127.0.0.1:8899`, preset in `.env.example`) |
+
+Because `NEXT_PUBLIC_*` values are inlined into the static build, restart `npm --prefix web run dev` or rebuild after changing them. `getSolanaRpcUrl(cluster, env)` reads `NEXT_PUBLIC_SOLANA_RPC_URL_*` and falls back to the cluster default; RPC variables never influence program-id resolution.
+
+Security gates applied before a Solana transaction is built:
+
+- **Gate 1 — program id verification**: `verifySolanaProgram(cluster, programId, resolvedDeployment)` performs a case-sensitive Base58 comparison against the resolved program id and returns `"canonical"` (registry or cluster-matched env), `"custom-override"` (runtime override), or `"unverified-program"` (a URL-supplied `?program=<FakeDrainer>`, a wrong cluster, or a malformed key). Unverified programs must never be offered for signing.
+- **Gate 2 — Pyth feed classification**: `classifyPythFeed(feedIdHex)` marks curated official feeds as verified and surfaces everything else as unverified.
+- **Live immutability check**: `SolanaRpcClient.inspectProgramImmutability(programId)` reads the program account and, for `BPFLoaderUpgradeable` programs, the `ProgramData` account to report `{ exists, executable, programDataAddress, upgradeAuthority, isImmutable }`. A non-null `upgradeAuthority` on `mainnet-beta` is surfaced prominently in the UI even if a hand-edited manifest claims immutability.
+
+### 6.7 Off-chain signatures, witness batching & transaction safety
+
+- **Canonical printable UTF-8 envelopes** (`solana/SPEC.md` §3): `MutualResolve`, `PoolInvite`, and `WitnessVote` messages are formatted by `formatSolanaMutualResolveMessage`, `formatSolanaPoolInviteMessage`, and `formatSolanaWitnessVoteMessage` (no `\x00`, no trailing newline, `program`, `market`/`bet`/`pool`, and `slot` all bound). JSON tickets (`SolanaMutualSignatureTicket`, `SolanaPoolInviteTicket`, `SolanaWitnessVoteTicket`) are parsed strictly and verified with `verifySolanaOffchainSignature` (Ed25519 over the exact UTF-8 bytes; signatures accepted as 64-byte hex or Base58).
+- **Self-contained `Ed25519SigVerify` batches**: `buildEd25519VerifyInstruction` writes every instruction index as `0xFFFF` and appends the shared message bytes once at the end of the instruction data, so witnesses sign identical bytes and offsets cannot be redirected into another instruction. `MAX_WITNESSES_PER_BATCH_TX = 4` and `chunkWitnessVotes` group votes into `<= 1232`-byte batches; `compileLegacyTransactionMessage` enforces the packet limit and throws `SolanaPacketTooLargeError` before anything is signed.
+- **`PlaceBet` CAS idempotency & blockhash expiry**: `PlaceBet` carries `expected_user_total_before: Option<u64>`, compared on-chain against `PoolPositionAccount.total_stake`. `SolanaRpcClient.sendAndConfirmWithBlockhashExpiry` polls `getSignatureStatuses` and `getBlockHeight` until the transaction confirms or `lastValidBlockHeight` passes, and on expiry throws `SolanaBlockhashExpiredError` **without re-signing**. Callers must re-read `PoolPositionAccount.total_stake` (e.g. `client.getPoolPositionTotalStake(...)`) and rebuild `expected_user_total_before` before retrying, otherwise a stake that landed before the expiry could be counted twice.
+- **Injected wallet support**: `web/src/solana/wallet.ts` detects `window.phantom.solana`, `window.solflare`, `window.backpack.solana`, and generic `window.solana`, and wraps `connect` / `disconnect` / `signMessage` / `signTransaction` / `signAndSendTransaction` without importing any wallet-adapter package.
+
+### 6.8 Troubleshooting
+
+| Symptom | Cause / remediation |
+| --- | --- |
+| `refusing to deploy to devnet with the shared default program keypair` | Pass `--program-keypair` pointing at a cluster-specific keypair (`solana/deploy-keys/openbet-<cluster>-keypair.json`), never `solana/target/deploy/openbet_solana-keypair.json`. |
+| `--final is mandatory on mainnet-beta` | Re-run with `--final`. Only staged rollouts should set `ALLOW_UPGRADEABLE_NON_MAINNET=true`, and the receipt still cannot be synced until the program is finalized. |
+| `Refusing to publish an upgradeable mainnet-beta program` | Run `solana program set-upgrade-authority <PROGRAM_ID> --final --url <RPC_URL>`, then `node web/scripts/sync-solana-deployment.mjs --receipt solana/target/deploy/receipt-mainnet-beta.json`. |
+| `Cross-cluster programId reuse forbidden` | A `programId` is already registered under another cluster. Generate a fresh cluster-specific keypair and deploy again. |
+| `Script too large` / `SolanaPacketTooLargeError` | The transaction exceeds `1232` bytes. Reduce witness votes per batch (`MAX_WITNESSES_PER_BATCH_TX = 4`, `chunkWitnessVotes`), split consensus into multiple `RecordWitnessVotes` transactions, or free `PoolPositionAccount` / `VoteTallyAccount` rent with `CloseClaimedPosition` / `CloseVoteTally`. |
+| `PriceUpdateV2 verification level is Partial` | The oracle account was not fully verified. Submit a fresh Pyth `PriceUpdateV2` with verification level `Full` (`data[40] == 1`). |
+| `Blockhash expired before confirmation` | Do not blindly re-sign `PlaceBet`. Re-read `PoolPositionAccount.total_stake` with `getPoolPositionTotalStake`, rebuild `expected_user_total_before`, and re-submit. |
