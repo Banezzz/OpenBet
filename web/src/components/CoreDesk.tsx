@@ -1,0 +1,635 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { parseEventLogs, zeroAddress } from "viem";
+import type { Address } from "viem";
+import { useAccount, usePublicClient, useWalletClient } from "wagmi";
+
+import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import {
+  buildMarketQuery,
+  computeCoreImpliedOdds,
+  encodeTermsPayload,
+  formatTokenAmount,
+  marketStorageKey,
+  parseTokenAmount,
+  type MarketRef,
+} from "../lib";
+import { decodeOpenBetError } from "../lib/errors";
+import { formatTemplate } from "../i18n";
+import {
+  useChainTimestamp,
+  useDeploymentOverride,
+  useI18n,
+} from "./Providers";
+import { useTokenInfo } from "./hooks";
+import {
+  createInitialResolverFormState,
+  parseAddressField,
+  parseDateTimeLocalToTimestamp,
+  timestampToDateTimeLocal,
+  validateMarketTimeline,
+  type ResolverFormState,
+  type ResolverResolution,
+} from "./guards";
+import { ensureErc20Allowance, waitForSuccessfulReceipt } from "./tx";
+import { ResolverConfigForm } from "./ResolverConfigForm";
+import {
+  buildShareUrl,
+  Card,
+  CopyButton,
+  DataRow,
+  DeadlineInput,
+  Field,
+  InlineAlert,
+  INPUT_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
+  Spinner,
+} from "./ui";
+
+interface CreatedBet {
+  ref: MarketRef;
+  query: string;
+  payload: string;
+  termsHash: string;
+  betId: bigint;
+}
+
+export function CoreDesk() {
+  const { dict } = useI18n();
+  const {
+    activeChainId,
+    resolvedDeployment,
+  } = useDeploymentOverride();
+  const { refreshChainTimestamp, chainNow } = useChainTimestamp(activeChainId);
+  const { address } = useAccount();
+  const publicClient = usePublicClient({ chainId: activeChainId });
+  const { data: walletClient } = useWalletClient();
+
+  const connected = address ? parseAddressField(address) : null;
+  const coreAddress = resolvedDeployment.contracts?.core ?? null;
+  const samples = resolvedDeployment.samples;
+
+  const [tokenInput, setTokenInput] = useState("");
+  const [makerStakeInput, setMakerStakeInput] = useState("");
+  const [takerStakeInput, setTakerStakeInput] = useState("");
+  const [openLink, setOpenLink] = useState(true);
+  const [designatedTakerInput, setDesignatedTakerInput] = useState("");
+  const [acceptDeadline, setAcceptDeadline] = useState("");
+  const [expiry, setExpiry] = useState("");
+  const [resolveDeadline, setResolveDeadline] = useState("");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [resolverState, setResolverState] = useState<ResolverFormState>(() =>
+    createInitialResolverFormState(samples),
+  );
+  const [resolverResolution, setResolverResolution] = useState<ResolverResolution | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [created, setCreated] = useState<CreatedBet | null>(null);
+  const deadlinesInitialized = useRef(false);
+
+  useEffect(() => {
+    if (deadlinesInitialized.current || chainNow === null) return;
+    deadlinesInitialized.current = true;
+    const acceptDefault = timestampToDateTimeLocal(chainNow + 86_400n);
+    const expiryDefault = timestampToDateTimeLocal(chainNow + 2n * 86_400n);
+    const resolveDefault = timestampToDateTimeLocal(chainNow + 3n * 86_400n);
+    setAcceptDeadline((previous) => (previous === "" ? acceptDefault : previous));
+    setExpiry((previous) => (previous === "" ? expiryDefault : previous));
+    setResolveDeadline((previous) => (previous === "" ? resolveDefault : previous));
+  }, [chainNow]);
+
+  useEffect(() => {
+    if (!samples?.ethUsdFeed) return;
+    setResolverState((previous) =>
+      previous.priceFeed === "" ? { ...previous, priceFeed: samples.ethUsdFeed as string } : previous,
+    );
+  }, [samples?.ethUsdFeed]);
+
+  const tokenAddress = parseAddressField(tokenInput);
+  const tokenInfo = useTokenInfo(
+    tokenAddress,
+    connected ?? undefined,
+    coreAddress ?? undefined,
+    activeChainId,
+  );
+  const decimals = tokenInfo.decimals;
+
+  const makerStake =
+    decimals !== null && makerStakeInput.trim() !== ""
+      ? parseTokenAmount(makerStakeInput, decimals)
+      : null;
+  const takerStake =
+    decimals !== null && takerStakeInput.trim() !== ""
+      ? parseTokenAmount(takerStakeInput, decimals)
+      : null;
+
+  const designatedTaker = openLink ? null : parseAddressField(designatedTakerInput);
+
+  const acceptDeadlineTs = parseDateTimeLocalToTimestamp(acceptDeadline);
+  const expiryTs = parseDateTimeLocalToTimestamp(expiry);
+  const resolveDeadlineTs = parseDateTimeLocalToTimestamp(resolveDeadline);
+  const timeline = validateMarketTimeline(chainNow, acceptDeadlineTs, expiryTs, resolveDeadlineTs);
+
+  const termsPayload = useMemo(() => {
+    if (!title.trim()) return null;
+    try {
+      return encodeTermsPayload({
+        v: 1,
+        title,
+        ...(description.trim() ? { description } : {}),
+      });
+    } catch {
+      return null;
+    }
+  }, [title, description]);
+
+  const impliedOdds = useMemo(() => {
+    if (makerStake === null || takerStake === null || makerStake <= 0n || takerStake <= 0n) {
+      return null;
+    }
+    try {
+      return computeCoreImpliedOdds(makerStake, takerStake);
+    } catch {
+      return null;
+    }
+  }, [makerStake, takerStake]);
+
+  const tokenError =
+    tokenInput.trim() !== "" && (!tokenAddress || tokenInfo.isError)
+      ? dict.common.invalidInput
+      : null;
+
+  const makerStakeError =
+    makerStakeInput.trim() === ""
+      ? null
+      : makerStake === null
+        ? dict.common.invalidInput
+        : makerStake === 0n
+          ? dict.errors.ZeroAmount
+          : null;
+  const takerStakeError =
+    takerStakeInput.trim() === ""
+      ? null
+      : takerStake === null
+        ? dict.common.invalidInput
+        : takerStake === 0n
+          ? dict.errors.ZeroAmount
+          : null;
+  const designatedTakerError =
+    !openLink && designatedTakerInput.trim() !== "" && !designatedTaker
+      ? dict.common.invalidInput
+      : null;
+
+  const timelineError =
+    acceptDeadline !== "" || expiry !== "" || resolveDeadline !== ""
+      ? !acceptDeadlineTs || !expiryTs || !resolveDeadlineTs
+        ? dict.common.invalidInput
+        : timeline.error === "InvalidDeadlines"
+          ? dict.errors.InvalidDeadlines
+          : null
+      : null;
+
+  const insufficientBalance =
+    connected &&
+    tokenInfo.balance !== null &&
+    makerStake !== null &&
+    makerStake > 0n &&
+    tokenInfo.balance < makerStake;
+
+  const insufficientAllowance =
+    connected &&
+    coreAddress &&
+    tokenInfo.allowance !== null &&
+    makerStake !== null &&
+    makerStake > 0n &&
+    tokenInfo.allowance < makerStake;
+
+  const canSubmit = Boolean(
+    coreAddress &&
+      connected &&
+      publicClient &&
+      walletClient &&
+      tokenAddress &&
+      decimals !== null &&
+      !tokenInfo.isError &&
+      makerStake !== null &&
+      makerStake > 0n &&
+      takerStake !== null &&
+      takerStake > 0n &&
+      (openLink || designatedTaker !== null) &&
+      timeline.valid &&
+      termsPayload &&
+      resolverResolution?.ok &&
+      resolverResolution.resolverAddress &&
+      resolverResolution.resolverData &&
+      tokenInfo.balance !== null &&
+      tokenInfo.allowance !== null &&
+      !insufficientBalance &&
+      !pending,
+  );
+
+  const handleSubmit = async () => {
+    setError(null);
+    setCreated(null);
+    if (
+      !canSubmit ||
+      !coreAddress ||
+      !connected ||
+      !publicClient ||
+      !walletClient ||
+      !tokenAddress ||
+      decimals === null ||
+      makerStake === null ||
+      takerStake === null ||
+      acceptDeadlineTs === null ||
+      expiryTs === null ||
+      resolveDeadlineTs === null ||
+      !termsPayload ||
+      !resolverResolution?.ok ||
+      !resolverResolution.resolverAddress ||
+      !resolverResolution.resolverData
+    ) {
+      return;
+    }
+
+    setPending(true);
+    try {
+      const currentAllowance = tokenInfo.allowance ?? 0n;
+      if (currentAllowance < makerStake) {
+        await ensureErc20Allowance({
+          walletClient,
+          publicClient,
+          token: tokenAddress,
+          spender: coreAddress,
+          owner: connected,
+          currentAllowance,
+          needed: makerStake,
+        });
+        tokenInfo.refresh();
+      }
+
+      const hash = await walletClient.writeContract({
+        account: connected,
+        address: coreAddress,
+        abi: OpenBetCoreABI,
+        functionName: "createBet",
+        args: [
+          {
+            taker: openLink ? zeroAddress : (designatedTaker as Address),
+            token: tokenAddress,
+            resolver: resolverResolution.resolverAddress,
+            makerStake,
+            takerStake,
+            acceptDeadline: acceptDeadlineTs,
+            expiry: expiryTs,
+            resolveDeadline: resolveDeadlineTs,
+            termsHash: termsPayload.termsHash,
+            resolverData: resolverResolution.resolverData,
+          },
+        ],
+      });
+      const receipt = await waitForSuccessfulReceipt(publicClient, hash);
+      const logs = parseEventLogs({
+        abi: OpenBetCoreABI,
+        eventName: "BetCreated",
+        logs: receipt.logs,
+      });
+      const matching =
+        logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
+      if (!matching) {
+        setError(dict.common.notFound);
+        return;
+      }
+      const betId = matching.args.betId;
+      const ref: MarketRef = {
+        chainId: activeChainId,
+        kind: "core",
+        contract: coreAddress,
+        id: betId,
+      };
+      try {
+        window.localStorage.setItem(marketStorageKey(ref), termsPayload.payload);
+      } catch {
+        // Local storage is a best-effort cache; the deep link carries the payload too.
+      }
+      const query = buildMarketQuery({
+        chainId: activeChainId,
+        kind: "core",
+        contract: coreAddress,
+        id: betId,
+        payload: termsPayload.payload,
+      });
+      setCreated({
+        ref,
+        query,
+        payload: termsPayload.payload,
+        termsHash: termsPayload.termsHash,
+        betId,
+      });
+      tokenInfo.refresh();
+      await refreshChainTimestamp();
+    } catch (err) {
+      setError(decodeOpenBetError(err, "core", dict));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const shareUrl = created ? buildShareUrl(created.query) : null;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight">{dict.core.createTitle}</h1>
+        <p className="mt-1 text-sm text-[var(--muted)]">{dict.core.createDescription}</p>
+      </div>
+
+      {!coreAddress ? (
+        <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
+      ) : null}
+
+      <Card title={dict.terms.title} description={dict.terms.description}>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label={dict.common.token}
+              hint={
+                tokenInfo.symbol && decimals !== null
+                  ? `${tokenInfo.symbol} · ${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`
+                  : undefined
+              }
+              error={tokenError}
+            >
+              <input
+                type="text"
+                value={tokenInput}
+                onChange={(event) => setTokenInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <div className="space-y-2">
+              {samples?.usdc || samples?.weth ? (
+                <div className="flex flex-wrap gap-2">
+                  {samples?.usdc ? (
+                    <button
+                      type="button"
+                      onClick={() => setTokenInput(samples.usdc ?? "")}
+                      className={SMALL_BUTTON_CLASS}
+                    >
+                      {`mUSDC · ${samples.usdc.slice(0, 6)}…${samples.usdc.slice(-4)}`}
+                    </button>
+                  ) : null}
+                  {samples?.weth ? (
+                    <button
+                      type="button"
+                      onClick={() => setTokenInput(samples.weth ?? "")}
+                      className={SMALL_BUTTON_CLASS}
+                    >
+                      {`mWETH · ${samples.weth.slice(0, 6)}…${samples.weth.slice(-4)}`}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {tokenAddress && decimals !== null && !tokenInfo.isError ? (
+                <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
+                  <p className="flex flex-wrap gap-3 font-mono-tabular">
+                    <span>{tokenInfo.symbol ?? ""}</span>
+                    <span>{`${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`}</span>
+                  </p>
+                  {connected && tokenInfo.balance !== null ? (
+                    <p className="font-mono-tabular">
+                      {`balanceOf: ${formatTokenAmount(tokenInfo.balance, decimals)} ${tokenInfo.symbol ?? ""}`}
+                    </p>
+                  ) : null}
+                  {connected && coreAddress && tokenInfo.allowance !== null ? (
+                    <p className="font-mono-tabular">
+                      {`allowance: ${formatTokenAmount(tokenInfo.allowance, decimals)} ${tokenInfo.symbol ?? ""}`}
+                    </p>
+                  ) : null}
+                </div>
+              ) : tokenInfo.isLoading ? (
+                <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                  <Spinner />
+                  {dict.common.loading}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label={dict.core.makerStakeLabel}
+              error={makerStakeError}
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                value={makerStakeInput}
+                onChange={(event) => setMakerStakeInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field
+              label={dict.core.takerStakeLabel}
+              error={takerStakeError}
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                value={takerStakeInput}
+                onChange={(event) => setTakerStakeInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+          </div>
+
+          {impliedOdds ? (
+            <dl className="border border-[var(--border)] px-3 py-2">
+              <DataRow label={dict.core.impliedOdds.makerMultiplierLabel}>
+                {impliedOdds.makerMultiplier}
+              </DataRow>
+              <DataRow label={dict.core.impliedOdds.takerMultiplierLabel}>
+                {impliedOdds.takerMultiplier}
+              </DataRow>
+              <DataRow label={dict.core.impliedOdds.makerProbabilityLabel}>
+                {impliedOdds.makerWinProbability}
+              </DataRow>
+              <DataRow label={dict.core.impliedOdds.takerProbabilityLabel}>
+                {impliedOdds.takerWinProbability}
+              </DataRow>
+            </dl>
+          ) : null}
+
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={openLink}
+              onChange={(event) => setOpenLink(event.target.checked)}
+              className="mt-0.5 accent-[var(--accent)]"
+            />
+            <span>
+              <span className="block font-medium">{dict.core.openLinkLabel}</span>
+              <span className="block text-xs text-[var(--muted)]">
+                {dict.core.designatedTakerHint}
+              </span>
+            </span>
+          </label>
+
+          {!openLink ? (
+            <Field
+              label={dict.core.designatedTakerLabel}
+              hint={dict.core.designatedTakerHint}
+              error={designatedTakerError}
+            >
+              <input
+                type="text"
+                value={designatedTakerInput}
+                onChange={(event) => setDesignatedTakerInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+          ) : null}
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <DeadlineInput
+              label={dict.core.acceptDeadlineLabel}
+              value={acceptDeadline}
+              onChange={setAcceptDeadline}
+              error={timelineError}
+            />
+            <DeadlineInput
+              label={dict.core.expiryLabel}
+              value={expiry}
+              onChange={setExpiry}
+            />
+            <DeadlineInput
+              label={dict.core.resolveDeadlineLabel}
+              value={resolveDeadline}
+              onChange={setResolveDeadline}
+            />
+          </div>
+
+          <Field
+            label={dict.terms.titleLabel}
+            error={title.trim() === "" ? dict.common.invalidInput : undefined}
+          >
+            <input
+              type="text"
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={dict.terms.titlePlaceholder}
+              maxLength={200}
+              className={INPUT_CLASS}
+            />
+          </Field>
+          <Field label={dict.terms.descriptionLabel}>
+            <textarea
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              placeholder={dict.terms.descriptionPlaceholder}
+              rows={3}
+              maxLength={2000}
+              className={INPUT_CLASS}
+            />
+          </Field>
+
+          {termsPayload ? (
+            <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
+                  {dict.terms.hashLabel}
+                </span>
+                <CopyButton
+                  value={termsPayload.termsHash}
+                  label={dict.terms.copyHash}
+                  className={SMALL_BUTTON_CLASS}
+                />
+              </div>
+              <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
+            </div>
+          ) : null}
+        </div>
+      </Card>
+
+      <ResolverConfigForm
+        state={resolverState}
+        onChange={setResolverState}
+        numOutcomes={2}
+        expiry={expiryTs}
+        resolveDeadline={resolveDeadlineTs}
+        onResolutionChange={setResolverResolution}
+      />
+
+      <Card title={dict.core.createAction}>
+        <div className="space-y-3">
+          {connected && insufficientBalance && decimals !== null && tokenInfo.balance !== null && makerStake !== null ? (
+            <InlineAlert tone="plain">
+              {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+                sender: connected,
+                balance: formatTokenAmount(tokenInfo.balance, decimals),
+                needed: formatTokenAmount(makerStake, decimals),
+              })}
+            </InlineAlert>
+          ) : null}
+          {insufficientAllowance && decimals !== null && tokenInfo.allowance !== null && makerStake !== null && coreAddress ? (
+            <InlineAlert tone="plain">
+              {formatTemplate(dict.errors.ERC20InsufficientAllowance, {
+                spender: coreAddress,
+                allowance: formatTokenAmount(tokenInfo.allowance, decimals),
+                needed: formatTokenAmount(makerStake, decimals),
+              })}
+            </InlineAlert>
+          ) : null}
+          {!connected ? (
+            <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => void handleSubmit()}
+            disabled={!canSubmit}
+            className={PRIMARY_BUTTON_CLASS}
+          >
+            {pending ? <Spinner /> : null}
+            {pending ? dict.common.loading : dict.core.createAction}
+          </button>
+          {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
+        </div>
+      </Card>
+
+      {created && shareUrl ? (
+        <Card title={dict.core.detailTitle} badge={<span className="font-mono-tabular text-xs">#{created.betId.toString()}</span>}>
+          <div className="space-y-3">
+            <dl>
+              <DataRow label={dict.core.betIdLabel}>{created.betId.toString()}</DataRow>
+              <DataRow label={dict.terms.hashLabel}>{created.termsHash}</DataRow>
+            </dl>
+            <div className="space-y-1">
+              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                {dict.nav.joinByLink}
+              </p>
+              <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                {shareUrl}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <CopyButton value={shareUrl} label={dict.common.copy} className={PRIMARY_BUTTON_CLASS} />
+                <CopyButton
+                  value={created.payload}
+                  label={dict.terms.copyPayload}
+                  className={SECONDARY_BUTTON_CLASS}
+                />
+              </div>
+            </div>
+          </div>
+        </Card>
+      ) : null}
+    </div>
+  );
+}
