@@ -179,54 +179,46 @@ export function MarketExplorer() {
         if (coreAddress && pageIds.bets.length > 0) {
           const bets = await Promise.all(
             pageIds.bets.map(async (betId) => {
-              try {
-                const raw = await publicClient.readContract({
-                  address: coreAddress,
-                  abi: OpenBetCoreABI,
-                  functionName: "getBet",
-                  args: [betId],
-                });
-                return {
-                  kind: "core" as const,
-                  id: betId,
-                  status: Number(raw.status),
-                  token: raw.token,
-                  resolver: raw.resolver,
-                  primary: raw.maker,
-                  contract: coreAddress,
-                };
-              } catch {
-                return null;
-              }
+              const raw = await publicClient.readContract({
+                address: coreAddress,
+                abi: OpenBetCoreABI,
+                functionName: "getBet",
+                args: [betId],
+              });
+              return {
+                kind: "core" as const,
+                id: betId,
+                status: Number(raw.status),
+                token: raw.token,
+                resolver: raw.resolver,
+                primary: raw.maker,
+                contract: coreAddress,
+              };
             }),
           );
-          for (const bet of bets) if (bet) results.push(bet);
+          results.push(...bets);
         }
         if (poolAddress && pageIds.pools.length > 0) {
           const pools = await Promise.all(
             pageIds.pools.map(async (poolId) => {
-              try {
-                const raw = await publicClient.readContract({
-                  address: poolAddress,
-                  abi: OpenBetPoolABI,
-                  functionName: "getPool",
-                  args: [poolId],
-                });
-                return {
-                  kind: "pool" as const,
-                  id: poolId,
-                  status: Number(raw.status),
-                  token: raw.token,
-                  resolver: raw.resolver,
-                  primary: raw.creator,
-                  contract: poolAddress,
-                };
-              } catch {
-                return null;
-              }
+              const raw = await publicClient.readContract({
+                address: poolAddress,
+                abi: OpenBetPoolABI,
+                functionName: "getPool",
+                args: [poolId],
+              });
+              return {
+                kind: "pool" as const,
+                id: poolId,
+                status: Number(raw.status),
+                token: raw.token,
+                resolver: raw.resolver,
+                primary: raw.creator,
+                contract: poolAddress,
+              };
             }),
           );
-          for (const pool of pools) if (pool) results.push(pool);
+          results.push(...pools);
         }
         if (!cancelled) {
           setItems(results);

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 import { zeroAddress } from "viem";
@@ -41,13 +41,14 @@ import {
 } from "./hooks";
 import {
   canWriteAgainstMarketContract,
+  createClaimRecipientState,
   formatChainlinkFeedSymbol,
   formatUtcTimestamp,
   parseAddressField,
   parseDateTimeLocalToTimestamp,
   parseSignatureHex,
+  reduceRecipientState,
   shouldShowManualPayloadInput,
-  syncRecipientOnAccountChange,
   timestampToDateTimeLocal,
 } from "./guards";
 import { ensureErc20Allowance, isContractDeployed, waitForSuccessfulReceipt } from "./tx";
@@ -92,7 +93,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     resolvedDeployment,
     overrides,
   } = useDeploymentOverride();
-  const { chainNow, refreshChainTimestamp } = useChainTimestamp(activeChainId);
+  const { chainNow, refreshChainTimestamp } = useChainTimestamp(market.chainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: market.chainId });
@@ -161,8 +162,18 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
-  const [cancelRecipient, setCancelRecipient] = useState("");
-  const [claimRecipient, setClaimRecipient] = useState("");
+  const [cancelRecipientState, dispatchCancelRecipient] = useReducer(
+    reduceRecipientState,
+    connected,
+    createClaimRecipientState,
+  );
+  const [claimRecipientState, dispatchClaimRecipient] = useReducer(
+    reduceRecipientState,
+    connected,
+    createClaimRecipientState,
+  );
+  const cancelRecipient = cancelRecipientState.recipient;
+  const claimRecipient = claimRecipientState.recipient;
 
   const [mutualOutcome, setMutualOutcome] = useState(1);
   const [mutualDeadline, setMutualDeadline] = useState("");
@@ -180,8 +191,10 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     setUnverifiedFeedAck(false);
     setActionError(null);
     setActionSuccess(null);
-    setCancelRecipient(syncRecipientOnAccountChange(connected));
-    setClaimRecipient(syncRecipientOnAccountChange(connected));
+    dispatchCancelRecipient({ type: "account-changed", connected });
+    dispatchClaimRecipient({ type: "account-changed", connected });
+    mutualDeadlineInit.current = false;
+    setMutualDeadline("");
     setMakerSig("");
     setTakerSig("");
     setMutualErc6492(false);
@@ -196,16 +209,16 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
   }, [market.chainId, market.kind, market.contract, market.id]);
 
   useEffect(() => {
-    setCancelRecipient(syncRecipientOnAccountChange(connected));
-    setClaimRecipient(syncRecipientOnAccountChange(connected));
+    dispatchCancelRecipient({ type: "account-changed", connected });
+    dispatchClaimRecipient({ type: "account-changed", connected });
   }, [connected]);
 
   useEffect(() => {
     if (chainNow === null || mutualDeadlineInit.current) return;
     mutualDeadlineInit.current = true;
     const defaultDeadline = timestampToDateTimeLocal(chainNow + 3600n);
-    setMutualDeadline((previous) => (previous === "" ? defaultDeadline : previous));
-  }, [chainNow]);
+    setMutualDeadline(defaultDeadline);
+  }, [chainNow, market.chainId, market.kind, market.contract, market.id]);
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
@@ -274,7 +287,13 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     chainlinkConfig &&
       feed.feedAddress?.toLowerCase() === chainlinkConfig.priceFeed.toLowerCase(),
   );
-  const feedReady = Boolean(chainlinkConfig && feedMatchesConfig && !feed.isLoading);
+  const feedReady = Boolean(
+    chainlinkConfig &&
+      feedMatchesConfig &&
+      !feed.isLoading &&
+      !feed.isError &&
+      feed.decimals !== null,
+  );
   const feedDecimals = feedReady ? feed.decimals : null;
   const feedUnverified = Boolean(
     chainlinkConfig && feedClassification && !feedClassification.verified,
@@ -294,7 +313,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     unverifiedContractAck,
   );
   const chainlinkMetadataReady =
-    classification !== "chainlink-price" || chainlinkConfig === null || feedReady;
+    classification !== "chainlink-price" || (chainlinkConfig !== null && feedReady);
 
   const chainlinkDerivedLabels = useMemo(() => {
     if (!chainlinkConfig || feedDecimals === null) return null;
@@ -1005,7 +1024,9 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                   <input
                     type="text"
                     value={cancelRecipient}
-                    onChange={(event) => setCancelRecipient(event.target.value)}
+                    onChange={(event) =>
+                      dispatchCancelRecipient({ type: "user-input", value: event.target.value })
+                    }
                     spellCheck={false}
                     autoComplete="off"
                     className={`${INPUT_CLASS} font-mono-tabular`}
@@ -1268,7 +1289,9 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
               <input
                 type="text"
                 value={claimRecipient}
-                onChange={(event) => setClaimRecipient(event.target.value)}
+                onChange={(event) =>
+                  dispatchClaimRecipient({ type: "user-input", value: event.target.value })
+                }
                 spellCheck={false}
                 autoComplete="off"
                 className={`${INPUT_CLASS} font-mono-tabular`}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import type { Hex } from "viem";
 import { zeroAddress } from "viem";
@@ -44,6 +44,7 @@ import {
 import {
   buildPoolOutcomeLabels,
   canWriteAgainstMarketContract,
+  createClaimRecipientState,
   formatBpsDecimal,
   formatBpsPercent,
   formatChainlinkFeedSymbol,
@@ -52,8 +53,8 @@ import {
   parseDateTimeLocalToTimestamp,
   parseSignatureHex,
   preValidatePoolInvite,
+  reduceRecipientState,
   shouldShowManualPayloadInput,
-  syncRecipientOnAccountChange,
   timestampToDateTimeLocal,
 } from "./guards";
 import { ensureErc20Allowance, isContractDeployed, waitForSuccessfulReceipt } from "./tx";
@@ -117,7 +118,7 @@ function invitePrecheckMessage(
 export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const { dict } = useI18n();
   const { activeChainId, walletChainId, resolvedDeployment, overrides } = useDeploymentOverride();
-  const { chainNow, refreshChainTimestamp } = useChainTimestamp(activeChainId);
+  const { chainNow, refreshChainTimestamp } = useChainTimestamp(market.chainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId: market.chainId });
@@ -188,7 +189,12 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [selectedOutcome, setSelectedOutcome] = useState(1);
   const [betAmountInput, setBetAmountInput] = useState("");
-  const [claimRecipient, setClaimRecipient] = useState("");
+  const [claimRecipientState, dispatchClaimRecipient] = useReducer(
+    reduceRecipientState,
+    connected,
+    createClaimRecipientState,
+  );
+  const claimRecipient = claimRecipientState.recipient;
 
   const [inviteBettorInput, setInviteBettorInput] = useState("");
   const [inviteDeadlineLocal, setInviteDeadlineLocal] = useState("");
@@ -214,10 +220,12 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     setActionSuccess(null);
     setSelectedOutcome(1);
     setBetAmountInput("");
-    setClaimRecipient(syncRecipientOnAccountChange(connected));
+    dispatchClaimRecipient({ type: "account-changed", connected });
     setInviteBettorInput("");
     setInviteSignature("");
     setInviteErc6492(false);
+    inviteDeadlineInit.current = false;
+    setInviteDeadlineLocal("");
     setBettorInviteBettor(market.inviteBettor ?? "");
     setBettorInviteDeadline(
       market.inviteDeadline !== undefined ? market.inviteDeadline.toString() : "",
@@ -242,15 +250,15 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   ]);
 
   useEffect(() => {
-    setClaimRecipient(syncRecipientOnAccountChange(connected));
+    dispatchClaimRecipient({ type: "account-changed", connected });
   }, [connected]);
 
   useEffect(() => {
     if (chainNow === null || inviteDeadlineInit.current) return;
     inviteDeadlineInit.current = true;
     const defaultDeadline = timestampToDateTimeLocal(chainNow + 86_400n);
-    setInviteDeadlineLocal((previous) => (previous === "" ? defaultDeadline : previous));
-  }, [chainNow]);
+    setInviteDeadlineLocal(defaultDeadline);
+  }, [chainNow, market.chainId, market.kind, market.contract, market.id]);
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
@@ -319,7 +327,13 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     chainlinkConfig &&
       feed.feedAddress?.toLowerCase() === chainlinkConfig.priceFeed.toLowerCase(),
   );
-  const feedReady = Boolean(chainlinkConfig && feedMatchesConfig && !feed.isLoading);
+  const feedReady = Boolean(
+    chainlinkConfig &&
+      feedMatchesConfig &&
+      !feed.isLoading &&
+      !feed.isError &&
+      feed.decimals !== null,
+  );
   const feedDecimals = feedReady ? feed.decimals : null;
   const feedUnverified = Boolean(
     chainlinkConfig && feedClassification && !feedClassification.verified,
@@ -339,7 +353,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     unverifiedContractAck,
   );
   const chainlinkMetadataReady =
-    classification !== "chainlink-price" || chainlinkConfig === null || feedReady;
+    classification !== "chainlink-price" || (chainlinkConfig !== null && feedReady);
 
   const termsOutcomes =
     classification !== "chainlink-price" &&
@@ -529,6 +543,10 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     }
     if (!parsedInviteBettor || inviteDeadlineTs === null) {
       setActionError(dict.common.invalidInput);
+      return;
+    }
+    if (chainNow !== null && inviteDeadlineTs <= chainNow) {
+      setActionError(dict.errors.InviteExpired);
       return;
     }
     setInviteSigning(true);
@@ -1503,7 +1521,9 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               <input
                 type="text"
                 value={claimRecipient}
-                onChange={(event) => setClaimRecipient(event.target.value)}
+                onChange={(event) =>
+                  dispatchClaimRecipient({ type: "user-input", value: event.target.value })
+                }
                 spellCheck={false}
                 autoComplete="off"
                 className={`${INPUT_CLASS} font-mono-tabular`}

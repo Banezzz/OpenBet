@@ -13,7 +13,9 @@ import {
   aggregateWitnessVotes,
   buildWitnessVoteTypedData,
   encodeMultisigProof,
+  hashWitnessVoteTypedData,
   inspectAndUnwrapSignature,
+  verifyOnChainCompatibleTypedSignature,
   type MultisigConfig,
   type WitnessVoteTicket,
 } from "../lib";
@@ -383,8 +385,11 @@ export function WitnessVoteStudio({
 
   const handleImport = async () => {
     setImportError(null);
+    setErc6492Warning(false);
     try {
       const parsed = parsePastedTickets(pastedVotes);
+      if (!publicClient) throw new Error("missing-client");
+      const verifiedTickets: WitnessVoteTicket[] = [];
       for (const ticket of parsed) {
         if (ticket.chainId !== chainId) throw new Error("wrong-chain");
         if (ticket.resolver.toLowerCase() !== resolverAddress.toLowerCase()) throw new Error("wrong-resolver");
@@ -396,35 +401,36 @@ export function WitnessVoteStudio({
         );
         if (!authorizedWitness) throw new Error("not-witness");
         if (parseSignatureHex(ticket.signature) === null) throw new Error("invalid-sig");
-        if (publicClient) {
-          const typed = buildWitnessVoteTypedData({
+
+        const verification = await verifyOnChainCompatibleTypedSignature({
+          publicClient,
+          signer: ticket.signer,
+          digest: hashWitnessVoteTypedData({
             chainId: ticket.chainId,
             resolverAddress: ticket.resolver,
             coreAddress: ticket.core,
             marketId: BigInt(ticket.marketId),
             outcome: ticket.outcome,
-          });
-          const valid = await publicClient.verifyTypedData({
-            address: ticket.signer,
-            domain: typed.domain,
-            types: typed.types,
-            primaryType: typed.primaryType,
-            message: typed.message,
-            signature: ticket.signature,
-          });
-          // Reject forged tickets before they can overwrite a valid witness vote.
-          if (!valid) throw new Error("invalid-sig");
+          }),
+          signature: ticket.signature,
+        });
+        if (verification.undeployedErc6492) {
+          setErc6492Warning(true);
+          throw new Error("undeployed-erc6492");
         }
+        if (!verification.valid) throw new Error("invalid-sig");
+        verifiedTickets.push({ ...ticket, signature: verification.unwrappedSignature });
       }
       setTickets((previous) => {
         const next = previous.slice();
-        for (const ticket of parsed) {
+        for (const ticket of verifiedTickets) {
           const key = `${ticket.signer.toLowerCase()}:${ticket.outcome}`;
           const index = next.findIndex(
             (item) => `${item.signer.toLowerCase()}:${item.outcome}` === key,
           );
-          if (index >= 0) next[index] = ticket;
-          else next.push(ticket);
+          // Keep the already-verified ticket rather than overwriting it with an
+          // imported copy for the same (signer, outcome).
+          if (index < 0) next.push(ticket);
         }
         return next;
       });

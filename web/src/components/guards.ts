@@ -83,15 +83,43 @@ export function parseSignatureHex(value: string): Hex | null {
   return isByteHex(trimmed, { allowEmpty: false }) ? trimmed : null;
 }
 
+export interface ClaimRecipientState {
+  recipient: string;
+  lastConnected: Address | null;
+}
+
+export type ClaimRecipientStateEvent =
+  | { type: "account-changed"; connected: Address | null }
+  | { type: "user-input"; value: string };
+
+export function createClaimRecipientState(
+  connected: Address | null = null,
+): ClaimRecipientState {
+  return {
+    recipient: connected ?? "",
+    lastConnected: connected ?? null,
+  };
+}
+
 /**
- * Always resets the refund/claim recipient to the active wallet when the
- * connected account changes so switching wallets cannot leave a previously
- * connected address as the destination.
+ * Stateful refund/claim recipient reducer: account changes always reset the
+ * recipient to the active wallet so switching wallets cannot leave a previously
+ * connected address as the destination, while manual edits only change the input.
  */
-export function syncRecipientOnAccountChange(
-  connected: string | null | undefined,
-): string {
-  return connected ?? "";
+export function reduceRecipientState(
+  state: ClaimRecipientState,
+  event: ClaimRecipientStateEvent,
+): ClaimRecipientState {
+  if (event.type === "user-input") {
+    return { ...state, recipient: event.value };
+  }
+  if (event.type === "account-changed") {
+    return {
+      recipient: event.connected ?? "",
+      lastConnected: event.connected ?? null,
+    };
+  }
+  return state;
 }
 
 /** True when a URL-supplied market contract does not match the resolved deployment. */

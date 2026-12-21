@@ -217,12 +217,20 @@ export function ChainlinkProofStudio({
   const proofIsTouch = isTouchMode ? isTouchClaim : false;
   const noTouchBlocked = isTouchMode && !proofIsTouch && !noTouchReady;
   const deadlinePassed = chainNow !== null && chainNow > resolveDeadline;
+  const expiryNotReached = !isTouchMode && chainNow !== null && chainNow < expiry;
+  const expiryCaseAWaiting =
+    !isTouchMode &&
+    parsedNextRoundId === 0n &&
+    chainNow !== null &&
+    chainNow <= expiry;
 
   const canSubmit =
     parsedRoundId !== null &&
     (parsedRoundId !== 0n || noTouchClaim) &&
     parsedNextRoundId !== null &&
     !noTouchBlocked &&
+    !expiryNotReached &&
+    !expiryCaseAWaiting &&
     !deadlinePassed &&
     chainNow !== null &&
     !submitting &&
@@ -340,6 +348,16 @@ export function ChainlinkProofStudio({
     abortRef.current?.abort();
     abortRef.current = null;
     setSearching(false);
+  };
+
+  const handleRoundIdInputChange = (value: string) => {
+    handleCancelSearch();
+    setRoundIdInput(value);
+  };
+
+  const handleNextRoundIdInputChange = (value: string) => {
+    handleCancelSearch();
+    setNextRoundIdInput(value);
   };
 
   const handleSwitchNetwork = async () => {
@@ -495,7 +513,7 @@ export function ChainlinkProofStudio({
               ? dict.resolvers.chainlinkPrice.searchingRound
               : dict.resolvers.chainlinkPrice.findRoundAction}
           </button>
-          {searching && isTouchMode ? (
+          {searching ? (
             <button type="button" onClick={handleCancelSearch} className={SMALL_BUTTON_CLASS}>
               {dict.common.cancel}
             </button>
@@ -511,7 +529,7 @@ export function ChainlinkProofStudio({
               type="text"
               inputMode="numeric"
               value={roundIdInput}
-              onChange={(event) => setRoundIdInput(event.target.value)}
+              onChange={(event) => handleRoundIdInputChange(event.target.value)}
               spellCheck={false}
               autoComplete="off"
               className={`${INPUT_CLASS} font-mono-tabular`}
@@ -526,7 +544,7 @@ export function ChainlinkProofStudio({
               type="text"
               inputMode="numeric"
               value={nextRoundIdInput}
-              onChange={(event) => setNextRoundIdInput(event.target.value)}
+              onChange={(event) => handleNextRoundIdInputChange(event.target.value)}
               spellCheck={false}
               autoComplete="off"
               className={`${INPUT_CLASS} font-mono-tabular`}
@@ -536,6 +554,9 @@ export function ChainlinkProofStudio({
 
         {noTouchBlocked ? (
           <InlineAlert tone="plain">{dict.errors.TouchChallengeWindowActive}</InlineAlert>
+        ) : null}
+        {expiryNotReached || expiryCaseAWaiting ? (
+          <InlineAlert tone="plain">{dict.errors.ExpiryNotReached}</InlineAlert>
         ) : null}
         {deadlinePassed ? (
           <InlineAlert tone="plain">{dict.errors.ResolveDeadlinePassed}</InlineAlert>

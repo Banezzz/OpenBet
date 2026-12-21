@@ -429,7 +429,6 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
-    const isLocalAnvil = activeChainId === 31337;
     setState({ chainId: activeChainId, chainNow: null });
 
     const fetchLatest = async () => {
@@ -448,26 +447,24 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 
     void fetchLatest();
 
-    const tickTimer = isLocalAnvil
-      ? null
-      : window.setInterval(() => {
-          setState((previous) =>
-            previous.chainId === activeChainId && previous.chainNow !== null
-              ? { chainId: previous.chainId, chainNow: previous.chainNow + 1n }
-              : previous,
-          );
-        }, 1000);
+    const tickTimer = window.setInterval(() => {
+      setState((previous) =>
+        previous.chainId === activeChainId && previous.chainNow !== null
+          ? { chainId: previous.chainId, chainNow: previous.chainNow + 1n }
+          : previous,
+      );
+    }, 1000);
 
     const refreshTimer = window.setInterval(
       () => {
         void fetchLatest();
       },
-      isLocalAnvil ? 4000 : 15000,
+      activeChainId === 31337 ? 4000 : 15000,
     );
 
     return () => {
       cancelled = true;
-      if (tickTimer !== null) window.clearInterval(tickTimer);
+      window.clearInterval(tickTimer);
       window.clearInterval(refreshTimer);
     };
   }, [publicClient, activeChainId]);
@@ -490,7 +487,78 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 export function useChainTimestamp(chainId?: number): ChainTimestampContextValue {
   const value = useContext(ChainTimestampContext);
   if (!value) throw new Error("useChainTimestamp must be used within Providers");
-  if (chainId !== undefined && value.chainId !== chainId) {
+  const needsTargetFetch =
+    chainId !== undefined && isSupportedChainId(chainId) && value.chainId !== chainId;
+  const targetPublicClient = usePublicClient({
+    chainId: needsTargetFetch ? chainId : undefined,
+  });
+  const [targetState, setTargetState] = useState<{
+    chainId: number | null;
+    chainNow: bigint | null;
+    isLoading: boolean;
+  }>({ chainId: null, chainNow: null, isLoading: false });
+
+  const refreshTargetChainTimestamp = useCallback(async () => {
+    if (!needsTargetFetch || chainId === undefined || !targetPublicClient) return;
+    try {
+      const block = await targetPublicClient.getBlock();
+      setTargetState({ chainId, chainNow: block.timestamp, isLoading: false });
+    } catch {
+      // Keep the last known target-chain timestamp; periodic refresh will retry.
+    }
+  }, [needsTargetFetch, targetPublicClient, chainId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!needsTargetFetch || chainId === undefined || !targetPublicClient) {
+      setTargetState({ chainId: null, chainNow: null, isLoading: false });
+      return;
+    }
+    setTargetState({ chainId, chainNow: null, isLoading: true });
+
+    const fetchLatest = async () => {
+      try {
+        const block = await targetPublicClient.getBlock();
+        if (!cancelled) {
+          setTargetState({ chainId, chainNow: block.timestamp, isLoading: false });
+        }
+      } catch {
+        if (!cancelled) {
+          setTargetState((previous) =>
+            previous.chainId === chainId
+              ? { ...previous, isLoading: false }
+              : { chainId: null, chainNow: null, isLoading: false },
+          );
+        }
+      }
+    };
+
+    void fetchLatest();
+
+    const tickTimer = window.setInterval(() => {
+      setTargetState((previous) =>
+        previous.chainId === chainId && previous.chainNow !== null
+          ? { ...previous, chainNow: previous.chainNow + 1n }
+          : previous,
+      );
+    }, 1000);
+    const refreshTimer = window.setInterval(
+      () => {
+        void fetchLatest();
+      },
+      chainId === 31337 ? 4000 : 15000,
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(tickTimer);
+      window.clearInterval(refreshTimer);
+    };
+  }, [needsTargetFetch, targetPublicClient, chainId]);
+
+  if (chainId === undefined) return value;
+  if (!needsTargetFetch) {
+    if (value.chainId === chainId) return value;
     return {
       chainId,
       chainNow: null,
@@ -498,7 +566,12 @@ export function useChainTimestamp(chainId?: number): ChainTimestampContextValue 
       refreshChainTimestamp: value.refreshChainTimestamp,
     };
   }
-  return value;
+  return {
+    chainId,
+    chainNow: targetState.chainId === chainId ? targetState.chainNow : null,
+    isLoading: targetState.chainId !== chainId || targetState.isLoading,
+    refreshChainTimestamp: refreshTargetChainTimestamp,
+  };
 }
 
 export function Providers({ children }: { children: ReactNode }) {
