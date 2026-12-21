@@ -910,7 +910,7 @@ describe("bigint math, uint80 phase helpers, Chainlink scanners", () => {
 describe("chain config and deployment precedence", () => {
   it("lists all supported chains and resolves RPC URLs with env overrides", () => {
     expect(SUPPORTED_CHAINS.map((chain) => chain.id)).toEqual([
-      8453, 42161, 10, 84532, 421614, 11155420, 11155111, 31337,
+      8453, 42161, 10, 1, 84532, 421614, 11155420, 11155111, 31337,
     ]);
     expect(getSupportedChain(8453)?.name).toBe("Base");
     expect(getSupportedChain(31337)?.id).toBe(31337);

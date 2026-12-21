@@ -193,9 +193,9 @@ The explicit `SEQUENCER_UPTIME_FEED` override always wins over `ALLOW_ZERO_SEQUE
 When `sequencerFeed != address(0)` and `SKIP_SEQUENCER_PREFLIGHT` is not `true`, `deployWithFeed` performs a live sanity check before deploying:
 
 - The feed address must contain bytecode, otherwise revert `InvalidSequencerFeedContract(feed)`.
-- `AggregatorV3Interface(feed).latestRoundData()` is called with `try/catch`; it must not revert and must return `startedAt > 0`, otherwise revert `SequencerFeedCallFailed(feed)`.
+- `AggregatorV3Interface(feed).latestRoundData()` is called with `try/catch`; it must not revert and must return `startedAt > 0` and `answer` in `{0, 1}` (`0` = sequencer up, `1` = sequencer down), otherwise revert `SequencerFeedCallFailed(feed)`. Price feeds (for example an ETH/USD feed whose `answer` is `3000e8`) and negative answers are rejected.
 
-This prevents permanently deploying a `ChainlinkPriceResolver` whose immutable sequencer feed points at an EOA or dead contract. `SKIP_SEQUENCER_PREFLIGHT=true` exists for dry runs and fixture tests; do not use it in production.
+This prevents permanently deploying a `ChainlinkPriceResolver` whose immutable sequencer feed points at an EOA, dead contract, or a price feed that would brick resolution with `SequencerDown()`. `SKIP_SEQUENCER_PREFLIGHT=true` exists for dry runs and fixture tests; do not use it in production.
 
 At resolution time `ChainlinkPriceResolver` independently enforces the feed state: `answer == 0` (sequencer up) and `block.timestamp - startedAt > 1 hours` (the sequencer grace period), otherwise resolution reverts with `SequencerDown` or `SequencerGracePeriodNotOver`.
 
@@ -282,9 +282,9 @@ Market creators must choose timeline parameters that satisfy the contract invari
 - The sync script rejects:
   - missing/empty `receipts`,
   - any required `CREATE` / `CREATE2` transaction whose matching receipt has `status !== "0x1"` (or numeric `1`),
-  - missing or malformed required contract transactions,
+  - missing or malformed required contract transactions, including `CREATE`/`CREATE2` transactions that provide neither a transaction hash nor `contractAddress` (receipts are never matched by array position),
   - malformed, zero, or transaction/receipt-mismatched addresses,
-  - symlinked broadcast input files, output directories, or output manifest files.
+  - symlinked broadcast input files, output directories, or output manifest files, including any symlinked ancestor directory inside the repository root.
 - All addresses written to manifests are normalized to EIP-55 checksum form via `viem`'s `getAddress`.
 
 ## 4. Frontend Configuration Hierarchy
@@ -314,6 +314,7 @@ Reference variable list (see `web/.env.example`):
 | `NEXT_PUBLIC_OPENBET_POOL_ADDRESS` | Overrides `contracts.pool` when on `NEXT_PUBLIC_OPENBET_CHAIN_ID` |
 | `NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS` | Overrides `contracts.socialMultisigResolver` |
 | `NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS` | Overrides `contracts.chainlinkPriceResolver` |
+| `NEXT_PUBLIC_RPC_URL_1` | Custom RPC endpoint for Ethereum Mainnet |
 | `NEXT_PUBLIC_RPC_URL_8453` | Custom RPC endpoint for Base Mainnet |
 | `NEXT_PUBLIC_RPC_URL_42161` | Custom RPC endpoint for Arbitrum One |
 | `NEXT_PUBLIC_RPC_URL_10` | Custom RPC endpoint for OP Mainnet |

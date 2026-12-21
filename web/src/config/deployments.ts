@@ -188,3 +188,106 @@ export function classifyResolver(
   if (candidate === contracts.chainlinkPriceResolver.toLowerCase()) return "chainlink-price";
   return "custom-unknown";
 }
+
+export type MarketContractVerification = "canonical" | "custom-override" | "unverified-contract";
+
+/**
+ * Verifies that a URL-supplied market contract address matches the resolved
+ * deployment for that chain. Marking mismatches as unverified defeats
+ * `?contract=<FakeDrainer>` UI spoofing.
+ */
+export function verifyMarketContract(
+  kind: "core" | "pool",
+  marketContract: string | null | undefined,
+  resolvedDeployment: ResolvedDeployment,
+): MarketContractVerification {
+  const contracts = resolvedDeployment.contracts;
+  if (!contracts || typeof marketContract !== "string") return "unverified-contract";
+
+  const candidate = marketContract.trim().toLowerCase();
+  if (!candidate) return "unverified-contract";
+  if (candidate !== contracts[kind].toLowerCase()) return "unverified-contract";
+  return resolvedDeployment.isCustomOverride ? "custom-override" : "canonical";
+}
+
+export interface KnownPriceFeedEntry {
+  address: `0x${string}`;
+  pair: string;
+}
+
+export interface PriceFeedClassification {
+  verified: boolean;
+  pair: string | null;
+  source: "official" | "deployment-sample" | "unverified";
+}
+
+export const KNOWN_CHAINLINK_PRICE_FEEDS: Readonly<Record<number, readonly KnownPriceFeedEntry[]>> = {
+  1: [
+    { address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419", pair: "ETH / USD" },
+    { address: "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c", pair: "BTC / USD" },
+  ],
+  8453: [
+    { address: "0x71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70", pair: "ETH / USD" },
+    { address: "0x64c911996D3c6aC71f9b455B1E8E7266BcbD848F", pair: "BTC / USD" },
+  ],
+  42161: [
+    { address: "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612", pair: "ETH / USD" },
+    { address: "0x6ce185860a4963106506C203335A2910413708e9", pair: "BTC / USD" },
+  ],
+  10: [
+    { address: "0x13e3Ee699D1909E989722E753853AE30b17e08c5", pair: "ETH / USD" },
+    { address: "0xD702DD976Fb76Fffc2D3963D037dfDae5b04E593", pair: "BTC / USD" },
+  ],
+  84532: [
+    { address: "0x4aDC67696bA383F43DD60A9e78F2C97Fbbfc7cb1", pair: "ETH / USD" },
+    { address: "0x0FB99723Aee6f420beAD13e6bBB79b7E6F034298", pair: "BTC / USD" },
+  ],
+  421614: [
+    { address: "0xd30e2101a97dcbAeBCBC04F14C3f624E67A35165", pair: "ETH / USD" },
+    { address: "0x56a43EB56Da12C0dc1D972ACb089c06a5dEF8e69", pair: "BTC / USD" },
+  ],
+  11155420: [
+    { address: "0x61Ec26aA57019C486B10502285c5A3D4A4750AD7", pair: "ETH / USD" },
+    { address: "0x31997222792d34a62135a8cB25769000E755928c", pair: "BTC / USD" },
+  ],
+  11155111: [
+    { address: "0x694AA1769357215DE4FAC081bf1f309aDC325306", pair: "ETH / USD" },
+    { address: "0x1b44F3514812d835EB1BDB0acB33d3fA3351Ee43", pair: "BTC / USD" },
+  ],
+};
+
+/**
+ * Classifies a Chainlink price feed address as a curated official feed, the
+ * checked-in deployment's local sample feed, or an unverified custom feed.
+ */
+export function classifyPriceFeed(
+  chainId: number,
+  feedAddress: string | null | undefined,
+  resolvedDeployment?: ResolvedDeployment,
+): PriceFeedClassification {
+  if (typeof feedAddress !== "string") {
+    return { verified: false, pair: null, source: "unverified" };
+  }
+  const candidate = feedAddress.trim().toLowerCase();
+  if (!candidate) {
+    return { verified: false, pair: null, source: "unverified" };
+  }
+
+  if (
+    resolvedDeployment &&
+    resolvedDeployment.chainId === chainId &&
+    !resolvedDeployment.isCustomOverride &&
+    typeof resolvedDeployment.samples?.ethUsdFeed === "string" &&
+    resolvedDeployment.samples.ethUsdFeed.toLowerCase() === candidate
+  ) {
+    return { verified: true, pair: "ETH / USD", source: "deployment-sample" };
+  }
+
+  const officialEntries = KNOWN_CHAINLINK_PRICE_FEEDS[chainId] ?? [];
+  const official = officialEntries.find((entry) => entry.address.toLowerCase() === candidate);
+  if (official) {
+    return { verified: true, pair: official.pair, source: "official" };
+  }
+
+  return { verified: false, pair: null, source: "unverified" };
+}
