@@ -1,0 +1,413 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { getAddress } from "viem";
+import { afterEach, describe, expect, it } from "vitest";
+
+// @ts-ignore -- sync-deployment.mjs is plain ESM JavaScript without type declarations.
+import { buildDeploymentEntry, mergeDeploymentRegistry, parseBroadcastDeployment, stringifySortedJson, syncDeployment } from "../../scripts/sync-deployment.mjs";
+
+const DEPLOYER = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+
+const ADDRESSES = {
+  core: "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+  pool: "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512",
+  socialMultisigResolver: "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0",
+  chainlinkPriceResolver: "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9",
+  usdc: "0xdc64a140aa3e981100a9beca4e685f962f0cf6c9",
+  weth: "0x2279b7a0a67db372996a5fab50d91eaa73d2ebe6",
+  ethUsdFeed: "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853",
+};
+
+const SCRIPT_PATH = fileURLToPath(new URL("../../scripts/sync-deployment.mjs", import.meta.url));
+
+const tempDirs: string[] = [];
+
+function makeTempRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openbet-sync-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeHash(index: number): string {
+  return `0x${index.toString(16).padStart(64, "0")}`;
+}
+
+interface FixtureOptions {
+  includeChain?: boolean;
+  includeMocks?: boolean;
+}
+
+function makeBroadcast(chainId: number, options: FixtureOptions = {}): Record<string, any> {
+  const deployments: Array<{ contractName: string; contractAddress: string }> = [
+    { contractName: "OpenBetCore", contractAddress: ADDRESSES.core },
+    { contractName: "OpenBetPool", contractAddress: ADDRESSES.pool },
+    { contractName: "SocialMultisigResolver", contractAddress: ADDRESSES.socialMultisigResolver },
+    { contractName: "ChainlinkPriceResolver", contractAddress: ADDRESSES.chainlinkPriceResolver },
+  ];
+  if (options.includeMocks) {
+    deployments.push(
+      { contractName: "LocalDevERC20", contractAddress: ADDRESSES.usdc },
+      { contractName: "LocalDevERC20", contractAddress: ADDRESSES.weth },
+      { contractName: "LocalDevAggregatorV3", contractAddress: ADDRESSES.ethUsdFeed },
+    );
+  }
+
+  const transactions = deployments.map((deployment, index) => ({
+    hash: makeHash(index + 1),
+    transactionType: "CREATE",
+    contractName: deployment.contractName,
+    contractAddress: deployment.contractAddress,
+    function: null,
+    arguments: null,
+    transaction: {
+      from: DEPLOYER,
+      to: null,
+      gas: "0x200000",
+      value: "0x0",
+      input: "0x6080604052",
+      nonce: `0x${index.toString(16)}`,
+      chainId: `0x${chainId.toString(16)}`,
+    },
+  }));
+
+  const receipts = transactions.map((transaction, index) => ({
+    transactionHash: transaction.hash,
+    transactionIndex: `0x${index.toString(16)}`,
+    blockHash: makeHash(1000 + index),
+    blockNumber: "0x1",
+    from: DEPLOYER,
+    to: null,
+    cumulativeGasUsed: "0x200000",
+    gasUsed: "0x200000",
+    contractAddress: transaction.contractAddress,
+    logs: [],
+    status: "0x1",
+    type: "0x2",
+  }));
+
+  const broadcast: Record<string, any> = {
+    transactions,
+    receipts,
+    libraries: [],
+    pending: [],
+    returns: {},
+  };
+  if (options.includeChain !== false) {
+    broadcast.chain = chainId;
+  }
+  return broadcast;
+}
+
+function writeBroadcastFile(
+  repoRoot: string,
+  script: string,
+  chainId: number,
+  broadcast: Record<string, any>,
+): string {
+  const dir = path.join(repoRoot, "broadcast", script, String(chainId));
+  fs.mkdirSync(dir, { recursive: true });
+  const filePath = path.join(dir, "run-latest.json");
+  fs.writeFileSync(filePath, JSON.stringify(broadcast, null, 2), "utf8");
+  return filePath;
+}
+
+function checksummedContracts() {
+  return {
+    core: getAddress(ADDRESSES.core),
+    pool: getAddress(ADDRESSES.pool),
+    socialMultisigResolver: getAddress(ADDRESSES.socialMultisigResolver),
+    chainlinkPriceResolver: getAddress(ADDRESSES.chainlinkPriceResolver),
+  };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("sync-deployment", () => {
+  it("extracts a confirmed DeployOpenBet broadcast and writes canonical checksummed manifests", () => {
+    const broadcast = makeBroadcast(8453);
+    expect(parseBroadcastDeployment(broadcast)).toEqual({
+      chainId: 8453,
+      contracts: checksummedContracts(),
+      mockTokens: {},
+      mockPriceFeed: null,
+    });
+
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, broadcast);
+
+    const result = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-02T03:04:05.000Z",
+    });
+
+    expect(result.entry).toEqual({
+      chainId: 8453,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-02T03:04:05.000Z",
+    });
+    expect(result.entry.samples).toBeUndefined();
+
+    const canonical = JSON.parse(fs.readFileSync(result.canonicalPath, "utf8"));
+    expect(canonical).toEqual(result.entry);
+    expect(canonical.contracts.core).toBe(getAddress(ADDRESSES.core));
+    expect(canonical.contracts.core).not.toBe(ADDRESSES.core);
+
+    const registry = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
+    expect(registry).toEqual({ "8453": result.entry });
+  });
+
+  it("extracts DeployLocalDev mock tokens/feed samples and accepts numeric receipt status 1", () => {
+    const broadcast = makeBroadcast(31337, { includeMocks: true });
+    for (const receipt of broadcast.receipts) {
+      receipt.status = 1;
+    }
+
+    const parsed = parseBroadcastDeployment(broadcast);
+    expect(parsed.chainId).toBe(31337);
+    expect(parsed.contracts).toEqual(checksummedContracts());
+    expect(parsed.mockTokens).toEqual({
+      usdc: getAddress(ADDRESSES.usdc),
+      weth: getAddress(ADDRESSES.weth),
+    });
+    expect(parsed.mockPriceFeed).toBe(getAddress(ADDRESSES.ethUsdFeed));
+
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployLocalDev.s.sol", 31337, broadcast);
+
+    const result = syncDeployment({
+      repoRoot,
+      chainId: 31337,
+      script: "DeployLocalDev.s.sol",
+      updatedAt: "2026-01-02T03:04:05.000Z",
+    });
+
+    expect(result.entry.samples).toEqual({
+      usdc: getAddress(ADDRESSES.usdc),
+      weth: getAddress(ADDRESSES.weth),
+      ethUsdFeed: getAddress(ADDRESSES.ethUsdFeed),
+    });
+
+    const canonical = JSON.parse(fs.readFileSync(result.canonicalPath, "utf8"));
+    expect(canonical.samples).toEqual(result.entry.samples);
+  });
+
+  it("runs as a CLI with --chain and --script against a repo root", () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployLocalDev.s.sol", 31337, makeBroadcast(31337, { includeMocks: true }));
+
+    const stdout = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo-root", repoRoot, "--chain", "31337", "--script", "DeployLocalDev.s.sol"],
+      { encoding: "utf8", cwd: repoRoot },
+    );
+
+    expect(stdout).toContain("Synced chain 31337");
+    const canonicalPath = path.join(repoRoot, "deployments", "31337.json");
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    expect(fs.existsSync(canonicalPath)).toBe(true);
+    expect(fs.existsSync(registryPath)).toBe(true);
+
+    const canonical = JSON.parse(fs.readFileSync(canonicalPath, "utf8"));
+    expect(canonical.contracts).toEqual(checksummedContracts());
+    expect(canonical.samples.usdc).toBe(getAddress(ADDRESSES.usdc));
+  });
+
+  it("refuses simulated broadcasts with missing or empty receipts and writes nothing", () => {
+    const repoRoot = makeTempRepo();
+
+    const missingReceipts = makeBroadcast(8453);
+    delete missingReceipts.receipts;
+    expect(() => parseBroadcastDeployment(missingReceipts)).toThrow(/receipts/i);
+
+    const emptyReceipts = makeBroadcast(8453);
+    emptyReceipts.receipts = [];
+    expect(() => parseBroadcastDeployment(emptyReceipts)).toThrow(/receipts/i);
+
+    const broadcastPath = writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, emptyReceipts);
+    expect(() => syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" })).toThrow(/receipts/i);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+    expect(fs.existsSync(broadcastPath)).toBe(true);
+  });
+
+  it("rejects unconfirmed receipts, missing receipts for required contracts, and non-create transactions", () => {
+    const failedStatus = makeBroadcast(8453);
+    failedStatus.receipts[0].status = "0x0";
+    expect(() => parseBroadcastDeployment(failedStatus)).toThrow(/status|unconfirmed|refusing/i);
+
+    const missingStatus = makeBroadcast(8453);
+    delete missingStatus.receipts[1].status;
+    expect(() => parseBroadcastDeployment(missingStatus)).toThrow(/status|unconfirmed|refusing/i);
+
+    const missingReceipt = makeBroadcast(8453);
+    missingReceipt.receipts = missingReceipt.receipts.filter(
+      (receipt: Record<string, any>) => receipt.transactionHash !== missingReceipt.transactions[0].hash,
+    );
+    expect(() => parseBroadcastDeployment(missingReceipt)).toThrow(/missing matching receipt/i);
+
+    const callInsteadOfCreate = makeBroadcast(8453);
+    callInsteadOfCreate.transactions[0].transactionType = "CALL";
+    expect(() => parseBroadcastDeployment(callInsteadOfCreate)).toThrow(/OpenBetCore/i);
+
+    const repoRoot = makeTempRepo();
+    const broadcastPath = writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, failedStatus);
+    expect(() => syncDeployment({ repoRoot, broadcastPath, chainId: 8453 })).toThrow(/status|unconfirmed|refusing/i);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+    expect(fs.existsSync(path.join(repoRoot, "web", "src", "config", "deployments.json"))).toBe(false);
+  });
+
+  it("rejects malformed and zero addresses without writing output files", () => {
+    const malformedTx = makeBroadcast(8453);
+    malformedTx.transactions[0].contractAddress = "0x1234";
+    expect(() => parseBroadcastDeployment(malformedTx)).toThrow(/malformed|address/i);
+
+    const nonHexTx = makeBroadcast(8453);
+    nonHexTx.transactions[1].contractAddress = `0x${"zz".repeat(20)}`;
+    expect(() => parseBroadcastDeployment(nonHexTx)).toThrow(/malformed|address/i);
+
+    const badChecksumTx = makeBroadcast(8453);
+    badChecksumTx.transactions[0].contractAddress = "0x5FbDB2315678afecb367f032d93F642f64180aa4";
+    badChecksumTx.receipts[0].contractAddress = "0x5FbDB2315678afecb367f032d93F642f64180aa4";
+    expect(() => parseBroadcastDeployment(badChecksumTx)).toThrow(/checksum/i);
+
+    const malformedReceipt = makeBroadcast(8453);
+    malformedReceipt.receipts[2].contractAddress = "0xnot-an-address";
+    expect(() => parseBroadcastDeployment(malformedReceipt)).toThrow(/malformed|address/i);
+
+    const zeroReceiptAddress = makeBroadcast(8453);
+    zeroReceiptAddress.receipts[0].contractAddress = `0x${"00".repeat(20)}`;
+    expect(() => parseBroadcastDeployment(zeroReceiptAddress)).toThrow(/zero address/i);
+
+    const mismatchedAddress = makeBroadcast(8453);
+    mismatchedAddress.receipts[0].contractAddress = ADDRESSES.pool;
+    expect(() => parseBroadcastDeployment(mismatchedAddress)).toThrow(/mismatch/i);
+
+    const repoRoot = makeTempRepo();
+    const broadcastPath = writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, malformedTx);
+    expect(() => syncDeployment({ repoRoot, broadcastPath, chainId: 8453 })).toThrow(/malformed|address/i);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+  });
+
+  it("rejects symlinked broadcast inputs and symlinked output paths", () => {
+    const repoRoot = makeTempRepo();
+    const realBroadcastPath = writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    const symlinkInput = path.join(repoRoot, "linked-broadcast.json");
+    fs.symlinkSync(realBroadcastPath, symlinkInput);
+
+    expect(() => syncDeployment({ repoRoot, broadcastPath: symlinkInput, chainId: 8453 })).toThrow(/symbolic link/i);
+
+    const outsidePath = path.join(repoRoot, "outside.json");
+    fs.writeFileSync(outsidePath, '{"untouched":true}\n', "utf8");
+
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    const symlinkCanonical = path.join(deploymentsDir, "8453.json");
+    fs.symlinkSync(outsidePath, symlinkCanonical);
+    expect(() => syncDeployment({ repoRoot, broadcastPath: realBroadcastPath, chainId: 8453 })).toThrow(
+      /symbolic link/i,
+    );
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe('{"untouched":true}\n');
+
+    fs.rmSync(symlinkCanonical);
+
+    const configDir = path.join(repoRoot, "web", "src", "config");
+    fs.mkdirSync(configDir, { recursive: true });
+    const symlinkRegistry = path.join(configDir, "deployments.json");
+    fs.symlinkSync(outsidePath, symlinkRegistry);
+    expect(() => syncDeployment({ repoRoot, broadcastPath: realBroadcastPath, chainId: 8453 })).toThrow(
+      /symbolic link/i,
+    );
+    expect(fs.readFileSync(outsidePath, "utf8")).toBe('{"untouched":true}\n');
+    expect(fs.existsSync(path.join(deploymentsDir, "8453.json"))).toBe(false);
+  });
+
+  it("merges multiple chains without dropping existing entries and is idempotent", () => {
+    const repoRoot = makeTempRepo();
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+
+    const existingChain10 = {
+      chainId: 10,
+      contracts: checksummedContracts(),
+      updatedAt: "2025-12-31T00:00:00.000Z",
+    };
+    fs.writeFileSync(registryPath, `${JSON.stringify({ "10": existingChain10 }, null, 2)}\n`, "utf8");
+
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 42161, makeBroadcast(42161));
+
+    const baseRun = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const arbitrumRun = syncDeployment({
+      repoRoot,
+      chainId: 42161,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+
+    let registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(Object.keys(registry).sort()).toEqual(["10", "42161", "8453"]);
+    expect(registry["10"]).toEqual(existingChain10);
+    expect(registry["8453"]).toEqual(baseRun.entry);
+    expect(registry["42161"]).toEqual(arbitrumRun.entry);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(true);
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "42161.json"))).toBe(true);
+
+    // Re-syncing 8453 updates only its own entry and preserves 42161 and legacy entries.
+    syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-03T00:00:00.000Z",
+    });
+
+    registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(Object.keys(registry).sort()).toEqual(["10", "42161", "8453"]);
+    expect(registry["10"]).toEqual(existingChain10);
+    expect(registry["42161"]).toEqual(arbitrumRun.entry);
+    expect(registry["8453"].updatedAt).toBe("2026-01-03T00:00:00.000Z");
+
+    const merged = mergeDeploymentRegistry({ "10": existingChain10 }, 8453, baseRun.entry);
+    expect(merged["10"]).toEqual(existingChain10);
+    expect(merged["8453"]).toEqual(baseRun.entry);
+    expect(() => mergeDeploymentRegistry([], 8453, baseRun.entry)).toThrow(/JSON object/i);
+  });
+
+  it("builds deterministic sorted JSON and validates broadcast chain consistency", () => {
+    expect(stringifySortedJson({ b: 1, a: { d: 2, c: 3 } })).toBe(
+      '{\n  "a": {\n    "c": 3,\n    "d": 2\n  },\n  "b": 1\n}\n',
+    );
+
+    const entry = buildDeploymentEntry({
+      chainId: 10,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    expect(entry).toEqual({
+      chainId: 10,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    const broadcast = makeBroadcast(8453);
+    expect(() => parseBroadcastDeployment(broadcast, { chainId: 42161 })).toThrow(/chain id mismatch/i);
+
+    const withoutChain = makeBroadcast(8453, { includeChain: false });
+    expect(parseBroadcastDeployment(withoutChain).chainId).toBeNull();
+    expect(parseBroadcastDeployment(withoutChain, { chainId: 8453 }).chainId).toBe(8453);
+  });
+});
