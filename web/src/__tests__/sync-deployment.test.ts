@@ -8,7 +8,16 @@ import { getAddress } from "viem";
 import { afterEach, describe, expect, it } from "vitest";
 
 // @ts-ignore -- sync-deployment.mjs is plain ESM JavaScript without type declarations.
-import { buildDeploymentEntry, mergeDeploymentRegistry, parseBroadcastDeployment, stringifySortedJson, syncDeployment } from "../../scripts/sync-deployment.mjs";
+import {
+  buildDeploymentEntry,
+  mergeDeploymentRegistry,
+  parseBroadcastDeployment,
+  readLockMetadata,
+  stringifySortedJson,
+  syncDeployment,
+  withSyncLock,
+// @ts-ignore -- declaration file is intentionally absent for this plain ESM script.
+} from "../../scripts/sync-deployment.mjs";
 
 const DEPLOYER = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 
@@ -519,8 +528,123 @@ describe("sync-deployment", () => {
     const result = syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" });
     expect(result.chainId).toBe(8453);
     expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(`${lockPath}.reclaim`)).toBe(false);
     const registry = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
     expect(registry["8453"]).toEqual(result.entry);
+  });
+
+  it("refuses to delete a successor lock whose token/inode belongs to another owner", () => {
+    const dir = makeTempRepo();
+    const lockPath = path.join(dir, ".sync-deployment.lock");
+    const foreign = { pid: process.pid, token: "successor-token", createdAt: Date.now() };
+    let successorIno: number | null = null;
+
+    withSyncLock(lockPath, "Sync lock", () => {
+      // Simulate our lock being reclaimed after staleness and replaced by a
+      // successor's fresh lock (new inode + new token).
+      const successorTmp = path.join(dir, ".successor.lock.tmp");
+      fs.writeFileSync(successorTmp, `${JSON.stringify(foreign)}\n`, {
+        encoding: "utf8",
+        flag: "wx",
+        mode: 0o600,
+      });
+      fs.renameSync(successorTmp, lockPath);
+      successorIno = fs.lstatSync(lockPath).ino;
+    });
+
+    expect(fs.existsSync(lockPath)).toBe(true);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(`${JSON.stringify(foreign)}\n`);
+    expect(readLockMetadata(lockPath)).toEqual(foreign);
+    expect(fs.lstatSync(lockPath).ino).toBe(successorIno);
+  });
+
+  it("serializes concurrent stale-lock reclamation without lost registry updates", async () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    const lockPath = path.join(deploymentsDir, ".sync-deployment.lock");
+    const staleTime = new Date(Date.now() - 60_000);
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({ pid: 999999, createdAt: staleTime.getTime() })}\n`,
+      "utf8",
+    );
+    fs.utimesSync(lockPath, staleTime, staleTime);
+
+    const [baseRun, opRun] = await Promise.all([
+      runSyncCli(["--repo-root", repoRoot, "--chain", "8453", "--script", "DeployOpenBet.s.sol"], repoRoot),
+      runSyncCli(["--repo-root", repoRoot, "--chain", "10", "--script", "DeployOpenBet.s.sol"], repoRoot),
+    ]);
+    expect(baseRun.code, baseRun.stderr).toBe(0);
+    expect(opRun.code, opRun.stderr).toBe(0);
+
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(Object.keys(registry).sort()).toEqual(["10", "8453"]);
+    expect(registry["8453"].contracts).toEqual(checksummedContracts());
+    expect(registry["10"].contracts).toEqual(checksummedContracts());
+    expect(fs.existsSync(lockPath)).toBe(false);
+    expect(fs.existsSync(`${lockPath}.reclaim`)).toBe(false);
+  });
+
+  it("ignores zero-padded and chain-mismatched canonical manifest files", () => {
+    const repoRoot = makeTempRepo();
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+
+    const chain1Entry = buildDeploymentEntry({
+      chainId: 1,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const strayZeroPadded = {
+      ...buildDeploymentEntry({
+        chainId: 1,
+        contracts: checksummedContracts(),
+        updatedAt: "2026-01-02T00:00:00.000Z",
+      }),
+      legacyMarker: "stray-zero-padded",
+    };
+    const mismatchedChainFile = {
+      ...buildDeploymentEntry({
+        chainId: 1,
+        contracts: checksummedContracts(),
+        updatedAt: "2026-01-03T00:00:00.000Z",
+      }),
+      legacyMarker: "mismatched-chain",
+    };
+    fs.writeFileSync(path.join(deploymentsDir, "1.json"), stringifySortedJson(chain1Entry), "utf8");
+    fs.writeFileSync(path.join(deploymentsDir, "01.json"), stringifySortedJson(strayZeroPadded), "utf8");
+    fs.writeFileSync(
+      path.join(deploymentsDir, "0.json"),
+      stringifySortedJson({ ...strayZeroPadded, chainId: 0 }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(deploymentsDir, "2.json"),
+      stringifySortedJson(mismatchedChainFile),
+      "utf8",
+    );
+    fs.writeFileSync(registryPath, stringifySortedJson({ "1": chain1Entry }), "utf8");
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+
+    const result = syncDeployment({
+      repoRoot,
+      chainId: 10,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-04T00:00:00.000Z",
+    });
+
+    const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(registry["1"]).toEqual(chain1Entry);
+    expect(registry["1"].legacyMarker).toBeUndefined();
+    expect(registry["0"]).toBeUndefined();
+    expect(registry["2"]).toBeUndefined();
+    expect(registry["10"]).toEqual(result.entry);
   });
 
   it("recovers from 0-byte, corrupt, self-owned stale, and fresh dead-PID locks", () => {

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -312,6 +313,7 @@ const SYNC_LOCK_FILE = ".sync-deployment.lock";
 const SYNC_LOCK_TIMEOUT_MS = 5000;
 const SYNC_LOCK_STALE_MS = 30_000;
 const SYNC_LOCK_POLL_MS = 25;
+const SYNC_RECLAIM_GUARD_STALE_MS = 5000;
 
 function lstatIfExists(targetPath) {
   try {
@@ -486,7 +488,7 @@ function sleepSync(ms) {
   Atomics.wait(signal, 0, 0, ms);
 }
 
-function readLockMetadata(lockPath) {
+export function readLockMetadata(lockPath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
     if (!isPlainObject(parsed)) return null;
@@ -498,8 +500,10 @@ function readLockMetadata(lockPath) {
       typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt)
         ? parsed.createdAt
         : null;
+    const token =
+      typeof parsed.token === "string" && parsed.token.length > 0 ? parsed.token : null;
     if (pid === null) return null;
-    return { pid, createdAt };
+    return { pid, createdAt, token };
   } catch {
     return null;
   }
@@ -514,11 +518,65 @@ function isProcessMissing(pid) {
   }
 }
 
-function acquireSyncLock(lockPath, label) {
+function reclaimStaleLock(lockPath, staleStat, staleMetadata) {
+  const reclaimGuard = `${lockPath}.reclaim`;
+  let guardFd;
+  try {
+    guardFd = fs.openSync(reclaimGuard, "wx", 0o600);
+  } catch (error) {
+    if (error && error.code === "EEXIST") {
+      const guardStat = lstatIfExists(reclaimGuard);
+      if (guardStat && Date.now() - guardStat.mtimeMs >= SYNC_RECLAIM_GUARD_STALE_MS) {
+        try {
+          fs.rmSync(reclaimGuard, { force: true });
+        } catch {
+          // Another waiter may have removed or replaced the stale guard first.
+        }
+      }
+      return false;
+    }
+    throw error;
+  }
+
+  try {
+    // Re-check the inode under the reclaim guard so a waiter that already
+    // unlinked the stale lock and published a fresh successor lock is never
+    // clobbered by a second reclaimer.
+    const recheckStat = lstatIfExists(lockPath);
+    if (recheckStat && recheckStat.ino === staleStat.ino) {
+      const recheckMetadata = readLockMetadata(lockPath);
+      const sameToken =
+        (recheckMetadata?.token ?? null) === (staleMetadata?.token ?? null);
+      if (sameToken) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch (removeError) {
+          if (!removeError || removeError.code !== "ENOENT") throw removeError;
+        }
+      }
+    }
+    return true;
+  } finally {
+    try {
+      fs.closeSync(guardFd);
+    } catch {
+      // Ignore close failure while releasing the reclaim guard.
+    }
+    try {
+      fs.rmSync(reclaimGuard, { force: true });
+    } catch {
+      // Best-effort cleanup of the short-lived reclaim guard.
+    }
+  }
+}
+
+export function acquireSyncLock(lockPath, label) {
   const deadline = Date.now() + SYNC_LOCK_TIMEOUT_MS;
   for (;;) {
-    const lockTmp = `${lockPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
-    const lockContent = `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`;
+    const token = crypto.randomUUID();
+    const createdAt = Date.now();
+    const lockTmp = `${lockPath}.${process.pid}.${createdAt}.${Math.random().toString(16).slice(2)}.tmp`;
+    const lockContent = `${JSON.stringify({ pid: process.pid, token, createdAt })}\n`;
     let lockExists = false;
 
     try {
@@ -528,7 +586,8 @@ function acquireSyncLock(lockPath, label) {
       fs.writeFileSync(lockTmp, lockContent, { encoding: "utf8", flag: "wx", mode: 0o600 });
       try {
         fs.linkSync(lockTmp, lockPath);
-        return;
+        const acquiredStat = lstatIfExists(lockPath);
+        return { token, ino: acquiredStat?.ino ?? null };
       } catch (error) {
         if (error && error.code === "EEXIST") {
           lockExists = true;
@@ -555,7 +614,8 @@ function acquireSyncLock(lockPath, label) {
               }
               throw writeError;
             }
-            return;
+            const acquiredStat = lstatIfExists(lockPath);
+            return { token, ino: acquiredStat?.ino ?? null };
           } catch (fallbackError) {
             if (fallbackError && fallbackError.code === "EEXIST") {
               lockExists = true;
@@ -584,16 +644,18 @@ function acquireSyncLock(lockPath, label) {
     }
 
     const metadata = readLockMetadata(lockPath);
-    const createdAt = metadata?.createdAt ?? stat.mtimeMs;
-    const age = Date.now() - Math.min(createdAt, stat.mtimeMs);
+    const metadataCreatedAt = metadata?.createdAt ?? stat.mtimeMs;
+    const age = Date.now() - Math.min(metadataCreatedAt, stat.mtimeMs);
     const stale = age > SYNC_LOCK_STALE_MS;
     const deadOwner =
       metadata !== null && metadata.pid !== process.pid && isProcessMissing(metadata.pid);
     if (stale || deadOwner) {
-      try {
-        fs.rmSync(lockPath, { force: true });
-      } catch (removeError) {
-        if (!removeError || removeError.code !== "ENOENT") throw removeError;
+      const reclaimed = reclaimStaleLock(lockPath, stat, metadata);
+      if (!reclaimed) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out after ${SYNC_LOCK_TIMEOUT_MS}ms waiting for sync lock: ${lockPath}`);
+        }
+        sleepSync(SYNC_LOCK_POLL_MS);
       }
       continue;
     }
@@ -605,13 +667,21 @@ function acquireSyncLock(lockPath, label) {
   }
 }
 
-function withSyncLock(lockPath, label, fn) {
-  acquireSyncLock(lockPath, label);
+export function withSyncLock(lockPath, label, fn) {
+  const handle = acquireSyncLock(lockPath, label);
   try {
     return fn();
   } finally {
     try {
-      fs.rmSync(lockPath, { force: true });
+      const currentStat = lstatIfExists(lockPath);
+      if (currentStat !== null) {
+        const currentMeta = readLockMetadata(lockPath);
+        const sameInode = handle.ino !== null && currentStat.ino === handle.ino;
+        const sameToken = currentMeta?.token === handle.token;
+        if (sameInode || sameToken) {
+          fs.rmSync(lockPath, { force: true });
+        }
+      }
     } catch {
       // Best-effort lock release; preserve the critical-section result or error.
     }
@@ -636,7 +706,7 @@ function readExistingRegistry(registryPath, repoRoot) {
   return parsedRegistry;
 }
 
-const CANONICAL_MANIFEST_PATTERN = /^\d+\.json$/;
+const CANONICAL_MANIFEST_PATTERN = /^[1-9]\d*\.json$/;
 
 function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry, skipChainId) {
   const reconciled = { ...existingRegistry };
@@ -650,8 +720,10 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
 
   for (const name of entries) {
     if (!CANONICAL_MANIFEST_PATTERN.test(name)) continue;
-    const fileChainId = Number(name.slice(0, -5));
+    const stem = name.slice(0, -5);
+    const fileChainId = Number(stem);
     if (!Number.isSafeInteger(fileChainId) || fileChainId <= 0) continue;
+    if (String(fileChainId) !== stem) continue;
     if (fileChainId === skipChainId) continue;
 
     const filePath = path.join(deploymentsDir, name);
@@ -667,6 +739,7 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
     if (!isPlainObject(parsedFile)) {
       throw new Error(`Canonical deployment file must contain a JSON object: ${filePath}`);
     }
+    if (parsedFile.chainId !== fileChainId) continue;
     const samples = isPlainObject(parsedFile.samples) ? parsedFile.samples : null;
     buildDeploymentEntry({
       chainId: fileChainId,
