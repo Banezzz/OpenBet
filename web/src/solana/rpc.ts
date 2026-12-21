@@ -1,0 +1,839 @@
+/**
+ * Dependency-free Solana JSON-RPC client for the OpenBet v1 static frontend.
+ *
+ * Uses the browser-native `fetch` API and the pure-TS codecs so the web app
+ * never pulls `@solana/web3.js` (which transitively depends on the vulnerable
+ * `bigint-buffer` package).
+ */
+
+import {
+  BPF_UPGRADEABLE_LOADER_ID,
+  bytesToPubkey,
+  encodeBase58,
+  parseSolanaPubkey,
+  SPL_TOKEN_PROGRAM_ID,
+  SYSVAR_CLOCK_ID,
+} from "./base58";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  readI64LE,
+  readU32LE,
+  readU64LE,
+} from "./bytes";
+import {
+  BET_DISCRIMINATOR,
+  BET_OUTCOME_CODES,
+  BET_STATUS_CODES,
+  decodeBetAccount,
+  decodePoolAccount,
+  decodePoolPositionAccount,
+  decodeVoteTallyAccount,
+  decodeWitnessSetAccount,
+  POOL_DISCRIMINATOR,
+  POOL_STATUS_CODES,
+  type BetAccountData,
+  type BetOutcome,
+  type BetStatus,
+  type PoolAccountData,
+  type PoolPositionAccountData,
+  type PoolStatus,
+  type VoteTallyAccountData,
+  type WitnessSetAccountData,
+} from "./codecs";
+import { derivePositionPda, deriveProgramDataAddress, deriveTallyPda } from "./pda";
+
+/** Base64-encoded account payload as returned by `getAccountInfo`. */
+export interface SolanaRpcAccountInfo {
+  readonly lamports: bigint;
+  readonly owner: string;
+  readonly executable: boolean;
+  readonly rentEpoch: bigint;
+  readonly space: number | null;
+  readonly data: Uint8Array;
+}
+
+export interface SolanaRpcClientOptions {
+  readonly url: string;
+  readonly fetch?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly commitment?: SolanaCommitment;
+}
+
+export type SolanaCommitment = "processed" | "confirmed" | "finalized";
+
+export class SolanaRpcError extends Error {
+  readonly code: number | null;
+  readonly data: unknown;
+
+  constructor(message: string, code: number | null = null, data: unknown = null) {
+    super(message);
+    this.name = "SolanaRpcError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+export class SolanaTransactionError extends Error {
+  readonly signature: string;
+
+  constructor(signature: string, detail: string) {
+    super(`Solana transaction ${signature} failed: ${detail}`);
+    this.name = "SolanaTransactionError";
+    this.signature = signature;
+  }
+}
+
+/**
+ * Thrown when the transaction's blockhash expires before confirmation.
+ *
+ * Callers MUST re-read on-chain state before rebuilding the transaction. In
+ * particular, `PlaceBet` carries `expected_user_total_before` as a CAS guard:
+ * re-signing with a new blockhash without re-reading
+ * `PoolPositionAccount.total_stake` can double-count a stake that actually
+ * landed on-chain.
+ */
+export class SolanaBlockhashExpiredError extends Error {
+  readonly signature: string;
+  readonly lastValidBlockHeight: number;
+  readonly blockHeight: number;
+
+  constructor(signature: string, lastValidBlockHeight: number, blockHeight: number) {
+    super(
+      `Blockhash expired before confirmation for ${signature} (block height ${blockHeight} > lastValidBlockHeight ${lastValidBlockHeight}). ` +
+        "Re-read PoolPositionAccount.total_stake and rebuild expected_user_total_before before re-signing PlaceBet.",
+    );
+    this.name = "SolanaBlockhashExpiredError";
+    this.signature = signature;
+    this.lastValidBlockHeight = lastValidBlockHeight;
+    this.blockHeight = blockHeight;
+  }
+}
+
+export interface SignatureStatus {
+  readonly slot: number;
+  readonly confirmations: number | null;
+  readonly err: unknown;
+  readonly confirmationStatus: "processed" | "confirmed" | "finalized" | null;
+}
+
+export interface ProgramImmutabilityReport {
+  readonly programId: string;
+  readonly exists: boolean;
+  readonly executable: boolean;
+  readonly owner: string | null;
+  readonly programDataAddress: string | null;
+  readonly upgradeAuthority: string | null;
+  readonly isImmutable: boolean;
+}
+
+export interface SplMintInfo {
+  readonly mint: string;
+  readonly decimals: number;
+  readonly supply: bigint;
+  readonly mintAuthority: string | null;
+  readonly freezeAuthority: string | null;
+  readonly isInitialized: boolean;
+}
+
+export interface SplTokenAccountBalance {
+  readonly tokenAccount: string;
+  readonly owner: string;
+  readonly mint: string;
+  readonly amount: bigint;
+}
+
+export interface SplMintAndBalance {
+  readonly mint: string;
+  readonly decimals: number;
+  readonly accounts: readonly SplTokenAccountBalance[];
+  readonly totalAmount: bigint;
+}
+
+export interface SolanaBetMarketSummary {
+  readonly kind: "core";
+  readonly address: string;
+  readonly bump: number;
+  readonly authBump: number;
+  readonly vaultBump: number;
+  readonly status: BetStatus;
+  readonly finalOutcome: BetOutcome;
+  readonly makerClaimed: boolean;
+  readonly takerClaimed: boolean;
+  readonly betSeed: bigint;
+  readonly createdSlot: bigint;
+  readonly createdAt: bigint;
+  readonly maker: string;
+  readonly taker: string;
+  readonly mint: string;
+  readonly vault: string;
+}
+
+export interface SolanaPoolMarketSummary {
+  readonly kind: "pool";
+  readonly address: string;
+  readonly bump: number;
+  readonly authBump: number;
+  readonly vaultBump: number;
+  readonly status: PoolStatus;
+  readonly numOutcomes: number;
+  readonly activeOutcomesCount: number;
+  readonly finalOutcome: number;
+  readonly poolSeed: bigint;
+  readonly createdSlot: bigint;
+  readonly createdAt: bigint;
+  readonly creator: string;
+  readonly mint: string;
+  readonly vault: string;
+  readonly gateSigner: string;
+}
+
+/** Header bytes returned by the explorer `dataSlice` (both markets fit in 167 bytes). */
+export const MARKET_EXPLORER_SLICE_LENGTH = 168;
+
+export interface SendAndConfirmParams {
+  readonly transaction: Uint8Array | string;
+  readonly lastValidBlockHeight: number;
+  readonly commitment?: SolanaCommitment;
+  readonly pollIntervalMs?: number;
+  readonly timeoutMs?: number;
+}
+
+export interface SendAndConfirmResult {
+  readonly signature: string;
+  readonly confirmationStatus: "processed" | "confirmed" | "finalized";
+  readonly slot: number | null;
+}
+
+const COMMITMENT_RANK: Record<SolanaCommitment, number> = {
+  processed: 0,
+  confirmed: 1,
+  finalized: 2,
+};
+
+const MAX_MULTIPLE_ACCOUNTS = 100;
+
+interface RawAccountValue {
+  readonly data?: [string, string] | string;
+  readonly executable?: boolean;
+  readonly lamports?: number | string;
+  readonly owner?: string;
+  readonly rentEpoch?: number | string;
+  readonly space?: number;
+}
+
+function toBigInt(value: number | string | undefined): bigint {
+  if (value === undefined || value === null) return 0n;
+  try {
+    return BigInt(value);
+  } catch {
+    return 0n;
+  }
+}
+
+function decodeAccountValue(value: RawAccountValue | null | undefined): SolanaRpcAccountInfo | null {
+  if (!value) return null;
+  let data: Uint8Array;
+  if (Array.isArray(value.data)) {
+    data = base64ToBytes(value.data[0]);
+  } else if (typeof value.data === "string") {
+    data = base64ToBytes(value.data);
+  } else {
+    data = new Uint8Array(0);
+  }
+  return {
+    lamports: toBigInt(value.lamports),
+    owner: typeof value.owner === "string" ? value.owner : "",
+    executable: value.executable === true,
+    rentEpoch: toBigInt(value.rentEpoch),
+    space: typeof value.space === "number" ? value.space : data.length,
+    data,
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function requireFetch(): typeof fetch {
+  const impl = globalThis.fetch;
+  if (typeof impl !== "function") {
+    throw new SolanaRpcError("No fetch implementation available for Solana JSON-RPC");
+  }
+  return impl;
+}
+
+export class SolanaRpcClient {
+  readonly url: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly defaultCommitment: SolanaCommitment;
+  private nextRequestId = 0;
+
+  constructor(options: SolanaRpcClientOptions) {
+    const url = options.url?.trim();
+    if (!url) throw new SolanaRpcError("SolanaRpcClient requires a non-empty RPC URL");
+    this.url = url;
+    this.fetchImpl = options.fetch ?? requireFetch();
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.defaultCommitment = options.commitment ?? "confirmed";
+  }
+
+  async request<T>(method: string, params: unknown[]): Promise<T> {
+    this.nextRequestId += 1;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    try {
+      const response = await this.fetchImpl(this.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: this.nextRequestId, method, params }),
+        signal: controller?.signal,
+      });
+      if (!response.ok) {
+        throw new SolanaRpcError(`Solana JSON-RPC HTTP ${response.status} for ${method}`);
+      }
+      const payload = (await response.json()) as {
+        result?: T;
+        error?: { code?: number; message?: string; data?: unknown };
+      };
+      if (payload.error) {
+        throw new SolanaRpcError(
+          `Solana JSON-RPC ${method} failed (${payload.error.code ?? "unknown"}): ${payload.error.message ?? "unknown error"}`,
+          payload.error.code ?? null,
+          payload.error.data ?? null,
+        );
+      }
+      if (payload.result === undefined) {
+        throw new SolanaRpcError(`Solana JSON-RPC ${method} returned no result`);
+      }
+      return payload.result;
+    } catch (error) {
+      if (error instanceof SolanaRpcError) throw error;
+      throw new SolanaRpcError(
+        `Solana JSON-RPC ${method} transport error: ${(error as Error).message}`,
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async getGenesisHash(): Promise<string> {
+    const result = await this.request<string>("getGenesisHash", []);
+    const parsed = parseSolanaPubkey(result, { allowDefault: true });
+    if (parsed === null) {
+      throw new SolanaRpcError(`getGenesisHash returned a malformed hash: ${String(result)}`);
+    }
+    return parsed;
+  }
+
+  async getSlot(commitment: SolanaCommitment = this.defaultCommitment): Promise<number> {
+    return this.request<number>("getSlot", [{ commitment }]);
+  }
+
+  async getBlockHeight(commitment: SolanaCommitment = this.defaultCommitment): Promise<number> {
+    return this.request<number>("getBlockHeight", [{ commitment }]);
+  }
+
+  async getLatestBlockhash(
+    commitment: SolanaCommitment = this.defaultCommitment,
+  ): Promise<{ blockhash: string; lastValidBlockHeight: number }> {
+    const result = await this.request<{
+      value: { blockhash: string; lastValidBlockHeight: number };
+    }>("getLatestBlockhash", [{ commitment }]);
+    const blockhash = parseSolanaPubkey(result.value?.blockhash, { allowDefault: true });
+    if (blockhash === null || !Number.isInteger(result.value?.lastValidBlockHeight)) {
+      throw new SolanaRpcError("getLatestBlockhash returned a malformed result");
+    }
+    return { blockhash, lastValidBlockHeight: result.value.lastValidBlockHeight };
+  }
+
+  async getBalance(pubkey: string): Promise<bigint> {
+    const result = await this.request<{ value: number | string }>("getBalance", [
+      requirePubkey(pubkey, "pubkey"),
+      { commitment: this.defaultCommitment },
+    ]);
+    return toBigInt(result.value);
+  }
+
+  async getAccountInfo(
+    pubkey: string,
+    options: { commitment?: SolanaCommitment; dataSlice?: { offset: number; length: number } } = {},
+  ): Promise<SolanaRpcAccountInfo | null> {
+    const config: Record<string, unknown> = {
+      encoding: "base64",
+      commitment: options.commitment ?? this.defaultCommitment,
+    };
+    if (options.dataSlice) config.dataSlice = options.dataSlice;
+    const result = await this.request<{ value: RawAccountValue | null }>("getAccountInfo", [
+      requirePubkey(pubkey, "pubkey"),
+      config,
+    ]);
+    return decodeAccountValue(result.value);
+  }
+
+  async getAccountData(pubkey: string): Promise<Uint8Array | null> {
+    const info = await this.getAccountInfo(pubkey);
+    return info ? info.data : null;
+  }
+
+  async getMultipleAccountsInfo(
+    pubkeys: readonly string[],
+    options: { commitment?: SolanaCommitment } = {},
+  ): Promise<Array<SolanaRpcAccountInfo | null>> {
+    const results: Array<SolanaRpcAccountInfo | null> = [];
+    for (let offset = 0; offset < pubkeys.length; offset += MAX_MULTIPLE_ACCOUNTS) {
+      const chunk = pubkeys
+        .slice(offset, offset + MAX_MULTIPLE_ACCOUNTS)
+        .map((pubkey) => requirePubkey(pubkey, "pubkey"));
+      const result = await this.request<{ value: Array<RawAccountValue | null> }>(
+        "getMultipleAccounts",
+        [chunk, { encoding: "base64", commitment: options.commitment ?? this.defaultCommitment }],
+      );
+      const values = Array.isArray(result.value) ? result.value : [];
+      for (const value of values) results.push(decodeAccountValue(value));
+    }
+    return results;
+  }
+
+  async getMultipleAccountsData(pubkeys: readonly string[]): Promise<Array<Uint8Array | null>> {
+    const infos = await this.getMultipleAccountsInfo(pubkeys);
+    return infos.map((info) => (info ? info.data : null));
+  }
+
+  /**
+   * Reads the on-chain Clock sysvar (`SysvarC1ock11111111111111111111111111111111`).
+   * Layout: slot u64 (0..8), epoch_start_timestamp i64 (8..16), epoch u64 (16..24),
+   * leader_schedule_epoch u64 (24..32), unix_timestamp i64 (32..40).
+   */
+  async getClockUnixTimestamp(): Promise<bigint> {
+    const data = await this.getAccountData(SYSVAR_CLOCK_ID);
+    if (data === null || data.length < 40) {
+      throw new SolanaRpcError("Clock sysvar account is missing or malformed");
+    }
+    return readI64LE(data, 32);
+  }
+
+  /**
+   * Inspects a deployed program and, when it is owned by the BPF Upgradeable
+   * Loader, its `ProgramData` account to report whether the program is
+   * immutable (`upgrade_authority_address == None`).
+   */
+  async inspectProgramImmutability(programId: string): Promise<ProgramImmutabilityReport> {
+    const canonical = requirePubkey(programId, "programId");
+    const programInfo = await this.getAccountInfo(canonical);
+    if (programInfo === null) {
+      return {
+        programId: canonical,
+        exists: false,
+        executable: false,
+        owner: null,
+        programDataAddress: null,
+        upgradeAuthority: null,
+        isImmutable: false,
+      };
+    }
+    if (programInfo.owner !== BPF_UPGRADEABLE_LOADER_ID) {
+      // Native or legacy BPF loader programs cannot be upgraded by an authority.
+      return {
+        programId: canonical,
+        exists: true,
+        executable: programInfo.executable,
+        owner: programInfo.owner,
+        programDataAddress: null,
+        upgradeAuthority: null,
+        isImmutable: programInfo.executable,
+      };
+    }
+
+    let programDataAddress: string | null = null;
+    if (programInfo.data.length >= 36 && readU32LE(programInfo.data, 0) === 2) {
+      try {
+        programDataAddress = bytesToPubkey(programInfo.data.subarray(4, 36));
+      } catch {
+        programDataAddress = null;
+      }
+    }
+    if (programDataAddress === null) {
+      programDataAddress = deriveProgramDataAddress(canonical);
+    }
+
+    const programDataInfo = await this.getAccountInfo(programDataAddress);
+    if (programDataInfo === null || programDataInfo.data.length < 13) {
+      return {
+        programId: canonical,
+        exists: true,
+        executable: programInfo.executable,
+        owner: programInfo.owner,
+        programDataAddress,
+        upgradeAuthority: null,
+        isImmutable: false,
+      };
+    }
+    const stateTag = readU32LE(programDataInfo.data, 0);
+    if (stateTag !== 3) {
+      throw new SolanaRpcError(
+        `ProgramData account ${programDataAddress} has unexpected state tag ${stateTag}`,
+      );
+    }
+    // UpgradeableLoaderState::ProgramData { slot: u64, upgrade_authority_address: Option<Pubkey> }
+    const optionTag = programDataInfo.data[12];
+    let upgradeAuthority: string | null = null;
+    if (optionTag === 1 && programDataInfo.data.length >= 45) {
+      upgradeAuthority = bytesToPubkey(programDataInfo.data.subarray(13, 45));
+    } else if (optionTag !== 0 && optionTag !== 1) {
+      throw new SolanaRpcError(`Invalid upgrade authority option tag: ${optionTag}`);
+    }
+
+    return {
+      programId: canonical,
+      exists: true,
+      executable: programInfo.executable,
+      owner: programInfo.owner,
+      programDataAddress,
+      upgradeAuthority,
+      isImmutable: upgradeAuthority === null,
+    };
+  }
+
+  /** Parses an 82-byte Classic SPL Token mint account. */
+  async getSplMint(mint: string): Promise<SplMintInfo> {
+    const canonical = requirePubkey(mint, "mint");
+    const info = await this.getAccountInfo(canonical);
+    if (info === null) throw new SolanaRpcError(`Mint account not found: ${canonical}`);
+    if (info.owner !== SPL_TOKEN_PROGRAM_ID) {
+      throw new SolanaRpcError(
+        `Mint ${canonical} is owned by ${info.owner}, not the Classic SPL Token Program ${SPL_TOKEN_PROGRAM_ID}`,
+      );
+    }
+    if (info.data.length < 82) {
+      throw new SolanaRpcError(`Mint ${canonical} data is too short (${info.data.length} bytes)`);
+    }
+    const data = info.data;
+    const mintAuthorityTag = readU32LE(data, 0);
+    const freezeAuthorityTag = readU32LE(data, 46);
+    return {
+      mint: canonical,
+      mintAuthority: mintAuthorityTag === 1 ? bytesToPubkey(data.subarray(4, 36)) : null,
+      supply: readU64LE(data, 36),
+      decimals: data[44],
+      isInitialized: data[45] === 1,
+      freezeAuthority: freezeAuthorityTag === 1 ? bytesToPubkey(data.subarray(50, 82)) : null,
+    };
+  }
+
+  /**
+   * Lists Classic SPL Token accounts owned by `owner` (optionally filtered by
+   * mint) and returns their raw balances. Token-2022 accounts are rejected.
+   */
+  async getSplTokenAccountsByOwner(
+    owner: string,
+    mint?: string,
+  ): Promise<SplTokenAccountBalance[]> {
+    const canonicalOwner = requirePubkey(owner, "owner");
+    const filter = mint ? { mint: requirePubkey(mint, "mint") } : { programId: SPL_TOKEN_PROGRAM_ID };
+    const result = await this.request<{
+      value: Array<{ pubkey: string; account: RawAccountValue }>;
+    }>("getTokenAccountsByOwner", [
+      canonicalOwner,
+      filter,
+      { encoding: "base64", commitment: this.defaultCommitment },
+    ]);
+    const balances: SplTokenAccountBalance[] = [];
+    for (const entry of result.value ?? []) {
+      const info = decodeAccountValue(entry.account);
+      if (info === null) continue;
+      if (info.owner !== SPL_TOKEN_PROGRAM_ID) continue;
+      if (info.data.length < 165) continue;
+      const accountOwner = bytesToPubkey(info.data.subarray(32, 64));
+      if (accountOwner !== canonicalOwner) continue;
+      balances.push({
+        tokenAccount: requirePubkey(entry.pubkey, "token account"),
+        owner: accountOwner,
+        mint: bytesToPubkey(info.data.subarray(0, 32)),
+        amount: readU64LE(info.data, 64),
+      });
+    }
+    return balances;
+  }
+
+  /** Reads the mint decimals plus the owner's aggregated Classic SPL token balance. */
+  async getSplMintAndBalance(mint: string, owner: string): Promise<SplMintAndBalance> {
+    const mintInfo = await this.getSplMint(mint);
+    const accounts = (await this.getSplTokenAccountsByOwner(owner, mintInfo.mint)).filter(
+      (account) => account.mint === mintInfo.mint,
+    );
+    let totalAmount = 0n;
+    for (const account of accounts) totalAmount += account.amount;
+    return {
+      mint: mintInfo.mint,
+      decimals: mintInfo.decimals,
+      accounts,
+      totalAmount,
+    };
+  }
+
+  /**
+   * Lists recent Core (`OBBET1v1`) or Pool (`OBPOOLv1`) markets with a 168-byte
+   * header slice so public RPCs never download full accounts (which would
+   * penalise `getProgramAccounts` and leak `PoolPositionAccount`s).
+   */
+  async listRecentMarkets(programId: string, kind: "core"): Promise<SolanaBetMarketSummary[]>;
+  async listRecentMarkets(programId: string, kind: "pool"): Promise<SolanaPoolMarketSummary[]>;
+  async listRecentMarkets(
+    programId: string,
+    kind: "core" | "pool",
+  ): Promise<Array<SolanaBetMarketSummary | SolanaPoolMarketSummary>>;
+  async listRecentMarkets(
+    programId: string,
+    kind: "core" | "pool",
+  ): Promise<Array<SolanaBetMarketSummary | SolanaPoolMarketSummary>> {
+    const canonical = requirePubkey(programId, "programId");
+    const discriminator = kind === "core" ? BET_DISCRIMINATOR : POOL_DISCRIMINATOR;
+    const result = await this.request<{
+      value: Array<{ pubkey: string; account: RawAccountValue }>;
+    }>("getProgramAccounts", [
+      canonical,
+      {
+        encoding: "base64",
+        commitment: this.defaultCommitment,
+        filters: [{ memcmp: { offset: 0, bytes: encodeBase58(discriminator) } }],
+        dataSlice: { offset: 0, length: MARKET_EXPLORER_SLICE_LENGTH },
+      },
+    ]);
+    const markets: Array<SolanaBetMarketSummary | SolanaPoolMarketSummary> = [];
+    for (const entry of result.value ?? []) {
+      const info = decodeAccountValue(entry.account);
+      if (info === null) continue;
+      if (info.data.length < 167) continue;
+      const address = parseSolanaPubkey(entry.pubkey, { allowDefault: true });
+      if (address === null) continue;
+      markets.push(kind === "core" ? decodeBetSummary(address, info.data) : decodePoolSummary(address, info.data));
+    }
+    return markets;
+  }
+
+  async getBetAccount(betPda: string): Promise<BetAccountData | null> {
+    const data = await this.getAccountData(betPda);
+    return data === null ? null : decodeBetAccount(data);
+  }
+
+  async getPoolAccount(poolPda: string): Promise<PoolAccountData | null> {
+    const data = await this.getAccountData(poolPda);
+    return data === null ? null : decodePoolAccount(data);
+  }
+
+  async getPoolPositionAccount(
+    programId: string,
+    poolPda: string,
+    bettor: string,
+  ): Promise<PoolPositionAccountData | null> {
+    const positionPda = derivePositionPda(programId, poolPda, bettor);
+    const data = await this.getAccountData(positionPda);
+    return data === null ? null : decodePoolPositionAccount(data);
+  }
+
+  async getWitnessSetAccount(witnessSetPda: string): Promise<WitnessSetAccountData | null> {
+    const data = await this.getAccountData(witnessSetPda);
+    return data === null ? null : decodeWitnessSetAccount(data);
+  }
+
+  async getVoteTallyAccount(
+    programId: string,
+    marketPda: string,
+    outcome: number,
+  ): Promise<VoteTallyAccountData | null> {
+    const tallyPda = deriveTallyPda(programId, marketPda, outcome);
+    const data = await this.getAccountData(tallyPda);
+    return data === null ? null : decodeVoteTallyAccount(data);
+  }
+
+  /**
+   * Reads the current `PoolPositionAccount.total_stake` (0 when uninitialised).
+   * `PlaceBet` uses this value as `expected_user_total_before` so a retried
+   * blockhash can never double-stake.
+   */
+  async getPoolPositionTotalStake(
+    programId: string,
+    poolPda: string,
+    bettor: string,
+  ): Promise<bigint> {
+    const position = await this.getPoolPositionAccount(programId, poolPda, bettor);
+    return position ? position.totalStake : 0n;
+  }
+
+  async sendRawTransaction(
+    transaction: Uint8Array | string,
+    options: {
+      skipPreflight?: boolean;
+      preflightCommitment?: SolanaCommitment;
+      maxRetries?: number;
+    } = {},
+  ): Promise<string> {
+    const encoded = typeof transaction === "string" ? transaction : bytesToBase64(transaction);
+    return this.request<string>("sendTransaction", [
+      encoded,
+      {
+        encoding: "base64",
+        skipPreflight: options.skipPreflight ?? false,
+        preflightCommitment: options.preflightCommitment ?? this.defaultCommitment,
+        maxRetries: options.maxRetries ?? 3,
+      },
+    ]);
+  }
+
+  async getSignatureStatuses(
+    signatures: readonly string[],
+    searchTransactionHistory = false,
+  ): Promise<Array<SignatureStatus | null>> {
+    const result = await this.request<{
+      value: Array<{
+        slot?: number;
+        confirmations?: number | null;
+        err?: unknown;
+        confirmationStatus?: "processed" | "confirmed" | "finalized";
+      } | null>;
+    }>("getSignatureStatuses", [
+      [...signatures],
+      { searchTransactionHistory },
+    ]);
+    return (result.value ?? []).map((entry) => {
+      if (!entry) return null;
+      return {
+        slot: entry.slot ?? 0,
+        confirmations: entry.confirmations ?? null,
+        err: entry.err ?? null,
+        confirmationStatus: entry.confirmationStatus ?? null,
+      };
+    });
+  }
+
+  /**
+   * Sends a signed legacy transaction and polls `getSignatureStatuses` until it
+   * reaches `commitment` or the blockhash expires at `lastValidBlockHeight`.
+   * Never re-signs: expiry raises `SolanaBlockhashExpiredError` so the caller
+   * can re-read on-chain state (including `PoolPositionAccount.total_stake`).
+   */
+  async sendAndConfirmWithBlockhashExpiry(
+    params: SendAndConfirmParams,
+  ): Promise<SendAndConfirmResult> {
+    const commitment = params.commitment ?? this.defaultCommitment;
+    const pollIntervalMs = params.pollIntervalMs ?? 500;
+    const timeoutMs = params.timeoutMs ?? 90_000;
+    if (!Number.isInteger(params.lastValidBlockHeight) || params.lastValidBlockHeight <= 0) {
+      throw new SolanaRpcError(
+        `lastValidBlockHeight must be a positive integer, got ${String(params.lastValidBlockHeight)}`,
+      );
+    }
+
+    const signature = await this.sendRawTransaction(params.transaction, {
+      preflightCommitment: commitment,
+    });
+    const startedAt = Date.now();
+
+    for (;;) {
+      const [status] = await this.getSignatureStatuses([signature], false);
+      if (status) {
+        if (status.err !== null && status.err !== undefined) {
+          throw new SolanaTransactionError(signature, JSON.stringify(status.err));
+        }
+        if (
+          status.confirmationStatus !== null &&
+          COMMITMENT_RANK[status.confirmationStatus] >= COMMITMENT_RANK[commitment]
+        ) {
+          return {
+            signature,
+            confirmationStatus: status.confirmationStatus,
+            slot: status.slot || null,
+          };
+        }
+      }
+
+      // A transaction that already landed (processed/confirmed) can keep
+      // climbing commitment levels past the blockhash height; expiry only
+      // matters while the transaction is still unknown to the cluster.
+      const landed = status !== null && status.err === null && status.confirmationStatus !== null;
+      const blockHeight = await this.getBlockHeight();
+      if (!landed && blockHeight > params.lastValidBlockHeight) {
+        throw new SolanaBlockhashExpiredError(signature, params.lastValidBlockHeight, blockHeight);
+      }
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new SolanaRpcError(
+          `Timed out after ${timeoutMs}ms waiting for transaction ${signature} to reach ${commitment}`,
+        );
+      }
+      await sleep(pollIntervalMs);
+    }
+  }
+}
+
+function requirePubkey(value: string | null | undefined, label: string): string {
+  const parsed = parseSolanaPubkey(value, { allowDefault: true });
+  if (parsed === null) {
+    throw new SolanaRpcError(`${label} is not a valid 32-byte Base58 public key: ${String(value)}`);
+  }
+  return parsed;
+}
+
+function decodeBetSummary(address: string, data: Uint8Array): SolanaBetMarketSummary {
+  const statusCode = data[11];
+  const outcomeCode = data[12];
+  const status = (Object.keys(BET_STATUS_CODES) as BetStatus[]).find(
+    (key) => BET_STATUS_CODES[key] === statusCode,
+  );
+  const finalOutcome = (Object.keys(BET_OUTCOME_CODES) as BetOutcome[]).find(
+    (key) => BET_OUTCOME_CODES[key] === outcomeCode,
+  );
+  if (status === undefined) {
+    throw new SolanaRpcError(`BetAccount ${address} has unknown status code ${statusCode}`);
+  }
+  if (finalOutcome === undefined) {
+    throw new SolanaRpcError(`BetAccount ${address} has unknown outcome code ${outcomeCode}`);
+  }
+  return {
+    kind: "core",
+    address,
+    bump: data[8],
+    authBump: data[9],
+    vaultBump: data[10],
+    status,
+    finalOutcome,
+    makerClaimed: data[13] === 1,
+    takerClaimed: data[14] === 1,
+    betSeed: readU64LE(data, 15),
+    createdSlot: readU64LE(data, 23),
+    createdAt: readI64LE(data, 31),
+    maker: bytesToPubkey(data.subarray(39, 71)),
+    taker: bytesToPubkey(data.subarray(71, 103)),
+    mint: bytesToPubkey(data.subarray(103, 135)),
+    vault: bytesToPubkey(data.subarray(135, 167)),
+  };
+}
+
+function decodePoolSummary(address: string, data: Uint8Array): SolanaPoolMarketSummary {
+  const statusCode = data[11];
+  const status = (Object.keys(POOL_STATUS_CODES) as PoolStatus[]).find(
+    (key) => POOL_STATUS_CODES[key] === statusCode,
+  );
+  if (status === undefined) {
+    throw new SolanaRpcError(`PoolAccount ${address} has unknown status code ${statusCode}`);
+  }
+  return {
+    kind: "pool",
+    address,
+    bump: data[8],
+    authBump: data[9],
+    vaultBump: data[10],
+    status,
+    numOutcomes: data[12],
+    activeOutcomesCount: data[13],
+    finalOutcome: data[14],
+    poolSeed: readU64LE(data, 15),
+    createdSlot: readU64LE(data, 23),
+    createdAt: readI64LE(data, 31),
+    creator: bytesToPubkey(data.subarray(39, 71)),
+    mint: bytesToPubkey(data.subarray(71, 103)),
+    vault: bytesToPubkey(data.subarray(103, 135)),
+    gateSigner: bytesToPubkey(data.subarray(135, 167)),
+  };
+}
