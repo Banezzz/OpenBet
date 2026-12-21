@@ -174,8 +174,7 @@ contract DeployOpenBetTest is Test {
         DeployOpenBet.DeploymentResult memory upRes = deployer.deployWithFeed(address(sequencerUp));
         assertEq(upRes.sequencerUptimeFeed, address(sequencerUp));
         assertEq(
-            address(ChainlinkPriceResolver(upRes.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()),
-            address(sequencerUp)
+            address(ChainlinkPriceResolver(upRes.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()), address(sequencerUp)
         );
 
         MockSequencerUptimeFeed sequencerDown = new MockSequencerUptimeFeed();
@@ -187,18 +186,14 @@ contract DeployOpenBetTest is Test {
         MockSequencerUptimeFeed priceFeedAsSequencer = new MockSequencerUptimeFeed();
         priceFeedAsSequencer.setStatus(int256(3000e8), block.timestamp);
         vm.expectRevert(
-            abi.encodeWithSelector(
-                DeployOpenBet.SequencerFeedCallFailed.selector, address(priceFeedAsSequencer)
-            )
+            abi.encodeWithSelector(DeployOpenBet.SequencerFeedCallFailed.selector, address(priceFeedAsSequencer))
         );
         deployer.deployWithFeed(address(priceFeedAsSequencer));
 
         // Negative answers are also outside the sequencer status domain.
         MockSequencerUptimeFeed negativeAnswer = new MockSequencerUptimeFeed();
         negativeAnswer.setStatus(-1, block.timestamp);
-        vm.expectRevert(
-            abi.encodeWithSelector(DeployOpenBet.SequencerFeedCallFailed.selector, address(negativeAnswer))
-        );
+        vm.expectRevert(abi.encodeWithSelector(DeployOpenBet.SequencerFeedCallFailed.selector, address(negativeAnswer)));
         deployer.deployWithFeed(address(negativeAnswer));
 
         // Explicit skip bypasses the preflight only (still useful for dry runs / test fixtures).

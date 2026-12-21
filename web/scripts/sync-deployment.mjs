@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAddress } from "viem";
@@ -321,6 +322,8 @@ function lstatIfExists(targetPath) {
   }
 }
 
+const SYSTEM_SHIM_PATHS = new Set(["/", "/var", "/tmp", "/private", "/private/var", "/private/tmp"]);
+
 function assertNoSymlinkChain(rootDir, targetPath, label) {
   const resolvedRoot = path.resolve(rootDir);
   const resolvedTarget = path.resolve(targetPath);
@@ -332,7 +335,14 @@ function assertNoSymlinkChain(rootDir, targetPath, label) {
 
   const rel = path.relative(resolvedRoot, resolvedTarget);
   if (rel === "") return;
-  if (!rel.startsWith("..") && !path.isAbsolute(rel)) {
+  const escapesRoot =
+    rel === ".." ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith("../") ||
+    path.isAbsolute(rel);
+  if (!escapesRoot) {
+    // A directory named e.g. "..evil" is inside repoRoot; walk every segment
+    // instead of mistaking the leading ".." for an out-of-root path.
     let current = resolvedRoot;
     for (const segment of rel.split(path.sep).filter(Boolean)) {
       current = path.join(current, segment);
@@ -345,18 +355,66 @@ function assertNoSymlinkChain(rootDir, targetPath, label) {
     return;
   }
 
-  // Targets explicitly outside the repo root still reject symlinked leaves and
-  // their two nearest ancestors without inspecting OS-level symlinks above tmpdir.
-  const candidates = [
-    resolvedTarget,
-    path.dirname(resolvedTarget),
-    path.dirname(path.dirname(resolvedTarget)),
-  ];
-  for (const candidate of candidates) {
+  // Targets genuinely outside the repo root: walk from the deepest common
+  // ancestor when it is more specific than OS-level shims (/var, /tmp, ...).
+  let shared = resolvedRoot;
+  while (
+    shared !== path.dirname(shared) &&
+    resolvedTarget !== shared &&
+    !resolvedTarget.startsWith(`${shared}${path.sep}`)
+  ) {
+    shared = path.dirname(shared);
+  }
+  if (
+    !SYSTEM_SHIM_PATHS.has(shared) &&
+    (resolvedTarget === shared || resolvedTarget.startsWith(`${shared}${path.sep}`))
+  ) {
+    let current = shared;
+    for (const segment of path.relative(shared, resolvedTarget).split(path.sep).filter(Boolean)) {
+      current = path.join(current, segment);
+      const stat = lstatIfExists(current);
+      if (!stat) break;
+      if (stat.isSymbolicLink()) {
+        throw new Error(`${label} must not traverse a symbolic link: ${current}`);
+      }
+    }
+    return;
+  }
+
+  // Fall back to walking down from tmpdir when the target lives under it, or
+  // checking the target plus up to five parent levels, without ever lstat'ing
+  // OS-level symlinks like /var -> /private/var.
+  const lexicalTmp = path.resolve(os.tmpdir());
+  let realTmp = lexicalTmp;
+  try {
+    realTmp = fs.realpathSync(lexicalTmp);
+  } catch {
+    // Keep the lexical temp directory when realpath fails.
+  }
+  for (const base of [lexicalTmp, realTmp, "/tmp", "/private/tmp"]) {
+    if (!resolvedTarget.startsWith(`${base}${path.sep}`)) continue;
+    let current = base;
+    for (const segment of path.relative(base, resolvedTarget).split(path.sep).filter(Boolean)) {
+      current = path.join(current, segment);
+      const stat = lstatIfExists(current);
+      if (!stat) break;
+      if (stat.isSymbolicLink()) {
+        throw new Error(`${label} must not traverse a symbolic link: ${current}`);
+      }
+    }
+    return;
+  }
+
+  let candidate = resolvedTarget;
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (SYSTEM_SHIM_PATHS.has(candidate)) break;
     const stat = lstatIfExists(candidate);
     if (stat && stat.isSymbolicLink()) {
       throw new Error(`${label} must not traverse a symbolic link: ${candidate}`);
     }
+    const parent = path.dirname(candidate);
+    if (parent === candidate) break;
+    candidate = parent;
   }
 }
 
@@ -459,51 +517,91 @@ function isProcessMissing(pid) {
 function acquireSyncLock(lockPath, label) {
   const deadline = Date.now() + SYNC_LOCK_TIMEOUT_MS;
   for (;;) {
+    const lockTmp = `${lockPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
+    const lockContent = `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`;
+    let lockExists = false;
+
     try {
-      const fd = fs.openSync(lockPath, "wx", 0o600);
+      // Write the complete lock payload to a private temp file first, then
+      // publish it atomically with linkSync so a crash cannot leave a 0-byte
+      // or partially-written lock file behind.
+      fs.writeFileSync(lockTmp, lockContent, { encoding: "utf8", flag: "wx", mode: 0o600 });
       try {
-        fs.writeSync(fd, `${JSON.stringify({ pid: process.pid, createdAt: Date.now() })}\n`);
-        fs.closeSync(fd);
+        fs.linkSync(lockTmp, lockPath);
+        return;
       } catch (error) {
-        try {
-          fs.closeSync(fd);
-        } catch {
-          // Ignore close failure while cleaning up.
+        if (error && error.code === "EEXIST") {
+          lockExists = true;
+        } else if (
+          error &&
+          (error.code === "EXDEV" || error.code === "EPERM" || error.code === "ENOSYS")
+        ) {
+          // Filesystems without hard-link support fall back to exclusive create.
+          try {
+            const fd = fs.openSync(lockPath, "wx", 0o600);
+            try {
+              fs.writeSync(fd, lockContent);
+              fs.closeSync(fd);
+            } catch (writeError) {
+              try {
+                fs.closeSync(fd);
+              } catch {
+                // Ignore close failure while cleaning up.
+              }
+              try {
+                fs.rmSync(lockPath, { force: true });
+              } catch {
+                // Preserve the original write error.
+              }
+              throw writeError;
+            }
+            return;
+          } catch (fallbackError) {
+            if (fallbackError && fallbackError.code === "EEXIST") {
+              lockExists = true;
+            } else {
+              throw fallbackError;
+            }
+          }
+        } else {
+          throw error;
         }
-        try {
-          fs.rmSync(lockPath, { force: true });
-        } catch {
-          // Preserve the original write error.
-        }
-        throw error;
       }
-      return;
-    } catch (error) {
-      if (!error || error.code !== "EEXIST") throw error;
-
-      const stat = lstatIfExists(lockPath);
-      if (!stat) continue;
-      if (stat.isSymbolicLink()) {
-        throw new Error(`${label} must not traverse a symbolic link: ${lockPath}`);
+    } finally {
+      try {
+        fs.rmSync(lockTmp, { force: true });
+      } catch {
+        // Best-effort cleanup of the private lock temp file.
       }
-
-      const metadata = readLockMetadata(lockPath);
-      const createdAt = metadata?.createdAt ?? stat.mtimeMs;
-      const age = Date.now() - Math.min(createdAt, stat.mtimeMs);
-      if (age > SYNC_LOCK_STALE_MS && metadata && isProcessMissing(metadata.pid)) {
-        try {
-          fs.rmSync(lockPath, { force: true });
-        } catch (removeError) {
-          if (!removeError || removeError.code !== "ENOENT") throw removeError;
-        }
-        continue;
-      }
-
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out after ${SYNC_LOCK_TIMEOUT_MS}ms waiting for sync lock: ${lockPath}`);
-      }
-      sleepSync(SYNC_LOCK_POLL_MS);
     }
+
+    if (!lockExists) throw new Error(`Failed to acquire sync lock: ${lockPath}`);
+
+    const stat = lstatIfExists(lockPath);
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`${label} must not traverse a symbolic link: ${lockPath}`);
+    }
+
+    const metadata = readLockMetadata(lockPath);
+    const createdAt = metadata?.createdAt ?? stat.mtimeMs;
+    const age = Date.now() - Math.min(createdAt, stat.mtimeMs);
+    const stale = age > SYNC_LOCK_STALE_MS;
+    const deadOwner =
+      metadata !== null && metadata.pid !== process.pid && isProcessMissing(metadata.pid);
+    if (stale || deadOwner) {
+      try {
+        fs.rmSync(lockPath, { force: true });
+      } catch (removeError) {
+        if (!removeError || removeError.code !== "ENOENT") throw removeError;
+      }
+      continue;
+    }
+
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${SYNC_LOCK_TIMEOUT_MS}ms waiting for sync lock: ${lockPath}`);
+    }
+    sleepSync(SYNC_LOCK_POLL_MS);
   }
 }
 
@@ -536,6 +634,51 @@ function readExistingRegistry(registryPath, repoRoot) {
     throw new Error(`Deployment registry must contain a JSON object keyed by chainId: ${registryPath}`);
   }
   return parsedRegistry;
+}
+
+const CANONICAL_MANIFEST_PATTERN = /^\d+\.json$/;
+
+function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry, skipChainId) {
+  const reconciled = { ...existingRegistry };
+  let entries;
+  try {
+    entries = fs.readdirSync(deploymentsDir);
+  } catch (error) {
+    if (error && error.code === "ENOENT") return reconciled;
+    throw error;
+  }
+
+  for (const name of entries) {
+    if (!CANONICAL_MANIFEST_PATTERN.test(name)) continue;
+    const fileChainId = Number(name.slice(0, -5));
+    if (!Number.isSafeInteger(fileChainId) || fileChainId <= 0) continue;
+    if (fileChainId === skipChainId) continue;
+
+    const filePath = path.join(deploymentsDir, name);
+    assertNoSymlinkChain(repoRoot, filePath, "Canonical deployment file");
+    const stat = lstatIfExists(filePath);
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Canonical deployment file must not traverse a symbolic link: ${filePath}`);
+    }
+    if (!stat.isFile()) continue;
+
+    const parsedFile = readJsonFile(filePath, "Canonical deployment file", repoRoot);
+    if (!isPlainObject(parsedFile)) {
+      throw new Error(`Canonical deployment file must contain a JSON object: ${filePath}`);
+    }
+    const samples = isPlainObject(parsedFile.samples) ? parsedFile.samples : null;
+    buildDeploymentEntry({
+      chainId: fileChainId,
+      contracts: parsedFile.contracts,
+      mockTokens: samples ? { usdc: samples.usdc, weth: samples.weth } : undefined,
+      mockPriceFeed: samples?.ethUsdFeed,
+      updatedAt: typeof parsedFile.updatedAt === "string" ? parsedFile.updatedAt : undefined,
+    });
+    reconciled[String(fileChainId)] = parsedFile;
+  }
+
+  return reconciled;
 }
 
 function writeCanonicalAndRegistry({
@@ -741,9 +884,16 @@ export function syncDeployment(options = {}) {
     assertNoSymlinkChain(repoRoot, registryPath, "Deployment registry");
 
     // Read and merge inside the exclusive lock so concurrent chain syncs serialize
-    // cleanly and preserve each other's entries.
+    // cleanly and preserve each other's entries. Canonical manifests are the
+    // write-ahead source of truth and heal a crash between the two atomic renames.
     const existingRegistry = readExistingRegistry(registryPath, repoRoot);
-    const merged = mergeDeploymentRegistry(existingRegistry, chainId, entry);
+    const reconciledRegistry = reconcileCanonicalManifests(
+      repoRoot,
+      deploymentsDir,
+      existingRegistry,
+      chainId,
+    );
+    const merged = mergeDeploymentRegistry(reconciledRegistry, chainId, entry);
     const registryContent = stringifySortedJson(merged);
     writeCanonicalAndRegistry({
       canonicalPath,

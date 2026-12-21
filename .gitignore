@@ -11,6 +11,7 @@ web/tsconfig.tsbuildinfo
 web/next-env.d.ts
 
 # Local environment & OS files
+.sync-deployment.lock
 .env
 .env.*
 !.env.example

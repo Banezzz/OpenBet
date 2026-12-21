@@ -523,6 +523,125 @@ describe("sync-deployment", () => {
     expect(registry["8453"]).toEqual(result.entry);
   });
 
+  it("recovers from 0-byte, corrupt, self-owned stale, and fresh dead-PID locks", () => {
+    const scenarios: Array<{ name: string; write: (lockPath: string) => void }> = [
+      {
+        name: "0-byte stale lock",
+        write: (lockPath) => {
+          const old = new Date(Date.now() - 60_000);
+          fs.writeFileSync(lockPath, "", "utf8");
+          fs.utimesSync(lockPath, old, old);
+        },
+      },
+      {
+        name: "corrupt JSON stale lock",
+        write: (lockPath) => {
+          const old = new Date(Date.now() - 60_000);
+          fs.writeFileSync(lockPath, "{not-json", "utf8");
+          fs.utimesSync(lockPath, old, old);
+        },
+      },
+      {
+        name: "stale self-PID lock",
+        write: (lockPath) => {
+          const old = new Date(Date.now() - 60_000);
+          fs.writeFileSync(
+            lockPath,
+            `${JSON.stringify({ pid: process.pid, createdAt: old.getTime() })}\n`,
+            "utf8",
+          );
+          fs.utimesSync(lockPath, old, old);
+        },
+      },
+      {
+        name: "fresh dead-PID lock",
+        write: (lockPath) => {
+          fs.writeFileSync(
+            lockPath,
+            `${JSON.stringify({ pid: 999999, createdAt: Date.now() })}\n`,
+            "utf8",
+          );
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const repoRoot = makeTempRepo();
+      writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+      const deploymentsDir = path.join(repoRoot, "deployments");
+      fs.mkdirSync(deploymentsDir, { recursive: true });
+      const lockPath = path.join(deploymentsDir, ".sync-deployment.lock");
+      scenario.write(lockPath);
+
+      const startedAt = Date.now();
+      const result = syncDeployment({
+        repoRoot,
+        chainId: 8453,
+        script: "DeployOpenBet.s.sol",
+        updatedAt: "2026-02-01T00:00:00.000Z",
+      });
+      expect(Date.now() - startedAt, scenario.name).toBeLessThan(2000);
+      expect(result.chainId, scenario.name).toBe(8453);
+      expect(fs.existsSync(lockPath), scenario.name).toBe(false);
+      const registry = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
+      expect(registry["8453"], scenario.name).toEqual(result.entry);
+    }
+  });
+
+  it("rejects an in-repo ..evil directory symlinked outside the repo root", () => {
+    const repoRoot = makeTempRepo();
+    const outsideDir = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    fs.symlinkSync(outsideDir, path.join(repoRoot, "..evil"));
+
+    expect(() =>
+      syncDeployment({
+        repoRoot,
+        chainId: 8453,
+        script: "DeployOpenBet.s.sol",
+        deploymentsDir: "..evil/a/b/c",
+      }),
+    ).toThrow(/symbolic link/i);
+    expect(fs.existsSync(path.join(outsideDir, "a", "b", "c", "8453.json"))).toBe(false);
+  });
+
+  it("reconciles canonical manifests ahead of the registry after a crash between renames", () => {
+    const repoRoot = makeTempRepo();
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    const registryPath = path.join(repoRoot, "web", "src", "config", "deployments.json");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+
+    const entryV1 = buildDeploymentEntry({
+      chainId: 1,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const entryV2 = buildDeploymentEntry({
+      chainId: 1,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    const canonicalV2 = { ...entryV2, legacyMarker: "preserved" };
+    fs.writeFileSync(path.join(deploymentsDir, "1.json"), stringifySortedJson(canonicalV2), "utf8");
+    fs.writeFileSync(registryPath, stringifySortedJson({ "1": entryV1 }), "utf8");
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+
+    const result = syncDeployment({
+      repoRoot,
+      chainId: 10,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-01-03T00:00:00.000Z",
+    });
+
+    const registry = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+    expect(registry["1"]).toEqual(canonicalV2);
+    expect(registry["1"].updatedAt).toBe("2026-01-02T00:00:00.000Z");
+    expect(registry["1"].legacyMarker).toBe("preserved");
+    expect(registry["10"]).toEqual(result.entry);
+    expect(registry["10"].updatedAt).toBe("2026-01-03T00:00:00.000Z");
+  });
+
   it("rejects CREATE transactions without hash or contractAddress instead of matching by receipt order", () => {
     const broadcast = makeBroadcast(8453);
     for (const tx of broadcast.transactions) {
