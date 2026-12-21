@@ -47,6 +47,13 @@ import {
 import { resolveMarketRoute } from "../components/market-routing";
 import { CoreBetDetail } from "../components/CoreBetDetail";
 import { PoolDetail } from "../components/PoolDetail";
+import { ChainlinkProofStudio } from "../components/ChainlinkProofStudio";
+import { MarketExplorer } from "../components/MarketExplorer";
+import {
+  advanceChainClockTick,
+  reconcilePolledChainClock,
+  type PolledChainClockState,
+} from "../components/Providers";
 import type { CoreBetData, PoolData } from "../components/hooks";
 
 // Next.js uses the automatic JSX runtime, while the standalone Vitest config
@@ -114,6 +121,27 @@ const mockState = vi.hoisted(() => ({
   },
 }));
 
+const reactStateOverrides = vi.hoisted(() => ({
+  queue: null as unknown[] | null,
+}));
+
+vi.mock("react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("react")>();
+  const mockedUseState = ((initialState: unknown) => {
+    if (reactStateOverrides.queue !== null && reactStateOverrides.queue.length > 0) {
+      const next = reactStateOverrides.queue.shift();
+      return actual.useState(next === undefined ? initialState : next);
+    }
+    return actual.useState(initialState);
+  }) as typeof actual.useState;
+  const actualRecord = actual as unknown as Record<string, unknown>;
+  return {
+    ...actualRecord,
+    default: actualRecord.default ?? actual,
+    useState: mockedUseState,
+  };
+});
+
 vi.mock("wagmi", () => ({
   useAccount: () => mockState.account,
   useChainId: () => mockState.deploymentOverride.activeChainId,
@@ -150,8 +178,13 @@ vi.mock("../components/hooks", () => ({
 
 vi.mock("../components/Providers", async () => {
   const i18n = await vi.importActual<typeof import("../i18n")>("../i18n");
+  const providers = await vi.importActual<typeof import("../components/Providers")>(
+    "../components/Providers",
+  );
   const dict = i18n.getDictionary("en");
   return {
+    reconcilePolledChainClock: providers.reconcilePolledChainClock,
+    advanceChainClockTick: providers.advanceChainClockTick,
     useI18n: () => ({ locale: "en", setLocale: () => {}, dict }),
     useDeploymentOverride: () => mockState.deploymentOverride,
     useChainTimestamp: (chainId?: number) => {
@@ -711,6 +744,64 @@ describe("deadline and resolver configuration guardrails", () => {
   });
 });
 
+describe("polled chain clock reconciliation for idle automine vs paused Anvil", () => {
+  const initial: PolledChainClockState = {
+    chainId: 31337,
+    chainNow: null,
+    lastBlockNumber: null,
+    lastBlockTimestamp: null,
+    automine: null,
+  };
+
+  it("interpolates smoothly on an idle automine Anvil and snaps when a new block arrives", () => {
+    let state = reconcilePolledChainClock(initial, 31337, { number: 5n, timestamp: 100n }, true);
+    expect(state.chainNow).toBe(100n);
+
+    for (let tick = 1; tick <= 20; tick += 1) {
+      state = advanceChainClockTick(state, 31337);
+      if (tick % 4 === 0) {
+        // Idle automine Anvil keeps returning the same frozen block.
+        state = reconcilePolledChainClock(state, 31337, { number: 5n, timestamp: 100n }, true);
+        expect(state.chainNow).toBe(100n + BigInt(tick));
+      }
+    }
+    expect(state.chainNow).toBe(120n);
+
+    const nextBlock = reconcilePolledChainClock(
+      state,
+      31337,
+      { number: 6n, timestamp: 500n },
+      true,
+    );
+    expect(nextBlock.chainNow).toBe(500n);
+
+    // A new block with a backwards timestamp (evm_setNextBlockTimestamp / reorg)
+    // remains authoritative.
+    const rewound = reconcilePolledChainClock(
+      nextBlock,
+      31337,
+      { number: 7n, timestamp: 90n },
+      true,
+    );
+    expect(rewound.chainNow).toBe(90n);
+  });
+
+  it("keeps a paused Anvil clock frozen so it never drifts past acceptDeadline", () => {
+    const acceptDeadline = 110n;
+    let state = reconcilePolledChainClock(initial, 31337, { number: 5n, timestamp: 100n }, false);
+    expect(state.chainNow).toBe(100n);
+
+    for (let tick = 1; tick <= 20; tick += 1) {
+      state = advanceChainClockTick(state, 31337);
+      if (tick % 4 === 0) {
+        state = reconcilePolledChainClock(state, 31337, { number: 5n, timestamp: 100n }, false);
+      }
+      expect(state.chainNow).toBe(100n);
+    }
+    expect(state.chainNow! <= acceptDeadline).toBe(true);
+  });
+});
+
 describe("5-language Core vs Pool error rendering", () => {
   it("localizes InvalidStatus with BetStatus for Core and PoolStatus for Pool in every locale", () => {
     const encoded = encodeErrorResult({
@@ -957,7 +1048,9 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     );
     expect(unverifiedPool).toContain(dict.wallet.unverifiedContractTitle);
     expect(unverifiedPool).toContain(unverifiedContract);
+    expect(unverifiedPool).toContain(dict.wallet.unverifiedContractBadge);
     expect(unverifiedPool).not.toContain(dict.resolvers.socialMultisig.title);
+    expect(unverifiedPool).not.toContain(dict.resolvers.chainlinkPrice.verifiedFeedBadge);
     expect(isButtonDisabled(findButton(unverifiedPool, dict.pool.placeBetAction))).toBe(true);
     expect(unverifiedPool).toContain(dict.wallet.unverifiedContractCheckbox);
 
@@ -970,6 +1063,18 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     expect(canonicalCore).not.toContain(dict.wallet.unverifiedContractTitle);
     expect(canonicalCore).toContain(dict.resolvers.socialMultisig.title);
     expect(isButtonDisabled(findButton(canonicalCore, dict.core.accept.action))).toBe(false);
+
+    // Positive control for PoolDetail: canonical pool contract removes the
+    // unverified-contract warning card and restores the trusted resolver badge.
+    const canonicalPool = renderToStaticMarkup(
+      React.createElement(PoolDetail, {
+        market: { chainId: 8453, kind: "pool", contract: POOL, id: 7n },
+      }),
+    );
+    expect(canonicalPool).not.toContain(dict.wallet.unverifiedContractTitle);
+    expect(canonicalPool).not.toContain(dict.wallet.unverifiedContractBadge);
+    expect(canonicalPool).not.toContain(dict.wallet.unverifiedContractCheckbox);
+    expect(canonicalPool).toContain(dict.resolvers.socialMultisig.title);
   });
 
   it("C2: masks spoofed Chainlink terms, prefixes unknown feeds, and gates writes on feed readiness", () => {
@@ -1063,6 +1168,8 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     expect(poolHtml).toContain(expectedShortFeed);
     expect(poolHtml).not.toContain("SPOOF_YES");
     expect(poolHtml).not.toContain("SPOOF_NO");
+    expect(poolHtml).toContain(dict.resolvers.chainlinkPrice.unverifiedFeedBadge);
+    expect(poolHtml).not.toContain(dict.resolvers.chainlinkPrice.verifiedFeedBadge);
     expect(isButtonDisabled(findButton(poolHtml, dict.pool.placeBetAction))).toBe(true);
     expect(poolHtml).toContain(dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox);
 
@@ -1134,6 +1241,18 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     );
     expect(readyCore).toContain(dict.resolvers.chainlinkPrice.verifiedFeedBadge);
     expect(isButtonDisabled(findButton(readyCore, dict.core.accept.action))).toBe(false);
+
+    // Positive control for PoolDetail: verified feed metadata shows the trusted
+    // badge and removes the unverified-feed warning card/checkbox.
+    const readyPool = renderToStaticMarkup(
+      React.createElement(PoolDetail, {
+        market: { chainId: 8453, kind: "pool", contract: POOL, id: 7n },
+      }),
+    );
+    expect(readyPool).toContain(dict.resolvers.chainlinkPrice.verifiedFeedBadge);
+    expect(readyPool).not.toContain(dict.resolvers.chainlinkPrice.unverifiedFeedBadge);
+    expect(readyPool).not.toContain(dict.resolvers.chainlinkPrice.unverifiedFeedTitle);
+    expect(readyPool).not.toContain(dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox);
   });
 
   it("C6: renders the manual terms payload input when termsHash is committed without a URL payload", () => {
@@ -1245,5 +1364,134 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     const poolRecipient = inputAfterLabel(poolHtml, dict.pool.claim.recipientLabel);
     expect(poolRecipient).not.toBeNull();
     expect(inputValue(poolRecipient!)).toBe(walletA);
+  });
+
+  it("C7: binds CoreBetDetail and PoolDetail clocks to the market chain, not the active chain", () => {
+    mockState.deploymentOverride.activeChainId = 8453;
+    mockState.deploymentOverride.walletChainId = 8453;
+    mockState.account = { address: CONNECTED, isConnected: true, chainId: 8453 };
+
+    mockState.chainTimestampCalls = [];
+    renderToStaticMarkup(
+      React.createElement(CoreBetDetail, {
+        market: { chainId: 42161, kind: "core", contract: CORE, id: 7n },
+      }),
+    );
+    expect(mockState.chainTimestampCalls).toContain(42161);
+    expect(mockState.chainTimestampCalls).not.toContain(8453);
+
+    mockState.chainTimestampCalls = [];
+    renderToStaticMarkup(
+      React.createElement(PoolDetail, {
+        market: { chainId: 42161, kind: "pool", contract: POOL, id: 7n },
+      }),
+    );
+    expect(mockState.chainTimestampCalls).toContain(42161);
+    expect(mockState.chainTimestampCalls).not.toContain(8453);
+  });
+
+  it("C8: gates the ChainlinkProofStudio expiry submit button on chainNow vs expiry", () => {
+    const expiryConfig: ChainlinkConfig = {
+      priceFeed: FEED,
+      targetPrice: 3000_00000000n,
+      mode: PRICE_MODE.EXPIRY_GTE,
+      maxStaleness: 3600n,
+      touchChallengeWindow: 0n,
+    };
+
+    const renderStudio = (chainNow: bigint, roundId: string): string => {
+      reactStateOverrides.queue = [
+        false, // isTouchClaim
+        roundId, // roundIdInput
+        "0", // nextRoundIdInput
+        false, // searching
+        null, // foundMessage
+        null, // searchError
+        null, // txError
+        false, // txSuccess
+        false, // submitting
+      ];
+      try {
+        return renderToStaticMarkup(
+          React.createElement(ChainlinkProofStudio, {
+            kind: "core",
+            chainId: 8453,
+            coreAddress: CORE,
+            marketId: 7n,
+            expiry: 1_000n,
+            resolveDeadline: 2_000n,
+            observationStart: 500n,
+            chainNow,
+            chainlinkConfig: expiryConfig,
+            feedDecimals: 8,
+            feedSymbol: "ETH / USD",
+            writeDisabled: false,
+            onResolved: async () => {},
+          }),
+        );
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+
+    const beforeExpiry = renderStudio(999n, "42");
+    expect(beforeExpiry).toContain(dict.errors.ExpiryNotReached);
+    expect(
+      isButtonDisabled(findButton(beforeExpiry, dict.resolvers.chainlinkPrice.submitProofAction)),
+    ).toBe(true);
+
+    const afterExpiry = renderStudio(1_001n, "42");
+    expect(afterExpiry).not.toContain(dict.errors.ExpiryNotReached);
+    expect(
+      isButtonDisabled(findButton(afterExpiry, dict.resolvers.chainlinkPrice.submitProofAction)),
+    ).toBe(false);
+  });
+
+  it("C9: renders the MarketExplorer RPC error banner when loading fails", () => {
+    reactStateOverrides.queue = [
+      "all", // filter
+      0, // page
+      { bets: 0n, pools: 0n }, // counts
+      true, // countsLoaded
+      true, // countsError
+      [], // items
+      false, // itemsError
+      false, // isLoading
+      0, // refreshKey
+      "core", // jumpKind
+      "", // jumpId
+      null, // jumpError
+    ];
+    let failedHtml: string;
+    try {
+      failedHtml = renderToStaticMarkup(React.createElement(MarketExplorer));
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(failedHtml).toContain(dict.common.rpcError);
+    expect(failedHtml).toContain(dict.common.retry);
+
+    reactStateOverrides.queue = [
+      "all",
+      0,
+      { bets: 0n, pools: 0n },
+      true,
+      false,
+      [],
+      false,
+      false,
+      0,
+      "core",
+      "",
+      null,
+    ];
+    let healthyHtml: string;
+    try {
+      healthyHtml = renderToStaticMarkup(React.createElement(MarketExplorer));
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(healthyHtml).not.toContain(dict.common.rpcError);
+    expect(healthyHtml).toContain(dict.common.notFound);
   });
 });

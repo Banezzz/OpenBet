@@ -10,7 +10,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import type { Address, Transport } from "viem";
+import type { Address, PublicClient, Transport } from "viem";
 import {
   WagmiProvider,
   createConfig,
@@ -409,19 +409,155 @@ export interface ChainTimestampContextValue {
 
 const ChainTimestampContext = createContext<ChainTimestampContextValue | null>(null);
 
+const ANVIL_CHAIN_ID = 31337;
+
+export interface PolledChainClockState {
+  chainId: number;
+  chainNow: bigint | null;
+  lastBlockNumber: bigint | null;
+  lastBlockTimestamp: bigint | null;
+  automine: boolean | null;
+}
+
+export interface PolledBlock {
+  number: bigint;
+  timestamp: bigint;
+}
+
+interface ChainClockSample {
+  block: PolledBlock;
+  automine: boolean | null;
+}
+
+interface TargetChainClockState {
+  chainId: number | null;
+  chainNow: bigint | null;
+  lastBlockNumber: bigint | null;
+  lastBlockTimestamp: bigint | null;
+  automine: boolean | null;
+  isLoading: boolean;
+}
+
+/**
+ * Transitions the polled chain clock state using a freshly read block and the
+ * optional Anvil automine status.
+ *
+ * An idle automine Anvil keeps returning the same block number/timestamp, so
+ * overwriting `chainNow` with that frozen timestamp would reset the local 1s
+ * interpolation tick back to `T` every poll. Only snap back to the authoritative
+ * block timestamp when the chain actually advances (new block, reorg, or
+ * `evm_setNextBlockTimestamp`), on the initial load, or when Anvil explicitly
+ * reports automine disabled (paused chain).
+ */
+export function reconcilePolledChainClock(
+  previous: PolledChainClockState,
+  chainId: number,
+  block: PolledBlock,
+  automine: boolean | null,
+): PolledChainClockState {
+  if (previous.chainId !== chainId || previous.chainNow === null) {
+    return {
+      chainId,
+      chainNow: block.timestamp,
+      lastBlockNumber: block.number,
+      lastBlockTimestamp: block.timestamp,
+      automine,
+    };
+  }
+
+  const blockChanged =
+    block.number !== previous.lastBlockNumber ||
+    block.timestamp !== previous.lastBlockTimestamp;
+  if (blockChanged || automine === false) {
+    return {
+      chainId,
+      chainNow: block.timestamp,
+      lastBlockNumber: block.number,
+      lastBlockTimestamp: block.timestamp,
+      automine,
+    };
+  }
+
+  return {
+    chainId,
+    chainNow: previous.chainNow >= block.timestamp ? previous.chainNow : block.timestamp,
+    lastBlockNumber: block.number,
+    lastBlockTimestamp: block.timestamp,
+    automine,
+  };
+}
+
+export function advanceChainClockTick<
+  T extends { chainId: number | null; chainNow: bigint | null; automine: boolean | null },
+>(state: T, chainId: number): T {
+  if (state.chainId !== chainId || state.chainNow === null || state.automine === false) {
+    return state;
+  }
+  return { ...state, chainNow: state.chainNow + 1n };
+}
+
+async function readChainClockSample(
+  publicClient: PublicClient,
+  chainId: number,
+): Promise<ChainClockSample> {
+  const [block, automine] = await Promise.all([
+    publicClient.getBlock(),
+    chainId === ANVIL_CHAIN_ID
+      ? publicClient
+          .request({ method: "anvil_getAutomine" as never })
+          .then((value) => Boolean(value))
+          .catch(() => null)
+      : Promise.resolve<boolean | null>(null),
+  ]);
+  return {
+    block: { number: block.number, timestamp: block.timestamp },
+    automine,
+  };
+}
+
+function reconcileTargetChainClock(
+  previous: TargetChainClockState,
+  chainId: number,
+  sample: ChainClockSample,
+): TargetChainClockState {
+  const base: PolledChainClockState =
+    previous.chainId === chainId
+      ? {
+          chainId,
+          chainNow: previous.chainNow,
+          lastBlockNumber: previous.lastBlockNumber,
+          lastBlockTimestamp: previous.lastBlockTimestamp,
+          automine: previous.automine,
+        }
+      : {
+          chainId,
+          chainNow: null,
+          lastBlockNumber: null,
+          lastBlockTimestamp: null,
+          automine: null,
+        };
+  const next = reconcilePolledChainClock(base, chainId, sample.block, sample.automine);
+  return { ...next, isLoading: false };
+}
+
 function ChainTimestampProvider({ children }: { children: ReactNode }) {
   const activeChainId = useChainId();
   const publicClient = usePublicClient({ chainId: activeChainId });
-  const [state, setState] = useState<{ chainId: number; chainNow: bigint | null }>({
+  const [state, setState] = useState<PolledChainClockState>({
     chainId: activeChainId,
     chainNow: null,
+    lastBlockNumber: null,
+    lastBlockTimestamp: null,
+    automine: null,
   });
 
   const refreshChainTimestamp = useCallback(async () => {
     if (!publicClient) return;
     try {
-      const block = await publicClient.getBlock();
-      setState({ chainId: activeChainId, chainNow: block.timestamp });
+      const sample = await readChainClockSample(publicClient, activeChainId);
+      setState((previous) =>
+        reconcilePolledChainClock(previous, activeChainId, sample.block, sample.automine),
+      );
     } catch {
       // Keep ticking from the last known block timestamp when the RPC is unavailable.
     }
@@ -429,16 +565,22 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
-    setState({ chainId: activeChainId, chainNow: null });
+    setState({
+      chainId: activeChainId,
+      chainNow: null,
+      lastBlockNumber: null,
+      lastBlockTimestamp: null,
+      automine: null,
+    });
 
     const fetchLatest = async () => {
       if (!publicClient) return;
       try {
-        const block = await publicClient.getBlock();
+        const sample = await readChainClockSample(publicClient, activeChainId);
         if (!cancelled) {
-          // Chain block.timestamp is authoritative; never keep a locally ticked
-          // value that has drifted ahead of the actual chain clock.
-          setState({ chainId: activeChainId, chainNow: block.timestamp });
+          setState((previous) =>
+            reconcilePolledChainClock(previous, activeChainId, sample.block, sample.automine),
+          );
         }
       } catch {
         // Keep previous state; the local tick will continue once loaded.
@@ -448,18 +590,14 @@ function ChainTimestampProvider({ children }: { children: ReactNode }) {
     void fetchLatest();
 
     const tickTimer = window.setInterval(() => {
-      setState((previous) =>
-        previous.chainId === activeChainId && previous.chainNow !== null
-          ? { chainId: previous.chainId, chainNow: previous.chainNow + 1n }
-          : previous,
-      );
+      setState((previous) => advanceChainClockTick(previous, activeChainId));
     }, 1000);
 
     const refreshTimer = window.setInterval(
       () => {
         void fetchLatest();
       },
-      activeChainId === 31337 ? 4000 : 15000,
+      activeChainId === ANVIL_CHAIN_ID ? 4000 : 15000,
     );
 
     return () => {
@@ -492,17 +630,20 @@ export function useChainTimestamp(chainId?: number): ChainTimestampContextValue 
   const targetPublicClient = usePublicClient({
     chainId: needsTargetFetch ? chainId : undefined,
   });
-  const [targetState, setTargetState] = useState<{
-    chainId: number | null;
-    chainNow: bigint | null;
-    isLoading: boolean;
-  }>({ chainId: null, chainNow: null, isLoading: false });
+  const [targetState, setTargetState] = useState<TargetChainClockState>({
+    chainId: null,
+    chainNow: null,
+    lastBlockNumber: null,
+    lastBlockTimestamp: null,
+    automine: null,
+    isLoading: false,
+  });
 
   const refreshTargetChainTimestamp = useCallback(async () => {
     if (!needsTargetFetch || chainId === undefined || !targetPublicClient) return;
     try {
-      const block = await targetPublicClient.getBlock();
-      setTargetState({ chainId, chainNow: block.timestamp, isLoading: false });
+      const sample = await readChainClockSample(targetPublicClient, chainId);
+      setTargetState((previous) => reconcileTargetChainClock(previous, chainId, sample));
     } catch {
       // Keep the last known target-chain timestamp; periodic refresh will retry.
     }
@@ -511,23 +652,44 @@ export function useChainTimestamp(chainId?: number): ChainTimestampContextValue 
   useEffect(() => {
     let cancelled = false;
     if (!needsTargetFetch || chainId === undefined || !targetPublicClient) {
-      setTargetState({ chainId: null, chainNow: null, isLoading: false });
+      setTargetState({
+        chainId: null,
+        chainNow: null,
+        lastBlockNumber: null,
+        lastBlockTimestamp: null,
+        automine: null,
+        isLoading: false,
+      });
       return;
     }
-    setTargetState({ chainId, chainNow: null, isLoading: true });
+    setTargetState({
+      chainId,
+      chainNow: null,
+      lastBlockNumber: null,
+      lastBlockTimestamp: null,
+      automine: null,
+      isLoading: true,
+    });
 
     const fetchLatest = async () => {
       try {
-        const block = await targetPublicClient.getBlock();
+        const sample = await readChainClockSample(targetPublicClient, chainId);
         if (!cancelled) {
-          setTargetState({ chainId, chainNow: block.timestamp, isLoading: false });
+          setTargetState((previous) => reconcileTargetChainClock(previous, chainId, sample));
         }
       } catch {
         if (!cancelled) {
           setTargetState((previous) =>
             previous.chainId === chainId
               ? { ...previous, isLoading: false }
-              : { chainId: null, chainNow: null, isLoading: false },
+              : {
+                  chainId: null,
+                  chainNow: null,
+                  lastBlockNumber: null,
+                  lastBlockTimestamp: null,
+                  automine: null,
+                  isLoading: false,
+                },
           );
         }
       }
@@ -536,17 +698,13 @@ export function useChainTimestamp(chainId?: number): ChainTimestampContextValue 
     void fetchLatest();
 
     const tickTimer = window.setInterval(() => {
-      setTargetState((previous) =>
-        previous.chainId === chainId && previous.chainNow !== null
-          ? { ...previous, chainNow: previous.chainNow + 1n }
-          : previous,
-      );
+      setTargetState((previous) => advanceChainClockTick(previous, chainId));
     }, 1000);
     const refreshTimer = window.setInterval(
       () => {
         void fetchLatest();
       },
-      chainId === 31337 ? 4000 : 15000,
+      chainId === ANVIL_CHAIN_ID ? 4000 : 15000,
     );
 
     return () => {

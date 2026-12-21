@@ -343,7 +343,7 @@ export function ChainlinkProofStudio({
     }
   };
 
-  const handleCancelSearch = () => {
+  const cancelActiveSearch = () => {
     searchIdRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
@@ -351,12 +351,12 @@ export function ChainlinkProofStudio({
   };
 
   const handleRoundIdInputChange = (value: string) => {
-    handleCancelSearch();
+    cancelActiveSearch();
     setRoundIdInput(value);
   };
 
   const handleNextRoundIdInputChange = (value: string) => {
-    handleCancelSearch();
+    cancelActiveSearch();
     setNextRoundIdInput(value);
   };
 
@@ -369,6 +369,7 @@ export function ChainlinkProofStudio({
   };
 
   const handleSelectNoTouch = () => {
+    cancelActiveSearch();
     if (!noTouchReady) return;
     setIsTouchClaim(false);
     setRoundIdInput("0");
@@ -484,7 +485,10 @@ export function ChainlinkProofStudio({
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => setIsTouchClaim(true)}
+                onClick={() => {
+                  cancelActiveSearch();
+                  setIsTouchClaim(true);
+                }}
                 className={isTouchClaim ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS}
               >
                 {dict.resolvers.chainlinkPrice.touchClaimTrueLabel}
@@ -514,7 +518,7 @@ export function ChainlinkProofStudio({
               : dict.resolvers.chainlinkPrice.findRoundAction}
           </button>
           {searching ? (
-            <button type="button" onClick={handleCancelSearch} className={SMALL_BUTTON_CLASS}>
+            <button type="button" onClick={cancelActiveSearch} className={SMALL_BUTTON_CLASS}>
               {dict.common.cancel}
             </button>
           ) : null}
