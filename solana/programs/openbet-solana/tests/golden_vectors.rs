@@ -1,0 +1,669 @@
+//! Deterministic golden vectors (`solana/golden-vectors.json`) for TypeScript
+//! parity verification, plus exact account layout offset assertions.
+
+use std::path::PathBuf;
+
+use openbet_solana::{
+    instruction::OpenBetInstruction,
+    pda::{
+        derive_bet_auth_pda, derive_bet_pda, derive_bet_vault_pda, derive_pool_auth_pda,
+        derive_pool_pda, derive_pool_vault_pda, derive_position_pda, derive_tally_pda,
+        derive_witness_set_pda,
+    },
+    pyth::PRICE_UPDATE_V2_DISCRIMINATOR,
+    state::{
+        BetAccount, MultisigInlineConfig, PoolAccount, PoolPositionAccount, PriceMode, PythConfig,
+        ResolverSpec, VoteTallyAccount, WitnessSetAccount, BET_DISCRIMINATOR, BET_STATUS_LOCKED,
+        MAX_POOL_OUTCOMES, MUTUAL_NONE, POOL_DISCRIMINATOR, POOL_POSITION_DISCRIMINATOR,
+        POOL_STATUS_OPEN, VOTE_TALLY_DISCRIMINATOR, WITNESS_SET_DISCRIMINATOR,
+    },
+};
+use serde_json::{json, Value};
+use solana_program::pubkey::Pubkey;
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn b58(pubkey: &Pubkey) -> String {
+    pubkey.to_string()
+}
+
+fn fixed(byte: u8) -> Pubkey {
+    Pubkey::new_from_array([byte; 32])
+}
+
+fn pda_json(pda: &(Pubkey, u8)) -> Value {
+    json!({ "address": b58(&pda.0), "bump": pda.1 })
+}
+
+fn ix_json(instruction: &OpenBetInstruction, tag: u8) -> Value {
+    let bytes = instruction.pack();
+    assert_eq!(
+        bytes.first().copied(),
+        Some(tag),
+        "instruction tag mismatch for {instruction:?}"
+    );
+    json!({ "tag": tag, "borshHex": hex(&bytes) })
+}
+
+/// Build the complete deterministic golden-vector document.
+fn build_golden_vectors() -> Value {
+    let program_id = openbet_solana::id();
+    let maker = fixed(1);
+    let creator = fixed(2);
+    let bettor = fixed(3);
+    let mint = fixed(4);
+    let taker = fixed(5);
+    let witness_a = fixed(6);
+    let witness_b = fixed(7);
+    let witness_c = fixed(8);
+    let gate_signer = fixed(9);
+    let recipient = fixed(10);
+    let destination = fixed(11);
+    let other_witness_set = fixed(12);
+    let terms_hash = [0xAAu8; 32];
+    let feed_id = [0x42u8; 32];
+
+    let bet_seed = 1u64;
+    let pool_seed = 7u64;
+    let set_seed = 3u64;
+    let outcome = 1u8;
+
+    // --- PDAs ---
+    let witness_set = derive_witness_set_pda(&program_id, &creator, set_seed);
+    let bet = derive_bet_pda(&program_id, &maker, bet_seed);
+    let bet_auth = derive_bet_auth_pda(&program_id, &bet.0);
+    let bet_vault = derive_bet_vault_pda(&program_id, &bet.0);
+    let pool = derive_pool_pda(&program_id, &creator, pool_seed);
+    let pool_auth = derive_pool_auth_pda(&program_id, &pool.0);
+    let pool_vault = derive_pool_vault_pda(&program_id, &pool.0);
+    let position = derive_position_pda(&program_id, &pool.0, &bettor);
+    let tally = derive_tally_pda(&program_id, &bet.0, outcome);
+
+    let pdas = json!({
+        "inputs": {
+            "maker": b58(&maker),
+            "creator": b58(&creator),
+            "bettor": b58(&bettor),
+            "betSeed": bet_seed.to_string(),
+            "poolSeed": pool_seed.to_string(),
+            "setSeed": set_seed.to_string(),
+            "outcome": outcome,
+        },
+        "witnessSet": pda_json(&witness_set),
+        "bet": pda_json(&bet),
+        "betAuth": pda_json(&bet_auth),
+        "betVault": pda_json(&bet_vault),
+        "pool": pda_json(&pool),
+        "poolAuth": pda_json(&pool_auth),
+        "poolVault": pda_json(&pool_vault),
+        "position": pda_json(&position),
+        "tally": pda_json(&tally),
+    });
+
+    // --- Messages ---
+    let mutual_slot = 123_456u64;
+    let mutual_outcome = 2u8;
+    let mutual_deadline = 1_800_000_000i64;
+    let mutual_text = openbet_solana::ed25519::format_mutual_resolve_message(
+        &program_id,
+        &bet.0,
+        mutual_slot,
+        mutual_outcome,
+        mutual_deadline,
+    );
+
+    let invite_slot = 234_567u64;
+    let invite_deadline = 1_800_000_000i64;
+    let invite_text = openbet_solana::ed25519::format_pool_invite_message(
+        &program_id,
+        &pool.0,
+        invite_slot,
+        &bettor,
+        invite_deadline,
+    );
+
+    let vote_core_text = openbet_solana::ed25519::format_witness_vote_message(
+        &program_id,
+        "core",
+        &bet.0,
+        mutual_slot,
+        outcome,
+    );
+    let vote_pool_text = openbet_solana::ed25519::format_witness_vote_message(
+        &program_id,
+        "pool",
+        &pool.0,
+        invite_slot,
+        outcome,
+    );
+
+    let messages = json!({
+        "mutualResolve": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "bet": b58(&bet.0),
+                "createdSlot": mutual_slot.to_string(),
+                "outcome": mutual_outcome,
+                "deadline": mutual_deadline.to_string(),
+            },
+            "utf8": mutual_text,
+            "hex": hex(mutual_text.as_bytes()),
+        },
+        "poolInvite": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "pool": b58(&pool.0),
+                "createdSlot": invite_slot.to_string(),
+                "bettor": b58(&bettor),
+                "deadline": invite_deadline.to_string(),
+            },
+            "utf8": invite_text,
+            "hex": hex(invite_text.as_bytes()),
+        },
+        "witnessVoteCore": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "kind": "core",
+                "market": b58(&bet.0),
+                "createdSlot": mutual_slot.to_string(),
+                "outcome": outcome,
+            },
+            "utf8": vote_core_text,
+            "hex": hex(vote_core_text.as_bytes()),
+        },
+        "witnessVotePool": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "kind": "pool",
+                "market": b58(&pool.0),
+                "createdSlot": invite_slot.to_string(),
+                "outcome": outcome,
+            },
+            "utf8": vote_pool_text,
+            "hex": hex(vote_pool_text.as_bytes()),
+        },
+    });
+
+    // --- Instructions ---
+    let inline_resolver = ResolverSpec::SocialMultisigInline(MultisigInlineConfig {
+        witnesses: vec![witness_a, witness_b, witness_c],
+        threshold: 2,
+        allow_early_resolve: false,
+        forbid_staked_witness: true,
+    });
+    let pyth_resolver = ResolverSpec::PythPrice(PythConfig {
+        feed_id,
+        target_price: 100_00000000,
+        expected_expo: -8,
+        max_conf: 50,
+        mode: PriceMode::ExpiryGte,
+        max_staleness: 120,
+        touch_challenge_window: 0,
+    });
+    let created_at = 1_000_000i64;
+    let created_slot = 123_456u64;
+    let accept_deadline = created_at + 1_000;
+    let betting_close_time = created_at + 1_000;
+    let expiry = created_at + 5_000;
+    let resolve_deadline = created_at + 10_000;
+    let sig_deadline = 1_800_000_000i64;
+
+    let init_witness_set = OpenBetInstruction::InitWitnessSet {
+        set_seed,
+        initial_witnesses: vec![witness_a, witness_b],
+    };
+    let append_witnesses = OpenBetInstruction::AppendWitnesses {
+        witnesses: vec![witness_c],
+    };
+    let freeze_witness_set = OpenBetInstruction::FreezeWitnessSet;
+    let create_bet_inline = OpenBetInstruction::CreateBet {
+        bet_seed,
+        designated_taker: taker,
+        maker_stake: 300,
+        taker_stake: 700,
+        accept_deadline,
+        expiry,
+        resolve_deadline,
+        terms_hash,
+        resolver: inline_resolver.clone(),
+    };
+    let create_bet_pyth = OpenBetInstruction::CreateBet {
+        bet_seed,
+        designated_taker: Pubkey::default(),
+        maker_stake: 300,
+        taker_stake: 700,
+        accept_deadline,
+        expiry,
+        resolve_deadline,
+        terms_hash,
+        resolver: pyth_resolver.clone(),
+    };
+    let cancel_bet = OpenBetInstruction::CancelBet;
+    let accept_bet = OpenBetInstruction::AcceptBet;
+    let record_witness_votes = OpenBetInstruction::RecordWitnessVotes {
+        market_kind: 1,
+        outcome,
+        ed25519_ix_index: Some(0),
+    };
+    let resolve_bet = OpenBetInstruction::ResolveBet {
+        outcome_or_flag: outcome,
+    };
+    let approve_mutual_resolve_bet = OpenBetInstruction::ApproveMutualResolveBet {
+        outcome: mutual_outcome,
+        deadline: mutual_deadline,
+    };
+    let mutual_resolve_bet = OpenBetInstruction::MutualResolveBet {
+        outcome: mutual_outcome,
+        deadline: mutual_deadline,
+        ed25519_ix_index: 0,
+    };
+    let trigger_timeout_void_bet = OpenBetInstruction::TriggerTimeoutVoidBet;
+    let claim_bet = OpenBetInstruction::ClaimBet;
+    let create_pool = OpenBetInstruction::CreatePool {
+        pool_seed,
+        gate_signer,
+        betting_close_time,
+        expiry,
+        resolve_deadline,
+        num_outcomes: 3,
+        max_stake_per_user: 0,
+        terms_hash,
+        resolver: inline_resolver,
+    };
+    let place_bet = OpenBetInstruction::PlaceBet {
+        outcome_id: outcome,
+        amount: 100,
+        expected_user_total_before: Some(0),
+        gate_deadline: sig_deadline,
+        ed25519_ix_index: None,
+    };
+    let void_unmatched_pool = OpenBetInstruction::VoidUnmatchedPool;
+    let resolve_pool = OpenBetInstruction::ResolvePool {
+        outcome_or_flag: outcome,
+    };
+    let trigger_timeout_void_pool = OpenBetInstruction::TriggerTimeoutVoidPool;
+    let claim_pool = OpenBetInstruction::ClaimPool;
+    let close_claimed_position = OpenBetInstruction::CloseClaimedPosition;
+    let close_vote_tally = OpenBetInstruction::CloseVoteTally;
+
+    let instructions = json!({
+        "InitWitnessSet": ix_json(&init_witness_set, 0),
+        "AppendWitnesses": ix_json(&append_witnesses, 1),
+        "FreezeWitnessSet": ix_json(&freeze_witness_set, 2),
+        "CreateBet": {
+            "SocialMultisigInline": ix_json(&create_bet_inline, 3),
+            "PythPrice": ix_json(&create_bet_pyth, 3),
+        },
+        "CancelBet": ix_json(&cancel_bet, 4),
+        "AcceptBet": ix_json(&accept_bet, 5),
+        "RecordWitnessVotes": ix_json(&record_witness_votes, 6),
+        "ResolveBet": ix_json(&resolve_bet, 7),
+        "ApproveMutualResolveBet": ix_json(&approve_mutual_resolve_bet, 8),
+        "MutualResolveBet": ix_json(&mutual_resolve_bet, 9),
+        "TriggerTimeoutVoidBet": ix_json(&trigger_timeout_void_bet, 10),
+        "ClaimBet": ix_json(&claim_bet, 11),
+        "CreatePool": ix_json(&create_pool, 12),
+        "PlaceBet": ix_json(&place_bet, 13),
+        "VoidUnmatchedPool": ix_json(&void_unmatched_pool, 14),
+        "ResolvePool": ix_json(&resolve_pool, 15),
+        "TriggerTimeoutVoidPool": ix_json(&trigger_timeout_void_pool, 16),
+        "ClaimPool": ix_json(&claim_pool, 17),
+        "CloseClaimedPosition": ix_json(&close_claimed_position, 18),
+        "CloseVoteTally": ix_json(&close_vote_tally, 19),
+    });
+
+    // --- Sample accounts ---
+    let bet_account = BetAccount {
+        discriminator: BET_DISCRIMINATOR,
+        bump: bet.1,
+        auth_bump: bet_auth.1,
+        vault_bump: bet_vault.1,
+        status: BET_STATUS_LOCKED,
+        final_outcome: 2,
+        maker_claimed: false,
+        taker_claimed: false,
+        bet_seed,
+        created_slot,
+        created_at,
+        maker,
+        taker,
+        mint,
+        vault: bet_vault.0,
+        maker_stake: 300,
+        taker_stake: 700,
+        accept_deadline,
+        locked_at: created_at + 10,
+        expiry,
+        resolve_deadline,
+        terms_hash,
+        maker_mutual_outcome: MUTUAL_NONE,
+        maker_mutual_deadline: 0,
+        taker_mutual_outcome: MUTUAL_NONE,
+        taker_mutual_deadline: 0,
+        resolver: ResolverSpec::SocialMultisigInline(MultisigInlineConfig {
+            witnesses: vec![witness_a, witness_b, witness_c],
+            threshold: 2,
+            allow_early_resolve: false,
+            forbid_staked_witness: true,
+        }),
+    };
+    let mut outcome_pools = [0u64; MAX_POOL_OUTCOMES];
+    outcome_pools[0] = 300;
+    outcome_pools[1] = 700;
+    let pool_account = PoolAccount {
+        discriminator: POOL_DISCRIMINATOR,
+        bump: pool.1,
+        auth_bump: pool_auth.1,
+        vault_bump: pool_vault.1,
+        status: POOL_STATUS_OPEN,
+        num_outcomes: 3,
+        active_outcomes_count: 2,
+        final_outcome: 0,
+        pool_seed,
+        created_slot,
+        created_at,
+        creator,
+        mint,
+        vault: pool_vault.0,
+        gate_signer,
+        betting_close_time,
+        expiry,
+        resolve_deadline,
+        max_stake_per_user: 1_000,
+        total_pool: 1_000,
+        outcome_pools,
+        terms_hash,
+        resolver: pyth_resolver,
+    };
+    let mut outcome_stakes = [0u64; MAX_POOL_OUTCOMES];
+    outcome_stakes[0] = 300;
+    outcome_stakes[1] = 200;
+    let position_account = PoolPositionAccount {
+        discriminator: POOL_POSITION_DISCRIMINATOR,
+        bump: position.1,
+        claimed: false,
+        pool: pool.0,
+        bettor,
+        total_stake: 500,
+        outcome_stakes,
+    };
+    let tally_account = VoteTallyAccount {
+        discriminator: VOTE_TALLY_DISCRIMINATOR,
+        bump: tally.1,
+        market_kind: 1,
+        outcome,
+        payer: creator,
+        market: bet.0,
+        seen_mask: 0b101,
+    };
+    let witness_set_account = WitnessSetAccount {
+        discriminator: WITNESS_SET_DISCRIMINATOR,
+        bump: witness_set.1,
+        frozen: true,
+        set_seed,
+        creator,
+        witnesses: vec![witness_a, witness_b, witness_c],
+    };
+
+    let bet_bytes = borsh::to_vec(&bet_account).unwrap();
+    let pool_bytes = borsh::to_vec(&pool_account).unwrap();
+    let position_bytes = borsh::to_vec(&position_account).unwrap();
+    let tally_bytes = borsh::to_vec(&tally_account).unwrap();
+    let witness_set_bytes = borsh::to_vec(&witness_set_account).unwrap();
+
+    let accounts = json!({
+        "BetAccount": { "borshHex": hex(&bet_bytes), "len": bet_bytes.len() },
+        "PoolAccount": { "borshHex": hex(&pool_bytes), "len": pool_bytes.len() },
+        "PoolPositionAccount": { "borshHex": hex(&position_bytes), "len": position_bytes.len() },
+        "VoteTallyAccount": { "borshHex": hex(&tally_bytes), "len": tally_bytes.len() },
+        "WitnessSetAccount": { "borshHex": hex(&witness_set_bytes), "len": witness_set_bytes.len() },
+    });
+
+    json!({
+        "programId": program_id.to_string(),
+        "discriminators": {
+            "WitnessSetAccount": hex(&WITNESS_SET_DISCRIMINATOR),
+            "BetAccount": hex(&BET_DISCRIMINATOR),
+            "PoolAccount": hex(&POOL_DISCRIMINATOR),
+            "PoolPositionAccount": hex(&POOL_POSITION_DISCRIMINATOR),
+            "VoteTallyAccount": hex(&VOTE_TALLY_DISCRIMINATOR),
+            "PriceUpdateV2": hex(&PRICE_UPDATE_V2_DISCRIMINATOR),
+        },
+        "pdas": pdas,
+        "messages": messages,
+        "instructions": instructions,
+        "accounts": accounts,
+        "_inputs": {
+            "maker": b58(&maker),
+            "creator": b58(&creator),
+            "bettor": b58(&bettor),
+            "taker": b58(&taker),
+            "mint": b58(&mint),
+            "witnessA": b58(&witness_a),
+            "witnessB": b58(&witness_b),
+            "witnessC": b58(&witness_c),
+            "gateSigner": b58(&gate_signer),
+            "recipient": b58(&recipient),
+            "destination": b58(&destination),
+            "otherWitnessSet": b58(&other_witness_set),
+            "termsHash": hex(&terms_hash),
+            "feedId": hex(&feed_id),
+        }
+    })
+}
+
+#[test]
+fn golden_vectors_are_deterministic_and_match_file() {
+    let first = build_golden_vectors();
+    // Deterministic across invocations.
+    assert_eq!(first, build_golden_vectors());
+    let expected_json = serde_json::to_string_pretty(&first).unwrap() + "\n";
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../golden-vectors.json");
+    if path.exists() {
+        let existing = std::fs::read_to_string(&path).expect("read golden-vectors.json");
+        assert_eq!(
+            existing, expected_json,
+            "solana/golden-vectors.json does not match the generated golden vectors"
+        );
+    } else {
+        std::fs::write(&path, &expected_json).expect("write golden-vectors.json");
+    }
+
+    // Sanity-check a few externally meaningful fields.
+    assert_eq!(
+        first["programId"],
+        json!("Bet1111111111111111111111111111111111111111")
+    );
+    assert_eq!(
+        first["discriminators"]["PriceUpdateV2"],
+        json!("22f123639d7ef4cd")
+    );
+    assert_eq!(
+        first["discriminators"]["BetAccount"],
+        json!("4f42424554317631")
+    );
+    assert_eq!(
+        first["discriminators"]["PoolAccount"],
+        json!("4f42504f4f4c7631")
+    );
+    assert_eq!(
+        first["discriminators"]["PoolPositionAccount"],
+        json!("4f42504f53317631")
+    );
+    assert_eq!(
+        first["discriminators"]["VoteTallyAccount"],
+        json!("4f4254414c597631")
+    );
+    assert_eq!(
+        first["discriminators"]["WitnessSetAccount"],
+        json!("4f42575345547631")
+    );
+}
+
+#[test]
+fn account_layout_offsets_match_spec() {
+    let vectors = build_golden_vectors();
+    let decode = |name: &str| -> Vec<u8> {
+        let hex_str = vectors["accounts"][name]["borshHex"].as_str().unwrap();
+        let mut out = Vec::with_capacity(hex_str.len() / 2);
+        let bytes = hex_str.as_bytes();
+        for pair in bytes.chunks(2) {
+            let byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            out.push(byte);
+        }
+        out
+    };
+    let parse = |value: &Value| -> Pubkey { value.as_str().unwrap().parse::<Pubkey>().unwrap() };
+    let bet_pda = parse(&vectors["pdas"]["bet"]["address"]);
+    let bet_bump = vectors["pdas"]["bet"]["bump"].as_u64().unwrap() as u8;
+    let pool_pda = parse(&vectors["pdas"]["pool"]["address"]);
+    let pool_bump = vectors["pdas"]["pool"]["bump"].as_u64().unwrap() as u8;
+    let position_bump = vectors["pdas"]["position"]["bump"].as_u64().unwrap() as u8;
+    let tally_bump = vectors["pdas"]["tally"]["bump"].as_u64().unwrap() as u8;
+    let witness_set_pda = parse(&vectors["pdas"]["witnessSet"]["address"]);
+    let witness_set_bump = vectors["pdas"]["witnessSet"]["bump"].as_u64().unwrap() as u8;
+
+    // --- BetAccount offsets (SPEC §2.2) ---
+    let bet = decode("BetAccount");
+    assert_eq!(&bet[0..8], b"OBBET1v1");
+    assert_eq!(bet[8], bet_bump);
+    assert_eq!(bet[11], BET_STATUS_LOCKED);
+    assert_eq!(bet[12], 2); // final_outcome
+    assert_eq!(bet[13], 0); // maker_claimed
+    assert_eq!(bet[14], 0); // taker_claimed
+    assert_eq!(u64::from_le_bytes(bet[15..23].try_into().unwrap()), 1); // bet_seed
+    assert_eq!(u64::from_le_bytes(bet[23..31].try_into().unwrap()), 123_456); // created_slot
+    assert_eq!(
+        i64::from_le_bytes(bet[31..39].try_into().unwrap()),
+        1_000_000
+    ); // created_at
+    assert_eq!(&bet[39..71], fixed(1).as_ref()); // maker
+    assert_eq!(&bet[71..103], fixed(5).as_ref()); // taker
+    assert_eq!(&bet[103..135], fixed(4).as_ref()); // mint
+    assert_eq!(u64::from_le_bytes(bet[167..175].try_into().unwrap()), 300); // maker_stake
+    assert_eq!(u64::from_le_bytes(bet[175..183].try_into().unwrap()), 700); // taker_stake
+    assert_eq!(
+        i64::from_le_bytes(bet[183..191].try_into().unwrap()),
+        1_001_000
+    ); // accept_deadline
+    assert_eq!(
+        i64::from_le_bytes(bet[191..199].try_into().unwrap()),
+        1_000_010
+    ); // locked_at
+    assert_eq!(
+        i64::from_le_bytes(bet[199..207].try_into().unwrap()),
+        1_005_000
+    ); // expiry
+    assert_eq!(
+        i64::from_le_bytes(bet[207..215].try_into().unwrap()),
+        1_010_000
+    ); // resolve_deadline
+    assert_eq!(&bet[215..247], [0xAAu8; 32].as_ref()); // terms_hash
+    assert_eq!(bet[247], MUTUAL_NONE); // maker_mutual_outcome
+    assert_eq!(bet[256], MUTUAL_NONE); // taker_mutual_outcome
+    assert_eq!(bet[265], 0); // resolver variant tag (SocialMultisigInline)
+    assert_eq!(bet.len(), 265 + 1 + 4 + 3 * 32 + 3);
+
+    // --- PoolAccount offsets ---
+    let pool = decode("PoolAccount");
+    assert_eq!(&pool[0..8], b"OBPOOLv1");
+    assert_eq!(pool[8], pool_bump);
+    assert_eq!(pool[11], POOL_STATUS_OPEN);
+    assert_eq!(pool[12], 3); // num_outcomes
+    assert_eq!(pool[13], 2); // active_outcomes_count
+    assert_eq!(pool[14], 0); // final_outcome
+    assert_eq!(u64::from_le_bytes(pool[15..23].try_into().unwrap()), 7); // pool_seed
+    assert_eq!(
+        u64::from_le_bytes(pool[23..31].try_into().unwrap()),
+        123_456
+    ); // created_slot
+    assert_eq!(&pool[39..71], fixed(2).as_ref()); // creator
+    assert_eq!(&pool[71..103], fixed(4).as_ref()); // mint
+    assert_eq!(&pool[135..167], fixed(9).as_ref()); // gate_signer
+    assert_eq!(
+        i64::from_le_bytes(pool[167..175].try_into().unwrap()),
+        1_001_000
+    ); // betting_close
+    assert_eq!(
+        i64::from_le_bytes(pool[175..183].try_into().unwrap()),
+        1_005_000
+    ); // expiry
+    assert_eq!(
+        i64::from_le_bytes(pool[183..191].try_into().unwrap()),
+        1_010_000
+    ); // resolve_deadline
+    assert_eq!(
+        u64::from_le_bytes(pool[191..199].try_into().unwrap()),
+        1_000
+    ); // max_stake_per_user
+    assert_eq!(
+        u64::from_le_bytes(pool[199..207].try_into().unwrap()),
+        1_000
+    ); // total_pool
+    assert_eq!(u64::from_le_bytes(pool[207..215].try_into().unwrap()), 300); // outcome_pools[0]
+    assert_eq!(u64::from_le_bytes(pool[215..223].try_into().unwrap()), 700); // outcome_pools[1]
+    assert_eq!(u64::from_le_bytes(pool[223..231].try_into().unwrap()), 0); // outcome_pools[2]
+    assert_eq!(u64::from_le_bytes(pool[455..463].try_into().unwrap()), 0); // outcome_pools[31]
+    assert_eq!(&pool[463..495], [0xAAu8; 32].as_ref()); // terms_hash
+    assert_eq!(pool[495], 2); // resolver variant tag (PythPrice)
+    assert_eq!(pool.len(), 495 + 1 + 32 + 8 + 4 + 8 + 1 + 8 + 8);
+
+    // --- PoolPositionAccount offsets ---
+    let position = decode("PoolPositionAccount");
+    assert_eq!(&position[0..8], b"OBPOS1v1");
+    assert_eq!(position[8], position_bump);
+    assert_eq!(position[9], 0); // claimed
+    assert_eq!(&position[10..42], pool_pda.as_ref()); // pool
+    assert_eq!(&position[42..74], fixed(3).as_ref()); // bettor
+    assert_eq!(
+        u64::from_le_bytes(position[74..82].try_into().unwrap()),
+        500
+    ); // total_stake
+    assert_eq!(
+        u64::from_le_bytes(position[82..90].try_into().unwrap()),
+        300
+    ); // outcome_stakes[0]
+    assert_eq!(
+        u64::from_le_bytes(position[90..98].try_into().unwrap()),
+        200
+    ); // outcome_stakes[1]
+    assert_eq!(position.len(), 338);
+
+    // --- VoteTallyAccount offsets ---
+    let tally = decode("VoteTallyAccount");
+    assert_eq!(&tally[0..8], b"OBTALYv1");
+    assert_eq!(tally[8], tally_bump);
+    assert_eq!(tally[9], 1); // market_kind Core
+    assert_eq!(tally[10], 1); // outcome
+    assert_eq!(&tally[11..43], fixed(2).as_ref()); // payer
+    assert_eq!(&tally[43..75], bet_pda.as_ref()); // market
+    assert_eq!(u32::from_le_bytes(tally[75..79].try_into().unwrap()), 0b101); // seen_mask
+    assert_eq!(tally.len(), 79);
+
+    // --- WitnessSetAccount offsets ---
+    let witness_set = decode("WitnessSetAccount");
+    assert_eq!(&witness_set[0..8], b"OBWSETv1");
+    assert_eq!(witness_set[8], witness_set_bump);
+    assert_eq!(witness_set[9], 1); // frozen
+    assert_eq!(
+        u64::from_le_bytes(witness_set[10..18].try_into().unwrap()),
+        3
+    ); // set_seed
+    assert_eq!(&witness_set[18..50], fixed(2).as_ref()); // creator
+    assert_eq!(
+        u32::from_le_bytes(witness_set[50..54].try_into().unwrap()),
+        3
+    ); // witnesses len
+    assert_eq!(&witness_set[54..86], fixed(6).as_ref());
+    assert_eq!(&witness_set[86..118], fixed(7).as_ref());
+    assert_eq!(&witness_set[118..150], fixed(8).as_ref());
+    assert_eq!(witness_set.len(), 54 + 3 * 32);
+    let _ = witness_set_pda;
+}
