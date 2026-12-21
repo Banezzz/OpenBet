@@ -236,6 +236,7 @@ When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1
    - **`ExpiryGte` / `ExpiryLte`**:
      - Requires `clock.unix_timestamp >= expiry` (and `<= resolve_deadline`, plus `>= betting_close_time` on Pool).
      - **Unique Crossing Anchor**: requires `prev_publish_time < expiry && expiry <= publish_time && publish_time <= expiry + max_staleness` (with checked `i64::try_from(config.max_staleness)` and `checked_add`).
+     - **Creation-Time Overflow Guard**: for `ExpiryGte` / `ExpiryLte`, `CreateBet` / `CreatePool` validate `expiry.checked_add(i64::try_from(config.max_staleness))` and reject any `i64` overflow immediately at creation with `InvalidPythConfig`, so the crossing-anchor window is always computable at resolution.
      - Outcome: `ExpiryGte`: `if price >= target_price { 1 } else { 2 }`; `ExpiryLte`: `if price <= target_price { 1 } else { 2 }`.
    - **`TouchGte` / `TouchLte`**:
      - When `is_touch_claim == true`: requires `observation_start <= publish_time && publish_time <= expiry` (`observation_start = bet.locked_at` for Core, `pool.betting_close_time` for Pool) and touch condition met (`price >= target_price` for `TouchGte`, `price <= target_price` for `TouchLte`) -> returns `1`.

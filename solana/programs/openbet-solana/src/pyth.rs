@@ -164,7 +164,10 @@ pub fn validate_pyth_config_and_preflight(
     Ok(update)
 }
 
-/// Check that `expiry + touch_challenge_window <= resolve_deadline`.
+/// Validate creation-time Pyth window invariants:
+/// * `Touch*`: `expiry + touch_challenge_window <= resolve_deadline`.
+/// * `Expiry*`: `expiry + max_staleness` must fit in `i64` so resolution can
+///   always compute the crossing-anchor upper bound.
 pub fn validate_touch_window_fits_deadline(
     config: &PythConfig,
     expiry: i64,
@@ -178,6 +181,11 @@ pub fn validate_touch_window_fits_deadline(
         if window_end > resolve_deadline {
             return Err(OpenBetSolanaError::InvalidPythConfig.into());
         }
+    } else {
+        let max_staleness = duration_u64_to_i64(config.max_staleness)?;
+        let _ = expiry
+            .checked_add(max_staleness)
+            .ok_or(OpenBetSolanaError::InvalidPythConfig)?;
     }
     Ok(())
 }

@@ -647,6 +647,13 @@ else
     DEPLOY_ARGS+=(--final)
   fi
 
+  # Preflight the RPC genesis hash BEFORE broadcasting the deploy transaction:
+  # pointing `--cluster mainnet-beta --final` at a devnet RPC must abort before
+  # the finalized program keypair is irreversibly deployed.
+  PREFLIGHT_GENESIS="$(rpc_call getGenesisHash '[]' | json_eval 'data?.result ?? ""')"
+  [ -n "$PREFLIGHT_GENESIS" ] || die "getGenesisHash returned an empty result for $RPC_URL"
+  check_genesis_binding "$PREFLIGHT_GENESIS"
+
   echo "deploy-solana: deploying $SO_PATH to $CLUSTER ($RPC_URL)"
   DEPLOY_JSON="$("$SOLANA_BIN" "${DEPLOY_ARGS[@]}")"
 

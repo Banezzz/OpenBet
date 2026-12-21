@@ -820,6 +820,7 @@ describe("sync-solana-deployment", () => {
     readonly soBytes: Uint8Array;
     readonly solanaBin: string;
     readonly keygenBin: string;
+    readonly deployMarkerPath: string;
   }
 
   function makeDeployFixture(programId: string, showJson: Record<string, unknown>): DeployFixture {
@@ -857,11 +858,13 @@ describe("sync-solana-deployment", () => {
     const stubsDir = path.join(repoRoot, "stubs");
     fs.mkdirSync(stubsDir, { recursive: true });
     const solanaBin = path.join(stubsDir, "solana");
+    const deployMarkerPath = path.join(stubsDir, "program-deploy-invoked");
     writeExecutableScript(
       solanaBin,
       `#!/bin/sh
 case "$1 $2" in
   "program deploy")
+    : > '${deployMarkerPath}'
     printf '%s\\n' '${JSON.stringify({ programId, signature: DEPLOYMENT_SIGNATURE })}'
     ;;
   "program show")
@@ -892,6 +895,7 @@ exit 0
       soBytes,
       solanaBin,
       keygenBin,
+      deployMarkerPath,
     };
   }
 
@@ -1064,6 +1068,9 @@ exit 0
           `mainnet-beta receipt genesisHash must equal ${MAINNET_BETA_GENESIS_HASH}`,
         );
         expect(fs.existsSync(fixture.receiptPath)).toBe(false);
+        // `solana program deploy` must never run when the RPC genesis hash
+        // does not match the requested cluster.
+        expect(fs.existsSync(fixture.deployMarkerPath)).toBe(false);
 
         genesisHash = MAINNET_BETA_GENESIS_HASH;
         const fallbackRun = await runDeployScript(
@@ -1080,6 +1087,7 @@ exit 0
           fixture.repoRoot,
         );
         expect(fallbackRun.code, fallbackRun.stderr).toBe(0);
+        expect(fs.existsSync(fixture.deployMarkerPath)).toBe(true);
         const receipt = JSON.parse(fs.readFileSync(fixture.receiptPath, "utf8"));
         expect(receipt).toMatchObject({
           cluster: "mainnet-beta",

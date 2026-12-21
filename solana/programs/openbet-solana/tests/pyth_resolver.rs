@@ -596,6 +596,123 @@ fn pyth_config_rejects_signed_truncation_values() {
 }
 
 // ---------------------------------------------------------------------------
+// Expiry modes: checked_add(expiry, max_staleness) creation invariant
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pyth_expiry_rejects_max_staleness_overflow_at_creation_and_resolves_at_boundary() {
+    let mut env = Env::new();
+    let maker = TestKey::new(11);
+    let maker_ata = env.fund_token_account(maker.pubkey(), 10_000);
+    let taker = TestKey::new(12);
+    let creator = TestKey::new(41);
+    let good_oracle = add_oracle(&mut env, 96, TARGET + 1, NOW - 10, NOW - 100);
+
+    // max_staleness = i64::MAX overflows expiry + max_staleness for both
+    // Expiry modes: CreateBet and CreatePool must reject it immediately.
+    for (index, mode) in [PriceMode::ExpiryGte, PriceMode::ExpiryLte]
+        .into_iter()
+        .enumerate()
+    {
+        let config = PythConfig {
+            max_staleness: i64::MAX as u64,
+            ..expiry_config(mode)
+        };
+
+        let mut bet = base_bet_params(taker.pubkey(), config);
+        bet.bet_seed = 700 + index as u64;
+        assert_eq!(
+            try_create_bet_with_oracle(&mut env, &maker, maker_ata, &bet, Some(good_oracle)),
+            Err(err_code(OpenBetSolanaError::InvalidPythConfig)),
+            "CreateBet expected InvalidPythConfig for {mode:?}"
+        );
+
+        let mut pool = pool_params(config);
+        pool.pool_seed = 800 + index as u64;
+        let pool_pdas_value = pool_pdas(&creator.pubkey(), pool.pool_seed);
+        assert_eq!(
+            env.svm.execute(
+                &create_pool_ix(
+                    env.mint,
+                    creator.pubkey(),
+                    &pool_pdas_value,
+                    &pool,
+                    Some(readonly(good_oracle)),
+                ),
+                &[&creator],
+            ),
+            Err(err_code(OpenBetSolanaError::InvalidPythConfig)),
+            "CreatePool expected InvalidPythConfig for {mode:?}"
+        );
+    }
+
+    // max_staleness = i64::MAX - expiry fits exactly: creation succeeds and
+    // resolution reaches the crossing-anchor check without overflow.
+    let boundary_config = PythConfig {
+        max_staleness: (i64::MAX - EXPIRY) as u64,
+        ..expiry_config(PriceMode::ExpiryGte)
+    };
+    let bet_params = base_bet_params(taker.pubkey(), boundary_config);
+    let bet_pdas_value = bet_pdas(&maker.pubkey(), bet_params.bet_seed);
+    env.svm
+        .execute(
+            &create_bet_ix(
+                env.mint,
+                maker.pubkey(),
+                &bet_pdas_value,
+                maker_ata,
+                &bet_params,
+                Some(readonly(good_oracle)),
+            ),
+            &[&maker],
+        )
+        .expect("create bet at max_staleness boundary");
+    let taker_ata = env.fund_token_account(taker.pubkey(), 1_000);
+    env.svm
+        .execute(
+            &accept_bet_ix(taker.pubkey(), &bet_pdas_value, env.mint, taker_ata),
+            &[&taker],
+        )
+        .expect("accept boundary bet");
+    env.svm.unix_timestamp = EXPIRY;
+    let crossing = add_oracle(&mut env, 97, TARGET + 1, EXPIRY + 10, EXPIRY - 5);
+    env.svm
+        .execute(&resolve_bet_ix(bet_pdas_value.bet, crossing, 0), &[&maker])
+        .expect("resolve bet at max_staleness boundary");
+    assert_eq!(env.svm.account(&bet_pdas_value.bet).unwrap().data[12], 1);
+
+    // Pool with the same exact boundary config also creates and resolves.
+    let mut pool_env = Env::new();
+    let pool_creator = TestKey::new(42);
+    let pool_oracle = add_oracle(&mut pool_env, 98, TARGET + 1, NOW - 10, NOW - 100);
+    let mut pool_boundary = pool_params(boundary_config);
+    pool_boundary.pool_seed = 900;
+    let pool_pdas_value = pool_pdas(&pool_creator.pubkey(), pool_boundary.pool_seed);
+    pool_env
+        .svm
+        .execute(
+            &create_pool_ix(
+                pool_env.mint,
+                pool_creator.pubkey(),
+                &pool_pdas_value,
+                &pool_boundary,
+                Some(readonly(pool_oracle)),
+            ),
+            &[&pool_creator],
+        )
+        .expect("create pool at max_staleness boundary");
+    pool_env.svm.unix_timestamp = EXPIRY;
+    let pool_crossing = add_oracle(&mut pool_env, 99, TARGET + 1, EXPIRY + 10, EXPIRY - 5);
+    pool_env
+        .svm
+        .execute(
+            &resolve_pool_ix(pool_pdas_value.pool, pool_crossing, 0),
+            &[&pool_creator],
+        )
+        .expect("resolve pool at max_staleness boundary");
+}
+
+// ---------------------------------------------------------------------------
 // Touch modes
 // ---------------------------------------------------------------------------
 
