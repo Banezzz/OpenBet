@@ -25,6 +25,7 @@ import {
   encodeChainlinkConfig,
   encodeMultisigConfig,
   encodeTermsPayload,
+  formatPythPrice,
   type ChainlinkConfig,
   type MultisigConfig,
   type ParsedSolanaMarketQuery,
@@ -62,8 +63,15 @@ import {
 import type { CoreBetData, PoolData } from "../components/hooks";
 import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
+import { SolanaPoolDesk } from "../components/solana/SolanaPoolDesk";
 import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
 import { SolanaPythStudio } from "../components/solana/SolanaPythStudio";
+import {
+  SolanaResolverForm,
+  createInitialSolanaResolverFormState,
+  resolveSolanaResolverForm,
+} from "../components/solana/SolanaResolverForm";
+import { SolanaWitnessStudio } from "../components/solana/SolanaWitnessStudio";
 import {
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
@@ -79,6 +87,7 @@ import {
 } from "../components/solana/SolanaProvider";
 import {
   BPF_UPGRADEABLE_LOADER_ID,
+  MAX_WITNESS_SET_SIZE,
   PRICE_UPDATE_V2_DISCRIMINATOR,
   SYS_PROGRAM_ID,
   bytesToHex,
@@ -3158,6 +3167,36 @@ describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
         isButtonDisabled(findButton(invalidHtml, dict.solana.pyth.resolveAction)),
       ).toBe(true);
     }
+
+    reactStateOverrides.queue = [
+      POOL_MARKET_PDA,
+      undefined,
+      undefined,
+      buildPriceUpdate({}),
+      true,
+    ];
+    let overflowHtml: string;
+    try {
+      overflowHtml = renderToStaticMarkup(
+        React.createElement(SolanaPythStudio, {
+          ...baseProps,
+          config: {
+            ...expiryConfig,
+            maxStaleness: (1n << 63n) - 1n,
+          },
+          observationStart: expiryTime - 3600n,
+          expiry: expiryTime,
+        }),
+      );
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(overflowHtml).not.toContain(renderedLabel(dict.solana.pyth.crossingAnchorValid));
+    expect(overflowHtml).not.toContain("Valid unique crossing anchor");
+    expect(overflowHtml).toContain(renderedLabel(dict.errors.solana.InvalidPythConfig));
+    expect(
+      isButtonDisabled(findButton(overflowHtml, dict.solana.pyth.resolveAction)),
+    ).toBe(true);
   });
 
   it("R1-7: renders AmountOverflow and disables Create market when makerStake + takerStake exceeds u64", () => {
@@ -3204,5 +3243,257 @@ describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
     expect(
       isButtonDisabled(findButton(overflowHtml, dict.solana.desks.common.createAction)),
     ).toBe(true);
+  });
+
+  it("R2-1: encodes positive Pyth expectedExpo by exact integer division and rejects non-divisible targets", () => {
+    const baseState = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "pyth",
+      feedId: SOLANA_VERIFIED_FEED,
+      maxConf: "100000000",
+      mode: "ExpiryGte",
+      maxStaleness: "3600",
+      touchChallengeWindow: "0",
+      pythPriceAccount: SOLANA_WITNESS,
+    };
+    const context = {
+      numOutcomes: 2,
+      expiry: 1_000_000_000n,
+      resolveDeadline: 1_000_086_400n,
+      dict,
+    };
+
+    const positive = resolveSolanaResolverForm(
+      { ...baseState, expectedExpo: "2", targetPrice: "3000" },
+      context,
+    );
+    expect(positive.ok).toBe(true);
+    const positiveResolver = positive.resolver;
+    if (positiveResolver === null || positiveResolver.kind !== "PythPrice") {
+      throw new Error("expected PythPrice resolver");
+    }
+    expect(positiveResolver.config.targetPrice).toBe(30n);
+    expect(formatPythPrice(30n, 2)).toBe("3000");
+    expect(
+      formatPythPrice(
+        positiveResolver.config.targetPrice,
+        positiveResolver.config.expectedExpo,
+      ),
+    ).toBe("3000");
+
+    const nonDivisible = resolveSolanaResolverForm(
+      { ...baseState, expectedExpo: "2", targetPrice: "3050" },
+      context,
+    );
+    expect(nonDivisible.ok).toBe(false);
+    expect(nonDivisible.resolver).toBeNull();
+
+    const negativeExpo = resolveSolanaResolverForm(
+      { ...baseState, expectedExpo: "-8", targetPrice: "3000" },
+      context,
+    );
+    expect(negativeExpo.ok).toBe(true);
+    if (negativeExpo.resolver?.kind === "PythPrice") {
+      expect(negativeExpo.resolver.config.targetPrice).toBe(3000_00000000n);
+    }
+  });
+
+  it("R2-2: rejects Expiry* Pyth configs whose expiry + maxStaleness exceeds MAX_INT64", () => {
+    const maxInt64 = (1n << 63n) - 1n;
+    const baseState = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "pyth",
+      feedId: SOLANA_VERIFIED_FEED,
+      targetPrice: "1000",
+      expectedExpo: "-8",
+      maxConf: "100000000",
+      mode: "ExpiryGte",
+      maxStaleness: "3600",
+      touchChallengeWindow: "0",
+      pythPriceAccount: SOLANA_WITNESS,
+    };
+    const overflowContext = {
+      numOutcomes: 2,
+      expiry: maxInt64 - 10n,
+      resolveDeadline: maxInt64,
+      dict,
+    };
+
+    for (const mode of ["ExpiryGte", "ExpiryLte"] as const) {
+      const rejected = resolveSolanaResolverForm(
+        { ...baseState, mode },
+        overflowContext,
+      );
+      expect(rejected.ok).toBe(false);
+      expect(rejected.resolver).toBeNull();
+      expect(rejected.errorMessage).toBe(dict.errors.solana.InvalidPythConfig);
+    }
+
+    const boundary = resolveSolanaResolverForm(baseState, {
+      ...overflowContext,
+      expiry: maxInt64 - 3600n,
+    });
+    expect(boundary.ok).toBe(true);
+
+    const touch = resolveSolanaResolverForm(
+      {
+        ...baseState,
+        mode: "TouchGte",
+        maxStaleness: maxInt64.toString(),
+        touchChallengeWindow: "3600",
+      },
+      {
+        numOutcomes: 2,
+        expiry: 1_000_000_000n,
+        resolveDeadline: maxInt64,
+        dict,
+      },
+    );
+    expect(touch.ok).toBe(true);
+  });
+
+  it("R2-3: disables WitnessSet builder transactions when program writes are gated", () => {
+    const manyWitnesses = Array.from(
+      { length: MAX_WITNESS_SET_SIZE },
+      (_, index) => makeSolanaKeypair(index + 1).pubkey,
+    );
+    const setState = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "set",
+      witnesses: manyWitnesses,
+      threshold: 1,
+      witnessSetPda: SOLANA_MAKER,
+      witnessCount: String(manyWitnesses.length),
+      setSeed: "7",
+    };
+    const builderLabels = [
+      dict.solana.witness.initAction,
+      dict.solana.witness.appendAction,
+      dict.solana.witness.freezeAction,
+    ];
+    const renderForm = (writeAllowed?: boolean): string =>
+      renderToStaticMarkup(
+        React.createElement(SolanaResolverForm, {
+          value: setState,
+          onChange: () => {},
+          numOutcomes: 2,
+          expiry: null,
+          resolveDeadline: null,
+          ...(writeAllowed === undefined ? {} : { writeAllowed }),
+        }),
+      );
+
+    const blockedForm = renderForm(false);
+    for (const label of builderLabels) {
+      expect(isButtonDisabled(findButton(blockedForm, label))).toBe(true);
+    }
+    expect(
+      isButtonDisabled(findButton(blockedForm, dict.solana.witness.useSetAction)),
+    ).toBe(false);
+
+    const allowedForm = renderForm(true);
+    for (const label of builderLabels) {
+      expect(isButtonDisabled(findButton(allowedForm, label))).toBe(false);
+    }
+    expect(
+      isButtonDisabled(
+        findButton(renderForm(undefined), dict.solana.witness.initAction),
+      ),
+    ).toBe(false);
+
+    const upgradeable = makeImmutability({
+      upgradeAuthority: SOLANA_UPGRADE_AUTHORITY,
+      isImmutable: false,
+    });
+    solanaMock.state.activeCluster = "mainnet-beta";
+    solanaMock.state.resolvedSolanaDeployment = {
+      cluster: "mainnet-beta",
+      programId: SOLANA_PROGRAM,
+      upgradeAuthority: null,
+      source: "registry",
+      isCustomOverride: false,
+    };
+    solanaMock.state.programImmutability = upgradeable;
+    solanaMock.state.programImmutabilityByKey = {
+      [`mainnet-beta:${SOLANA_PROGRAM}`]: upgradeable,
+    };
+
+    reactStateOverrides.queue = [
+      ...Array.from({ length: 12 }, () => undefined),
+      setState,
+    ];
+    let coreDeskHtml: string;
+    try {
+      coreDeskHtml = renderToStaticMarkup(React.createElement(SolanaCoreDesk));
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(
+      isButtonDisabled(findButton(coreDeskHtml, dict.solana.witness.initAction)),
+    ).toBe(true);
+
+    reactStateOverrides.queue = [
+      ...Array.from({ length: 11 }, () => undefined),
+      setState,
+    ];
+    let poolDeskHtml: string;
+    try {
+      poolDeskHtml = renderToStaticMarkup(React.createElement(SolanaPoolDesk));
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(
+      isButtonDisabled(findButton(poolDeskHtml, dict.solana.witness.initAction)),
+    ).toBe(true);
+  });
+
+  it("R2-4: disables off-chain WitnessVote ticket signing alongside Direct and Batch writes when writes are blocked", () => {
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WITNESS;
+    const witnessResolver = {
+      kind: "SocialMultisigInline" as const,
+      config: {
+        witnesses: [SOLANA_WITNESS],
+        threshold: 1,
+        allowEarlyResolve: true,
+        forbidStakedWitness: true,
+      },
+    };
+    const expiry = SOLANA_SSR_NOW + 1000n;
+    const resolveDeadline = SOLANA_SSR_NOW + 2000n;
+    const renderStudio = (writeAllowed: boolean): string =>
+      renderToStaticMarkup(
+        React.createElement(SolanaWitnessStudio, {
+          programId: SOLANA_PROGRAM,
+          marketKind: "Core" as const,
+          marketPda: CORE_MARKET_PDA,
+          createdSlot: 4242n,
+          numOutcomes: 2,
+          expiry,
+          resolveDeadline,
+          resolver: witnessResolver,
+          outcomeLabels: ["Outcome 1", "Outcome 2"],
+          writeAllowed,
+          cluster: "devnet" as const,
+        }),
+      );
+
+    const blockedHtml = renderStudio(false);
+    for (const label of [
+      dict.solana.witness.directAction,
+      dict.solana.witness.signTicketAction,
+      dict.solana.witness.recordAction,
+    ]) {
+      expect(isButtonDisabled(findButton(blockedHtml, label))).toBe(true);
+    }
+
+    const allowedHtml = renderStudio(true);
+    expect(
+      isButtonDisabled(
+        findButton(allowedHtml, dict.solana.witness.signTicketAction),
+      ),
+    ).toBe(false);
+    expect(
+      isButtonDisabled(findButton(allowedHtml, dict.solana.witness.directAction)),
+    ).toBe(false);
   });
 });

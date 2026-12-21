@@ -52,6 +52,7 @@ const MAX_UINT64 = (1n << 64n) - 1n;
 const MAX_INT64 = (1n << 63n) - 1n;
 const MIN_INT32 = -0x80000000;
 const MAX_INT32 = 0x7fffffff;
+const MAX_PYTH_EXPONENT_SCALE = 38;
 const BUILD_CHUNK_SIZE = MAX_INLINE_WITNESSES;
 
 export type SolanaResolverFormKind =
@@ -170,6 +171,31 @@ function normalizePriceMode(value: unknown): PriceMode | null {
 
 function isTouchMode(mode: PriceMode): boolean {
   return mode === "TouchGte" || mode === "TouchLte";
+}
+
+/**
+ * Converts a human-readable Pyth price (`rawPrice * 10^expectedExpo`) into the
+ * raw i64 price stored in `PythConfig`.
+ */
+function parsePythTargetPrice(
+  rawTarget: string,
+  expectedExpo: number,
+): bigint | null {
+  const trimmed = rawTarget.trim();
+  if (expectedExpo <= 0) {
+    const decimals = -expectedExpo;
+    if (decimals > MAX_PYTH_EXPONENT_SCALE) return null;
+    return parseTokenAmount(trimmed, decimals);
+  }
+  if (expectedExpo > MAX_PYTH_EXPONENT_SCALE) return null;
+  if (!/^\d+$/.test(trimmed)) return null;
+  const humanInt = parseTokenAmount(trimmed, 0);
+  if (humanInt === null) return null;
+  const scale = 10n ** BigInt(expectedExpo);
+  if (humanInt <= 0n || humanInt % scale !== 0n) return null;
+  const rawPrice = humanInt / scale;
+  if (rawPrice <= 0n || rawPrice > MAX_INT64) return null;
+  return rawPrice;
 }
 
 function parseUintBigInt(value: unknown): bigint | null {
@@ -406,16 +432,7 @@ export function resolveSolanaResolverForm(
         : "";
   let targetPrice: bigint | null = null;
   try {
-    if (expectedExpo <= 0) {
-      const decimals = -expectedExpo;
-      targetPrice =
-        decimals <= 255 ? parseTokenAmount(rawTarget, decimals) : null;
-    } else {
-      const trimmed = rawTarget.trim();
-      if (/^\d+$/.test(trimmed)) {
-        targetPrice = BigInt(trimmed) * 10n ** BigInt(expectedExpo);
-      }
-    }
+    targetPrice = parsePythTargetPrice(rawTarget, expectedExpo);
   } catch {
     targetPrice = null;
   }
@@ -443,6 +460,12 @@ export function resolveSolanaResolverForm(
     maxStaleness > MAX_UINT64
   ) {
     return failure("The maximum price staleness must be at least 60 seconds.");
+  }
+  if (
+    (mode === "ExpiryGte" || mode === "ExpiryLte") &&
+    expiry + maxStaleness > MAX_INT64
+  ) {
+    return invalidPythConfigFailure(context);
   }
 
   const parsedTouchWindow = parseUintBigInt(state.touchChallengeWindow);
@@ -502,6 +525,8 @@ export interface SolanaResolverFormProps {
   expiry: bigint | null;
   resolveDeadline: bigint | null;
   onResolutionChange?: (resolution: SolanaResolverResolution) => void;
+  /** Gates on-chain WitnessSet builder transactions; read-only inspection stays enabled. */
+  writeAllowed?: boolean;
 }
 
 export function SolanaResolverForm({
@@ -511,6 +536,7 @@ export function SolanaResolverForm({
   expiry,
   resolveDeadline,
   onResolutionChange,
+  writeAllowed = true,
 }: SolanaResolverFormProps) {
   const { dict } = useI18n();
   const {
@@ -696,6 +722,7 @@ export function SolanaResolverForm({
   };
 
   const handleInitWitnessSet = async () => {
+    if (!writeAllowed) return;
     setBuilderError(null);
     setBuilderNotice(null);
     const context = parseBuilderContext();
@@ -740,6 +767,7 @@ export function SolanaResolverForm({
   };
 
   const handleAppendWitnesses = async () => {
+    if (!writeAllowed) return;
     setBuilderError(null);
     setBuilderNotice(null);
     const context = parseBuilderContext();
@@ -788,6 +816,7 @@ export function SolanaResolverForm({
   };
 
   const handleFreezeWitnessSet = async () => {
+    if (!writeAllowed) return;
     setBuilderError(null);
     setBuilderNotice(null);
     const creator =
@@ -1065,7 +1094,7 @@ export function SolanaResolverForm({
                   <button
                     type="button"
                     onClick={() => void handleInitWitnessSet()}
-                    disabled={builderBusy}
+                    disabled={!writeAllowed || builderBusy}
                     className={PRIMARY_BUTTON_CLASS}
                   >
                     {builderBusy ? <Spinner /> : null}
@@ -1074,7 +1103,11 @@ export function SolanaResolverForm({
                   <button
                     type="button"
                     onClick={() => void handleAppendWitnesses()}
-                    disabled={builderBusy || witnesses.length <= MAX_INLINE_WITNESSES}
+                    disabled={
+                      !writeAllowed ||
+                      builderBusy ||
+                      witnesses.length <= MAX_INLINE_WITNESSES
+                    }
                     className={SECONDARY_BUTTON_CLASS}
                   >
                     {dict.solana.witness.appendAction}
@@ -1082,7 +1115,7 @@ export function SolanaResolverForm({
                   <button
                     type="button"
                     onClick={() => void handleFreezeWitnessSet()}
-                    disabled={builderBusy}
+                    disabled={!writeAllowed || builderBusy}
                     className={SECONDARY_BUTTON_CLASS}
                   >
                     {dict.solana.witness.freezeAction}

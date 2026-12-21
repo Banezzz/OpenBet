@@ -918,6 +918,7 @@ export function SolanaPoolDesk() {
         numOutcomes={numOutcomes}
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
+        writeAllowed={canWrite}
       />
 
       <Card title={dict.solana.desks.common.createAction}>

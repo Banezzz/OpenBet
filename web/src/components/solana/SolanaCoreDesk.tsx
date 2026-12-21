@@ -735,6 +735,7 @@ export function SolanaCoreDesk() {
         numOutcomes={2}
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
+        writeAllowed={writeAllowed}
         onResolutionChange={setResolverResolutionFromForm}
       />
 

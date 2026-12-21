@@ -567,6 +567,7 @@ export function SolanaWitnessStudio({
   };
 
   const handleSignTicket = async () => {
+    if (!writeAllowed) return;
     setSignError(null);
     setTxError(null);
     setTxSuccess(null);
@@ -1001,7 +1002,15 @@ export function SolanaWitnessStudio({
             <button
               type="button"
               onClick={() => void handleSignTicket()}
-              disabled={signing || busy || connected === null || !witnessDataReady || connectedIndex < 0 || connectedRecorded}
+              disabled={
+                !writeAllowed ||
+                signing ||
+                busy ||
+                connected === null ||
+                !witnessDataReady ||
+                connectedIndex < 0 ||
+                connectedRecorded
+              }
               className={PRIMARY_BUTTON_CLASS}
             >
               {signing ? <Spinner /> : null}

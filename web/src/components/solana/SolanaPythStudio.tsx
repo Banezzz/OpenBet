@@ -202,6 +202,8 @@ export function SolanaPythStudio({
   const isTouchMode = config.mode === "TouchGte" || config.mode === "TouchLte";
   const isExpiryMode = !isTouchMode;
   const isNoTouchMode = isTouchMode && !isTouchClaim;
+  const expiryStalenessValid =
+    !isExpiryMode || expiry + config.maxStaleness <= MAX_INT64;
   const inspectedValid =
     inspected !== null && isValidPythPriceUpdateForConfig(inspected, config);
   const inspectedExpo =
@@ -223,7 +225,10 @@ export function SolanaPythStudio({
   const feedSymbol = formatPythFeedSymbol(config.feedId).label;
 
   const crossingAnchorValid =
-    inspected !== null && inspectedValid && isExpiryMode
+    inspected !== null &&
+    inspectedValid &&
+    isExpiryMode &&
+    expiryStalenessValid
       ? isValidExpiryCrossingAnchor({
           prevPublishTime: inspected.prevPublishTime,
           publishTime: inspected.publishTime,
@@ -232,7 +237,10 @@ export function SolanaPythStudio({
         })
       : false;
   const predictedOutcome =
-    inspected !== null && inspectedValid && isExpiryMode
+    inspected !== null &&
+    inspectedValid &&
+    isExpiryMode &&
+    expiryStalenessValid
       ? resolveExpiryPrediction(config, inspected.price)
       : null;
   const touchWindowValid =
@@ -519,9 +527,11 @@ export function SolanaPythStudio({
             ) : isExpiryMode ? (
               <div className="space-y-2">
                 <InlineAlert tone="plain">
-                  {crossingAnchorValid
-                    ? dict.solana.pyth.crossingAnchorValid
-                    : dict.solana.pyth.crossingAnchorInvalid}
+                  {!expiryStalenessValid
+                    ? dict.errors.solana.InvalidPythConfig
+                    : crossingAnchorValid
+                      ? dict.solana.pyth.crossingAnchorValid
+                      : dict.solana.pyth.crossingAnchorInvalid}
                 </InlineAlert>
                 {predictedLabel ? (
                   <DataRow label={dict.common.winner}>
