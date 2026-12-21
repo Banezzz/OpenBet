@@ -1,3 +1,4 @@
+import { ed25519 } from "@noble/curves/ed25519";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,14 +16,18 @@ import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import {
   PRICE_MODE,
   deriveChainlinkOutcomeLabels,
+  derivePythOutcomeLabels,
   buildMarketQuery,
+  buildSolanaMarketQuery,
   parseMarketQuery,
+  parseSolanaMarketQuery,
   decodeOpenBetError,
   encodeChainlinkConfig,
   encodeMultisigConfig,
   encodeTermsPayload,
   type ChainlinkConfig,
   type MultisigConfig,
+  type ParsedSolanaMarketQuery,
 } from "../lib";
 import { formatTemplate, getDictionary, LOCALES } from "../i18n";
 import {
@@ -55,6 +60,37 @@ import {
   type PolledChainClockState,
 } from "../components/Providers";
 import type { CoreBetData, PoolData } from "../components/hooks";
+import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
+import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
+import {
+  buildSolanaOutcomeLabels,
+  canWriteAgainstSolanaMarket,
+  createSolanaRecipientAtaState,
+  formatPythFeedSymbol,
+  preValidateSolanaPoolInvite,
+  reduceSolanaRecipientAtaState,
+} from "../components/solana/solana-view-helpers";
+import type { SolanaProgramImmutabilityStatus } from "../components/solana/SolanaProvider";
+import {
+  BPF_UPGRADEABLE_LOADER_ID,
+  SYS_PROGRAM_ID,
+  bytesToHex,
+  bytesToPubkey,
+  deriveAssociatedTokenAddress,
+  deriveBetPda,
+  deriveBetVaultPda,
+  derivePoolPda,
+  derivePoolVaultPda,
+  deriveProgramDataAddress,
+  encodeBase58,
+  formatSolanaPoolInviteMessage,
+  signSolanaOffchainMessage,
+  type BetAccountData,
+  type PoolAccountData,
+  type PoolPositionAccountData,
+  type PythConfig,
+  type ResolverSpec,
+} from "../solana";
 
 // Next.js uses the automatic JSX runtime, while the standalone Vitest config
 // leaves JSX as classic React.createElement calls in .tsx components.
@@ -121,6 +157,87 @@ const mockState = vi.hoisted(() => ({
   },
 }));
 
+type MockSolanaImmutability = {
+  programId: string;
+  exists: boolean;
+  executable: boolean;
+  owner: string | null;
+  programDataAddress: string | null;
+  upgradeAuthority: string | null;
+  isImmutable: boolean;
+  rpcError: string | null;
+  checking: boolean;
+};
+
+const solanaMock = vi.hoisted(() => {
+  const state = {
+    chainFamily: "evm" as "evm" | "solana",
+    setChainFamily: () => {},
+    syncChainFamilyFromQuery: () => {},
+    activeCluster: "devnet" as "mainnet-beta" | "devnet" | "localnet",
+    setActiveCluster: () => {},
+    solanaOverrides: {} as Record<string, unknown>,
+    setClusterOverride: () => {},
+    clearClusterOverride: () => {},
+    resolvedSolanaDeployment: {
+      cluster: "devnet" as "mainnet-beta" | "devnet" | "localnet",
+      programId: "Bet1111111111111111111111111111111111111111" as string | null,
+      upgradeAuthority: null as string | null,
+      source: "registry" as "runtime-override" | "env" | "registry" | "unconfigured",
+      isCustomOverride: false,
+    },
+    rpc: {} as unknown,
+    programImmutability: null as MockSolanaImmutability | null,
+    programImmutabilityByKey: {} as Record<string, MockSolanaImmutability>,
+    inspectProgram: async (_cluster: string, programId: string): Promise<MockSolanaImmutability> => ({
+      programId,
+      exists: true,
+      executable: true,
+      owner: null,
+      programDataAddress: null,
+      upgradeAuthority: null,
+      isImmutable: true,
+      rpcError: null,
+      checking: false,
+    }),
+    refreshProgramImmutability: async () => {},
+    solanaClockNow: null as bigint | null,
+    refreshSolanaClock: async () => {},
+    submitInstructions: async () => ({
+      signature: "",
+      confirmationStatus: "confirmed",
+      slot: null as bigint | null,
+    }),
+    solanaWallet: {
+      publicKey: null as string | null,
+      wallets: [] as unknown[],
+      selectedWalletId: null as string | null,
+      setSelectedWalletId: () => {},
+      isConnected: false,
+      isConnecting: false,
+      error: null as string | null,
+      connect: async () => null as string | null,
+      disconnect: async () => {},
+      signMessage: async () => ({
+        publicKey: "",
+        signature: new Uint8Array(),
+        signatureBase58: "",
+      }),
+      signAndSendTransaction: async () => "",
+    },
+  };
+  return {
+    state,
+    getContext: () => ({
+      ...state,
+      resolveDeploymentForCluster: (cluster: string) => ({
+        ...state.resolvedSolanaDeployment,
+        cluster,
+      }),
+    }),
+  };
+});
+
 const reactStateOverrides = vi.hoisted(() => ({
   queue: null as unknown[] | null,
 }));
@@ -164,8 +281,15 @@ vi.mock("lucide-react", () => ({
   Check: () => null,
   Copy: () => null,
   Loader2: () => null,
+  Plus: () => null,
   RefreshCw: () => null,
+  Search: () => null,
   Trash2: () => null,
+}));
+
+vi.mock("../components/solana/SolanaProvider", () => ({
+  useSolana: () => solanaMock.getContext(),
+  programImmutabilityKey: (cluster: string, programId: string) => `${cluster}:${programId}`,
 }));
 
 vi.mock("../components/hooks", () => ({
@@ -186,6 +310,7 @@ vi.mock("../components/Providers", async () => {
     reconcilePolledChainClock: providers.reconcilePolledChainClock,
     advanceChainClockTick: providers.advanceChainClockTick,
     useI18n: () => ({ locale: "en", setLocale: () => {}, dict }),
+    useSolana: () => solanaMock.getContext(),
     useDeploymentOverride: () => mockState.deploymentOverride,
     useChainTimestamp: (chainId?: number) => {
       mockState.chainTimestampCalls.push(chainId);
@@ -212,6 +337,98 @@ const CHAINLINK = addr("88");
 const ZERO = zeroAddress;
 
 const SIG = `0x${"ab".repeat(65)}` as Hex;
+
+const SOLANA_PROGRAM = "Bet1111111111111111111111111111111111111111";
+const SOLANA_ROGUE_PROGRAM = "H6ZhbAvc22DjNM981nLyHke2dQdnsLkAG3HBFAt6Cb9g";
+const SOLANA_POOL_PDA = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
+const SOLANA_MAKER = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+const SOLANA_CREATOR = "8qbHbw2BbbTHBW1sbeqakYXVKRQM8Ne7pLK7m6CVfeR";
+const SOLANA_BETTOR = "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8";
+const SOLANA_WALLET_A = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+const SOLANA_WALLET_B = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+const SOLANA_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const SOLANA_WITNESS = "GRdYT7N5ASgeXRXv46huhD7ssjuTxBMQnfRxbYGrrEmC";
+const SOLANA_UPGRADE_AUTHORITY = "5xznRdPFR2UJgfbTB99XSqUT1bC2XKddwNZGWRh7ijnE";
+const SOLANA_VERIFIED_FEED =
+  "0xff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace";
+const SOLANA_UNVERIFIED_FEED = `0x${"42".repeat(32)}`;
+const SOLANA_SSR_NOW = 1_000_000_000n;
+
+function makeSolanaKeypair(seed: number): { secretKey: Uint8Array; pubkey: string } {
+  const secretKey = new Uint8Array(32).fill(seed);
+  return { secretKey, pubkey: bytesToPubkey(ed25519.getPublicKey(secretKey)) };
+}
+
+function findButton(html: string, label: string): string {
+  const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+  const found = buttons.find((button) => button.includes(label));
+  expect(found, `button containing ${label}`).toBeDefined();
+  return found!;
+}
+
+function isButtonDisabled(buttonHtml: string): boolean {
+  const openTag = buttonHtml.slice(0, buttonHtml.indexOf(">") + 1);
+  return /\sdisabled(?:="[^"]*")?(?=[\s>])/.test(openTag);
+}
+
+function inputAfterLabel(html: string, label: string): string | null {
+  const marker = `>${label}</label>`;
+  const labelIndex = html.indexOf(marker);
+  if (labelIndex === -1) return null;
+  const rest = html.slice(labelIndex + marker.length);
+  const match = rest.match(/<input\b[^>]*>/);
+  return match ? match[0] : null;
+}
+
+function inputValue(inputHtml: string): string {
+  const match = inputHtml.match(/\bvalue="([^"]*)"/);
+  return match?.[1] ?? "";
+}
+
+function resetSolanaMock() {
+  const state = solanaMock.state;
+  state.chainFamily = "solana";
+  state.activeCluster = "devnet";
+  state.resolvedSolanaDeployment = {
+    cluster: "devnet",
+    programId: SOLANA_PROGRAM,
+    upgradeAuthority: null,
+    source: "registry",
+    isCustomOverride: false,
+  };
+  state.programImmutability = null;
+  state.programImmutabilityByKey = {};
+  state.solanaClockNow = SOLANA_SSR_NOW;
+  state.rpc = {};
+  state.solanaWallet = {
+    publicKey: SOLANA_WALLET_B,
+    wallets: [],
+    selectedWalletId: null,
+    setSelectedWalletId: () => {},
+    isConnected: true,
+    isConnecting: false,
+    error: null,
+    connect: async () => null,
+    disconnect: async () => {},
+    signMessage: async () => ({
+      publicKey: SOLANA_WALLET_B,
+      signature: new Uint8Array(64),
+      signatureBase58: "",
+    }),
+    signAndSendTransaction: async () => "",
+  };
+  state.inspectProgram = async (_cluster: string, programId: string) => ({
+    programId,
+    exists: true,
+    executable: true,
+    owner: BPF_UPGRADEABLE_LOADER_ID,
+    programDataAddress: null,
+    upgradeAuthority: null,
+    isImmutable: true,
+    rpcError: null,
+    checking: false,
+  });
+}
 
 describe("deep-link market routing", () => {
   it("routes explorer, desk views, and invalid miscellaneous queries", () => {
@@ -929,32 +1146,6 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     };
   }
 
-  function findButton(html: string, label: string): string {
-    const buttons = html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
-    const found = buttons.find((button) => button.includes(label));
-    expect(found, `button containing ${label}`).toBeDefined();
-    return found!;
-  }
-
-  function isButtonDisabled(buttonHtml: string): boolean {
-    const openTag = buttonHtml.slice(0, buttonHtml.indexOf(">") + 1);
-    return /\sdisabled(?:="[^"]*")?(?=[\s>])/.test(openTag);
-  }
-
-  function inputAfterLabel(html: string, label: string): string | null {
-    const marker = `>${label}</label>`;
-    const labelIndex = html.indexOf(marker);
-    if (labelIndex === -1) return null;
-    const rest = html.slice(labelIndex + marker.length);
-    const match = rest.match(/<input\b[^>]*>/);
-    return match ? match[0] : null;
-  }
-
-  function inputValue(inputHtml: string): string {
-    const match = inputHtml.match(/\bvalue="([^"]*)"/);
-    return match?.[1] ?? "";
-  }
-
   beforeEach(() => {
     mockState.account = { address: CONNECTED, isConnected: true, chainId: 8453 };
     mockState.deploymentOverride = {
@@ -1493,5 +1684,1038 @@ describe("CoreBetDetail and PoolDetail SSR wiring", () => {
     }
     expect(healthyHtml).not.toContain(dict.common.rpcError);
     expect(healthyHtml).toContain(dict.common.notFound);
+  });
+});
+
+describe("Solana deep-link market routing", () => {
+  const terms = encodeTermsPayload({
+    v: 1,
+    title: "Solana market",
+    outcomes: ["Yes", "No"],
+  });
+  const signer = makeSolanaKeypair(31);
+  const inviteMessage = formatSolanaPoolInviteMessage({
+    programId: SOLANA_PROGRAM,
+    poolPda: SOLANA_POOL_PDA,
+    createdSlot: 42n,
+    bettor: SOLANA_BETTOR,
+    deadline: 1_900_000_000n,
+  });
+  const signatureBytes = signSolanaOffchainMessage(signer.secretKey, inviteMessage);
+  const inviteSigHex = `0x${bytesToHex(signatureBytes)}`;
+  const inviteSigBase58 = encodeBase58(signatureBytes);
+
+  it("routes Solana explorer, desks, and invalid Solana views", () => {
+    expect(resolveMarketRoute("?family=solana")).toEqual({ view: "solana-explorer" });
+    expect(resolveMarketRoute("family=solana")).toEqual({ view: "solana-explorer" });
+    expect(resolveMarketRoute("?family=solana&view=core")).toEqual({
+      view: "solana-core-desk",
+    });
+    expect(resolveMarketRoute("?family=solana&view=pool")).toEqual({
+      view: "solana-pool-desk",
+    });
+    expect(resolveMarketRoute("?family=solana&view=unknown")).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+  });
+
+  it("routes valid core and pool links from buildSolanaMarketQuery preserving Base58 case", () => {
+    const coreQuery = buildSolanaMarketQuery({
+      cluster: "devnet",
+      kind: "core",
+      program: SOLANA_PROGRAM,
+      market: SOLANA_POOL_PDA,
+      payload: terms.payload,
+    });
+    const parsedCore = parseSolanaMarketQuery(coreQuery);
+    expect(parsedCore).not.toBeNull();
+    if (parsedCore) {
+      expect(parsedCore.family).toBe("solana");
+      expect(parsedCore.cluster).toBe("devnet");
+      expect(parsedCore.kind).toBe("core");
+      expect(parsedCore.program).toBe(SOLANA_PROGRAM);
+      expect(parsedCore.market).toBe(SOLANA_POOL_PDA);
+      expect(parsedCore.payload).toBe(terms.payload);
+    }
+    const coreRoute = resolveMarketRoute(coreQuery);
+    expect(coreRoute.view).toBe("solana-core-detail");
+    if (coreRoute.view === "solana-core-detail") {
+      expect(coreRoute.market).toEqual({
+        family: "solana",
+        cluster: "devnet",
+        kind: "core",
+        program: SOLANA_PROGRAM,
+        market: SOLANA_POOL_PDA,
+        payload: terms.payload,
+      });
+      expect(coreRoute.market.program).toBe(SOLANA_PROGRAM);
+      expect(coreRoute.market.market).toBe(SOLANA_POOL_PDA);
+    }
+    expect(resolveMarketRoute(new URLSearchParams(coreQuery))).toEqual(coreRoute);
+
+    for (const inviteSig of [inviteSigHex, inviteSigBase58]) {
+      const poolQuery = buildSolanaMarketQuery({
+        cluster: "mainnet-beta",
+        kind: "pool",
+        program: SOLANA_PROGRAM,
+        market: SOLANA_POOL_PDA,
+        payload: terms.payload,
+        inviteBettor: SOLANA_BETTOR,
+        inviteDeadline: 1_900_000_000n,
+        inviteSig,
+      });
+      const parsedPool = parseSolanaMarketQuery(poolQuery);
+      expect(parsedPool).not.toBeNull();
+      if (parsedPool) {
+        expect(parsedPool.program).toBe(SOLANA_PROGRAM);
+        expect(parsedPool.market).toBe(SOLANA_POOL_PDA);
+        expect(parsedPool.inviteBettor).toBe(SOLANA_BETTOR);
+        expect(parsedPool.inviteDeadline).toBe(1_900_000_000n);
+        expect(parsedPool.inviteSig).toBe(inviteSig);
+      }
+      const poolRoute = resolveMarketRoute(poolQuery);
+      expect(poolRoute.view).toBe("solana-pool-detail");
+      if (poolRoute.view === "solana-pool-detail") {
+        expect(poolRoute.market).toEqual({
+          family: "solana",
+          cluster: "mainnet-beta",
+          kind: "pool",
+          program: SOLANA_PROGRAM,
+          market: SOLANA_POOL_PDA,
+          payload: terms.payload,
+          inviteBettor: SOLANA_BETTOR,
+          inviteDeadline: 1_900_000_000n,
+          inviteSig,
+        });
+        expect(poolRoute.market.program).toBe(SOLANA_PROGRAM);
+        expect(poolRoute.market.market).toBe(SOLANA_POOL_PDA);
+        expect(poolRoute.market.inviteBettor).toBe(SOLANA_BETTOR);
+      }
+    }
+  });
+
+  it("fails closed on mixed, unknown, missing-family, and default-pubkey queries", () => {
+    expect(
+      resolveMarketRoute(
+        `?family=solana&chain=8453&kind=core&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      resolveMarketRoute(
+        `?family=evm&cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      resolveMarketRoute(
+        `?chain=8453&cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(resolveMarketRoute("?family=bitcoin")).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+    expect(
+      resolveMarketRoute(
+        `?cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(resolveMarketRoute("?cluster=devnet")).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+    expect(resolveMarketRoute(`?program=${SOLANA_PROGRAM}`)).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+    expect(resolveMarketRoute(`?market=${SOLANA_POOL_PDA}`)).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+    expect(
+      resolveMarketRoute(
+        `?family=solana&cluster=devnet&kind=core&program=${SYS_PROGRAM_ID}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      resolveMarketRoute(
+        `?family=solana&cluster=devnet&kind=pool&program=${SOLANA_PROGRAM}&market=${SYS_PROGRAM_ID}`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      parseSolanaMarketQuery(
+        `family=solana&cluster=devnet&kind=core&program=${SOLANA_PROGRAM}&market=${SYS_PROGRAM_ID}`,
+      ),
+    ).toBeNull();
+    expect(() =>
+      buildSolanaMarketQuery({
+        cluster: "devnet",
+        kind: "core",
+        program: SYS_PROGRAM_ID,
+        market: SOLANA_POOL_PDA,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      buildSolanaMarketQuery({
+        cluster: "devnet",
+        kind: "core",
+        program: SOLANA_PROGRAM,
+        market: SYS_PROGRAM_ID,
+      }),
+    ).toThrow(RangeError);
+  });
+});
+
+describe("Solana view security helpers", () => {
+  const dict = getDictionary("en");
+
+  it("resets the recipient ATA unconditionally when switching Wallet A to Wallet B", () => {
+    const ataA = deriveAssociatedTokenAddress(SOLANA_WALLET_A, SOLANA_MINT);
+    const ataB = deriveAssociatedTokenAddress(SOLANA_WALLET_B, SOLANA_MINT);
+    expect(ataA).not.toBe(ataB);
+
+    const initial = createSolanaRecipientAtaState(SOLANA_WALLET_A, SOLANA_MINT);
+    expect(initial.recipientTokenAccount).toBe(ataA);
+    expect(initial.derivedAta).toBe(ataA);
+    expect(initial.lastWallet).toBe(SOLANA_WALLET_A);
+    expect(initial.lastMint).toBe(SOLANA_MINT);
+
+    const edited = reduceSolanaRecipientAtaState(initial, {
+      type: "user-input",
+      value: SOLANA_BETTOR,
+    });
+    expect(edited.recipientTokenAccount).toBe(SOLANA_BETTOR);
+
+    const switched = reduceSolanaRecipientAtaState(edited, {
+      type: "context-changed",
+      connectedWallet: SOLANA_WALLET_B,
+      mint: SOLANA_MINT,
+    });
+    expect(switched.recipientTokenAccount).toBe(ataB);
+    expect(switched.derivedAta).toBe(ataB);
+    expect(switched.lastWallet).toBe(SOLANA_WALLET_B);
+    expect(switched.lastMint).toBe(SOLANA_MINT);
+    expect(switched.recipientTokenAccount).not.toBe(ataA);
+    expect(switched.recipientTokenAccount).not.toBe(SOLANA_BETTOR);
+
+    const preserved = reduceSolanaRecipientAtaState(edited, {
+      type: "context-changed",
+      connectedWallet: SOLANA_WALLET_A,
+      mint: SOLANA_MINT,
+    });
+    expect(preserved.recipientTokenAccount).toBe(SOLANA_BETTOR);
+
+    const reset = reduceSolanaRecipientAtaState(edited, { type: "reset-derived" });
+    expect(reset.recipientTokenAccount).toBe(ataA);
+
+    const disconnected = reduceSolanaRecipientAtaState(edited, {
+      type: "context-changed",
+      connectedWallet: null,
+      mint: SOLANA_MINT,
+    });
+    expect(disconnected.recipientTokenAccount).toBe("");
+    expect(disconnected.derivedAta).toBeNull();
+  });
+
+  it("blocks writes on unverified programs, unverified mainnet upgrades, and unverified Pyth feeds until acknowledged", () => {
+    const base = {
+      cluster: "devnet" as const,
+      programVerification: "canonical" as const,
+      unverifiedProgramAck: false,
+      programImmutability: null,
+      upgradeableProgramAck: false,
+      isPythResolver: false,
+      pythFeedVerified: true,
+      unverifiedPythAck: false,
+    };
+    expect(canWriteAgainstSolanaMarket(base)).toBe(true);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...base,
+        programVerification: "unverified-program",
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...base,
+        programVerification: "unverified-program",
+        unverifiedProgramAck: true,
+      }),
+    ).toBe(true);
+
+    const immutable: SolanaProgramImmutabilityStatus = {
+      programId: SOLANA_PROGRAM,
+      exists: true,
+      executable: true,
+      owner: BPF_UPGRADEABLE_LOADER_ID,
+      programDataAddress: deriveProgramDataAddress(SOLANA_PROGRAM),
+      upgradeAuthority: null,
+      isImmutable: true,
+      rpcError: null,
+      checking: false,
+    };
+    const mainnetBase = { ...base, cluster: "mainnet-beta" as const };
+    expect(canWriteAgainstSolanaMarket({ ...mainnetBase, programImmutability: null })).toBe(
+      false,
+    );
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: { ...immutable, checking: true },
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: { ...immutable, checking: true },
+        upgradeableProgramAck: true,
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: { ...immutable, rpcError: "rpc unavailable" },
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: { ...immutable, exists: false },
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: { ...immutable, executable: false },
+      }),
+    ).toBe(false);
+    expect(canWriteAgainstSolanaMarket({ ...mainnetBase, programImmutability: immutable })).toBe(
+      true,
+    );
+
+    const upgradeable: SolanaProgramImmutabilityStatus = {
+      ...immutable,
+      upgradeAuthority: SOLANA_UPGRADE_AUTHORITY,
+      isImmutable: false,
+    };
+    expect(
+      canWriteAgainstSolanaMarket({ ...mainnetBase, programImmutability: upgradeable }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...mainnetBase,
+        programImmutability: upgradeable,
+        upgradeableProgramAck: true,
+      }),
+    ).toBe(true);
+
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...base,
+        isPythResolver: true,
+        pythFeedVerified: false,
+      }),
+    ).toBe(false);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...base,
+        isPythResolver: true,
+        pythFeedVerified: false,
+        unverifiedPythAck: true,
+      }),
+    ).toBe(true);
+    expect(
+      canWriteAgainstSolanaMarket({
+        ...base,
+        isPythResolver: true,
+        pythFeedVerified: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("overrides creator terms with protocol-derived labels and prefixes unverified Pyth feeds", () => {
+    const baseConfig: PythConfig = {
+      feedId: SOLANA_VERIFIED_FEED,
+      targetPrice: 1000_00000000n,
+      expectedExpo: -8,
+      maxConf: 1000_00000000n,
+      mode: "ExpiryGte",
+      maxStaleness: 3600n,
+      touchChallengeWindow: 0n,
+    };
+    const adversarialTerms = ["ETH BELOW 1000", "ETH ABOVE 1000"];
+
+    const verifiedLabels = buildSolanaOutcomeLabels({
+      numOutcomes: 2,
+      resolver: { kind: "PythPrice", config: baseConfig },
+      termsOutcomes: adversarialTerms,
+      dict,
+    });
+    const verifiedDerived = derivePythOutcomeLabels(baseConfig, "ETH / USD", dict);
+    expect(verifiedLabels).toEqual([verifiedDerived.outcome1, verifiedDerived.outcome2]);
+    expect(verifiedLabels[0]).toContain("ETH / USD");
+    expect(verifiedLabels[0]).toContain("1000");
+    expect(verifiedLabels.join(" ")).not.toContain("ETH BELOW 1000");
+    expect(verifiedLabels.join(" ")).not.toContain("ETH ABOVE 1000");
+
+    const unverifiedConfig: PythConfig = {
+      ...baseConfig,
+      feedId: SOLANA_UNVERIFIED_FEED,
+    };
+    const feedSymbol = formatPythFeedSymbol(SOLANA_UNVERIFIED_FEED);
+    expect(feedSymbol.verified).toBe(false);
+    expect(feedSymbol.label.startsWith("0x424242")).toBe(true);
+    expect(feedSymbol.label).toContain("…");
+
+    const unverifiedLabels = buildSolanaOutcomeLabels({
+      numOutcomes: 2,
+      resolver: { kind: "PythPrice", config: unverifiedConfig },
+      termsOutcomes: adversarialTerms,
+      dict,
+    });
+    const unverifiedDerived = derivePythOutcomeLabels(
+      unverifiedConfig,
+      feedSymbol.label,
+      dict,
+    );
+    expect(unverifiedLabels).toEqual([
+      unverifiedDerived.outcome1,
+      unverifiedDerived.outcome2,
+    ]);
+    expect(unverifiedLabels[0]).toContain(feedSymbol.label);
+    expect(unverifiedLabels[1]).toContain(feedSymbol.label);
+    expect(unverifiedLabels.join(" ")).not.toContain("ETH BELOW 1000");
+    expect(unverifiedLabels.join(" ")).not.toContain("ETH ABOVE 1000");
+  });
+
+  it("verifies real Ed25519 PoolInvite signatures and rejects wrong bettor, expiry, and tampering", () => {
+    const gateSigner = makeSolanaKeypair(41);
+    const deadline = 1_900_000_000n;
+    const createdSlot = 42n;
+    const message = formatSolanaPoolInviteMessage({
+      programId: SOLANA_PROGRAM,
+      poolPda: SOLANA_POOL_PDA,
+      createdSlot,
+      bettor: SOLANA_BETTOR,
+      deadline,
+    });
+    const signature = signSolanaOffchainMessage(gateSigner.secretKey, message);
+    const base = {
+      programId: SOLANA_PROGRAM,
+      poolPda: SOLANA_POOL_PDA,
+      createdSlot,
+      gateSigner: gateSigner.pubkey,
+      connectedWallet: SOLANA_BETTOR,
+      inviteBettor: SOLANA_BETTOR,
+      inviteDeadline: deadline,
+      inviteSig: `0x${bytesToHex(signature)}`,
+      solanaClockNow: deadline - 1n,
+    };
+
+    const hexOk = preValidateSolanaPoolInvite(base);
+    expect(hexOk.ok).toBe(true);
+    if (hexOk.ok && hexOk.mode === "ed25519") {
+      expect(hexOk.bettor).toBe(SOLANA_BETTOR);
+      expect(hexOk.deadline).toBe(deadline);
+      expect(hexOk.signatureBytes).toEqual(signature);
+      expect(hexOk.messageUtf8).toBe(message);
+    }
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        inviteSig: encodeBase58(signature),
+      }).ok,
+    ).toBe(true);
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        solanaClockNow: deadline,
+      }).ok,
+    ).toBe(true);
+
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        connectedWallet: SOLANA_WALLET_B,
+      }),
+    ).toEqual({ ok: false, code: "wrong-bettor" });
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        inviteBettor: SOLANA_WALLET_B,
+      }),
+    ).toEqual({ ok: false, code: "wrong-bettor" });
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        solanaClockNow: deadline + 1n,
+      }),
+    ).toEqual({ ok: false, code: "expired" });
+    const tampered = new Uint8Array(signature);
+    tampered[0] ^= 0xff;
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        inviteSig: `0x${bytesToHex(tampered)}`,
+      }),
+    ).toEqual({ ok: false, code: "invalid-signature" });
+    expect(
+      preValidateSolanaPoolInvite({
+        ...base,
+        inviteDeadline: deadline + 1n,
+      }),
+    ).toEqual({ ok: false, code: "invalid-signature" });
+  });
+});
+
+describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
+  const dict = getDictionary("en");
+  const CORE_MARKET_PDA = deriveBetPda(SOLANA_PROGRAM, SOLANA_MAKER, 1n);
+  const CORE_VAULT_PDA = deriveBetVaultPda(SOLANA_PROGRAM, CORE_MARKET_PDA);
+  const POOL_MARKET_PDA = derivePoolPda(SOLANA_PROGRAM, SOLANA_CREATOR, 7n);
+  const POOL_VAULT_PDA = derivePoolVaultPda(SOLANA_PROGRAM, POOL_MARKET_PDA);
+  const ATA_A = deriveAssociatedTokenAddress(SOLANA_WALLET_A, SOLANA_MINT);
+  const ATA_B = deriveAssociatedTokenAddress(SOLANA_WALLET_B, SOLANA_MINT);
+
+  function makeImmutability(
+    overrides: Partial<SolanaProgramImmutabilityStatus> = {},
+  ): SolanaProgramImmutabilityStatus {
+    return {
+      programId: SOLANA_PROGRAM,
+      exists: true,
+      executable: true,
+      owner: BPF_UPGRADEABLE_LOADER_ID,
+      programDataAddress: deriveProgramDataAddress(SOLANA_PROGRAM),
+      upgradeAuthority: null,
+      isImmutable: true,
+      rpcError: null,
+      checking: false,
+      ...overrides,
+    };
+  }
+
+  function makeOutcomeArray(first: bigint, second: bigint): bigint[] {
+    return Array.from({ length: 32 }, (_, index) => {
+      if (index === 0) return first;
+      if (index === 1) return second;
+      return 0n;
+    });
+  }
+
+  function makeSocialResolver(): ResolverSpec {
+    return {
+      kind: "SocialMultisigInline",
+      config: {
+        witnesses: [SOLANA_WITNESS],
+        threshold: 1,
+        allowEarlyResolve: false,
+        forbidStakedWitness: true,
+      },
+    };
+  }
+
+  function makePythResolver(feedId: string): ResolverSpec {
+    return {
+      kind: "PythPrice",
+      config: {
+        feedId,
+        targetPrice: 1000_00000000n,
+        expectedExpo: -8,
+        maxConf: 1000_00000000n,
+        mode: "ExpiryGte",
+        maxStaleness: 3600n,
+        touchChallengeWindow: 0n,
+      },
+    };
+  }
+
+  function makeCoreBet(overrides: Partial<BetAccountData> = {}): BetAccountData {
+    return {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      finalOutcome: "Void",
+      makerClaimed: false,
+      takerClaimed: false,
+      betSeed: 1n,
+      createdSlot: 4242n,
+      createdAt: SOLANA_SSR_NOW - 1000n,
+      maker: SOLANA_MAKER,
+      taker: SYS_PROGRAM_ID,
+      mint: SOLANA_MINT,
+      vault: CORE_VAULT_PDA,
+      makerStake: 100_000n,
+      takerStake: 50_000n,
+      acceptDeadline: SOLANA_SSR_NOW + 1000n,
+      lockedAt: SOLANA_SSR_NOW - 500n,
+      expiry: SOLANA_SSR_NOW + 2000n,
+      resolveDeadline: SOLANA_SSR_NOW + 3000n,
+      termsHash: `0x${"11".repeat(32)}`,
+      makerMutualOutcome: 255,
+      makerMutualDeadline: 0n,
+      takerMutualOutcome: 255,
+      takerMutualDeadline: 0n,
+      resolver: makeSocialResolver(),
+      ...overrides,
+    };
+  }
+
+  function makePool(overrides: Partial<PoolAccountData> = {}): PoolAccountData {
+    return {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      numOutcomes: 2,
+      activeOutcomesCount: 2,
+      finalOutcome: 0,
+      poolSeed: 7n,
+      createdSlot: 9876n,
+      createdAt: SOLANA_SSR_NOW - 1000n,
+      creator: SOLANA_CREATOR,
+      mint: SOLANA_MINT,
+      vault: POOL_VAULT_PDA,
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: SOLANA_SSR_NOW + 1000n,
+      expiry: SOLANA_SSR_NOW + 2000n,
+      resolveDeadline: SOLANA_SSR_NOW + 3000n,
+      maxStakePerUser: 0n,
+      totalPool: 100_000n,
+      outcomePools: makeOutcomeArray(50_000n, 50_000n),
+      termsHash: `0x${"11".repeat(32)}`,
+      resolver: makeSocialResolver(),
+      ...overrides,
+    };
+  }
+
+  function makePosition(
+    overrides: Partial<PoolPositionAccountData> = {},
+  ): PoolPositionAccountData {
+    return {
+      bump: 255,
+      claimed: false,
+      pool: POOL_MARKET_PDA,
+      bettor: SOLANA_WALLET_B,
+      totalStake: 50_000n,
+      outcomeStakes: makeOutcomeArray(50_000n, 0n),
+      ...overrides,
+    };
+  }
+
+  function makeCoreMarket(
+    overrides: Partial<ParsedSolanaMarketQuery> = {},
+  ): ParsedSolanaMarketQuery {
+    return {
+      family: "solana",
+      cluster: "devnet",
+      kind: "core",
+      program: SOLANA_PROGRAM,
+      market: CORE_MARKET_PDA,
+      ...overrides,
+    };
+  }
+
+  function makePoolMarket(
+    overrides: Partial<ParsedSolanaMarketQuery> = {},
+  ): ParsedSolanaMarketQuery {
+    return {
+      family: "solana",
+      cluster: "devnet",
+      kind: "pool",
+      program: SOLANA_PROGRAM,
+      market: POOL_MARKET_PDA,
+      ...overrides,
+    };
+  }
+
+  function renderCore(market: ParsedSolanaMarketQuery, bet: BetAccountData): string {
+    return renderToStaticMarkup(
+      React.createElement(SolanaCoreBetDetail, { market, initialBet: bet }),
+    );
+  }
+
+  function renderPool(
+    market: ParsedSolanaMarketQuery,
+    pool: PoolAccountData,
+    position: PoolPositionAccountData = makePosition(),
+  ): string {
+    return renderToStaticMarkup(
+      React.createElement(SolanaPoolDetail, {
+        market,
+        initialPool: pool,
+        initialPosition: position,
+      }),
+    );
+  }
+
+  function warningCardHtml(html: string, title: string, endMarker: string): string {
+    const start = html.indexOf(title);
+    const end = start === -1 ? -1 : html.indexOf(endMarker, start);
+    expect(start, `warning card title ${title}`).toBeGreaterThanOrEqual(0);
+    expect(end, `warning card end ${endMarker}`).toBeGreaterThan(start);
+    return html.slice(start, end);
+  }
+
+  function renderedLabel(value: string): string {
+    return value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  beforeEach(() => {
+    resetSolanaMock();
+  });
+
+  it("renders provenance rows for initial Core and Pool accounts", () => {
+    const coreHtml = renderCore(makeCoreMarket(), makeCoreBet());
+    for (const label of [
+      dict.solana.program.programIdLabel,
+      dict.solana.program.marketPdaLabel,
+      dict.solana.program.vaultPdaLabel,
+      dict.solana.program.splMintLabel,
+      dict.solana.program.createdSlotLabel,
+    ]) {
+      expect(coreHtml).toContain(label);
+    }
+    expect(coreHtml).toContain(SOLANA_PROGRAM);
+    expect(coreHtml).toContain(CORE_MARKET_PDA);
+    expect(coreHtml).toContain(CORE_VAULT_PDA);
+    expect(coreHtml).toContain(SOLANA_MINT);
+    expect(coreHtml).toContain("4242");
+
+    const poolHtml = renderPool(makePoolMarket(), makePool(), makePosition());
+    for (const label of [
+      dict.solana.program.programIdLabel,
+      dict.solana.program.marketPdaLabel,
+      dict.solana.program.vaultPdaLabel,
+      dict.solana.program.splMintLabel,
+      dict.solana.program.createdSlotLabel,
+    ]) {
+      expect(poolHtml).toContain(label);
+    }
+    expect(poolHtml).toContain(SOLANA_PROGRAM);
+    expect(poolHtml).toContain(POOL_MARKET_PDA);
+    expect(poolHtml).toContain(POOL_VAULT_PDA);
+    expect(poolHtml).toContain(SOLANA_MINT);
+    expect(poolHtml).toContain("9876");
+  });
+
+  it("warns on rogue program Base58 and disables writes for Core and Pool", () => {
+    expect(SOLANA_ROGUE_PROGRAM).not.toBe(SOLANA_PROGRAM);
+    const coreHtml = renderCore(
+      makeCoreMarket({ program: SOLANA_ROGUE_PROGRAM }),
+      makeCoreBet(),
+    );
+    expect(coreHtml).toContain(dict.solana.warnings.unverifiedProgramTitle);
+    const coreWarning = warningCardHtml(
+      coreHtml,
+      dict.solana.warnings.unverifiedProgramTitle,
+      dict.solana.warnings.unverifiedProgramCheckbox,
+    );
+    expect(coreWarning).toContain(SOLANA_ROGUE_PROGRAM);
+    expect(coreWarning).toContain(SOLANA_PROGRAM);
+    expect(
+      isButtonDisabled(findButton(coreHtml, dict.solana.coreDetail.acceptAction)),
+    ).toBe(true);
+
+    const poolHtml = renderPool(
+      makePoolMarket({ program: SOLANA_ROGUE_PROGRAM }),
+      makePool({ status: "Resolved", finalOutcome: 1 }),
+      makePosition(),
+    );
+    expect(poolHtml).toContain(dict.solana.warnings.unverifiedProgramTitle);
+    const poolWarning = warningCardHtml(
+      poolHtml,
+      dict.solana.warnings.unverifiedProgramTitle,
+      dict.solana.warnings.unverifiedProgramCheckbox,
+    );
+    expect(poolWarning).toContain(SOLANA_ROGUE_PROGRAM);
+    expect(poolWarning).toContain(SOLANA_PROGRAM);
+    expect(
+      isButtonDisabled(findButton(poolHtml, dict.solana.poolDetail.claimAction)),
+    ).toBe(true);
+
+    // Positive controls: canonical devnet program enables otherwise-ready writes.
+    const canonicalCore = renderCore(makeCoreMarket(), makeCoreBet());
+    expect(canonicalCore).not.toContain(dict.solana.warnings.unverifiedProgramTitle);
+    expect(
+      isButtonDisabled(findButton(canonicalCore, dict.solana.coreDetail.acceptAction)),
+    ).toBe(false);
+    const canonicalPool = renderPool(
+      makePoolMarket(),
+      makePool({ status: "Resolved", finalOutcome: 1 }),
+      makePosition(),
+    );
+    expect(canonicalPool).not.toContain(dict.solana.warnings.unverifiedProgramTitle);
+    expect(
+      isButtonDisabled(findButton(canonicalPool, dict.solana.poolDetail.claimAction)),
+    ).toBe(false);
+  });
+
+  it("warns on mainnet upgrade authority and disables writes for Core and Pool", () => {
+    solanaMock.state.activeCluster = "mainnet-beta";
+    solanaMock.state.resolvedSolanaDeployment = {
+      cluster: "mainnet-beta",
+      programId: SOLANA_PROGRAM,
+      upgradeAuthority: null,
+      source: "registry",
+      isCustomOverride: false,
+    };
+    const upgradeable = makeImmutability({
+      upgradeAuthority: SOLANA_UPGRADE_AUTHORITY,
+      isImmutable: false,
+    });
+    solanaMock.state.programImmutability = upgradeable;
+    solanaMock.state.programImmutabilityByKey = {
+      [`mainnet-beta:${SOLANA_PROGRAM}`]: upgradeable,
+    };
+
+    const coreHtml = renderCore(
+      makeCoreMarket({ cluster: "mainnet-beta" }),
+      makeCoreBet(),
+    );
+    expect(coreHtml).toContain(dict.solana.warnings.upgradeableProgramTitle);
+    const coreWarning = warningCardHtml(
+      coreHtml,
+      dict.solana.warnings.upgradeableProgramTitle,
+      dict.solana.warnings.upgradeableProgramCheckbox,
+    );
+    expect(coreWarning).toContain(SOLANA_UPGRADE_AUTHORITY);
+    expect(
+      isButtonDisabled(findButton(coreHtml, dict.solana.coreDetail.acceptAction)),
+    ).toBe(true);
+
+    const poolHtml = renderPool(
+      makePoolMarket({ cluster: "mainnet-beta" }),
+      makePool({ status: "Resolved", finalOutcome: 1 }),
+      makePosition(),
+    );
+    expect(poolHtml).toContain(dict.solana.warnings.upgradeableProgramTitle);
+    const poolWarning = warningCardHtml(
+      poolHtml,
+      dict.solana.warnings.upgradeableProgramTitle,
+      dict.solana.warnings.upgradeableProgramCheckbox,
+    );
+    expect(poolWarning).toContain(SOLANA_UPGRADE_AUTHORITY);
+    expect(
+      isButtonDisabled(findButton(poolHtml, dict.solana.poolDetail.claimAction)),
+    ).toBe(true);
+  });
+
+  it("warns on unverified Pyth feeds and never renders adversarial terms outcomes", () => {
+    const terms = encodeTermsPayload({
+      v: 1,
+      title: "Adversarial Pyth market",
+      outcomes: ["ETH BELOW 1000", "ETH ABOVE 1000"],
+    });
+    const resolver = makePythResolver(SOLANA_UNVERIFIED_FEED);
+    const feedSymbol = formatPythFeedSymbol(SOLANA_UNVERIFIED_FEED);
+    const config = resolver.kind === "PythPrice" ? resolver.config : null;
+    expect(config).not.toBeNull();
+    const derived = derivePythOutcomeLabels(config!, feedSymbol.label, dict);
+
+    const coreMarket = parseSolanaMarketQuery(
+      buildSolanaMarketQuery({
+        cluster: "devnet",
+        kind: "core",
+        program: SOLANA_PROGRAM,
+        market: CORE_MARKET_PDA,
+        payload: terms.payload,
+      }),
+    );
+    expect(coreMarket).not.toBeNull();
+    const coreHtml = renderCore(
+      coreMarket!,
+      makeCoreBet({ resolver, termsHash: terms.termsHash }),
+    );
+    expect(coreHtml).toContain(dict.solana.warnings.unverifiedPythTitle);
+    expect(coreHtml).toContain(dict.solana.warnings.unverifiedPythBadge);
+    expect(coreHtml).toContain(SOLANA_UNVERIFIED_FEED);
+    expect(coreHtml).toContain(feedSymbol.label);
+    expect(coreHtml).toContain(renderedLabel(derived.outcome1));
+    expect(coreHtml).toContain(renderedLabel(derived.outcome2));
+    expect(coreHtml).not.toContain("ETH BELOW 1000");
+    expect(coreHtml).not.toContain("ETH ABOVE 1000");
+    expect(
+      isButtonDisabled(findButton(coreHtml, dict.solana.coreDetail.acceptAction)),
+    ).toBe(true);
+
+    const poolMarket = parseSolanaMarketQuery(
+      buildSolanaMarketQuery({
+        cluster: "devnet",
+        kind: "pool",
+        program: SOLANA_PROGRAM,
+        market: POOL_MARKET_PDA,
+        payload: terms.payload,
+      }),
+    );
+    expect(poolMarket).not.toBeNull();
+    const poolHtml = renderPool(
+      poolMarket!,
+      makePool({
+        status: "Resolved",
+        finalOutcome: 1,
+        resolver,
+        termsHash: terms.termsHash,
+      }),
+      makePosition(),
+    );
+    expect(poolHtml).toContain(dict.solana.warnings.unverifiedPythTitle);
+    expect(poolHtml).toContain(dict.solana.warnings.unverifiedPythBadge);
+    expect(poolHtml).toContain(SOLANA_UNVERIFIED_FEED);
+    expect(poolHtml).toContain(feedSymbol.label);
+    expect(poolHtml).toContain(renderedLabel(derived.outcome1));
+    expect(poolHtml).toContain(renderedLabel(derived.outcome2));
+    expect(poolHtml).not.toContain("ETH BELOW 1000");
+    expect(poolHtml).not.toContain("ETH ABOVE 1000");
+    expect(
+      isButtonDisabled(findButton(poolHtml, dict.solana.poolDetail.claimAction)),
+    ).toBe(true);
+  });
+
+  it("keeps manual userPayload inputs mounted across missing-payload and mismatch states", () => {
+    const missingCore = renderCore(
+      makeCoreMarket(),
+      makeCoreBet({ termsHash: `0x${"11".repeat(32)}` }),
+    );
+    expect(missingCore).toContain(dict.terms.verificationStates.missingPayload);
+    const missingCoreInput = inputAfterLabel(
+      missingCore,
+      dict.solana.coreDetail.manualPayloadLabel,
+    );
+    expect(missingCoreInput).not.toBeNull();
+    expect(missingCoreInput).toContain('type="text"');
+
+    const mismatchedPayload = encodeTermsPayload({ v: 1, title: "Other terms" }).payload;
+    const mismatchCore = renderCore(
+      makeCoreMarket({ payload: mismatchedPayload }),
+      makeCoreBet({ termsHash: `0x${"22".repeat(32)}` }),
+    );
+    expect(mismatchCore).toContain(dict.terms.verificationStates.mismatch);
+    const mismatchCoreInput = inputAfterLabel(
+      mismatchCore,
+      dict.solana.coreDetail.manualPayloadLabel,
+    );
+    expect(mismatchCoreInput).not.toBeNull();
+    expect(mismatchCoreInput).toContain('type="text"');
+
+    const missingPool = renderPool(
+      makePoolMarket(),
+      makePool({ termsHash: `0x${"11".repeat(32)}` }),
+      makePosition(),
+    );
+    expect(missingPool).toContain(dict.terms.verificationStates.missingPayload);
+    const missingPoolInput = inputAfterLabel(missingPool, dict.terms.payloadLabel);
+    expect(missingPoolInput).not.toBeNull();
+    expect(missingPoolInput).toContain('type="text"');
+
+    const mismatchPool = renderPool(
+      makePoolMarket({ payload: mismatchedPayload }),
+      makePool({ termsHash: `0x${"22".repeat(32)}` }),
+      makePosition(),
+    );
+    expect(mismatchPool).toContain(dict.terms.verificationStates.mismatch);
+    const mismatchPoolInput = inputAfterLabel(mismatchPool, dict.terms.payloadLabel);
+    expect(mismatchPoolInput).not.toBeNull();
+    expect(mismatchPoolInput).toContain('type="text"');
+  });
+
+  it("resets recipientTokenAccount inputs from Wallet A's derived ATA to Wallet B's derived ATA", () => {
+    expect(ATA_A).not.toBe(ATA_B);
+
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WALLET_A;
+    const cancelHtml = renderCore(
+      makeCoreMarket(),
+      makeCoreBet({ maker: SOLANA_WALLET_A, status: "Open" }),
+    );
+    const cancelInput = inputAfterLabel(cancelHtml, dict.solana.coreDetail.recipientLabel);
+    expect(cancelInput).not.toBeNull();
+    expect(inputValue(cancelInput!)).toBe(ATA_A);
+
+    const resolvedBet = makeCoreBet({
+      maker: SOLANA_WALLET_A,
+      status: "Resolved",
+      finalOutcome: "MakerWins",
+    });
+    const claimHtmlA = renderCore(makeCoreMarket(), resolvedBet);
+    const claimInputA = inputAfterLabel(claimHtmlA, dict.solana.coreDetail.recipientLabel);
+    expect(claimInputA).not.toBeNull();
+    expect(inputValue(claimInputA!)).toBe(ATA_A);
+
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WALLET_B;
+    const claimHtmlB = renderCore(makeCoreMarket(), resolvedBet);
+    const claimInputB = inputAfterLabel(claimHtmlB, dict.solana.coreDetail.recipientLabel);
+    expect(claimInputB).not.toBeNull();
+    expect(inputValue(claimInputB!)).toBe(ATA_B);
+    expect(inputValue(claimInputB!)).not.toBe(ATA_A);
+
+    const resolvedPool = makePool({ status: "Resolved", finalOutcome: 1 });
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WALLET_A;
+    const poolHtmlA = renderPool(
+      makePoolMarket(),
+      resolvedPool,
+      makePosition({ bettor: SOLANA_WALLET_A }),
+    );
+    const poolInputA = inputAfterLabel(
+      poolHtmlA,
+      dict.solana.wallet.recipientTokenAccount,
+    );
+    expect(poolInputA).not.toBeNull();
+    expect(inputValue(poolInputA!)).toBe(ATA_A);
+
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WALLET_B;
+    const poolHtmlB = renderPool(
+      makePoolMarket(),
+      resolvedPool,
+      makePosition({ bettor: SOLANA_WALLET_A }),
+    );
+    const poolInputB = inputAfterLabel(
+      poolHtmlB,
+      dict.solana.wallet.recipientTokenAccount,
+    );
+    expect(poolInputB).not.toBeNull();
+    expect(inputValue(poolInputB!)).toBe(ATA_B);
+    expect(inputValue(poolInputB!)).not.toBe(ATA_A);
+  });
+
+  it("reconciles a stale Wallet A recipient state to Wallet B's derived ATA during render", () => {
+    const resolvedPool = makePool({ status: "Resolved", finalOutcome: 1 });
+    const position = makePosition({ bettor: SOLANA_WALLET_A });
+    const staleRecipient = reduceSolanaRecipientAtaState(
+      createSolanaRecipientAtaState(SOLANA_WALLET_A, SOLANA_MINT),
+      { type: "user-input", value: SOLANA_BETTOR },
+    );
+    solanaMock.state.solanaWallet.publicKey = SOLANA_WALLET_B;
+    reactStateOverrides.queue = [
+      resolvedPool,
+      position,
+      false,
+      null,
+      0,
+      false,
+      false,
+      false,
+      null,
+      "",
+      1,
+      "",
+      null,
+      null,
+      null,
+      staleRecipient,
+    ];
+    let html: string;
+    try {
+      html = renderPool(makePoolMarket(), resolvedPool, position);
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    const input = inputAfterLabel(html, dict.solana.wallet.recipientTokenAccount);
+    expect(input).not.toBeNull();
+    expect(inputValue(input!)).toBe(ATA_B);
+    expect(inputValue(input!)).not.toBe(ATA_A);
+    expect(inputValue(input!)).not.toBe(SOLANA_BETTOR);
   });
 });
