@@ -18,8 +18,19 @@ import {
 } from "../../lib/links";
 import { formatTokenAmount } from "../../lib/math";
 import {
+  getCachedTermsPayload,
+  publishTermsToCompanion,
+  resolveTermsForMarket,
+} from "../../lib/terms-store";
+import {
+  buildSolanaTicketMarketKey,
+  fetchTicketsFromRelay,
+  publishTicketToRelay,
+} from "../../lib/ticket-relay";
+import {
   MUTUAL_OUTCOME_NONE,
   SYS_PROGRAM_ID,
+  WSOL_DECIMALS,
   buildAcceptBetInstruction,
   buildApproveMutualResolveBetInstruction,
   buildCancelBetInstruction,
@@ -34,12 +45,16 @@ import {
   encodeBase58,
   formatSolanaMutualResolveMessage,
   hexToBytes,
+  isNativeSolMint,
   parseSolanaMutualSignatureTicket,
   parseSolanaPubkey,
+  planWsolClaimInstructions,
+  planWsolFundingInstructions,
   serializeSolanaMutualSignatureTicket,
   verifySolanaMutualSignatureTicket,
   SolanaRpcClient,
   type BetAccountData,
+  type SolanaInstruction,
   type SolanaMutualSignatureTicket,
 } from "../../solana/index";
 import {
@@ -49,6 +64,7 @@ import {
   timestampToDateTimeLocal,
 } from "../guards";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   CopyButton,
@@ -65,11 +81,14 @@ import {
 } from "../ui";
 import * as SolanaProviderModule from "./SolanaProvider";
 import { programImmutabilityKey, useSolana } from "./SolanaProvider";
+import { SolanaOptimisticStudio } from "./SolanaOptimisticStudio";
 import { SolanaPythStudio } from "./SolanaPythStudio";
 import {
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
   createSolanaRecipientAtaState,
+  isLegacyMarketProgram,
+  readWsolFundingContext,
   reduceSolanaRecipientAtaState,
   selectSplFundingTokenAccount,
   useSplMintState,
@@ -168,7 +187,21 @@ function termsStorageKey(market: ParsedSolanaMarketQuery): string {
   })}`;
 }
 
-function readStoredPayload(market: ParsedSolanaMarketQuery): string | null {
+function readStoredPayload(
+  market: ParsedSolanaMarketQuery,
+  termsHash?: string | null,
+): string | null {
+  const storageKey = solanaMarketStorageKey({
+    family: "solana",
+    cluster: market.cluster,
+    kind: market.kind,
+    program: market.program,
+    market: market.market,
+  });
+  if (termsHash) {
+    const cached = getCachedTermsPayload(termsHash, storageKey);
+    if (cached) return cached;
+  }
   if (market.payload) return null;
   try {
     const storage =
@@ -306,6 +339,7 @@ function SolanaCoreBetDetailContent({
   const { dict } = useI18n();
   const {
     activeCluster,
+    rpc,
     programImmutability,
     programImmutabilityByKey,
     resolveDeploymentForCluster,
@@ -314,6 +348,7 @@ function SolanaCoreBetDetailContent({
     solanaWallet,
     submitInstructions,
   } = useSolana();
+  const { companionUrl, ipfsGatewayUrl } = useRuntimeEndpoints();
 
   const { clockNow } = useSolanaClockSafe(market.cluster);
   const solanaPublicKey = solanaWallet?.publicKey ?? null;
@@ -324,7 +359,7 @@ function SolanaCoreBetDetailContent({
   const [unverifiedPythAck, setUnverifiedPythAck] = useState(false);
   const [userPayload, setUserPayload] = useState("");
   const [savedPayload, setSavedPayload] = useState<string | null>(() =>
-    readStoredPayload(market),
+    readStoredPayload(market, bet.termsHash),
   );
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -341,6 +376,33 @@ function SolanaCoreBetDetailContent({
   const [signedTicketJson, setSignedTicketJson] = useState<string | null>(null);
   const [mutualSigning, setMutualSigning] = useState(false);
   const [ticketError, setTicketError] = useState<string | null>(null);
+  const [acceptNativeSol, setAcceptNativeSol] = useState(true);
+  const [cancelUnwrapWsol, setCancelUnwrapWsol] = useState(true);
+  const [claimUnwrapWsol, setClaimUnwrapWsol] = useState(true);
+  const [recoveredTerms, setRecoveredTerms] = useState<{
+    payload: string;
+    source: "cache" | "companion" | "ipfs";
+  } | null>(() => {
+    if (market.payload) return null;
+    const cached = getCachedTermsPayload(
+      bet.termsHash,
+      solanaMarketStorageKey({
+        family: "solana",
+        cluster: market.cluster,
+        kind: market.kind,
+        program: market.program,
+        market: market.market,
+      }),
+    );
+    return cached ? { payload: cached, source: "cache" } : null;
+  });
+  const [termsPublishBusy, setTermsPublishBusy] = useState(false);
+  const [termsPublishNotice, setTermsPublishNotice] = useState<string | null>(
+    null,
+  );
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayNotice, setRelayNotice] = useState<string | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
 
   const cancelRecipient = useRecipientAtaState(solanaPublicKey, bet.mint);
   const claimRecipient = useRecipientAtaState(solanaPublicKey, bet.mint);
@@ -351,12 +413,16 @@ function SolanaCoreBetDetailContent({
     setUpgradeableProgramAck(false);
     setUnverifiedPythAck(false);
     setUserPayload("");
-    setSavedPayload(readStoredPayload(market));
+    setSavedPayload(readStoredPayload(market, bet.termsHash));
+    setRecoveredTerms(null);
+    setTermsPublishNotice(null);
     setMakerTicket(null);
     setTakerTicket(null);
     setMutualTicketText("");
     setSignedTicketJson(null);
     setTicketError(null);
+    setRelayNotice(null);
+    setRelayError(null);
     setActionError(null);
     setActionSuccess(null);
     // Reset only when the market identity changes.
@@ -427,7 +493,7 @@ function SolanaCoreBetDetailContent({
   const effectivePayload =
     userPayload.trim() !== ""
       ? userPayload.trim()
-      : rawUrlPayload ?? savedPayload;
+      : rawUrlPayload ?? recoveredTerms?.payload ?? savedPayload;
   const termsVerification = useMemo(
     () => verifyTermsPayload(effectivePayload, bet.termsHash as `0x${string}`),
     [effectivePayload, bet.termsHash],
@@ -437,6 +503,74 @@ function SolanaCoreBetDetailContent({
     status: termsVerification.status,
     userPayload,
   });
+  const legacyMarketKey = solanaMarketStorageKey({
+    family: "solana",
+    cluster: market.cluster,
+    kind: market.kind,
+    program: market.program,
+    market: market.market,
+  });
+  const recoveryNotice =
+    recoveredTerms !== null && effectivePayload === recoveredTerms.payload
+      ? recoveredTerms.source === "cache"
+        ? dict.v11.termsRecoveredFromCache
+        : recoveredTerms.source === "companion"
+          ? dict.v11.termsRecoveredFromCompanion
+          : dict.v11.termsRecoveredFromIpfs
+      : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    const expectedHash = bet.termsHash;
+    const cached = getCachedTermsPayload(expectedHash, legacyMarketKey);
+    if (cached && !rawUrlPayload && userPayload.trim() === "") {
+      setRecoveredTerms({ payload: cached, source: "cache" });
+    }
+    void (async () => {
+      try {
+        const result = await resolveTermsForMarket({
+          onchainTermsHash: expectedHash,
+          urlPayload: rawUrlPayload,
+          manualPayload: userPayload.trim() !== "" ? userPayload : null,
+          legacyMarketKey,
+          cidHint: market.cid ?? null,
+          companionUrl,
+          ipfsGatewayUrl,
+        });
+        if (cancelled) return;
+        if (
+          result.status === "verified" &&
+          result.payload &&
+          (result.source === "cache" ||
+            result.source === "companion" ||
+            result.source === "ipfs")
+        ) {
+          setRecoveredTerms({
+            payload: result.payload,
+            source: result.source,
+          });
+        }
+      } catch {
+        // Best-effort recovery; direct URL/manual verification stays authoritative.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    bet.termsHash,
+    market.cluster,
+    market.kind,
+    market.program,
+    market.market,
+    market.payload,
+    market.cid,
+    userPayload,
+    companionUrl,
+    ipfsGatewayUrl,
+    legacyMarketKey,
+    rawUrlPayload,
+  ]);
 
   const termsStatusLabel =
     termsVerification.status === "verified"
@@ -479,7 +613,13 @@ function SolanaCoreBetDetailContent({
       ? dict.solana.witness.inlineTitle
       : bet.resolver.kind === "SocialMultisigSet"
         ? dict.solana.witness.setTitle
-        : dict.solana.pyth.title;
+        : bet.resolver.kind === "OptimisticBond"
+          ? dict.resolvers.optimisticBond.title
+          : dict.solana.pyth.title;
+  const optimisticResolver =
+    bet.resolver.kind === "OptimisticBond" ? bet.resolver : null;
+  const legacyProgram = isLegacyMarketProgram(market.program, marketDeployment);
+  const isNativeMint = isNativeSolMint(bet.mint);
 
   const liveDecimals =
     !mintState.isLoading &&
@@ -538,14 +678,23 @@ function SolanaCoreBetDetailContent({
     );
   }, [connected, mintState.accounts, derivedTakerAta, bet.takerStake]);
 
+  const useNativeSolForAccept = isNativeMint && acceptNativeSol;
   const takerTokenAccount = useMemo(() => {
     if (connected === null) return null;
+    if (useNativeSolForAccept) return derivedTakerAta;
     if (mintState.totalAmount !== null) return takerFundingAccount;
     return takerFundingAccount ?? derivedTakerAta;
-  }, [connected, mintState.totalAmount, takerFundingAccount, derivedTakerAta]);
+  }, [
+    connected,
+    useNativeSolForAccept,
+    mintState.totalAmount,
+    takerFundingAccount,
+    derivedTakerAta,
+  ]);
 
   const takerFundingInsufficient =
     connected !== null &&
+    !useNativeSolForAccept &&
     mintState.totalAmount !== null &&
     !mintState.isLoading &&
     mintState.error === null &&
@@ -596,6 +745,31 @@ function SolanaCoreBetDetailContent({
     claimRecipient.recipientTokenAccount,
     bet.vault,
   );
+  const cancelRecipientIsOwnWsolAta =
+    isNativeMint &&
+    cancelRecipientCheck.parsed !== null &&
+    cancelRecipient.derivedAta !== null &&
+    cancelRecipientCheck.parsed === cancelRecipient.derivedAta;
+  const effectiveCancelUnwrap =
+    isNativeMint && cancelUnwrapWsol && cancelRecipientIsOwnWsolAta;
+  const claimRecipientIsOwnWsolAta =
+    isNativeMint &&
+    claimRecipientCheck.parsed !== null &&
+    claimRecipient.derivedAta !== null &&
+    claimRecipientCheck.parsed === claimRecipient.derivedAta;
+  const effectiveClaimUnwrap =
+    isNativeMint && claimUnwrapWsol && claimRecipientIsOwnWsolAta;
+  const mutualMarketKey = (() => {
+    try {
+      return buildSolanaTicketMarketKey(
+        market.cluster,
+        market.program,
+        market.market,
+      );
+    } catch {
+      return null;
+    }
+  })();
 
   const claimRole: "maker" | "taker" | null =
     connected === null
@@ -739,21 +913,84 @@ function SolanaCoreBetDetailContent({
     !mutualDeadlineReady;
   const timeoutDisabled = !writeAllowed || !connected || pendingAction !== null;
 
+  const handlePublishTerms = async () => {
+    if (
+      !companionUrl ||
+      !effectivePayload ||
+      termsVerification.status !== "verified"
+    ) {
+      return;
+    }
+    setTermsPublishBusy(true);
+    setTermsPublishNotice(null);
+    try {
+      const ok = await publishTermsToCompanion({
+        companionUrl,
+        payload: effectivePayload,
+        termsHash: bet.termsHash,
+      });
+      setTermsPublishNotice(
+        ok ? dict.solana.tx.success : dict.common.rpcError,
+      );
+    } catch (error) {
+      setTermsPublishNotice(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setTermsPublishBusy(false);
+    }
+  };
+
   const handleAccept = async () => {
     setActionError(null);
     setActionSuccess(null);
     if (acceptDisabled || connected === null || takerTokenAccount === null) return;
     setPendingAction("accept");
     try {
+      let acceptTokenAccount: string | null = takerTokenAccount;
+      let wsolPrefix: SolanaInstruction[] = [];
+      if (useNativeSolForAccept) {
+        const context = await readWsolFundingContext(rpc, connected, {
+          existingAccounts: mintState.accounts,
+        });
+        if (context === null) {
+          setActionError(dict.common.rpcError);
+          return;
+        }
+        const plan = planWsolFundingInstructions({
+          owner: connected,
+          requiredAmount: bet.takerStake,
+          existingAtaBalance: context.existingAtaBalance,
+          nativeLamportsBalance: context.nativeLamportsBalance,
+          ataExists: context.ataExists,
+        });
+        if (!plan.ok) {
+          setActionError(
+            formatTemplate(dict.errors.ERC20InsufficientBalance, {
+              sender: connected,
+              balance: formatTokenAmount(
+                context.nativeLamportsBalance,
+                WSOL_DECIMALS,
+              ),
+              needed: formatTokenAmount(plan.neededLamports, WSOL_DECIMALS),
+            }),
+          );
+          return;
+        }
+        acceptTokenAccount = plan.ata;
+        wsolPrefix = [...plan.instructions];
+      }
+      if (acceptTokenAccount === null) return;
       await submitInstructions(
         [
+          ...wsolPrefix,
           buildAcceptBetInstruction({
             programId: market.program,
             taker: connected,
             betPda: market.market,
             vaultPda: bet.vault,
             mint: bet.mint,
-            takerTokenAccount,
+            takerTokenAccount: acceptTokenAccount,
           }),
         ],
         { cluster: market.cluster },
@@ -780,20 +1017,24 @@ function SolanaCoreBetDetailContent({
     }
     setPendingAction("cancel");
     try {
-      await submitInstructions(
-        [
-          buildCancelBetInstruction({
-            programId: market.program,
-            maker: connected,
-            betPda: market.market,
-            vaultAuthPda,
-            vaultPda: bet.vault,
-            mint: bet.mint,
+      const cancelIx = buildCancelBetInstruction({
+        programId: market.program,
+        maker: connected,
+        betPda: market.market,
+        vaultAuthPda,
+        vaultPda: bet.vault,
+        mint: bet.mint,
+        recipientTokenAccount: cancelRecipientCheck.parsed,
+      });
+      const instructions = isNativeMint
+        ? planWsolClaimInstructions({
+            claimant: connected,
             recipientTokenAccount: cancelRecipientCheck.parsed,
-          }),
-        ],
-        { cluster: market.cluster },
-      );
+            unwrapToNativeSol: effectiveCancelUnwrap,
+            claimInstruction: cancelIx,
+          }).instructions
+        : [cancelIx];
+      await submitInstructions(instructions, { cluster: market.cluster });
       setActionSuccess(dict.solana.coreDetail.cancelSuccess);
       refreshBet();
     } catch (error) {
@@ -816,20 +1057,24 @@ function SolanaCoreBetDetailContent({
     }
     setPendingAction("claim");
     try {
-      await submitInstructions(
-        [
-          buildClaimBetInstruction({
-            programId: market.program,
+      const claimIx = buildClaimBetInstruction({
+        programId: market.program,
+        claimant: connected,
+        betPda: market.market,
+        vaultAuthPda,
+        vaultPda: bet.vault,
+        mint: bet.mint,
+        recipientTokenAccount: claimRecipientCheck.parsed,
+      });
+      const instructions = isNativeMint
+        ? planWsolClaimInstructions({
             claimant: connected,
-            betPda: market.market,
-            vaultAuthPda,
-            vaultPda: bet.vault,
-            mint: bet.mint,
             recipientTokenAccount: claimRecipientCheck.parsed,
-          }),
-        ],
-        { cluster: market.cluster },
-      );
+            unwrapToNativeSol: effectiveClaimUnwrap,
+            claimInstruction: claimIx,
+          }).instructions
+        : [claimIx];
+      await submitInstructions(instructions, { cluster: market.cluster });
       setActionSuccess(dict.solana.coreDetail.claimSuccess);
       refreshBet();
     } catch (error) {
@@ -985,6 +1230,109 @@ function SolanaCoreBetDetailContent({
       setMutualTicketText("");
     } catch {
       setTicketError(dict.errors.solana.InvalidSignature);
+    }
+  };
+
+  const handlePublishMutualTicket = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    const rawTicket =
+      signedTicketJson ??
+      (makerTicket !== null
+        ? serializeSolanaMutualSignatureTicket(makerTicket)
+        : takerTicket !== null
+          ? serializeSolanaMutualSignatureTicket(takerTicket)
+          : null);
+    if (!companionUrl || rawTicket === null || mutualMarketKey === null) return;
+    setRelayBusy(true);
+    try {
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "solana-mutual-resolve",
+        marketKey: mutualMarketKey,
+        rawTicket,
+      });
+      setRelayNotice(ok ? dict.solana.tx.success : dict.common.rpcError);
+    } catch (error) {
+      setRelayError(decodeSolanaOpenBetError(error, dict, market.program));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleFetchMutualTickets = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    if (!companionUrl || mutualMarketKey === null) return;
+    setRelayBusy(true);
+    try {
+      const rawTickets = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "solana-mutual-resolve",
+        marketKey: mutualMarketKey,
+        verifyTicket: (rawTicket) => {
+          try {
+            const ticket = parseSolanaMutualSignatureTicket(rawTicket);
+            if (!verifySolanaMutualSignatureTicket(ticket)) return false;
+            if (
+              ticket.programId !== market.program ||
+              ticket.bet !== market.market ||
+              BigInt(ticket.createdSlot) !== bet.createdSlot ||
+              ticket.outcome !== mutualOutcome ||
+              mutualDeadlineTs === null ||
+              BigInt(ticket.deadline) !== mutualDeadlineTs
+            ) {
+              return false;
+            }
+            return (
+              ticket.signer === bet.maker ||
+              (bet.taker !== SYS_PROGRAM_ID && ticket.signer === bet.taker)
+            );
+          } catch {
+            return false;
+          }
+        },
+      });
+      let nextMaker = makerTicket;
+      let nextTaker = takerTicket;
+      let count = 0;
+      for (const rawTicket of rawTickets) {
+        try {
+          const ticket = parseSolanaMutualSignatureTicket(rawTicket);
+          if (!verifySolanaMutualSignatureTicket(ticket)) continue;
+          if (
+            ticket.programId !== market.program ||
+            ticket.bet !== market.market ||
+            BigInt(ticket.createdSlot) !== bet.createdSlot ||
+            ticket.outcome !== mutualOutcome ||
+            mutualDeadlineTs === null ||
+            BigInt(ticket.deadline) !== mutualDeadlineTs
+          ) {
+            continue;
+          }
+          if (ticket.signer === bet.maker) {
+            nextMaker = ticket;
+            count += 1;
+          } else if (
+            bet.taker !== SYS_PROGRAM_ID &&
+            ticket.signer === bet.taker
+          ) {
+            nextTaker = ticket;
+            count += 1;
+          }
+        } catch {
+          // Ignore malformed relay entries after local verification.
+        }
+      }
+      setMakerTicket(nextMaker);
+      setTakerTicket(nextTaker);
+      setRelayNotice(
+        formatTemplate(dict.v11.relaySyncedCount, { count }),
+      );
+    } catch (error) {
+      setRelayError(decodeSolanaOpenBetError(error, dict, market.program));
+    } finally {
+      setRelayBusy(false);
     }
   };
 
@@ -1194,10 +1542,33 @@ function SolanaCoreBetDetailContent({
       <Card
         title={dict.solana.coreDetail.termsTitle}
         description={dict.solana.coreDetail.termsDescription}
-        badge={<StatusPill>{termsStatusLabel}</StatusPill>}
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill>{termsStatusLabel}</StatusPill>
+            {recoveryNotice ? <StatusPill>{recoveryNotice}</StatusPill> : null}
+          </div>
+        }
       >
         <div className="space-y-3">
           <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
+          {companionUrl &&
+          effectivePayload &&
+          termsVerification.status === "verified" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePublishTerms()}
+                disabled={termsPublishBusy}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {termsPublishBusy ? <Spinner /> : null}
+                {dict.v11.publishTermsAction}
+              </button>
+              {termsPublishNotice ? (
+                <span className="text-xs">{termsPublishNotice}</span>
+              ) : null}
+            </div>
+          ) : null}
           {showPayloadInput ? (
             <Field label={dict.solana.coreDetail.manualPayloadLabel}>
               <div className="flex items-center gap-2">
@@ -1334,6 +1705,28 @@ function SolanaCoreBetDetailContent({
         </dl>
       </Card>
 
+      {optimisticResolver ? (
+        <SolanaOptimisticStudio
+          cluster={market.cluster}
+          programId={market.program}
+          marketKind="Core"
+          marketPda={market.market}
+          marketVaultPda={bet.vault}
+          createdSlot={bet.createdSlot}
+          marketStatus={bet.status}
+          mint={bet.mint}
+          mintDecimals={liveDecimals}
+          numOutcomes={2}
+          outcomeLabels={outcomeLabels}
+          observationStart={bet.lockedAt}
+          expiry={bet.expiry}
+          resolveDeadline={bet.resolveDeadline}
+          config={optimisticResolver.config}
+          writeAllowed={writeAllowed && !legacyProgram}
+          onUpdated={refreshBet}
+        />
+      ) : null}
+
       {isOpen && isMaker ? (
         <Card
           title={dict.solana.coreDetail.cancelTitle}
@@ -1370,6 +1763,20 @@ function SolanaCoreBetDetailContent({
                 cancelRecipient.derivedAta ?? dict.common.none
               }`}
             </p>
+            {isNativeMint ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={effectiveCancelUnwrap}
+                  disabled={!cancelRecipientIsOwnWsolAta}
+                  onChange={(event) =>
+                    setCancelUnwrapWsol(event.target.checked)
+                  }
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.v11.unwrapWsolLabel}</span>
+              </label>
+            ) : null}
             <button
               type="button"
               onClick={() => void handleCancel()}
@@ -1400,6 +1807,17 @@ function SolanaCoreBetDetailContent({
             ) : null}
             {takerInsufficientBalanceMessage ? (
               <InlineAlert tone="plain">{takerInsufficientBalanceMessage}</InlineAlert>
+            ) : null}
+            {isNativeMint ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={acceptNativeSol}
+                  onChange={(event) => setAcceptNativeSol(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.v11.useNativeSolLabel}</span>
+              </label>
             ) : null}
             <button
               type="button"
@@ -1542,6 +1960,39 @@ function SolanaCoreBetDetailContent({
                   </button>
                 </div>
                 {ticketError ? <InlineAlert tone="plain">{ticketError}</InlineAlert> : null}
+                <div className="space-y-2 border border-[var(--border)] p-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handlePublishMutualTicket()}
+                      disabled={
+                        relayBusy ||
+                        companionUrl === null ||
+                        (signedTicketJson === null &&
+                          makerTicket === null &&
+                          takerTicket === null)
+                      }
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {relayBusy ? <Spinner /> : null}
+                      {dict.v11.publishToRelayAction}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchMutualTickets()}
+                      disabled={relayBusy || companionUrl === null}
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {dict.v11.fetchFromRelayAction}
+                    </button>
+                  </div>
+                  {relayNotice ? (
+                    <InlineAlert tone="plain">{relayNotice}</InlineAlert>
+                  ) : null}
+                  {relayError ? (
+                    <InlineAlert tone="plain">{relayError}</InlineAlert>
+                  ) : null}
+                </div>
                 <dl>
                   <DataRow label={dict.solana.coreDetail.makerLabel}>
                     {makerTicketValid
@@ -1558,7 +2009,11 @@ function SolanaCoreBetDetailContent({
             </div>
           </Card>
 
-          {clockNow !== null && clockNow <= bet.resolveDeadline ? (
+          {(bet.resolver.kind === "PythPrice" ||
+            bet.resolver.kind === "SocialMultisigInline" ||
+            bet.resolver.kind === "SocialMultisigSet") &&
+          clockNow !== null &&
+          clockNow <= bet.resolveDeadline ? (
             <div className="space-y-3">
               <div>
                 <h2 className="text-base font-semibold tracking-tight">
@@ -1692,6 +2147,20 @@ function SolanaCoreBetDetailContent({
                 claimRecipient.derivedAta ?? dict.common.none
               }`}
             </p>
+            {isNativeMint ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={effectiveClaimUnwrap}
+                  disabled={!claimRecipientIsOwnWsolAta}
+                  onChange={(event) =>
+                    setClaimUnwrapWsol(event.target.checked)
+                  }
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.v11.unwrapWsolLabel}</span>
+              </label>
+            ) : null}
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
             ) : null}

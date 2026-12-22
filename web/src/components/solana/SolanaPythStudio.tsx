@@ -23,9 +23,16 @@ import {
   type PythConfig,
 } from "../../solana/codecs";
 import { decodeSolanaOpenBetError } from "../../solana/errors";
+import {
+  discoverOnChainPythPriceUpdates,
+  fetchHermesLatestPriceUpdate,
+  fetchHermesTimestampPriceUpdate,
+  selectBestPythAccountForMarket,
+} from "../../solana/hermes";
 import { SolanaRpcClient } from "../../solana/rpc";
 import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   DataRow,
@@ -182,6 +189,7 @@ export function SolanaPythStudio({
   cluster,
 }: SolanaPythStudioProps) {
   const { dict } = useI18n();
+  const { pythHermesUrl } = useRuntimeEndpoints();
   const solana = useSolana();
   const { rpc, submitInstructions, solanaWallet, activeCluster } = solana;
   const targetCluster = cluster ?? activeCluster;
@@ -201,6 +209,11 @@ export function SolanaPythStudio({
   const [txError, setTxError] = useState<string | null>(null);
   const [txSuccess, setTxSuccess] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [hermesChecking, setHermesChecking] = useState(false);
+  const [hermesError, setHermesError] = useState<string | null>(null);
+  const [hermesNotice, setHermesNotice] = useState<string | null>(null);
   const inspectSeqRef = useRef(0);
   const latestInputPubkeyRef = useRef<string | null>(null);
 
@@ -336,6 +349,134 @@ export function SolanaPythStudio({
       if (seq === inspectSeqRef.current) {
         setInspecting(false);
       }
+    }
+  };
+
+  const handleDiscover = async () => {
+    setDiscoverError(null);
+    setInspectError(null);
+    setTxError(null);
+    setTxSuccess(false);
+    setDiscovering(true);
+    try {
+      const hints = priceUpdateAccount.trim() ? [priceUpdateAccount] : [];
+      const result = await discoverOnChainPythPriceUpdates(
+        clusterRpc,
+        config.feedId,
+        { hints },
+      );
+      const criteria = isTouchMode
+        ? {
+            purpose: "touch" as const,
+            feedId: config.feedId,
+            expectedExpo: config.expectedExpo,
+            maxConf: config.maxConf,
+            targetPrice: config.targetPrice,
+            mode: config.mode,
+            observationStart,
+            expiry,
+          }
+        : {
+            purpose: "expiry" as const,
+            feedId: config.feedId,
+            expectedExpo: config.expectedExpo,
+            maxConf: config.maxConf,
+            expiry,
+            maxStaleness: config.maxStaleness,
+          };
+      let best = selectBestPythAccountForMarket(result.accounts, criteria);
+      if (best === null) {
+        best = selectBestPythAccountForMarket(result.accounts, {
+          purpose: "creation",
+          feedId: config.feedId,
+          expectedExpo: config.expectedExpo,
+          maxConf: config.maxConf,
+        });
+      }
+      if (best === null) {
+        setDiscoverError(dict.v11.noMatchingOnChainPyth);
+        return;
+      }
+      const seq = (inspectSeqRef.current += 1);
+      setPriceUpdateAccount(best.address);
+      latestInputPubkeyRef.current = best.address;
+      let decoded = best.decoded;
+      if (typeof clusterRpc.getAccountInfo === "function") {
+        try {
+          const info = await clusterRpc.getAccountInfo(best.address);
+          if (
+            info !== null &&
+            info.owner === PYTH_SOLANA_RECEIVER_PROGRAM_ID &&
+            priceUpdateVerificationTag(info.data) === "Full"
+          ) {
+            decoded = decodePriceUpdateV2(info.data);
+          }
+        } catch {
+          // Fall back to the already-decoded discovery payload.
+        }
+      }
+      if (
+        seq !== inspectSeqRef.current ||
+        latestInputPubkeyRef.current !== best.address
+      ) {
+        return;
+      }
+      if (!isValidPythPriceUpdateForConfig(decoded, config)) {
+        setInspected(null);
+        setInspectError(dict.errors.solana.InvalidPythAccount);
+        return;
+      }
+      const boundDecoded: InspectedPriceUpdate = {
+        ...decoded,
+        __inspectedAccount: best.address,
+      };
+      setInspected(boundDecoded);
+    } catch {
+      setDiscoverError(dict.v11.noMatchingOnChainPyth);
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleCheckHermes = async () => {
+    setHermesError(null);
+    setHermesNotice(null);
+    setHermesChecking(true);
+    try {
+      const useTimestamp =
+        isExpiryMode &&
+        solanaClockNow !== null &&
+        solanaClockNow >= expiry;
+      const update = useTimestamp
+        ? await fetchHermesTimestampPriceUpdate(config.feedId, expiry, {
+            baseUrl: pythHermesUrl,
+          })
+        : await fetchHermesLatestPriceUpdate(config.feedId, {
+            baseUrl: pythHermesUrl,
+          });
+      const price = formatPythPrice(update.price.price, update.price.expo);
+      const conf = formatPythPrice(update.price.conf, update.price.expo);
+      const prevPublishTime =
+        update.prevPublishTime ?? update.prev_publish_time;
+      setHermesNotice(
+        `${dict.v11.hermesLatestLabel}: ${price} · conf ${conf} · expo ${
+          update.price.expo
+        } · ${dict.solana.pyth.publishTimeLabel} ${formatUtcTimestamp(
+          update.price.publishTime,
+        )}${
+          prevPublishTime !== null
+            ? ` · ${dict.solana.pyth.prevPublishTimeLabel} ${formatUtcTimestamp(
+                prevPublishTime,
+              )}`
+            : ""
+        }`,
+      );
+    } catch (error) {
+      setHermesError(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setHermesChecking(false);
     }
   };
 
@@ -527,10 +668,35 @@ export function SolanaPythStudio({
                 ? dict.solana.pyth.inspecting
                 : dict.solana.pyth.inspectAction}
             </button>
+            <button
+              type="button"
+              onClick={() => void handleDiscover()}
+              disabled={discovering}
+              className={SECONDARY_BUTTON_CLASS}
+            >
+              {discovering ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+              {dict.v11.discoverPythAction}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCheckHermes()}
+              disabled={hermesChecking}
+              className={SECONDARY_BUTTON_CLASS}
+            >
+              {hermesChecking ? <Spinner /> : null}
+              {dict.v11.checkHermesAction}
+            </button>
           </div>
         </Field>
 
         {inspectError ? <InlineAlert tone="plain">{inspectError}</InlineAlert> : null}
+        {discoverError ? (
+          <InlineAlert tone="plain">{discoverError}</InlineAlert>
+        ) : null}
+        {hermesError ? <InlineAlert tone="plain">{hermesError}</InlineAlert> : null}
+        {hermesNotice ? (
+          <InlineAlert tone="plain">{hermesNotice}</InlineAlert>
+        ) : null}
 
         {activeInspected ? (
           <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">

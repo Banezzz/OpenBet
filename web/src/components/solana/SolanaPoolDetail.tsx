@@ -20,12 +20,28 @@ import {
   type ParsedSolanaMarketQuery,
   type SolanaMarketRef,
 } from "../../lib/links";
-import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
+import {
+  formatTokenAmount,
+  parseTokenAmount,
+  simulatePariMutuelSlippage,
+} from "../../lib/math";
+import {
+  getCachedTermsPayload,
+  publishTermsToCompanion,
+  resolveTermsForMarket,
+} from "../../lib/terms-store";
+import {
+  buildSolanaTicketMarketKey,
+  fetchTicketsFromRelay,
+  publishTicketToRelay,
+} from "../../lib/ticket-relay";
 import {
   MAX_OUTCOMES,
   SYS_PROGRAM_ID,
+  WSOL_DECIMALS,
   SolanaBlockhashExpiredError,
   SolanaRpcClient,
+  assembleTransactionWithOptionalEd25519,
   buildClaimPoolInstruction,
   buildCloseClaimedPositionInstruction,
   buildEd25519VerifyInstruction,
@@ -38,8 +54,11 @@ import {
   derivePoolAuthPda,
   derivePositionPda,
   formatSolanaPoolInviteMessage,
+  isNativeSolMint,
   parseSolanaPoolInviteTicket,
   parseSolanaPubkey,
+  planWsolClaimInstructions,
+  planWsolFundingInstructions,
   serializeSolanaPoolInviteTicket,
   verifySolanaPoolInviteTicket,
   type PoolAccountData,
@@ -48,6 +67,7 @@ import {
   type SolanaPoolInviteTicket,
 } from "../../solana";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   formatBpsDecimal,
   formatBpsPercent,
@@ -71,6 +91,7 @@ import {
   StatusPill,
   buildShareUrl,
 } from "../ui";
+import { SolanaOptimisticStudio } from "./SolanaOptimisticStudio";
 import { SolanaPythStudio } from "./SolanaPythStudio";
 import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
@@ -79,7 +100,9 @@ import {
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
   createSolanaRecipientAtaState,
+  isLegacyMarketProgram,
   preValidateSolanaPoolInvite,
+  readWsolFundingContext,
   reduceSolanaRecipientAtaState,
   selectSplFundingTokenAccount,
   useSplMintState,
@@ -198,6 +221,7 @@ export function SolanaPoolDetail({
   initialPosition?: PoolPositionAccountData | null;
 }) {
   const { dict } = useI18n();
+  const { companionUrl, ipfsGatewayUrl } = useRuntimeEndpoints();
   const solana = useSolana();
   const activeCluster = solana.activeCluster;
   const setActiveCluster = solana.setActiveCluster;
@@ -242,10 +266,37 @@ export function SolanaPoolDetail({
     market.inviteDeadline !== undefined ? market.inviteDeadline.toString() : "",
   );
   const [bettorInviteSig, setBettorInviteSig] = useState(market.inviteSig ?? "");
+  const [placeNativeSol, setPlaceNativeSol] = useState(true);
+  const [claimUnwrapWsol, setClaimUnwrapWsol] = useState(true);
+  const [recoveredTerms, setRecoveredTerms] = useState<{
+    payload: string;
+    source: "cache" | "companion" | "ipfs";
+  } | null>(() => {
+    if (market.payload || !pool?.termsHash) return null;
+    const cached = getCachedTermsPayload(
+      pool.termsHash,
+      solanaMarketStorageKey({
+        family: "solana",
+        cluster: market.cluster,
+        kind: market.kind,
+        program: market.program,
+        market: market.market,
+      }),
+    );
+    return cached ? { payload: cached, source: "cache" } : null;
+  });
+  const [termsPublishBusy, setTermsPublishBusy] = useState(false);
+  const [termsPublishNotice, setTermsPublishNotice] = useState<string | null>(
+    null,
+  );
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayNotice, setRelayNotice] = useState<string | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
   const inviteDeadlineInit = useRef(false);
 
   const mintState = useSplMintState(pool?.mint ?? "", rawWalletPublicKey, market.cluster);
   const poolMint = pool?.mint ?? null;
+  const isNativeMint = isNativeSolMint(pool?.mint ?? null);
   const mintMatchesPool =
     pool !== null && (mintState.mint == null || mintState.mint === pool.mint);
   const rawDecimals = mintMatchesPool ? mintState.decimals : null;
@@ -299,6 +350,10 @@ export function SolanaPoolDetail({
     );
     setBettorInviteSig(market.inviteSig ?? "");
     setCloseDestinationInput("");
+    setRecoveredTerms(null);
+    setTermsPublishNotice(null);
+    setRelayNotice(null);
+    setRelayError(null);
     inviteDeadlineInit.current = false;
   }, [
     market.cluster,
@@ -465,7 +520,8 @@ export function SolanaPoolDetail({
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
-  const effectivePayload = typedPayload ?? rawUrlPayload ?? cachedPayload;
+  const effectivePayload =
+    typedPayload ?? rawUrlPayload ?? recoveredTerms?.payload ?? cachedPayload;
   const termsVerification = useMemo(
     () =>
       pool !== null
@@ -478,6 +534,65 @@ export function SolanaPoolDetail({
     status: termsVerification.status,
     userPayload,
   });
+  const legacyMarketKey = solanaMarketStorageKey(storageRef);
+  const recoveryNotice =
+    recoveredTerms !== null && effectivePayload === recoveredTerms.payload
+      ? recoveredTerms.source === "cache"
+        ? dict.v11.termsRecoveredFromCache
+        : recoveredTerms.source === "companion"
+          ? dict.v11.termsRecoveredFromCompanion
+          : dict.v11.termsRecoveredFromIpfs
+      : null;
+
+  useEffect(() => {
+    if (pool === null) return;
+    let cancelled = false;
+    const expectedHash = pool.termsHash;
+    const cached = getCachedTermsPayload(expectedHash, legacyMarketKey);
+    if (cached && !rawUrlPayload && typedPayload === null) {
+      setRecoveredTerms({ payload: cached, source: "cache" });
+    }
+    void (async () => {
+      try {
+        const result = await resolveTermsForMarket({
+          onchainTermsHash: expectedHash,
+          urlPayload: rawUrlPayload,
+          manualPayload: typedPayload,
+          legacyMarketKey,
+          cidHint: market.cid ?? null,
+          companionUrl,
+          ipfsGatewayUrl,
+        });
+        if (cancelled) return;
+        if (
+          result.status === "verified" &&
+          result.payload &&
+          (result.source === "cache" ||
+            result.source === "companion" ||
+            result.source === "ipfs")
+        ) {
+          setRecoveredTerms({
+            payload: result.payload,
+            source: result.source,
+          });
+        }
+      } catch {
+        // Best-effort recovery; direct URL/manual verification stays authoritative.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    pool?.termsHash,
+    rawUrlPayload,
+    typedPayload,
+    legacyMarketKey,
+    market.cid,
+    companionUrl,
+    ipfsGatewayUrl,
+  ]);
   const termsStatusLabel =
     termsVerification.status === "verified"
       ? dict.terms.verificationStates.verified
@@ -565,6 +680,24 @@ export function SolanaPoolDetail({
         : recipientIsVault
           ? dict.errors.solana.InvalidTokenAccount
           : null;
+  const parsedRecipientIsOwnWsolAta =
+    isNativeMint &&
+    parsedRecipient !== null &&
+    derivedRecipientAta !== null &&
+    parsedRecipient === derivedRecipientAta;
+  const effectiveClaimUnwrap =
+    isNativeMint && claimUnwrapWsol && parsedRecipientIsOwnWsolAta;
+  const inviteMarketKey = (() => {
+    try {
+      return buildSolanaTicketMarketKey(
+        market.cluster,
+        market.program,
+        market.market,
+      );
+    } catch {
+      return null;
+    }
+  })();
 
   const closeDestinationValue =
     closeDestinationInput.trim().length > 0 ? closeDestinationInput : (connected ?? "");
@@ -670,6 +803,8 @@ export function SolanaPoolDetail({
 
   const formatAmount = (amount: bigint): string =>
     decimals !== null ? formatTokenAmount(amount, decimals) : amount.toString();
+  const formatSignedAmount = (amount: bigint): string =>
+    amount < 0n ? `-${formatAmount(-amount)}` : formatAmount(amount);
 
   const mintDecimals = mintState.decimals;
   const parsedBetAmount =
@@ -692,6 +827,8 @@ export function SolanaPoolDetail({
     }
   }, [connected, poolMint]);
 
+  const placeUseNativeSol = isNativeMint && placeNativeSol;
+
   const selectedBettorFundingAccount =
     parsedBetAmount !== null && parsedBetAmount > 0n
       ? selectSplFundingTokenAccount(
@@ -699,6 +836,22 @@ export function SolanaPoolDetail({
           derivedBettorAta,
           parsedBetAmount,
         )
+      : null;
+
+  const selectedOutcomeIndex = selectedOutcome > 0 ? selectedOutcome - 1 : 0;
+  const currentOutcomePool =
+    pool !== null ? pool.outcomePools[selectedOutcomeIndex] ?? 0n : 0n;
+  const currentUserOutcomeStake =
+    position?.outcomeStakes[selectedOutcomeIndex] ?? 0n;
+  const slippage =
+    pool !== null && parsedBetAmount !== null && parsedBetAmount > 0n
+      ? simulatePariMutuelSlippage({
+          additionalStake: parsedBetAmount,
+          existingUserOutcomeStake: currentUserOutcomeStake,
+          existingUserTotalStake: position?.totalStake ?? 0n,
+          existingOutcomePool: currentOutcomePool,
+          existingTotalPool: pool.totalPool,
+        })
       : null;
 
   const userTotalStake = position?.totalStake ?? 0n;
@@ -757,7 +910,9 @@ export function SolanaPoolDetail({
     maxStakeExceeded ||
     selectedOutcome < 1 ||
     selectedOutcome > pool.numOutcomes ||
-    (mintState.totalAmount !== null && selectedBettorFundingAccount === null) ||
+    (!placeUseNativeSol &&
+      mintState.totalAmount !== null &&
+      selectedBettorFundingAccount === null) ||
     (gateRequired && inviteCheck?.ok !== true);
 
   const claimPayout = pool !== null ? computePoolPayout(pool, position) : 0n;
@@ -790,6 +945,35 @@ export function SolanaPoolDetail({
     setRefreshNonce((value) => value + 1);
     if (typeof solana.refreshSolanaClock === "function") {
       await solana.refreshSolanaClock();
+    }
+  };
+
+  const handlePublishTerms = async () => {
+    if (
+      !companionUrl ||
+      pool === null ||
+      !effectivePayload ||
+      termsVerification.status !== "verified"
+    ) {
+      return;
+    }
+    setTermsPublishBusy(true);
+    setTermsPublishNotice(null);
+    try {
+      const ok = await publishTermsToCompanion({
+        companionUrl,
+        payload: effectivePayload,
+        termsHash: pool.termsHash,
+      });
+      setTermsPublishNotice(
+        ok ? dict.solana.tx.success : dict.common.rpcError,
+      );
+    } catch (error) {
+      setTermsPublishNotice(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setTermsPublishBusy(false);
     }
   };
 
@@ -860,6 +1044,88 @@ export function SolanaPoolDetail({
     }
   };
 
+  const handlePublishInviteTicket = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    if (!companionUrl || !inviteTicketJson || inviteMarketKey === null) return;
+    setRelayBusy(true);
+    try {
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "solana-pool-invite",
+        marketKey: inviteMarketKey,
+        rawTicket: inviteTicketJson,
+      });
+      setRelayNotice(ok ? dict.solana.tx.success : dict.common.rpcError);
+    } catch (error) {
+      setRelayError(describeError(error, dict, market.program));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleFetchInviteTickets = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    if (!companionUrl || inviteMarketKey === null || pool === null) return;
+    setRelayBusy(true);
+    try {
+      const rawTickets = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "solana-pool-invite",
+        marketKey: inviteMarketKey,
+        verifyTicket: (rawTicket) => {
+          try {
+            const ticket = parseSolanaPoolInviteTicket(rawTicket);
+            if (!verifySolanaPoolInviteTicket(ticket)) return false;
+            return (
+              ticket.programId === market.program &&
+              ticket.pool === market.market &&
+              ticket.createdSlot === pool.createdSlot.toString() &&
+              ticket.signer === pool.gateSigner
+            );
+          } catch {
+            return false;
+          }
+        },
+      });
+      let chosen: SolanaPoolInviteTicket | null = null;
+      let count = 0;
+      for (const rawTicket of rawTickets) {
+        try {
+          const ticket = parseSolanaPoolInviteTicket(rawTicket);
+          if (!verifySolanaPoolInviteTicket(ticket)) continue;
+          if (
+            ticket.programId !== market.program ||
+            ticket.pool !== market.market ||
+            ticket.createdSlot !== pool.createdSlot.toString() ||
+            ticket.signer !== pool.gateSigner
+          ) {
+            continue;
+          }
+          count += 1;
+          if (chosen === null || (connected !== null && ticket.bettor === connected)) {
+            chosen = ticket;
+          }
+        } catch {
+          // Ignore malformed relay entries after local verification.
+        }
+      }
+      if (chosen !== null) {
+        setBettorInviteBettor(chosen.bettor);
+        setBettorInviteDeadline(chosen.deadline);
+        setBettorInviteSig(chosen.signature);
+      }
+      setRelayNotice(
+        formatTemplate(dict.v11.relaySyncedCount, { count }),
+      );
+    } catch (error) {
+      setRelayError(describeError(error, dict, market.program));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
   const handleImportInvite = () => {
     setActionError(null);
     setActionSuccess(null);
@@ -894,7 +1160,9 @@ export function SolanaPoolDetail({
       parsedBetAmount === null ||
       parsedBetAmount <= 0n ||
       parsedBetAmount > MAX_UINT64 ||
-      (mintState.totalAmount !== null && selectedBettorFundingAccount === null)
+      (!placeUseNativeSol &&
+        mintState.totalAmount !== null &&
+        selectedBettorFundingAccount === null)
     ) {
       return;
     }
@@ -927,35 +1195,63 @@ export function SolanaPoolDetail({
       }
 
       let gateSignerAccount: string | undefined;
-      let ed25519IxIndex: number | null = null;
+      let ed25519Ix: SolanaInstruction | null = null;
       let gateDeadline = 0n;
-      const prefix: SolanaInstruction[] = [];
       if (gateRequired && gateCheck.mode === "ed25519") {
-        ed25519IxIndex = 0;
-        gateDeadline = gateCheck.deadline;
-        prefix.push(
-          buildEd25519VerifyInstruction(
-            [{ pubkey: pool.gateSigner, signature: gateCheck.signatureBytes }],
-            gateCheck.messageUtf8,
-          ),
+        ed25519Ix = buildEd25519VerifyInstruction(
+          [{ pubkey: pool.gateSigner, signature: gateCheck.signatureBytes }],
+          gateCheck.messageUtf8,
         );
+        gateDeadline = gateCheck.deadline;
       } else if (gateRequired && gateCheck.mode === "direct-gate-signer") {
         gateSignerAccount = pool.gateSigner;
-        ed25519IxIndex = null;
         gateDeadline = 0n;
       } else {
-        ed25519IxIndex = null;
         gateDeadline = 0n;
       }
 
       const positionPda = derivePositionPda(market.program, market.market, bettor);
-      const bettorTokenAccount =
-        mintState.totalAmount !== null
-          ? selectedBettorFundingAccount
-          : selectedBettorFundingAccount ?? derivedBettorAta;
-      if (bettorTokenAccount === null) {
-        setActionError(dict.solana.tx.invalidAmount);
-        return;
+      let bettorTokenAccount: string | null = null;
+      let wsolPrefix: SolanaInstruction[] = [];
+      if (placeUseNativeSol) {
+        const context = await readWsolFundingContext(clusterRpc, bettor, {
+          existingAccounts: mintState.accounts,
+        });
+        if (context === null) {
+          setActionError(dict.common.rpcError);
+          return;
+        }
+        const plan = planWsolFundingInstructions({
+          owner: bettor,
+          requiredAmount: amount,
+          existingAtaBalance: context.existingAtaBalance,
+          nativeLamportsBalance: context.nativeLamportsBalance,
+          ataExists: context.ataExists,
+        });
+        if (!plan.ok) {
+          setActionError(
+            formatTemplate(dict.errors.ERC20InsufficientBalance, {
+              sender: bettor,
+              balance: formatTokenAmount(
+                context.nativeLamportsBalance,
+                WSOL_DECIMALS,
+              ),
+              needed: formatTokenAmount(plan.neededLamports, WSOL_DECIMALS),
+            }),
+          );
+          return;
+        }
+        bettorTokenAccount = plan.ata;
+        wsolPrefix = [...plan.instructions];
+      } else {
+        bettorTokenAccount =
+          mintState.totalAmount !== null
+            ? selectedBettorFundingAccount
+            : selectedBettorFundingAccount ?? derivedBettorAta;
+        if (bettorTokenAccount === null) {
+          setActionError(dict.solana.tx.invalidAmount);
+          return;
+        }
       }
       const placeBetIx = buildPlaceBetInstruction({
         programId: market.program,
@@ -971,11 +1267,17 @@ export function SolanaPoolDetail({
           amount,
           expectedUserTotalBefore: latestUserTotal,
           gateDeadline,
-          ed25519IxIndex,
+          ed25519IxIndex: ed25519Ix !== null ? 0 : null,
         },
       });
+      const assembled = assembleTransactionWithOptionalEd25519({
+        ed25519Instruction: ed25519Ix,
+        prefixInstructions: wsolPrefix,
+        mainInstructions: [placeBetIx],
+        feePayer: bettor,
+      });
       const submit = requireSubmit();
-      await submit([...prefix, placeBetIx], { cluster: market.cluster });
+      await submit(assembled.instructions, { cluster: market.cluster });
       setBetAmountInput("");
       setActionSuccess(dict.solana.poolDetail.placeBetSuccess);
       await refreshAfterTx();
@@ -1051,21 +1353,25 @@ export function SolanaPoolDetail({
     setPendingAction("claim");
     try {
       const submit = requireSubmit();
-      await submit(
-        [
-          buildClaimPoolInstruction({
-            programId: market.program,
-            bettor: connected,
-            poolPda: market.market,
-            positionPda: derivePositionPda(market.program, market.market, connected),
-            vaultAuthPda: derivePoolAuthPda(market.program, market.market),
-            vaultPda: pool.vault,
-            mint: pool.mint,
+      const claimIx = buildClaimPoolInstruction({
+        programId: market.program,
+        bettor: connected,
+        poolPda: market.market,
+        positionPda: derivePositionPda(market.program, market.market, connected),
+        vaultAuthPda: derivePoolAuthPda(market.program, market.market),
+        vaultPda: pool.vault,
+        mint: pool.mint,
+        recipientTokenAccount: parsedRecipient,
+      });
+      const instructions = isNativeMint
+        ? planWsolClaimInstructions({
+            claimant: connected,
             recipientTokenAccount: parsedRecipient,
-          }),
-        ],
-        { cluster: market.cluster },
-      );
+            unwrapToNativeSol: effectiveClaimUnwrap,
+            claimInstruction: claimIx,
+          }).instructions
+        : [claimIx];
+      await submit(instructions, { cluster: market.cluster });
       setActionSuccess(dict.solana.poolDetail.claimSuccess);
       await refreshAfterTx();
     } catch (error) {
@@ -1130,6 +1436,9 @@ export function SolanaPoolDetail({
     );
   }
 
+  const optimisticResolver =
+    pool.resolver.kind === "OptimisticBond" ? pool.resolver : null;
+  const legacyProgram = isLegacyMarketProgram(market.program, resolvedForMarket);
   const programUnverified = programVerification === "unverified-program";
   const showUpgradeableProgramWarning =
     market.cluster === "mainnet-beta" &&
@@ -1253,6 +1562,37 @@ export function SolanaPoolDetail({
                 />
               </div>
             ) : null}
+            <div className="space-y-2 border border-[var(--border)] p-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePublishInviteTicket()}
+                  disabled={
+                    relayBusy ||
+                    companionUrl === null ||
+                    inviteTicketJson === null
+                  }
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {relayBusy ? <Spinner /> : null}
+                  {dict.v11.publishToRelayAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFetchInviteTickets()}
+                  disabled={relayBusy || companionUrl === null}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {dict.v11.fetchFromRelayAction}
+                </button>
+              </div>
+              {relayNotice ? (
+                <InlineAlert tone="plain">{relayNotice}</InlineAlert>
+              ) : null}
+              {relayError ? (
+                <InlineAlert tone="plain">{relayError}</InlineAlert>
+              ) : null}
+            </div>
           </div>
         ) : (
           <div className="space-y-3">
@@ -1303,6 +1643,23 @@ export function SolanaPoolDetail({
             </button>
             {inviteImportError ? (
               <InlineAlert tone="plain">{inviteImportError}</InlineAlert>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleFetchInviteTickets()}
+                disabled={relayBusy || companionUrl === null}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {relayBusy ? <Spinner /> : null}
+                {dict.v11.fetchFromRelayAction}
+              </button>
+            </div>
+            {relayNotice ? (
+              <InlineAlert tone="plain">{relayNotice}</InlineAlert>
+            ) : null}
+            {relayError ? (
+              <InlineAlert tone="plain">{relayError}</InlineAlert>
             ) : null}
           </div>
         )}
@@ -1487,9 +1844,35 @@ export function SolanaPoolDetail({
         </Card>
       ) : null}
 
-      <Card title={dict.terms.title} badge={<StatusPill>{termsStatusLabel}</StatusPill>}>
+      <Card
+        title={dict.terms.title}
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill>{termsStatusLabel}</StatusPill>
+            {recoveryNotice ? <StatusPill>{recoveryNotice}</StatusPill> : null}
+          </div>
+        }
+      >
         <div className="space-y-3">
           <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
+          {companionUrl &&
+          effectivePayload &&
+          termsVerification.status === "verified" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePublishTerms()}
+                disabled={termsPublishBusy}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {termsPublishBusy ? <Spinner /> : null}
+                {dict.v11.publishTermsAction}
+              </button>
+              {termsPublishNotice ? (
+                <span className="text-xs">{termsPublishNotice}</span>
+              ) : null}
+            </div>
+          ) : null}
           {showPayloadInput ? (
             <Field label={dict.terms.payloadLabel}>
               <div className="flex items-center gap-2">
@@ -1682,8 +2065,49 @@ export function SolanaPoolDetail({
               </span>
             </DataRow>
           </dl>
+        ) : optimisticResolver ? (
+          <dl>
+            <DataRow label={dict.resolvers.optimisticBond.title}>
+              {optimisticResolver.kind}
+            </DataRow>
+            <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
+              <span title={optimisticResolver.config.bondAmount.toString()}>
+                {formatAmount(optimisticResolver.config.bondAmount)}
+              </span>
+            </DataRow>
+            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+              {optimisticResolver.config.arbiterThreshold.toString()}
+            </DataRow>
+            <DataRow label={dict.resolvers.optimisticBond.arbiters}>
+              {optimisticResolver.config.arbiters.kind === "Inline"
+                ? optimisticResolver.config.arbiters.arbiters.length.toString()
+                : optimisticResolver.config.arbiters.witnessCount.toString()}
+            </DataRow>
+          </dl>
         ) : null}
       </Card>
+
+      {optimisticResolver ? (
+        <SolanaOptimisticStudio
+          cluster={market.cluster}
+          programId={market.program}
+          marketKind="Pool"
+          marketPda={market.market}
+          marketVaultPda={pool.vault}
+          createdSlot={pool.createdSlot}
+          marketStatus={pool.status}
+          mint={pool.mint}
+          mintDecimals={decimals}
+          numOutcomes={pool.numOutcomes}
+          outcomeLabels={outcomeLabels}
+          observationStart={pool.bettingCloseTime}
+          expiry={pool.expiry}
+          resolveDeadline={pool.resolveDeadline}
+          config={optimisticResolver.config}
+          writeAllowed={writeAllowed && !legacyProgram}
+          onUpdated={refreshAfterTx}
+        />
+      ) : null}
 
       <Card
         title={dict.solana.poolDetail.oddsTitle}
@@ -1826,7 +2250,50 @@ export function SolanaPoolDetail({
                   <span title={userTotalStake.toString()}>{formatAmount(userTotalStake)}</span>
                 </DataRow>
               </dl>
+              {isNativeMint ? (
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={placeNativeSol}
+                    onChange={(event) => setPlaceNativeSol(event.target.checked)}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.v11.useNativeSolLabel}</span>
+                </label>
+              ) : null}
+              {slippage ? (
+                <>
+                  <dl className="border border-[var(--border)] px-3 py-2">
+                    <DataRow label={dict.v11.preBetMultiplierLabel}>
+                      {slippage.preBetMultiplierBps !== null
+                        ? formatBpsDecimal(slippage.preBetMultiplierBps)
+                        : dict.common.none}
+                    </DataRow>
+                    <DataRow label={dict.v11.postBetMultiplierLabel}>
+                      {slippage.postBetMultiplierBps !== null
+                        ? formatBpsDecimal(slippage.postBetMultiplierBps)
+                        : dict.common.none}
+                    </DataRow>
+                    <DataRow label={dict.v11.dilutionImpactLabel}>
+                      {slippage.dilutionImpactBps !== null
+                        ? formatBpsPercent(slippage.dilutionImpactBps)
+                        : dict.common.none}
+                    </DataRow>
+                    <DataRow label={dict.v11.projectedNetProfitLabel}>
+                      <span title={slippage.projectedNetProfit.toString()}>
+                        {formatSignedAmount(slippage.projectedNetProfit)}
+                      </span>
+                    </DataRow>
+                  </dl>
+                  {!slippage.hasCounterLiquidity ? (
+                    <InlineAlert tone="plain">
+                      {dict.v11.noCounterLiquidityWarning}
+                    </InlineAlert>
+                  ) : null}
+                </>
+              ) : null}
               {connected &&
+              !placeUseNativeSol &&
               mintState.totalAmount !== null &&
               parsedBetAmount !== null &&
               parsedBetAmount > 0n &&
@@ -1874,7 +2341,7 @@ export function SolanaPoolDetail({
             </Card>
           ) : null}
 
-          {canResolveNow ? (
+          {canResolveNow && pool.resolver.kind !== "OptimisticBond" ? (
             <Card
               title={dict.solana.poolDetail.resolveTitle}
               description={dict.solana.poolDetail.resolveDescription}
@@ -1993,6 +2460,20 @@ export function SolanaPoolDetail({
                   </button>
                 </div>
               </Field>
+              {isNativeMint ? (
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={effectiveClaimUnwrap}
+                    disabled={!parsedRecipientIsOwnWsolAta}
+                    onChange={(event) =>
+                      setClaimUnwrapWsol(event.target.checked)
+                    }
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.v11.unwrapWsolLabel}</span>
+                </label>
+              ) : null}
               {!connected ? (
                 <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
               ) : null}
