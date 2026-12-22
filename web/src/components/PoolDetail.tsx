@@ -45,6 +45,7 @@ import {
   type PlannedEvmCall,
 } from "../lib";
 import {
+  cacheVerifiedTermsPayload,
   getCachedTermsPayload,
   publishTermsToCompanion,
   resolveTermsForMarket,
@@ -317,7 +318,12 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const [relayMessage, setRelayMessage] = useState<string | null>(null);
 
   const inviteDeadlineInit = useRef(false);
-  const placeBetPendingBatchRef = useRef<string | null>(null);
+  const placeBetPendingBatchRef = useRef<{
+    batchId: string;
+    account: string;
+    callData: `0x${string}`;
+    submittedInput: string;
+  } | null>(null);
 
   useEffect(() => {
     placeBetPendingBatchRef.current = null;
@@ -406,6 +412,16 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         : { status: "missing-payload" as const, envelope: null },
     [pool, effectivePayload],
   );
+
+  useEffect(() => {
+    if (!pool || pool.termsHash === zeroHash) return;
+    if (termsVerification.status !== "verified" || !effectivePayload) return;
+    try {
+      cacheVerifiedTermsPayload(effectivePayload, pool.termsHash, marketStorageKey(market));
+    } catch {
+      // Browser cache persistence is best-effort.
+    }
+  }, [pool, termsVerification.status, effectivePayload, market]);
 
   useEffect(() => {
     if (!pool || pool.termsHash === zeroHash) return;
@@ -942,7 +958,19 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     const gateDeadline = gateRequired ? (invitePrecheck?.deadline ?? 0n) : 0n;
     const gateSig: Hex = gateRequired ? (invitePrecheck?.signature ?? "0x") : "0x";
     setPendingAction("place-bet");
-    let activeBatchId = placeBetPendingBatchRef.current;
+    const placeBetData = encodeFunctionData({
+      abi: OpenBetPoolABI,
+      functionName: "placeBet",
+      args: [market.id, selectedOutcome, parsedBetAmount, gateDeadline, gateSig],
+    });
+    const submittedInputSnapshot = betAmountInput;
+    const existingPending = placeBetPendingBatchRef.current;
+    let activeBatchId =
+      existingPending &&
+      existingPending.account === connected.toLowerCase() &&
+      existingPending.callData === placeBetData
+        ? existingPending.batchId
+        : null;
     try {
       const request = walletClient
         ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
@@ -952,14 +980,9 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           request,
           batchId: activeBatchId,
           publicClient,
+          requireReceipts: true,
         });
-        placeBetPendingBatchRef.current = null;
       } else {
-        const placeBetData = encodeFunctionData({
-          abi: OpenBetPoolABI,
-          functionName: "placeBet",
-          args: [market.id, selectedOutcome, parsedBetAmount, gateDeadline, gateSig],
-        });
         const fundingPlan = planEvmFundingCalls({
           requiredStake: parsedBetAmount,
           currentAllowance: tokenInfo.allowance ?? 0n,
@@ -1013,15 +1036,22 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
             request,
             batchId: result.batchId,
             publicClient,
+            requireReceipts: true,
           });
         }
       }
+      placeBetPendingBatchRef.current = null;
       await refreshAfterTx();
-      setBetAmountInput("");
+      setBetAmountInput((prev) => (prev === submittedInputSnapshot ? "" : prev));
       setActionSuccess(dict.pool.betPlacedSuccess);
     } catch (error) {
       if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
-        placeBetPendingBatchRef.current = activeBatchId;
+        placeBetPendingBatchRef.current = {
+          batchId: activeBatchId,
+          account: connected.toLowerCase(),
+          callData: placeBetData,
+          submittedInput: submittedInputSnapshot,
+        };
       } else {
         placeBetPendingBatchRef.current = null;
       }

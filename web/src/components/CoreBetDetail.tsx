@@ -42,6 +42,7 @@ import {
   type PlannedEvmCall,
 } from "../lib";
 import {
+  cacheVerifiedTermsPayload,
   getCachedTermsPayload,
   publishTermsToCompanion,
   resolveTermsForMarket,
@@ -296,7 +297,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     deadline: bigint;
   } | null>(null);
   const mutualDeadlineInit = useRef(false);
-  const acceptPendingBatchRef = useRef<string | null>(null);
+  const acceptPendingBatchRef = useRef<{
+    batchId: string;
+    account: string;
+    callData: `0x${string}`;
+  } | null>(null);
 
   useEffect(() => {
     acceptPendingBatchRef.current = null;
@@ -373,6 +378,16 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         : { status: "missing-payload" as const, envelope: null },
     [bet, effectivePayload],
   );
+
+  useEffect(() => {
+    if (!bet || bet.termsHash === zeroHash) return;
+    if (termsVerification.status !== "verified" || !effectivePayload) return;
+    try {
+      cacheVerifiedTermsPayload(effectivePayload, bet.termsHash, marketStorageKey(market));
+    } catch {
+      // Browser cache persistence is best-effort.
+    }
+  }, [bet, termsVerification.status, effectivePayload, market]);
 
   useEffect(() => {
     if (!bet || bet.termsHash === zeroHash) return;
@@ -734,7 +749,18 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!unverifiedFeedConfirmed || !chainlinkMetadataReady) return;
     if (!tokenReady || tokenInfo.isLoading) return;
     setPendingAction("accept");
-    let activeBatchId = acceptPendingBatchRef.current;
+    const acceptData = encodeFunctionData({
+      abi: OpenBetCoreABI,
+      functionName: "acceptBet",
+      args: [market.id],
+    });
+    const existingPending = acceptPendingBatchRef.current;
+    let activeBatchId =
+      existingPending &&
+      existingPending.account === connected.toLowerCase() &&
+      existingPending.callData === acceptData
+        ? existingPending.batchId
+        : null;
     try {
       const request = walletClient
         ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
@@ -744,14 +770,9 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           request,
           batchId: activeBatchId,
           publicClient,
+          requireReceipts: true,
         });
-        acceptPendingBatchRef.current = null;
       } else {
-        const acceptData = encodeFunctionData({
-          abi: OpenBetCoreABI,
-          functionName: "acceptBet",
-          args: [market.id],
-        });
         const fundingPlan = planEvmFundingCalls({
           requiredStake: bet.takerStake,
           currentAllowance: tokenInfo.allowance ?? 0n,
@@ -805,14 +826,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
             request,
             batchId: result.batchId,
             publicClient,
+            requireReceipts: true,
           });
         }
       }
+      acceptPendingBatchRef.current = null;
       await refreshAfterTx();
       setActionSuccess(dict.core.accept.success);
     } catch (error) {
       if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
-        acceptPendingBatchRef.current = activeBatchId;
+        acceptPendingBatchRef.current = {
+          batchId: activeBatchId,
+          account: connected.toLowerCase(),
+          callData: acceptData,
+        };
       } else {
         acceptPendingBatchRef.current = null;
       }

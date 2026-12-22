@@ -1064,6 +1064,8 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       const localeSelect = maker.page.getByRole("banner").locator("select").first();
       await localeSelect.selectOption("zh-CN");
       await expect(maker.page.getByRole("heading", { name: "资产组合" })).toBeVisible();
+      await localeSelect.selectOption("ja");
+      await expect(maker.page.getByRole("heading", { name: "ポートフォリオ" })).toBeVisible();
       await localeSelect.selectOption("en");
       await expect(maker.page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
     } finally {

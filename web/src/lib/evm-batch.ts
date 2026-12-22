@@ -513,6 +513,14 @@ const RETRYABLE_BATCH_ERROR_CODES = new Set<number>([
 ]);
 
 const METHOD_UNSUPPORTED_CODES = new Set<number>([4200, -32601]);
+const TERMINAL_CALLS_STATUS_CODES = new Set<number>([
+  4001,
+  4200,
+  5730,
+  5740,
+  5750,
+  -32601,
+]);
 
 function isMethodUnsupportedError(error: unknown): boolean {
   const codes = extractRpcErrorCodes(error);
@@ -886,6 +894,8 @@ export interface WaitForEvmBatchConfirmationParams extends RequestSourceLike {
   pollIntervalMs?: number;
   maxAttempts?: number;
   callTimeoutMs?: number;
+  totalTimeoutMs?: number;
+  requireReceipts?: boolean;
 }
 
 export class EvmBatchPendingTimeoutError extends Error {
@@ -980,10 +990,29 @@ function normalizeReceiptLogs(rawLogs: unknown): EvmBatchReceiptLog[] {
   return logs;
 }
 
+function isTerminalCallsStatusError(error: unknown): boolean {
+  const codes = extractRpcErrorCodes(error);
+  if (codes.some((code) => TERMINAL_CALLS_STATUS_CODES.has(code))) return true;
+  if (isMethodUnsupportedError(error)) return true;
+  if (error instanceof Error) {
+    const lower = error.message.toLowerCase();
+    if (
+      lower.includes("unknown bundle") ||
+      lower.includes("bundle not found") ||
+      lower.includes("unknown call bundle") ||
+      lower.includes("user rejected")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Polls EIP-5792 `wallet_getCallsStatus` until the batch reaches a terminal
  * confirmed state (`200` / `"CONFIRMED"`) or fails closed on sub-receipt revert,
- * terminal failure status (`>= 400` / `"FAILED"`), or timeout.
+ * terminal failure status (`>= 400` / `"FAILED"`), terminal RPC error (`5730`/`4001`),
+ * or wall-clock timeout (`totalTimeoutMs`, default `120_000` ms).
  */
 export async function waitForEvmBatchConfirmation(
   params: WaitForEvmBatchConfirmationParams,
@@ -1001,7 +1030,15 @@ export async function waitForEvmBatchConfirmation(
   const maxAttempts =
     params.maxAttempts !== undefined ? Math.max(1, Math.trunc(params.maxAttempts)) : 300;
   const callTimeoutMs =
-    params.callTimeoutMs !== undefined ? Math.max(50, Math.trunc(params.callTimeoutMs)) : 8_000;
+    params.callTimeoutMs !== undefined ? Math.max(25, Math.trunc(params.callTimeoutMs)) : 8_000;
+  const totalTimeoutMs =
+    params.totalTimeoutMs !== undefined
+      ? Math.max(50, Math.trunc(params.totalTimeoutMs))
+      : 120_000;
+  const requireReceipts = params.requireReceipts === true;
+  const startedAt = Date.now();
+  const deadline = startedAt + totalTimeoutMs;
+
   const delay = (ms: number) =>
     new Promise<void>((resolve) => {
       if (ms <= 0 || typeof setTimeout !== "function") {
@@ -1010,13 +1047,14 @@ export async function waitForEvmBatchConfirmation(
       }
       setTimeout(resolve, ms);
     });
-  const callWithTimeout = <T>(promise: Promise<T>): Promise<T> => {
+  const callWithTimeout = <T>(promise: Promise<T>, budgetMs: number): Promise<T> => {
     if (typeof setTimeout !== "function") return promise;
+    const effectiveMs = Math.max(25, Math.min(callTimeoutMs, budgetMs));
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        reject(new Error(`wallet_getCallsStatus RPC timed out after ${callTimeoutMs}ms`));
-      }, callTimeoutMs);
+        reject(new Error(`wallet_getCallsStatus RPC timed out after ${effectiveMs}ms`));
+      }, effectiveMs);
     });
     return Promise.race([promise, timeoutPromise]).finally(() => {
       if (timer !== null) clearTimeout(timer);
@@ -1025,12 +1063,16 @@ export async function waitForEvmBatchConfirmation(
 
   let lastError: unknown = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const remainingBeforeCall = deadline - Date.now();
+    if (attempt > 0 && remainingBeforeCall <= 0) break;
+    const callBudget = Math.max(25, remainingBeforeCall);
     try {
       const response = await callWithTimeout(
         request({
           method: "wallet_getCallsStatus",
           params: [batchId],
         }),
+        callBudget,
       );
       if (isRecord(response)) {
         const rawReceipts = Array.isArray(response.receipts) ? response.receipts : [];
@@ -1065,6 +1107,7 @@ export async function waitForEvmBatchConfirmation(
                 params.publicClient.getTransactionReceipt({
                   hash: transactionHash,
                 }),
+                Math.max(25, deadline - Date.now()),
               );
               if (fullReceipt.status === "reverted") {
                 throw new Error("EIP-5792 batch sub-call reverted");
@@ -1085,26 +1128,32 @@ export async function waitForEvmBatchConfirmation(
               logs,
             });
           }
-          return {
-            status:
-              typeof response.status === "string" || typeof response.status === "number"
-                ? response.status
-                : 200,
-            receipts,
-          };
+          if (requireReceipts && receipts.length === 0) {
+            lastError = new Error("confirmed EIP-5792 batch returned empty receipts");
+          } else {
+            return {
+              status:
+                typeof response.status === "string" || typeof response.status === "number"
+                  ? response.status
+                  : 200,
+              receipts,
+            };
+          }
         }
       }
     } catch (error) {
       if (
-        error instanceof Error &&
-        (error.message.startsWith("EIP-5792 batch ") || isMethodUnsupportedError(error))
+        (error instanceof Error && error.message.startsWith("EIP-5792 batch ")) ||
+        isTerminalCallsStatusError(error)
       ) {
         throw error;
       }
       lastError = error;
     }
+    const remainingAfterCall = deadline - Date.now();
+    if (remainingAfterCall <= 0) break;
     if (attempt + 1 < maxAttempts) {
-      await delay(pollIntervalMs);
+      await delay(Math.min(pollIntervalMs, remainingAfterCall));
     }
   }
 

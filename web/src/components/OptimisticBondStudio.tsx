@@ -636,7 +636,11 @@ export function OptimisticBondStudio({
     if (!connected || !walletClient || !publicClient) {
       throw new Error(dict.wallet.connect);
     }
-    const existingBatchId = pendingBatchByActionRef.current[actionKey];
+    const callFingerprint = `${chainId}:${connected.toLowerCase()}:${calls
+      .map((c) => `${c.to.toLowerCase()}:${c.data ?? "0x"}:${String(c.value ?? "0")}`)
+      .join("|")}`;
+    const scopedKey = `${actionKey}::${callFingerprint}`;
+    const existingBatchId = pendingBatchByActionRef.current[scopedKey];
     let activeBatchId: string | null = existingBatchId ?? null;
     try {
       if (existingBatchId) {
@@ -644,6 +648,7 @@ export function OptimisticBondStudio({
           request: walletRequest,
           batchId: existingBatchId,
           publicClient,
+          requireReceipts: true,
         });
       } else {
         const result = await executeEvmBatchOrSequential({
@@ -669,15 +674,16 @@ export function OptimisticBondStudio({
             request: walletRequest,
             batchId: result.batchId,
             publicClient,
+            requireReceipts: true,
           });
         }
       }
-      delete pendingBatchByActionRef.current[actionKey];
+      pendingBatchByActionRef.current = {};
     } catch (error) {
       if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
-        pendingBatchByActionRef.current[actionKey] = activeBatchId;
+        pendingBatchByActionRef.current[scopedKey] = activeBatchId;
       } else {
-        delete pendingBatchByActionRef.current[actionKey];
+        delete pendingBatchByActionRef.current[scopedKey];
       }
       throw error;
     }

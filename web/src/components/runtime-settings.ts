@@ -16,6 +16,7 @@ export interface RuntimeEndpoints {
   readonly ipfsGatewayUrl: string | null;
   readonly evmPaymasterUrl: string | null;
   readonly pythHermesUrl: string;
+  readonly autoPublishTerms: boolean;
 }
 
 export interface RuntimeEndpointOverrides {
@@ -23,6 +24,7 @@ export interface RuntimeEndpointOverrides {
   ipfsGatewayUrl?: string | null;
   evmPaymasterUrl?: string | null;
   pythHermesUrl?: string | null;
+  autoPublishTerms?: boolean;
 }
 
 export interface TrackedEvmMarketRef {
@@ -83,6 +85,9 @@ export function readStoredEndpointOverrides(): RuntimeEndpointOverrides {
         if (normalized) result[key] = normalized;
       }
     }
+    if (typeof record.autoPublishTerms === "boolean") {
+      result.autoPublishTerms = record.autoPublishTerms;
+    }
     return result;
   } catch {
     return {};
@@ -109,11 +114,19 @@ export function resolveRuntimeEndpoints(
     overrides.pythHermesUrl !== undefined
       ? normalizeOptionalUrl(overrides.pythHermesUrl)
       : normalizeOptionalUrl(env.NEXT_PUBLIC_PYTH_HERMES_URL);
+  const rawEnvAutoPublish = env.NEXT_PUBLIC_OPENBET_AUTO_PUBLISH_TERMS?.trim().toLowerCase();
+  const envAutoPublish =
+    rawEnvAutoPublish === "false" || rawEnvAutoPublish === "0" || rawEnvAutoPublish === "off"
+      ? false
+      : true;
+  const autoPublishTerms =
+    typeof overrides.autoPublishTerms === "boolean" ? overrides.autoPublishTerms : envAutoPublish;
   return {
     companionUrl,
     ipfsGatewayUrl,
     evmPaymasterUrl,
     pythHermesUrl: pythHermesCandidate ?? DEFAULT_PYTH_HERMES_URL,
+    autoPublishTerms,
   };
 }
 
@@ -160,6 +173,9 @@ export function writeRuntimeEndpoints(overrides: RuntimeEndpointOverrides): void
     }
     const normalized = normalizeOptionalUrl(raw);
     if (normalized) cleaned[key] = normalized;
+  }
+  if (typeof overrides.autoPublishTerms === "boolean") {
+    cleaned.autoPublishTerms = overrides.autoPublishTerms;
   }
   if (Object.keys(cleaned).length === 0) {
     writeLocalStorageItem(RUNTIME_ENDPOINTS_STORAGE_KEY, null);

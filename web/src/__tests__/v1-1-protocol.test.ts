@@ -1528,4 +1528,48 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
       }),
     ).toBe(false);
   });
+
+  it("bounds wall-clock confirmation by totalTimeoutMs, fails fast on 5730/4001, and guards empty confirmed receipts when requireReceipts=true", async () => {
+    const started = Date.now();
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xwall-clock",
+        maxAttempts: 300,
+        callTimeoutMs: 8_000,
+        totalTimeoutMs: 120,
+        pollIntervalMs: 50,
+        request: () =>
+          new Promise(() => {
+            // Never resolves.
+          }),
+      }),
+    ).rejects.toBeInstanceOf(EvmBatchPendingTimeoutError);
+    expect(Date.now() - started).toBeLessThan(1_500);
+
+    let unknownBundleCalls = 0;
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xdead-bundle",
+        maxAttempts: 10,
+        pollIntervalMs: 5,
+        request: async () => {
+          unknownBundleCalls += 1;
+          throw Object.assign(new Error("Unknown bundle id"), { code: 5730 });
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return err instanceof Error && !(err instanceof EvmBatchPendingTimeoutError);
+    });
+    expect(unknownBundleCalls).toBe(1);
+
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xempty-receipts",
+        maxAttempts: 2,
+        pollIntervalMs: 5,
+        requireReceipts: true,
+        request: async () => ({ status: 200, receipts: [] }),
+      }),
+    ).rejects.toBeInstanceOf(EvmBatchPendingTimeoutError);
+  });
 });
