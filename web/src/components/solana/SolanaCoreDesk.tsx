@@ -67,6 +67,7 @@ import {
 } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
 import {
+  buildSolanaSocialSharePreviewUrl,
   canWriteAgainstSolanaMarket,
   isLegacyMarketProgram,
   readWsolFundingContext,
@@ -594,6 +595,20 @@ export function SolanaCoreDesk() {
   };
 
   const shareUrl = created ? buildShareUrl(created.query) : null;
+  const socialShareUrl =
+    created && companionUrl && programId !== null
+      ? buildSolanaSocialSharePreviewUrl(
+          companionUrl,
+          {
+            family: "solana",
+            cluster: activeCluster,
+            kind: "core",
+            program: programId,
+            market: created.betPda,
+          },
+          { payload: created.payload },
+        )
+      : null;
 
   return (
     <div className="space-y-6">
@@ -1051,6 +1066,24 @@ export function SolanaCoreDesk() {
                 </button>
               </div>
             </div>
+            {socialShareUrl ? (
+              <div className="space-y-1">
+                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                  {dict.socialShare.title}
+                </p>
+                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                  {socialShareUrl}
+                </p>
+                <CopyButton
+                  value={socialShareUrl}
+                  label={dict.socialShare.copyPreviewLink}
+                  className={SECONDARY_BUTTON_CLASS}
+                />
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.socialShare.privacyNote}
+                </p>
+              </div>
+            ) : null}
           </div>
         </Card>
       ) : null}

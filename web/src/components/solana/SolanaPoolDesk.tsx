@@ -61,6 +61,7 @@ import { SolanaResolverForm, createInitialSolanaResolverFormState, resolveSolana
 import type { SolanaResolverFormState } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
 import {
+  buildSolanaSocialSharePreviewUrl,
   canWriteAgainstSolanaMarket,
   isLegacyMarketProgram,
   useSplMintState,
@@ -608,6 +609,12 @@ export function SolanaPoolDesk() {
   };
 
   const shareUrl = created ? buildShareUrl(created.query) : null;
+  const socialShareUrl =
+    created && companionUrl
+      ? buildSolanaSocialSharePreviewUrl(companionUrl, created.ref, {
+          payload: created.payload,
+        })
+      : null;
   const showUnverifiedProgramWarning = programVerification === "unverified-program";
   const showUpgradeableProgramWarning =
     activeCluster === "mainnet-beta" &&
@@ -1130,6 +1137,24 @@ export function SolanaPoolDesk() {
                 </button>
               </div>
             </div>
+            {socialShareUrl ? (
+              <div className="space-y-1">
+                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                  {dict.socialShare.title}
+                </p>
+                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                  {socialShareUrl}
+                </p>
+                <CopyButton
+                  value={socialShareUrl}
+                  label={dict.socialShare.copyPreviewLink}
+                  className={SECONDARY_BUTTON_CLASS}
+                />
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.socialShare.privacyNote}
+                </p>
+              </div>
+            ) : null}
           </div>
         </Card>
       ) : null}

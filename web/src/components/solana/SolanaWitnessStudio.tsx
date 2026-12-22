@@ -20,6 +20,7 @@ import {
   buildCloseVoteTallyInstruction,
   buildRecordWitnessVotesInstruction,
   buildResolveBetInstruction,
+  buildResolveOrderInstruction,
   buildResolvePoolInstruction,
   formatSolanaWitnessVoteMessage,
   parseSolanaWitnessVoteTicket,
@@ -34,7 +35,7 @@ import {
   decodeSolanaOpenBetError,
   extractSolanaOpenBetErrorCode,
 } from "../../solana/errors";
-import { derivePositionPda, deriveTallyPda } from "../../solana/pda";
+import { deriveOrderFillPda, derivePositionPda, deriveTallyPda } from "../../solana/pda";
 import { SolanaRpcClient } from "../../solana/rpc";
 import {
   buildEd25519VerifyInstruction,
@@ -62,7 +63,7 @@ import { useSolana } from "./SolanaProvider";
 
 export interface SolanaWitnessStudioProps {
   programId: string;
-  marketKind: "Core" | "Pool";
+  marketKind: "Core" | "Pool" | "Order";
   marketPda: string;
   createdSlot: bigint;
   numOutcomes: number;
@@ -73,11 +74,14 @@ export interface SolanaWitnessStudioProps {
     { kind: "SocialMultisigInline" | "SocialMultisigSet" }
   >;
   coreParticipants?: { maker: string; taker: string };
+  orderParticipants?: { maker: string };
   outcomeLabels: readonly string[];
   writeAllowed: boolean;
   onResolved?: () => void;
   cluster?: SolanaCluster;
   marketStatus?: "Open" | "Locked" | "Resolved" | "Cancelled";
+  /** True when the parent market PDA is already a 9-byte OBCLOSED tombstone. */
+  parentTombstoned?: boolean;
 }
 
 function popcount(mask: number): number {
@@ -214,11 +218,13 @@ export function SolanaWitnessStudio({
   resolveDeadline,
   resolver,
   coreParticipants,
+  orderParticipants,
   outcomeLabels,
   writeAllowed,
   onResolved,
   cluster,
   marketStatus,
+  parentTombstoned,
 }: SolanaWitnessStudioProps) {
   const { dict } = useI18n();
   const { companionUrl } = useRuntimeEndpoints();
@@ -233,7 +239,9 @@ export function SolanaWitnessStudio({
         : new SolanaRpcClient({ url: getSolanaRpcUrl(targetCluster) });
   const { clockNow: solanaClockNow } = useSolanaClockSafe(cluster);
   const isTerminalMarket =
-    marketStatus === "Resolved" || marketStatus === "Cancelled";
+    marketStatus === "Resolved" ||
+    marketStatus === "Cancelled" ||
+    parentTombstoned === true;
 
   const connectedRaw = solanaWallet?.publicKey ?? null;
   const connected = useMemo(
@@ -243,8 +251,10 @@ export function SolanaWitnessStudio({
         : null,
     [connectedRaw],
   );
-  const expectedKind: "core" | "pool" = marketKind === "Core" ? "core" : "pool";
+  const expectedKind: "core" | "pool" | "order" =
+    marketKind === "Core" ? "core" : marketKind === "Pool" ? "pool" : "order";
   const marketKindCode: MarketKind = marketKind;
+  const orderMaker = orderParticipants?.maker ?? null;
   const threshold = resolver.config.threshold;
   const forbidStakedWitness = resolver.config.forbidStakedWitness;
   const witnessSetPda =
@@ -284,6 +294,7 @@ export function SolanaWitnessStudio({
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayNotice, setRelayNotice] = useState<string | null>(null);
   const [relayError, setRelayError] = useState<string | null>(null);
+  const [orderFillStaked, setOrderFillStaked] = useState(false);
 
   const refreshTally = useCallback(() => {
     setTallyRefreshKey((value) => value + 1);
@@ -384,6 +395,54 @@ export function SolanaWitnessStudio({
     setCloseDestination(connectedRaw ?? "");
   }, [connectedRaw]);
 
+  // Forbid-staked-witness proof discovery for Order fill accounts.
+  useEffect(() => {
+    let cancelled = false;
+    if (marketKind !== "Order" || !forbidStakedWitness || connected === null) {
+      setOrderFillStaked(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (orderMaker !== null && connected === orderMaker) {
+      setOrderFillStaked(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (typeof clusterRpc.fetchOrderFillAccount !== "function") {
+      setOrderFillStaked(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+    void (async () => {
+      try {
+        const fillPda = deriveOrderFillPda(programId, marketPda, connected).address;
+        const fill = await clusterRpc.fetchOrderFillAccount(fillPda, programId);
+        if (!cancelled) {
+          setOrderFillStaked(
+            fill !== null &&
+              (fill.takerStake > 0n || fill.matchedMakerStake > 0n),
+          );
+        }
+      } catch {
+        if (!cancelled) setOrderFillStaked(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    marketKind,
+    forbidStakedWitness,
+    connected,
+    orderMaker,
+    programId,
+    marketPda,
+    clusterRpc,
+  ]);
+
   const seenMask = tally?.seenMask ?? 0;
   const seenCount = popcount(seenMask);
   const connectedIndex =
@@ -435,12 +494,20 @@ export function SolanaWitnessStudio({
     connected !== null &&
     coreParticipants !== undefined &&
     (connected === coreParticipants.maker || connected === coreParticipants.taker);
+  const orderParticipantConflict =
+    forbidStakedWitness &&
+    marketKind === "Order" &&
+    connected !== null &&
+    ((orderMaker !== null && connected === orderMaker) ||
+      orderFillStaked);
+  const stakedParticipantConflict =
+    coreParticipantConflict || orderParticipantConflict;
 
   const directEligible =
     connected !== null &&
     connectedIndex >= 0 &&
     !connectedRecorded &&
-    !coreParticipantConflict &&
+    !stakedParticipantConflict &&
     witnessDataReady &&
     tallyReady;
   const directDisabled =
@@ -505,12 +572,19 @@ export function SolanaWitnessStudio({
           proofAccount: tallyPda,
           args: { outcomeOrFlag: outcome },
         })
-      : buildResolvePoolInstruction({
-          programId,
-          poolPda: marketPda,
-          proofAccount: tallyPda,
-          args: { outcomeOrFlag: outcome },
-        });
+      : marketKind === "Pool"
+        ? buildResolvePoolInstruction({
+            programId,
+            poolPda: marketPda,
+            proofAccount: tallyPda,
+            args: { outcomeOrFlag: outcome },
+          })
+        : buildResolveOrderInstruction({
+            programId,
+            orderPda: marketPda,
+            proofAccount: tallyPda,
+            args: { outcomeOrFlag: outcome },
+          });
 
   const acceptTicket = async (ticket: SolanaWitnessVoteTicket): Promise<void> => {
     if (ticket.kind !== expectedKind) throw new Error(dict.solana.witness.invalidTicket);
@@ -547,7 +621,7 @@ export function SolanaWitnessStudio({
         ) {
           throw new Error(dict.errors.solana.StakedWitnessForbidden);
         }
-      } else {
+      } else if (marketKind === "Pool") {
         let totalStake: bigint;
         try {
           totalStake = await clusterRpc.getPoolPositionTotalStake(
@@ -559,6 +633,23 @@ export function SolanaWitnessStudio({
           throw new Error(dict.errors.solana.StakedWitnessForbidden);
         }
         if (totalStake !== 0n) {
+          throw new Error(dict.errors.solana.StakedWitnessForbidden);
+        }
+      } else {
+        if (orderMaker !== null && signer === orderMaker) {
+          throw new Error(dict.errors.solana.StakedWitnessForbidden);
+        }
+        let staked = true;
+        try {
+          const fillPda = deriveOrderFillPda(programId, marketPda, signer).address;
+          const fill = await clusterRpc.fetchOrderFillAccount(fillPda, programId);
+          staked =
+            fill !== null &&
+            (fill.takerStake > 0n || fill.matchedMakerStake > 0n);
+        } catch {
+          staked = true;
+        }
+        if (staked) {
           throw new Error(dict.errors.solana.StakedWitnessForbidden);
         }
       }
@@ -684,9 +775,35 @@ export function SolanaWitnessStudio({
           throw new Error(dict.errors.solana.StakedWitnessForbidden);
         }
       }
+      if (forbidStakedWitness && marketKind === "Order") {
+        if (orderMaker !== null && connected === orderMaker) {
+          throw new Error(dict.errors.solana.StakedWitnessForbidden);
+        }
+        let staked = true;
+        try {
+          const fillPda = deriveOrderFillPda(
+            programId,
+            marketPda,
+            connected,
+          ).address;
+          const fill = await clusterRpc.fetchOrderFillAccount(fillPda, programId);
+          staked =
+            fill !== null &&
+            (fill.takerStake > 0n || fill.matchedMakerStake > 0n);
+        } catch {
+          staked = true;
+        }
+        if (staked) {
+          throw new Error(dict.errors.solana.StakedWitnessForbidden);
+        }
+      }
       const positionProofAccounts =
         marketKind === "Pool" && forbidStakedWitness
           ? [derivePositionPda(programId, marketPda, connected)]
+          : undefined;
+      const orderFillProofAccounts =
+        marketKind === "Order" && forbidStakedWitness
+          ? [deriveOrderFillPda(programId, marketPda, connected).address]
           : undefined;
       const recordIx = buildRecordWitnessVotesInstruction({
         programId,
@@ -696,6 +813,7 @@ export function SolanaWitnessStudio({
         witnessSetAccount: witnessSetPda ?? undefined,
         directWitnessSigners: [connected],
         positionProofAccounts,
+        orderFillProofAccounts,
         args: {
           marketKind: marketKindCode,
           outcome: selectedOutcome,
@@ -755,6 +873,13 @@ export function SolanaWitnessStudio({
                 derivePositionPda(programId, marketPda, entry.pubkey),
               )
             : undefined;
+        const orderFillProofAccounts =
+          marketKind === "Order" && forbidStakedWitness
+            ? batch.map(
+                (entry) =>
+                  deriveOrderFillPda(programId, marketPda, entry.pubkey).address,
+              )
+            : undefined;
         const recordIx = buildRecordWitnessVotesInstruction({
           programId,
           payer: connected,
@@ -762,6 +887,7 @@ export function SolanaWitnessStudio({
           tallyPda,
           witnessSetAccount: witnessSetPda ?? undefined,
           positionProofAccounts,
+          orderFillProofAccounts,
           args: {
             marketKind: marketKindCode,
             outcome: selectedOutcome,
@@ -1081,7 +1207,7 @@ export function SolanaWitnessStudio({
             {connected !== null && connectedRecorded ? (
               <p className="text-xs">{dict.errors.solana.DuplicateSigner}</p>
             ) : null}
-            {connected !== null && coreParticipantConflict ? (
+            {connected !== null && stakedParticipantConflict ? (
               <p className="text-xs">{dict.errors.solana.StakedWitnessForbidden}</p>
             ) : null}
           </div>
@@ -1103,7 +1229,8 @@ export function SolanaWitnessStudio({
                 connected === null ||
                 !witnessDataReady ||
                 connectedIndex < 0 ||
-                connectedRecorded
+                connectedRecorded ||
+                stakedParticipantConflict
               }
               className={PRIMARY_BUTTON_CLASS}
             >

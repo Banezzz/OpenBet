@@ -1,15 +1,34 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 
 import { buildSolanaMarketQuery } from "../../lib/links";
 import { parseSolanaPubkey } from "../../solana/base58";
+import {
+  buildCloseClaimedPositionInstruction,
+  buildCloseOptimisticStateInstruction,
+  buildCloseOptimisticTallyInstruction,
+  buildCloseOrderFillInstruction,
+  buildCloseVoteTallyInstruction,
+  buildCreateAssociatedTokenAccountIdempotentInstruction,
+  computeSolanaOrderFillerPayout,
+  computeSolanaOrderMakerPayout,
+  decodeSolanaOpenBetError,
+  deriveAssociatedTokenAddress,
+  deriveOptimisticAuthPda,
+  deriveOptimisticVaultPda,
+  type MarketKind,
+  type SolanaInstruction,
+} from "../../solana";
 import type {
   BetAccountData,
   OptimisticStateAccountData,
+  OrderAccountData,
+  OrderFillAccountData,
   PoolAccountData,
   PoolPositionAccountData,
+  ResolverSpec,
 } from "../../solana/codecs";
 import { deriveOptimisticStatePda } from "../../solana/pda";
 import type { SolanaRpcClient, SolanaUserPositionsAndDuties } from "../../solana/rpc";
@@ -24,9 +43,15 @@ import {
   StatusPill,
   useNavigateQuery,
 } from "../ui";
+import {
+  buildMainMarketCloseInstructions,
+  isBetCloseSettled,
+  isOrderCloseSettled,
+  isPoolCloseSettled,
+} from "./solana-view-helpers";
 
 type SolanaPortfolioSource = "indexer" | "direct-rpc";
-type SolanaPortfolioKind = "core" | "pool";
+type SolanaPortfolioKind = "core" | "pool" | "order";
 
 interface SolanaPortfolioItem {
   readonly key: string;
@@ -39,6 +64,12 @@ interface SolanaPortfolioItem {
   readonly amount: string;
   readonly accountType: string;
   readonly lamports: string;
+  readonly mint?: string;
+  readonly executable?: boolean;
+  readonly optimisticRequired?: boolean;
+  readonly rulingOutcome?: number;
+  readonly refundBothBonds?: boolean;
+  readonly optimisticStateProposer?: string;
 }
 
 interface SolanaPortfolioSnapshot {
@@ -56,6 +87,18 @@ interface SolanaRentCandidate {
   readonly account: string;
   readonly status: string;
   readonly accountType: string;
+  readonly mint?: string;
+  readonly executable?: boolean;
+  readonly optimisticRequired?: boolean;
+  readonly rulingOutcome?: number;
+  readonly refundBothBonds?: boolean;
+  readonly optimisticStateProposer?: string;
+}
+
+function portfolioKindToMarketKind(kind: SolanaPortfolioKind): MarketKind {
+  if (kind === "core") return "Core";
+  if (kind === "pool") return "Pool";
+  return "Order";
 }
 
 const EMPTY_SNAPSHOT: SolanaPortfolioSnapshot = {
@@ -115,7 +158,9 @@ function inferSolanaKind(
   raw: Record<string, unknown>,
   accountType: string,
 ): SolanaPortfolioKind | null {
-  if (raw.kind === "core" || raw.kind === "pool") return raw.kind;
+  if (raw.kind === "core" || raw.kind === "pool" || raw.kind === "order") {
+    return raw.kind;
+  }
   const action = readString(raw.action);
   if (
     action === "AcceptBet" ||
@@ -134,10 +179,26 @@ function inferSolanaKind(
   ) {
     return "pool";
   }
+  if (
+    action === "FillOrder" ||
+    action === "fillOrder" ||
+    action === "CancelOrder" ||
+    action === "VoidUnmatchedOrder" ||
+    action === "WithdrawUnmatchedOrder" ||
+    action === "ResolveOrder" ||
+    action === "TriggerTimeoutVoidOrder" ||
+    action === "ClaimOrder" ||
+    action === "CloseOrder" ||
+    action === "CloseOrderFill"
+  ) {
+    return "order";
+  }
   if (accountType === "pool_position") return "pool";
+  if (accountType === "order_fill" || accountType === "order_main") return "order";
   const marketKind = readString(raw.marketKind ?? raw.market_kind).toLowerCase();
   if (marketKind === "core" || marketKind === "1") return "core";
   if (marketKind === "pool" || marketKind === "2") return "pool";
+  if (marketKind === "order" || marketKind === "3") return "order";
   return null;
 }
 
@@ -155,6 +216,7 @@ function normalizeCompanionSolanaItem(
   const marketKey = parseMarketKey(raw.marketKey);
   let market = readString(raw.marketId);
   if (!market && kind === "pool") market = readString(raw.pool);
+  if (!market && kind === "order") market = readString(raw.order);
   if (!market) market = readString(raw.market);
   if (!market && kind === "core") market = readString(raw.address);
   if (!market) market = marketKey.market;
@@ -171,7 +233,8 @@ function normalizeCompanionSolanaItem(
         ? readString(raw.totalStake ?? raw.amount)
         : readString(raw.amount);
   const lamports = mode === "rent" ? readString(raw.lamports) : "";
-  const account = readString(raw.account ?? raw.bettor ?? raw.owner) || null;
+  const account =
+    readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner) || null;
   return {
     key: `${mode}:${program}:${market}:${readString(raw.address)}:${action}:${index}`,
     kind,
@@ -292,6 +355,10 @@ interface SolanaRpcLike {
   ) => Promise<SolanaUserPositionsAndDuties>;
   getPoolAccount?: (poolPda: string, expectedProgramId?: string) => Promise<PoolAccountData | null>;
   getBetAccount?: (betPda: string, expectedProgramId?: string) => Promise<BetAccountData | null>;
+  getOrderAccount?: (
+    orderPda: string,
+    expectedProgramId?: string,
+  ) => Promise<OrderAccountData | null>;
   fetchOptimisticState?: (
     programId: string,
     marketPda: string,
@@ -339,11 +406,17 @@ async function loadDirectRpcSolanaPortfolio(params: {
   const claimablePayouts: SolanaPortfolioItem[] = [];
   const rentCandidates: SolanaRentCandidate[] = [];
   const seenKeys = new Set<string>();
+  const rentKeys = new Set<string>();
 
   const pushUnique = (list: SolanaPortfolioItem[], item: SolanaPortfolioItem) => {
     if (seenKeys.has(item.key)) return;
     seenKeys.add(item.key);
     list.push(item);
+  };
+  const pushRent = (candidate: SolanaRentCandidate) => {
+    if (rentKeys.has(candidate.key)) return;
+    rentKeys.add(candidate.key);
+    rentCandidates.push(candidate);
   };
 
   for (const entry of loaded) {
@@ -351,6 +424,10 @@ async function loadDirectRpcSolanaPortfolio(params: {
     const { program, result } = entry;
     const bets = Array.isArray(result.bets) ? result.bets : [];
     const pools = Array.isArray(result.pools) ? result.pools : [];
+    const orders = Array.isArray(result.orders) ? result.orders : [];
+    const orderFills = Array.isArray(result.orderFills)
+      ? result.orderFills
+      : [];
     const positions = Array.isArray(result.poolPositions) ? result.poolPositions : [];
     const voteTallies = Array.isArray(result.voteTallies) ? result.voteTallies : [];
     const optimisticTallies = Array.isArray(result.optimisticTallies)
@@ -371,6 +448,13 @@ async function loadDirectRpcSolanaPortfolio(params: {
     for (const poolEntry of pools) {
       if (poolEntry?.address && poolEntry.account) {
         poolByAddress.set(poolEntry.address, poolEntry.account);
+      }
+    }
+
+    const orderByAddress = new Map<string, OrderAccountData>();
+    for (const orderEntry of orders) {
+      if (orderEntry?.address && orderEntry.account) {
+        orderByAddress.set(orderEntry.address, orderEntry.account);
       }
     }
 
@@ -406,35 +490,64 @@ async function loadDirectRpcSolanaPortfolio(params: {
       return null;
     };
 
-    await Promise.all(
-      positions.map(async (positionEntry) => {
+    const ensureOrder = async (
+      orderAddress: string,
+    ): Promise<OrderAccountData | null> => {
+      const existing = orderByAddress.get(orderAddress);
+      if (existing) return existing;
+      if (typeof rpcLike.getOrderAccount !== "function") return null;
+      try {
+        const order = await rpcLike.getOrderAccount(orderAddress, program);
+        if (order) {
+          orderByAddress.set(orderAddress, order);
+          return order;
+        }
+      } catch {
+        // Ignore unreadable auxiliary order accounts.
+      }
+      return null;
+    };
+
+    await Promise.all([
+      ...positions.map(async (positionEntry) => {
         const poolAddress = positionEntry?.account?.pool;
         if (poolAddress) await ensurePool(poolAddress);
       }),
-    );
+      ...orderFills.map(async (fillEntry) => {
+        const orderAddress = fillEntry?.account?.order;
+        if (orderAddress) await ensureOrder(orderAddress);
+      }),
+    ]);
 
     const missingCoreMarkets = new Set<string>();
     const missingPoolMarkets = new Set<string>();
+    const missingOrderMarkets = new Set<string>();
+    const addMissingMarket = (
+      marketKind: string | undefined,
+      marketAddress: string | undefined,
+    ) => {
+      if (!marketAddress) return;
+      if (marketKind === "Core") missingCoreMarkets.add(marketAddress);
+      else if (marketKind === "Pool") missingPoolMarkets.add(marketAddress);
+      else if (marketKind === "Order") missingOrderMarkets.add(marketAddress);
+    };
     for (const tallyEntry of voteTallies) {
-      if (tallyEntry?.account?.marketKind === "Core") {
-        missingCoreMarkets.add(tallyEntry.account.market);
-      } else if (tallyEntry?.account?.marketKind === "Pool") {
-        missingPoolMarkets.add(tallyEntry.account.market);
-      }
+      addMissingMarket(
+        tallyEntry?.account?.marketKind,
+        tallyEntry?.account?.market,
+      );
     }
     for (const tallyEntry of optimisticTallies) {
-      if (tallyEntry?.account?.marketKind === "Core") {
-        missingCoreMarkets.add(tallyEntry.account.market);
-      } else if (tallyEntry?.account?.marketKind === "Pool") {
-        missingPoolMarkets.add(tallyEntry.account.market);
-      }
+      addMissingMarket(
+        tallyEntry?.account?.marketKind,
+        tallyEntry?.account?.market,
+      );
     }
     for (const stateEntry of optimisticStates) {
-      if (stateEntry?.account?.marketKind === "Core") {
-        missingCoreMarkets.add(stateEntry.account.market);
-      } else if (stateEntry?.account?.marketKind === "Pool") {
-        missingPoolMarkets.add(stateEntry.account.market);
-      }
+      addMissingMarket(
+        stateEntry?.account?.marketKind,
+        stateEntry?.account?.market,
+      );
     }
     await Promise.all([
       ...Array.from(missingCoreMarkets).map(async (marketAddress) => {
@@ -442,6 +555,9 @@ async function loadDirectRpcSolanaPortfolio(params: {
       }),
       ...Array.from(missingPoolMarkets).map(async (marketAddress) => {
         await ensurePool(marketAddress);
+      }),
+      ...Array.from(missingOrderMarkets).map(async (marketAddress) => {
+        await ensureOrder(marketAddress);
       }),
     ]);
 
@@ -455,36 +571,42 @@ async function loadDirectRpcSolanaPortfolio(params: {
       }
     }
 
+    const optimisticCheckedMarkets = new Set<string>(
+      Array.from(stateByMarket.keys()),
+    );
+    const optimisticStateFetchFailed = new Set<string>();
     if (typeof rpcLike.fetchOptimisticState === "function") {
       const marketsWithoutState: Array<{ kind: SolanaPortfolioKind; market: string }> = [];
       const seenMarkets = new Set<string>();
+      const enqueueOptimisticMarket = (
+        kind: SolanaPortfolioKind,
+        address: string | undefined,
+        resolver: ResolverSpec | undefined,
+      ) => {
+        if (!address) return;
+        if (!resolver || resolver.kind !== "OptimisticBond") return;
+        if (stateByMarket.has(address) || seenMarkets.has(address)) return;
+        seenMarkets.add(address);
+        marketsWithoutState.push({ kind, market: address });
+      };
       for (const betEntry of bets) {
-        if (
-          betEntry?.address &&
-          betEntry.account?.resolver?.kind === "OptimisticBond" &&
-          betEntry.account.status === "Locked" &&
-          !stateByMarket.has(betEntry.address) &&
-          !seenMarkets.has(betEntry.address)
-        ) {
-          seenMarkets.add(betEntry.address);
-          marketsWithoutState.push({ kind: "core", market: betEntry.address });
-        }
+        enqueueOptimisticMarket(
+          "core",
+          betEntry?.address,
+          betEntry?.account?.resolver,
+        );
       }
       for (const [poolAddress, pool] of poolByAddress.entries()) {
-        if (
-          pool.resolver?.kind === "OptimisticBond" &&
-          pool.status === "Open" &&
-          !stateByMarket.has(poolAddress) &&
-          !seenMarkets.has(poolAddress)
-        ) {
-          seenMarkets.add(poolAddress);
-          marketsWithoutState.push({ kind: "pool", market: poolAddress });
-        }
+        enqueueOptimisticMarket("pool", poolAddress, pool.resolver);
+      }
+      for (const [orderAddress, order] of orderByAddress.entries()) {
+        enqueueOptimisticMarket("order", orderAddress, order.resolver);
       }
       await Promise.all(
         marketsWithoutState.map(async ({ market }) => {
           try {
             const state = await rpcLike.fetchOptimisticState!(program, market);
+            optimisticCheckedMarkets.add(market);
             if (state) {
               stateByMarket.set(market, {
                 address: deriveOptimisticStatePda(program, market),
@@ -492,11 +614,20 @@ async function loadDirectRpcSolanaPortfolio(params: {
               });
             }
           } catch {
-            // Ignore missing optimistic state accounts.
+            optimisticStateFetchFailed.add(market);
           }
         }),
       );
     }
+    const isOptimisticClosedFor = (
+      resolver: ResolverSpec | undefined,
+      marketAddress: string,
+    ): boolean => {
+      if (!resolver || resolver.kind !== "OptimisticBond") return true;
+      if (stateByMarket.has(marketAddress)) return false;
+      if (optimisticStateFetchFailed.has(marketAddress)) return false;
+      return optimisticCheckedMarkets.has(marketAddress);
+    };
 
     for (const betEntry of bets) {
       if (!betEntry?.address || !betEntry.account) continue;
@@ -590,6 +721,25 @@ async function loadDirectRpcSolanaPortfolio(params: {
           }
         }
       }
+
+      if (
+        isMaker &&
+        isBetCloseSettled(bet) &&
+        isOptimisticClosedFor(bet.resolver, betAddress)
+      ) {
+        pushRent({
+          key: `rent:bet_main:${program}:${betAddress}`,
+          kind: "core",
+          program,
+          market: betAddress,
+          account: betAddress,
+          status: bet.status,
+          accountType: "bet_main",
+          mint: bet.mint,
+          executable: true,
+          optimisticRequired: bet.resolver.kind === "OptimisticBond",
+        });
+      }
     }
 
     for (const [poolAddress, pool] of poolByAddress.entries()) {
@@ -623,6 +773,249 @@ async function loadDirectRpcSolanaPortfolio(params: {
           });
         }
       }
+      if (
+        pool.creator === walletPublicKey &&
+        isPoolCloseSettled(pool) &&
+        isOptimisticClosedFor(pool.resolver, poolAddress)
+      ) {
+        pushRent({
+          key: `rent:pool_main:${program}:${poolAddress}`,
+          kind: "pool",
+          program,
+          market: poolAddress,
+          account: poolAddress,
+          status: pool.status,
+          accountType: "pool_main",
+          mint: pool.mint,
+          executable: true,
+          optimisticRequired: pool.resolver.kind === "OptimisticBond",
+        });
+      }
+    }
+
+    for (const orderEntry of orders) {
+      if (!orderEntry?.address || !orderEntry.account) continue;
+      const order = orderEntry.account;
+      const orderAddress = orderEntry.address;
+      const isMaker = walletPublicKey === order.maker;
+      const isOpen = order.status === "Open";
+      const isResolved = order.status === "Resolved";
+      const unmatched =
+        order.totalMakerStake > order.matchedMakerStake
+          ? order.totalMakerStake - order.matchedMakerStake
+          : 0n;
+
+      if (isOpen && isMaker) {
+        pushUnique(activePositions, {
+          key: `position:order:${program}:${orderAddress}:${walletPublicKey}`,
+          kind: "order",
+          program,
+          market: orderAddress,
+          account: walletPublicKey,
+          status: order.status,
+          action: "",
+          amount: order.totalMakerStake.toString(),
+          accountType: "",
+          lamports: "",
+        });
+      }
+
+      if (isOpen) {
+        if (order.filledTakerStake === 0n && nowSeconds >= order.fillCloseTime) {
+          pushUnique(pendingActions, {
+            key: `action:order:${program}:${orderAddress}:voidUnmatched`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: null,
+            status: order.status,
+            action: "VoidUnmatchedOrder",
+            amount: "",
+            accountType: "",
+            lamports: "",
+          });
+        }
+        if (nowSeconds > order.resolveDeadline) {
+          pushUnique(pendingActions, {
+            key: `action:order:${program}:${orderAddress}:timeout`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: null,
+            status: order.status,
+            action: "TriggerTimeoutVoidOrder",
+            amount: "",
+            accountType: "",
+            lamports: "",
+          });
+        }
+        if (
+          order.filledTakerStake > 0n &&
+          nowSeconds >= order.fillCloseTime &&
+          nowSeconds <= order.resolveDeadline
+        ) {
+          pushUnique(pendingActions, {
+            key: `action:order:${program}:${orderAddress}:resolve`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: null,
+            status: order.status,
+            action: "ResolveOrder",
+            amount: "",
+            accountType: "",
+            lamports: "",
+          });
+        }
+        if (isMaker && order.filledTakerStake === 0n) {
+          pushUnique(pendingActions, {
+            key: `action:order:${program}:${orderAddress}:cancel`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: walletPublicKey,
+            status: order.status,
+            action: "CancelOrder",
+            amount: order.totalMakerStake.toString(),
+            accountType: "",
+            lamports: "",
+          });
+        }
+        if (
+          isMaker &&
+          order.filledTakerStake > 0n &&
+          !order.unmatchedWithdrawn &&
+          unmatched > 0n &&
+          (nowSeconds >= order.fillCloseTime ||
+            order.filledTakerStake === order.totalTakerStake)
+        ) {
+          pushUnique(pendingActions, {
+            key: `action:order:${program}:${orderAddress}:withdrawUnmatched`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: walletPublicKey,
+            status: order.status,
+            action: "WithdrawUnmatchedOrder",
+            amount: unmatched.toString(),
+            accountType: "",
+            lamports: "",
+          });
+        }
+      }
+
+      if (isResolved && isMaker && !order.makerClaimed) {
+        let payout = 0n;
+        try {
+          payout = computeSolanaOrderMakerPayout(order);
+        } catch {
+          payout = 0n;
+        }
+        if (payout > 0n) {
+          pushUnique(claimablePayouts, {
+            key: `payout:order:${program}:${orderAddress}:${walletPublicKey}`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: walletPublicKey,
+            status: order.status,
+            action: "ClaimOrder",
+            amount: payout.toString(),
+            accountType: "",
+            lamports: "",
+          });
+        }
+      }
+
+      if (
+        isMaker &&
+        isOrderCloseSettled(order) &&
+        isOptimisticClosedFor(order.resolver, orderAddress)
+      ) {
+        pushRent({
+          key: `rent:order_main:${program}:${orderAddress}`,
+          kind: "order",
+          program,
+          market: orderAddress,
+          account: orderAddress,
+          status: order.status,
+          accountType: "order_main",
+          mint: order.mint,
+          executable: true,
+          optimisticRequired: order.resolver.kind === "OptimisticBond",
+        });
+      }
+    }
+
+    for (const fillEntry of orderFills) {
+      if (!fillEntry?.address || !fillEntry.account) continue;
+      const fill = fillEntry.account;
+      if (fill.filler !== walletPublicKey) continue;
+      const orderAddress = fill.order;
+      if (fillEntry.parentTombstoned || fillEntry.immediatelyClosable) {
+        pushRent({
+          key: `rent:order_fill:${program}:${fillEntry.address}`,
+          kind: "order",
+          program,
+          market: orderAddress,
+          account: fillEntry.address,
+          status: "Tombstoned",
+          accountType: "order_fill",
+          executable: true,
+        });
+        continue;
+      }
+      const order = orderByAddress.get(orderAddress);
+      if (!order) continue;
+
+      if (order.status === "Open") {
+        pushUnique(activePositions, {
+          key: `position:order_fill:${program}:${orderAddress}:${walletPublicKey}`,
+          kind: "order",
+          program,
+          market: orderAddress,
+          account: walletPublicKey,
+          status: order.status,
+          action: "",
+          amount: fill.takerStake.toString(),
+          accountType: "",
+          lamports: "",
+        });
+      }
+
+      if (order.status === "Resolved" && !fill.claimed) {
+        const payout = computeSolanaOrderFillerPayout(order, fill);
+        if (payout > 0n) {
+          pushUnique(claimablePayouts, {
+            key: `payout:order_fill:${program}:${orderAddress}:${walletPublicKey}`,
+            kind: "order",
+            program,
+            market: orderAddress,
+            account: walletPublicKey,
+            status: order.status,
+            action: "ClaimOrder",
+            amount: payout.toString(),
+            accountType: "",
+            lamports: "",
+          });
+        }
+      }
+
+      if (
+        order.status === "Resolved" &&
+        (fill.claimed || order.finalOutcome === "MakerWins")
+      ) {
+        pushRent({
+          key: `rent:order_fill:${program}:${fillEntry.address}`,
+          kind: "order",
+          program,
+          market: orderAddress,
+          account: fillEntry.address,
+          status: order.status,
+          accountType: "order_fill",
+          executable: true,
+        });
+      }
     }
 
     for (const positionEntry of positions) {
@@ -630,6 +1023,19 @@ async function loadDirectRpcSolanaPortfolio(params: {
       const position = positionEntry.account;
       if (position.bettor !== walletPublicKey) continue;
       const poolAddress = position.pool;
+      if (positionEntry.parentTombstoned || positionEntry.immediatelyClosable) {
+        pushRent({
+          key: `rent:pool_position:${program}:${positionEntry.address}`,
+          kind: "pool",
+          program,
+          market: poolAddress,
+          account: positionEntry.address,
+          status: "Tombstoned",
+          accountType: "pool_position",
+          executable: true,
+        });
+        continue;
+      }
       const pool = poolByAddress.get(poolAddress);
       if (!pool) continue;
 
@@ -665,7 +1071,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
       }
 
       if (pool.status === "Resolved" && (position.claimed || payout === 0n)) {
-        rentCandidates.push({
+        pushRent({
           key: `rent:pool_position:${program}:${positionEntry.address}`,
           kind: "pool",
           program,
@@ -673,25 +1079,49 @@ async function loadDirectRpcSolanaPortfolio(params: {
           account: positionEntry.address,
           status: pool.status,
           accountType: "pool_position",
+          executable: true,
         });
       }
     }
 
     for (const stateEntry of stateByMarket.values()) {
       const state = stateEntry.account;
-      const kind: SolanaPortfolioKind = state.marketKind === "Core" ? "core" : "pool";
+      const kind: SolanaPortfolioKind =
+        state.marketKind === "Core"
+          ? "core"
+          : state.marketKind === "Pool"
+            ? "pool"
+            : "order";
       const bet = state.marketKind === "Core" ? betByAddress.get(state.market) : undefined;
       const pool = state.marketKind === "Pool" ? poolByAddress.get(state.market) : undefined;
-      if (!bet && !pool) continue;
-      const marketUnresolved = bet ? bet.status === "Locked" : pool ? pool.status === "Open" : false;
-      const resolveDeadline = bet ? bet.resolveDeadline : pool ? pool.resolveDeadline : 0n;
+      const order = state.marketKind === "Order" ? orderByAddress.get(state.market) : undefined;
+      if (!bet && !pool && !order) continue;
+      const marketUnresolved = bet
+        ? bet.status === "Locked"
+        : pool
+          ? pool.status === "Open"
+          : order
+            ? order.status === "Open"
+            : false;
+      const resolveDeadline = bet
+        ? bet.resolveDeadline
+        : pool
+          ? pool.resolveDeadline
+          : order
+            ? order.resolveDeadline
+            : 0n;
+      const marketMint = bet ? bet.mint : pool ? pool.mint : order ? order.mint : undefined;
 
       const canResolvePool =
         !pool || (nowSeconds >= pool.bettingCloseTime && pool.activeOutcomesCount >= 2);
+      const canResolveOrder =
+        !order ||
+        (order.filledTakerStake > 0n && nowSeconds >= order.fillCloseTime);
 
       if (
         marketUnresolved &&
         canResolvePool &&
+        canResolveOrder &&
         nowSeconds <= resolveDeadline &&
         (state.status === "Arbitrated" ||
           (state.status === "Proposed" && nowSeconds > state.challengeDeadline))
@@ -703,7 +1133,12 @@ async function loadDirectRpcSolanaPortfolio(params: {
           market: state.market,
           account: null,
           status: state.status,
-          action: kind === "core" ? "ResolveBet" : "ResolvePool",
+          action:
+            kind === "core"
+              ? "ResolveBet"
+              : kind === "pool"
+                ? "ResolvePool"
+                : "ResolveOrder",
           amount: "",
           accountType: "",
           lamports: "",
@@ -823,14 +1258,20 @@ async function loadDirectRpcSolanaPortfolio(params: {
           nowSeconds > bet.resolveDeadline
         : pool
           ? pool.status === "Resolved" || nowSeconds > pool.resolveDeadline
-          : false;
+          : order
+            ? order.status === "Resolved" ||
+              order.status === "Cancelled" ||
+              nowSeconds > order.resolveDeadline
+            : false;
       const allClaimed =
         (entitlements.proposer === 0n || state.proposerClaimed) &&
         (entitlements.challenger === 0n ||
           state.challenger === SYSTEM_PROGRAM_ID ||
           state.challengerClaimed);
-      if (marketTerminal && allClaimed && state.proposer === walletPublicKey) {
-        rentCandidates.push({
+      // Permissionless closure: any signer may reclaim state + vault rent,
+      // with destination routed to `state.proposer` when caller differs.
+      if (marketTerminal && allClaimed) {
+        pushRent({
           key: `rent:optimistic_state:${program}:${stateEntry.address}`,
           kind,
           program,
@@ -838,6 +1279,9 @@ async function loadDirectRpcSolanaPortfolio(params: {
           account: stateEntry.address,
           status: state.status,
           accountType: "optimistic_state",
+          mint: marketMint,
+          executable: true,
+          optimisticStateProposer: state.proposer,
         });
       }
     }
@@ -846,24 +1290,49 @@ async function loadDirectRpcSolanaPortfolio(params: {
       if (!tallyEntry?.address || !tallyEntry.account) continue;
       const tally = tallyEntry.account;
       if (tally.payer !== walletPublicKey) continue;
+      const tallyKind: SolanaPortfolioKind =
+        tally.marketKind === "Core"
+          ? "core"
+          : tally.marketKind === "Pool"
+            ? "pool"
+            : "order";
+      if (tallyEntry.parentTombstoned || tallyEntry.immediatelyClosable) {
+        pushRent({
+          key: `rent:vote_tally:${program}:${tallyEntry.address}`,
+          kind: tallyEntry.parentTombstone?.kindName ?? tallyKind,
+          program,
+          market: tally.market,
+          account: tallyEntry.address,
+          status: "Tombstoned",
+          accountType: "vote_tally",
+          executable: true,
+        });
+        continue;
+      }
       if (tally.marketKind === "Core") {
         const bet = betByAddress.get(tally.market);
         const terminal = Boolean(
           bet && (bet.status === "Resolved" || bet.status === "Cancelled"),
         );
         if (!terminal) continue;
-      } else {
+      } else if (tally.marketKind === "Pool") {
         const pool = poolByAddress.get(tally.market);
         if (!pool || pool.status !== "Resolved") continue;
+      } else {
+        const order = orderByAddress.get(tally.market);
+        if (!order || (order.status !== "Resolved" && order.status !== "Cancelled")) {
+          continue;
+        }
       }
-      rentCandidates.push({
+      pushRent({
         key: `rent:vote_tally:${program}:${tallyEntry.address}`,
-        kind: tally.marketKind === "Core" ? "core" : "pool",
+        kind: tallyKind,
         program,
         market: tally.market,
         account: tallyEntry.address,
         status: "Resolved",
         accountType: "vote_tally",
+        executable: true,
       });
     }
 
@@ -871,26 +1340,51 @@ async function loadDirectRpcSolanaPortfolio(params: {
       if (!tallyEntry?.address || !tallyEntry.account) continue;
       const tally = tallyEntry.account;
       if (tally.payer !== walletPublicKey) continue;
-      const kind: SolanaPortfolioKind = tally.marketKind === "Core" ? "core" : "pool";
+      const kind: SolanaPortfolioKind =
+        tally.marketKind === "Core"
+          ? "core"
+          : tally.marketKind === "Pool"
+            ? "pool"
+            : "order";
+      if (tallyEntry.parentTombstoned || tallyEntry.immediatelyClosable) {
+        pushRent({
+          key: `rent:optimistic_tally:${program}:${tallyEntry.address}`,
+          kind: tallyEntry.parentTombstone?.kindName ?? kind,
+          program,
+          market: tally.market,
+          account: tallyEntry.address,
+          status: "Tombstoned",
+          accountType: "optimistic_tally",
+          executable: true,
+          rulingOutcome: tally.rulingOutcome,
+          refundBothBonds: tally.refundBothBonds,
+        });
+        continue;
+      }
       const bet = tally.marketKind === "Core" ? betByAddress.get(tally.market) : undefined;
       const pool = tally.marketKind === "Pool" ? poolByAddress.get(tally.market) : undefined;
+      const order = tally.marketKind === "Order" ? orderByAddress.get(tally.market) : undefined;
       const stateEntry = stateByMarket.get(tally.market);
       const state = stateEntry?.account;
       const marketTerminal = bet
         ? bet.status === "Resolved" || bet.status === "Cancelled"
         : pool
           ? pool.status === "Resolved"
-          : false;
+          : order
+            ? order.status === "Resolved" || order.status === "Cancelled"
+            : false;
       const deadlinePassed = bet
         ? nowSeconds > bet.resolveDeadline
         : pool
           ? nowSeconds > pool.resolveDeadline
-          : state
-            ? nowSeconds > state.challengeDeadline
-            : false;
+          : order
+            ? nowSeconds > order.resolveDeadline
+            : state
+              ? nowSeconds > state.challengeDeadline
+              : false;
       const stateArbitratedOrClosed = !state || state.status === "Arbitrated";
       if (!marketTerminal && !deadlinePassed && !stateArbitratedOrClosed) continue;
-      rentCandidates.push({
+      pushRent({
         key: `rent:optimistic_tally:${program}:${tallyEntry.address}`,
         kind,
         program,
@@ -898,6 +1392,9 @@ async function loadDirectRpcSolanaPortfolio(params: {
         account: tallyEntry.address,
         status: state?.status ?? "",
         accountType: "optimistic_tally",
+        executable: true,
+        rulingOutcome: tally.rulingOutcome,
+        refundBothBonds: tally.refundBothBonds,
       });
     }
   }
@@ -924,6 +1421,18 @@ async function loadDirectRpcSolanaPortfolio(params: {
         amount: "",
         accountType: candidate.accountType,
         lamports: lamports.toString(),
+        ...(candidate.mint ? { mint: candidate.mint } : {}),
+        ...(candidate.executable ? { executable: true } : {}),
+        ...(candidate.optimisticRequired ? { optimisticRequired: true } : {}),
+        ...(candidate.rulingOutcome !== undefined
+          ? { rulingOutcome: candidate.rulingOutcome }
+          : {}),
+        ...(candidate.refundBothBonds !== undefined
+          ? { refundBothBonds: candidate.refundBothBonds }
+          : {}),
+        ...(candidate.optimisticStateProposer
+          ? { optimisticStateProposer: candidate.optimisticStateProposer }
+          : {}),
       };
     }),
   );
@@ -944,6 +1453,8 @@ export function SolanaPortfolioDashboard() {
     solanaWallet,
     solanaClockNow,
     rpc,
+    submitInstructions,
+    refreshSolanaClock,
   } = useSolana();
   const navigateQuery = useNavigateQuery();
   const runtimeEndpoints = useRuntimeEndpoints();
@@ -954,6 +1465,9 @@ export function SolanaPortfolioDashboard() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [reclaimingKey, setReclaimingKey] = useState<string | null>(null);
+  const [reclaimError, setReclaimError] = useState<string | null>(null);
+  const [reclaimNotice, setReclaimNotice] = useState<string | null>(null);
 
   const programId = resolvedSolanaDeployment?.programId ?? null;
   const legacyProgramIds = resolvedSolanaDeployment?.legacyProgramIds ?? [];
@@ -1050,15 +1564,164 @@ export function SolanaPortfolioDashboard() {
     return parseSolanaPubkey(program) !== null && parseSolanaPubkey(item.market) !== null;
   };
 
+  const handleReclaimRent = async (item: SolanaPortfolioItem) => {
+    setReclaimError(null);
+    setReclaimNotice(null);
+    if (
+      !item.executable ||
+      !item.kind ||
+      !item.program ||
+      !item.account ||
+      !item.accountType ||
+      !walletPublicKey
+    ) {
+      return;
+    }
+    if (typeof submitInstructions !== "function") {
+      setReclaimError(dict.solana.tx.notConnected);
+      return;
+    }
+    const wallet = parseSolanaPubkey(walletPublicKey);
+    if (wallet === null) {
+      setReclaimError(dict.solana.tx.invalidPubkey);
+      return;
+    }
+    setReclaimingKey(item.key);
+    try {
+      const program = item.program;
+      const market = item.market;
+      const account = item.account;
+      let instructions: SolanaInstruction[] = [];
+      if (
+        item.accountType === "bet_main" ||
+        item.accountType === "pool_main" ||
+        item.accountType === "order_main"
+      ) {
+        const closeKind: "core" | "pool" | "order" =
+          item.accountType === "bet_main"
+            ? "core"
+            : item.accountType === "pool_main"
+              ? "pool"
+              : "order";
+        if (!item.mint) {
+          throw new Error(dict.solana.tx.invalidAmount);
+        }
+        instructions = await buildMainMarketCloseInstructions({
+          rpc,
+          programId: program,
+          kind: closeKind,
+          marketPda: market,
+          mint: item.mint,
+          signer: wallet,
+          destinationLamports: wallet,
+          optimisticStatePda: item.optimisticRequired
+            ? deriveOptimisticStatePda(program, market)
+            : undefined,
+        });
+      } else if (item.accountType === "pool_position") {
+        instructions = [
+          buildCloseClaimedPositionInstruction({
+            programId: program,
+            bettor: wallet,
+            poolPda: market,
+            positionPda: account,
+            destinationLamports: wallet,
+          }),
+        ];
+      } else if (item.accountType === "order_fill") {
+        instructions = [
+          buildCloseOrderFillInstruction({
+            programId: program,
+            filler: wallet,
+            orderPda: market,
+            orderFillPda: account,
+            destinationLamports: wallet,
+          }),
+        ];
+      } else if (item.accountType === "vote_tally") {
+        instructions = [
+          buildCloseVoteTallyInstruction({
+            programId: program,
+            payer: wallet,
+            marketPda: market,
+            tallyPda: account,
+            destinationLamports: wallet,
+          }),
+        ];
+      } else if (item.accountType === "optimistic_tally") {
+        instructions = [
+          buildCloseOptimisticTallyInstruction({
+            programId: program,
+            payer: wallet,
+            marketPda: market,
+            optimisticTallyPda: account,
+            destinationLamports: wallet,
+            args: {
+              marketKind: portfolioKindToMarketKind(item.kind),
+              rulingOutcome: item.rulingOutcome ?? 0,
+              refundBothBonds: item.refundBothBonds ?? false,
+            },
+          }),
+        ];
+      } else if (item.accountType === "optimistic_state") {
+        if (!item.mint || !item.optimisticStateProposer) {
+          throw new Error(dict.solana.tx.invalidInput);
+        }
+        const proposer = item.optimisticStateProposer;
+        const destination = wallet === proposer ? wallet : proposer;
+        const dustAta = deriveAssociatedTokenAddress(wallet, item.mint);
+        instructions = [
+          buildCreateAssociatedTokenAccountIdempotentInstruction({
+            payer: wallet,
+            owner: wallet,
+            mint: item.mint,
+            ata: dustAta,
+          }),
+          buildCloseOptimisticStateInstruction({
+            programId: program,
+            caller: wallet,
+            proposer,
+            marketPda: market,
+            optimisticStatePda: account,
+            optimisticAuthPda: deriveOptimisticAuthPda(program, market),
+            optimisticVaultPda: deriveOptimisticVaultPda(program, market),
+            mint: item.mint,
+            dustRecipientTokenAccount: dustAta,
+            destinationLamports: destination,
+            args: { marketKind: portfolioKindToMarketKind(item.kind) },
+          }),
+        ];
+      } else {
+        setReclaimError(dict.common.invalidInput);
+        return;
+      }
+      await submitInstructions(instructions, { cluster: activeCluster });
+      setReclaimNotice(dict.rentReclaim.success);
+      setRefreshKey((value) => value + 1);
+      if (typeof refreshSolanaClock === "function") {
+        void refreshSolanaClock();
+      }
+    } catch (error) {
+      setReclaimError(
+        decodeSolanaOpenBetError(error, dict, item.program ?? undefined),
+      );
+    } finally {
+      setReclaimingKey(null);
+    }
+  };
+
   const statusLabel = (item: SolanaPortfolioItem): string => {
     const raw = item.status.trim();
     if (!raw) return "";
+    if (raw === "Tombstoned") return dict.rentReclaim.tombstonedBadge;
     const upper = raw.toUpperCase();
     const capitalized = raw.charAt(0).toUpperCase() + raw.slice(1).toLowerCase();
     const proposalStatuses = dict.resolvers.optimisticBond.status as Record<string, string>;
     if (proposalStatuses[upper]) return proposalStatuses[upper];
     const coreStatuses = dict.solana.coreDetail.status as Record<string, string>;
     const poolStatuses = dict.solana.poolDetail.status as Record<string, string>;
+    const orderStatuses = dict.order.status as Record<string, string>;
+    if (item.kind === "order" && orderStatuses[upper]) return orderStatuses[upper];
     if (item.kind === "pool" && poolStatuses[capitalized]) return poolStatuses[capitalized];
     if (item.kind === "core" && coreStatuses[capitalized]) return coreStatuses[capitalized];
     if (poolStatuses[capitalized]) return poolStatuses[capitalized];
@@ -1067,11 +1730,16 @@ export function SolanaPortfolioDashboard() {
   };
 
   const accountTypeLabel = (accountType: string): string => {
+    if (accountType === "bet_main") return dict.rentReclaim.closeBet;
+    if (accountType === "pool_main") return dict.rentReclaim.closePool;
+    if (accountType === "order_main") return dict.rentReclaim.closeOrder;
+    if (accountType === "order_fill") return dict.rentReclaim.closeOrderFill;
     if (accountType === "pool_position") return dict.solana.poolDetail.closePositionAction;
     if (accountType === "vote_tally") return dict.solana.witness.closeTallyAction;
-    if (accountType === "optimistic_state" || accountType === "optimistic_tally") {
-      return dict.resolvers.optimisticBond.closeStateAction;
+    if (accountType === "optimistic_state") {
+      return dict.rentReclaim.closeOptimisticState;
     }
+    if (accountType === "optimistic_tally") return dict.solana.rent.closeTallyAction;
     return accountType;
   };
 
@@ -1086,8 +1754,17 @@ export function SolanaPortfolioDashboard() {
         : dict.solana.coreDetail.timeoutVoidAction;
     }
     if (action === "TriggerTimeoutVoidPool") return dict.solana.poolDetail.timeoutVoidAction;
+    if (action === "TriggerTimeoutVoidOrder") return dict.order.timeoutVoidAction;
     if (action === "VoidUnmatchedPool" || action === "voidUnmatchedPool") {
       return dict.solana.poolDetail.voidUnmatchedAction;
+    }
+    if (action === "VoidUnmatchedOrder") return dict.order.voidUnmatchedAction;
+    if (action === "CancelOrder") return dict.order.cancelAction;
+    if (action === "WithdrawUnmatchedOrder") {
+      return dict.order.withdrawUnmatchedAction;
+    }
+    if (action === "FillOrder" || action === "fillOrder") {
+      return dict.order.fillAction;
     }
     if (action === "ResolveBet") return dict.solana.coreDetail.resolveTitle;
     if (action === "ResolvePool" || action === "resolve") {
@@ -1095,11 +1772,13 @@ export function SolanaPortfolioDashboard() {
         ? dict.solana.poolDetail.resolveTitle
         : dict.solana.coreDetail.resolveTitle;
     }
+    if (action === "ResolveOrder") return dict.order.resolveTitle;
     if (action === "ClaimBet" || action === "ClaimPool" || action === "claim") {
       return item.kind === "pool"
         ? dict.solana.poolDetail.claimAction
         : dict.solana.coreDetail.claimAction;
     }
+    if (action === "ClaimOrder") return dict.order.claimAction;
     if (action === "AcceptBet" || action === "acceptBet") {
       return dict.solana.coreDetail.acceptAction;
     }
@@ -1110,7 +1789,11 @@ export function SolanaPortfolioDashboard() {
     return action;
   };
 
-  const renderSection = (title: string, items: readonly SolanaPortfolioItem[]) => (
+  const renderSection = (
+    title: string,
+    items: readonly SolanaPortfolioItem[],
+    options: { allowReclaim?: boolean } = {},
+  ) => (
     <Card title={title}>
       {items.length === 0 ? (
         <p className="text-sm text-[var(--muted)]">{dict.portfolio.emptySection}</p>
@@ -1124,8 +1807,16 @@ export function SolanaPortfolioDashboard() {
                 ? dict.solana.program.kindCore
                 : item.kind === "pool"
                   ? dict.solana.program.kindPool
-                  : "";
+                  : item.kind === "order"
+                    ? dict.nav.orderDesk
+                    : "";
             const openable = canOpenMarket(item);
+            const canReclaim =
+              options.allowReclaim === true &&
+              item.executable === true &&
+              item.accountType !== "" &&
+              walletPublicKey !== null &&
+              item.program !== null;
             const content = (
               <>
                 <div className="min-w-0 space-y-1">
@@ -1155,26 +1846,40 @@ export function SolanaPortfolioDashboard() {
                     ) : null}
                   </div>
                 </div>
-                {openable ? (
+                {openable && !canReclaim ? (
                   <ArrowRight aria-hidden className="h-4 w-4 shrink-0 text-[var(--muted)]" />
                 ) : null}
               </>
             );
-            return openable ? (
-              <button
-                key={`${item.key}:${index}`}
-                type="button"
-                onClick={() => openMarket(item)}
-                className="flex w-full items-center justify-between gap-3 border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)]"
-              >
-                {content}
-              </button>
-            ) : (
+            return (
               <div
                 key={`${item.key}:${index}`}
-                className="flex w-full items-center justify-between gap-3 border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-left"
+                className="flex w-full flex-wrap items-center justify-between gap-2 border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-left"
               >
-                {content}
+                {openable ? (
+                  <button
+                    type="button"
+                    onClick={() => openMarket(item)}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left transition-colors hover:border-[var(--border-strong)]"
+                  >
+                    {content}
+                  </button>
+                ) : (
+                  <div className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left">
+                    {content}
+                  </div>
+                )}
+                {canReclaim ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleReclaimRent(item)}
+                    disabled={reclaimingKey !== null}
+                    className={SMALL_BUTTON_CLASS}
+                  >
+                    {reclaimingKey === item.key ? <Spinner /> : null}
+                    {dict.rentReclaim.action}
+                  </button>
+                ) : null}
               </div>
             );
           })}
@@ -1215,6 +1920,10 @@ export function SolanaPortfolioDashboard() {
       ) : null}
 
       {loadError ? <InlineAlert tone="strong">{dict.common.rpcError}</InlineAlert> : null}
+      {reclaimError ? <InlineAlert tone="strong">{reclaimError}</InlineAlert> : null}
+      {reclaimNotice ? (
+        <InlineAlert tone="plain">{reclaimNotice}</InlineAlert>
+      ) : null}
 
       {!walletPublicKey ? (
         <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
@@ -1225,7 +1934,9 @@ export function SolanaPortfolioDashboard() {
       {renderSection(dict.portfolio.activePositions, snapshot.activePositions)}
       {renderSection(dict.portfolio.pendingActions, snapshot.pendingActions)}
       {renderSection(dict.portfolio.claimablePayouts, snapshot.claimablePayouts)}
-      {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent)}
+      {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent, {
+        allowReclaim: true,
+      })}
     </div>
   );
 }

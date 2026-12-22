@@ -1,17 +1,31 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   classifyPythFeed,
   getSolanaRpcUrl,
   isLegacySolanaProgram,
+  resolveSolanaDeployment,
+  verifySolanaProgram,
   type ResolvedSolanaDeployment,
   type SolanaCluster,
   type SolanaProgramVerification,
 } from "../../config/solana";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
-import { derivePythOutcomeLabels, sanitizeDisplayText } from "../../lib/links";
+import {
+  subscribeCompanionEvents,
+  type CompanionSseEvent,
+  type CompanionSseStatus,
+} from "../../lib/companion-sse";
+import {
+  buildSocialShareUrl,
+  buildSolanaMarketQuery,
+  derivePythOutcomeLabels,
+  sanitizeDisplayText,
+  type ParsedSolanaMarketQuery,
+  type SolanaMarketRef,
+} from "../../lib/links";
 import {
   bytesToPubkey,
   decodeBase58,
@@ -21,13 +35,34 @@ import {
 } from "../../solana/base58";
 import { bytesToHex, hexToBytes, readU64LE } from "../../solana/bytes";
 import {
+  buildCloseBetInstruction,
+  buildCloseOrderInstruction,
+  buildClosePoolInstruction,
+  computeSolanaOrderMakerPayout,
+  formatSolanaOrderInviteMessage,
   formatSolanaPoolInviteMessage,
   verifySolanaOffchainSignature,
+  type BetAccountData,
+  type OptimisticStateAccountData,
+  type OrderAccountData,
+  type OrderFillAccountData,
+  type PoolAccountData,
   type ResolverSpec,
 } from "../../solana/codecs";
-import { deriveAssociatedTokenAddress } from "../../solana/pda";
-import { SolanaRpcClient, type SplTokenAccountBalance } from "../../solana/rpc";
 import {
+  deriveAssociatedTokenAddress,
+  deriveBetAuthPda,
+  deriveBetVaultPda,
+  deriveOrderAuthPda,
+  deriveOrderVaultPda,
+  derivePoolAuthPda,
+  derivePoolVaultPda,
+} from "../../solana/pda";
+import { SolanaRpcClient, type SplTokenAccountBalance } from "../../solana/rpc";
+import type { SolanaInstruction } from "../../solana/tx";
+import {
+  buildCreateAssociatedTokenAccountIdempotentInstruction,
+  buildSplCloseAccountInstruction,
   isNativeSolMint,
   WSOL_DECIMALS,
   WSOL_MINT,
@@ -38,6 +73,7 @@ import { useSolana, type SolanaProgramImmutabilityStatus } from "./SolanaProvide
 export { WSOL_DECIMALS, WSOL_MINT } from "../../solana/wsol";
 
 const MAX_UINT64 = (1n << 64n) - 1n;
+const MAX_INT64 = (1n << 63n) - 1n;
 
 /* -------------------------------------------------------------------------- */
 /* Recipient ATA reducer                                                      */
@@ -148,6 +184,48 @@ export function isLegacyMarketProgram(
 ): boolean {
   if (resolvedDeployment === null || resolvedDeployment === undefined) return false;
   return isLegacySolanaProgram(programId, resolvedDeployment);
+}
+
+/**
+ * Fail-closed write gate for tombstoned child-rent views that do not render
+ * acknowledgement checkboxes. Canonical devnet/localnet programs and proven
+ * immutable mainnet programs are allowed; unverified, missing, or pending
+ * immutability checks are blocked.
+ */
+export function computeSolanaMarketWriteAllowed(params: {
+  cluster: SolanaCluster;
+  program: string;
+  activeCluster?: SolanaCluster;
+  deployment?: ResolvedSolanaDeployment | null;
+  immutability?: SolanaProgramImmutabilityStatus | null;
+  immutabilityByKey?: Readonly<
+    Record<string, SolanaProgramImmutabilityStatus>
+  >;
+}): boolean {
+  const deployment =
+    params.deployment ?? resolveSolanaDeployment(params.cluster);
+  const verification = verifySolanaProgram(
+    params.cluster,
+    params.program,
+    deployment,
+  );
+  const key = `${params.cluster}:${params.program}`;
+  const immutability =
+    params.immutabilityByKey?.[key] ??
+    (params.activeCluster === params.cluster
+      ? params.immutability ?? null
+      : null);
+  return canWriteAgainstSolanaMarket({
+    cluster: params.cluster,
+    activeCluster: params.activeCluster,
+    programVerification: verification,
+    unverifiedProgramAck: false,
+    programImmutability: immutability,
+    upgradeableProgramAck: false,
+    isPythResolver: false,
+    pythFeedVerified: true,
+    unverifiedPythAck: false,
+  });
 }
 
 /**
@@ -891,4 +969,553 @@ export function useNativeSolBalance(
   }, [ownerPubkey, activeCluster, cluster, refreshKey]);
 
   return { balance: state.balance, isLoading: state.isLoading, error: state.error, refresh };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Companion SSE live sync + social share helpers                             */
+/* -------------------------------------------------------------------------- */
+
+export type SolanaLiveSyncStatus = "live" | "reconnecting" | "polling";
+
+function mapCompanionSseStatus(status: CompanionSseStatus): SolanaLiveSyncStatus {
+  if (status === "connected") return "live";
+  if (status === "reconnecting") return "reconnecting";
+  return "polling";
+}
+
+export interface UseSolanaLiveSyncParams {
+  companionUrl?: string | null;
+  marketKey?: string | null;
+  termsHash?: string | null;
+  cluster?: SolanaCluster;
+  predicate?: (event: CompanionSseEvent) => boolean;
+  onRefresh?: () => void;
+  pollingIntervalMs?: number;
+}
+
+export interface SolanaLiveSyncState {
+  readonly status: SolanaLiveSyncStatus;
+  /** Monotonic SSE/polling tick callers can use as an effect dependency. */
+  readonly refreshCount: number;
+}
+
+/**
+ * Subscribes to Companion SSE updates for a Solana market and falls back to
+ * bounded RPC polling whenever the stream is disabled, reconnecting, or
+ * rejected by the relay. All timers and listeners are torn down on unmount.
+ */
+export function useSolanaLiveSync(
+  params: UseSolanaLiveSyncParams,
+): SolanaLiveSyncState {
+  const [status, setStatus] = useState<SolanaLiveSyncStatus>("polling");
+  const [refreshCount, setRefreshCount] = useState(0);
+  const onRefreshRef = useRef(params.onRefresh);
+  const predicateRef = useRef(params.predicate);
+  onRefreshRef.current = params.onRefresh;
+  predicateRef.current = params.predicate;
+
+  const companionUrl = params.companionUrl ?? null;
+  const marketKey = params.marketKey ?? "";
+  const termsHash = params.termsHash ?? "";
+  const cluster = params.cluster ?? "";
+  const pollingIntervalMs =
+    typeof params.pollingIntervalMs === "number" && params.pollingIntervalMs > 0
+      ? Math.floor(params.pollingIntervalMs)
+      : 15_000;
+
+  useEffect(() => {
+    let disposed = false;
+    const subscription = subscribeCompanionEvents({
+      companionUrl,
+      marketKey: marketKey || undefined,
+      termsHash: termsHash || undefined,
+      family: "solana",
+      cluster: cluster || undefined,
+      onStatusChange: (next) => {
+        if (disposed) return;
+        setStatus(mapCompanionSseStatus(next));
+      },
+      onEvent: (event) => {
+        if (disposed) return;
+        if (event.type === "connected") return;
+        if (predicateRef.current && !predicateRef.current(event)) return;
+        setRefreshCount((value) => value + 1);
+        onRefreshRef.current?.();
+      },
+    });
+    const timer = setInterval(() => {
+      if (disposed) return;
+      setRefreshCount((value) => value + 1);
+      onRefreshRef.current?.();
+    }, pollingIntervalMs);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      subscription.unsubscribe();
+    };
+  }, [companionUrl, marketKey, termsHash, cluster, pollingIntervalMs]);
+
+  return { status, refreshCount };
+}
+
+export function formatSolanaLiveSyncLabel(
+  status: SolanaLiveSyncStatus,
+  dict: TranslationDictionary,
+): string {
+  if (status === "live") return dict.liveSync.live;
+  if (status === "reconnecting") return dict.liveSync.reconnecting;
+  return dict.liveSync.polling;
+}
+
+export interface SolanaSocialShareOptions {
+  payload?: string | null;
+  cid?: string | null;
+  inviteBettor?: string | null;
+  inviteDeadline?: bigint | string | number | null;
+  inviteSig?: string | null;
+}
+
+/** Builds the canonical Solana deep-link query string, failing closed to null. */
+export function buildSolanaDeepLinkQuery(
+  market: SolanaMarketRef,
+  options: SolanaSocialShareOptions = {},
+): string | null {
+  try {
+    const inviteDeadline =
+      options.inviteDeadline === undefined ||
+      options.inviteDeadline === null ||
+      String(options.inviteDeadline).trim() === ""
+        ? undefined
+        : options.inviteDeadline;
+    return buildSolanaMarketQuery({
+      cluster: market.cluster,
+      kind: market.kind,
+      program: market.program,
+      market: market.market,
+      ...(options.payload ? { payload: options.payload } : {}),
+      ...(options.cid ? { cid: options.cid } : {}),
+      ...(options.inviteBettor ? { inviteBettor: options.inviteBettor } : {}),
+      ...(inviteDeadline !== undefined ? { inviteDeadline } : {}),
+      ...(options.inviteSig ? { inviteSig: options.inviteSig } : {}),
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a Companion `/v1/share` social preview URL. Invite secrets are
+ * stripped by `buildSocialShareUrl` so bearer signatures never leak into OG
+ * cards or previews.
+ */
+export function buildSolanaSocialSharePreviewUrl(
+  companionUrl: string | null | undefined,
+  market: SolanaMarketRef,
+  options: SolanaSocialShareOptions = {},
+): string | null {
+  if (typeof companionUrl !== "string" || companionUrl.trim() === "") return null;
+  const query = buildSolanaDeepLinkQuery(market, options);
+  if (query === null) return null;
+  try {
+    return buildSocialShareUrl(companionUrl, query);
+  } catch {
+    return null;
+  }
+}
+
+export function buildSolanaSocialShareUrlForMarket(
+  companionUrl: string | null | undefined,
+  market: ParsedSolanaMarketQuery,
+  payloadOverride?: string | null,
+): string | null {
+  return buildSolanaSocialSharePreviewUrl(companionUrl, market, {
+    payload: payloadOverride ?? market.payload ?? null,
+    cid: market.cid ?? null,
+    inviteBettor: market.inviteBettor ?? null,
+    inviteDeadline: market.inviteDeadline ?? null,
+    inviteSig: market.inviteSig ?? null,
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Order math, closure preconditions, and challenge countdowns                */
+/* -------------------------------------------------------------------------- */
+
+/** Exact on-chain per-fill maker slice: `floor(fill * totalMaker / totalTaker)`. */
+export function computeOrderMatchedSlice(
+  fillAmount: bigint,
+  totalMakerStake: bigint,
+  totalTakerStake: bigint,
+): bigint {
+  if (
+    fillAmount <= 0n ||
+    totalMakerStake <= 0n ||
+    totalTakerStake <= 0n
+  ) {
+    return 0n;
+  }
+  return (fillAmount * totalMakerStake) / totalTakerStake;
+}
+
+/** `CloseBet` settlement precondition matching the on-chain checks. */
+export function isBetCloseSettled(bet: BetAccountData): boolean {
+  if (bet.status === "Cancelled") return bet.makerClaimed;
+  if (bet.status !== "Resolved") return false;
+  if (bet.finalOutcome === "Void") return bet.makerClaimed && bet.takerClaimed;
+  if (bet.finalOutcome === "MakerWins") return bet.makerClaimed;
+  if (bet.finalOutcome === "TakerWins") return bet.takerClaimed;
+  return false;
+}
+
+/** Eligible stake required before `ClosePool` can succeed. */
+export function getPoolRequiredEligibleStake(pool: PoolAccountData): bigint {
+  if (pool.status !== "Resolved") return 0n;
+  if (pool.finalOutcome === 0) return pool.totalPool;
+  if (pool.finalOutcome > pool.numOutcomes) return 0n;
+  return pool.outcomePools[pool.finalOutcome - 1] ?? 0n;
+}
+
+/** `ClosePool` settlement precondition matching the v1.2 claimed-stake tail. */
+export function isPoolCloseSettled(pool: PoolAccountData): boolean {
+  if (pool.status !== "Resolved") return false;
+  const required = getPoolRequiredEligibleStake(pool);
+  if (required <= 0n) return true;
+  return (pool.claimedEligibleStake ?? 0n) === required;
+}
+
+/** `CloseOrder` settlement precondition matching the on-chain checks. */
+export function isOrderCloseSettled(order: OrderAccountData): boolean {
+  if (order.status === "Cancelled") return true;
+  if (order.status !== "Resolved") return false;
+  try {
+    const makerPayout = computeSolanaOrderMakerPayout(order);
+    if (makerPayout > 0n && !order.makerClaimed) return false;
+  } catch {
+    return false;
+  }
+  if (!order.unmatchedWithdrawn && order.totalMakerStake !== order.matchedMakerStake) {
+    return false;
+  }
+  const requiredFillerStake =
+    order.finalOutcome === "MakerWins" ? 0n : order.filledTakerStake;
+  return order.claimedFillerStake === requiredFillerStake;
+}
+
+/** `CloseOrderFill` eligibility for an existing fill account. */
+export function isOrderFillClosable(
+  order: OrderAccountData | null,
+  fill: OrderFillAccountData | null,
+  parentTombstoned = false,
+): boolean {
+  if (fill === null) return false;
+  if (parentTombstoned) return true;
+  if (order === null || order.status !== "Resolved") return false;
+  return fill.claimed || order.finalOutcome === "MakerWins";
+}
+
+export interface SolanaChallengeCountdown {
+  readonly kind: "optimistic" | "touch";
+  readonly remainingSeconds: bigint;
+}
+
+export function computeOptimisticChallengeCountdown(
+  state: OptimisticStateAccountData | null,
+  clockNow: bigint | null,
+): SolanaChallengeCountdown | null {
+  if (state === null || clockNow === null) return null;
+  if (state.status !== "Proposed") return null;
+  if (clockNow > state.challengeDeadline) return null;
+  return {
+    kind: "optimistic",
+    remainingSeconds: state.challengeDeadline - clockNow,
+  };
+}
+
+export function computePythTouchChallengeCountdown(
+  resolver: ResolverSpec | null | undefined,
+  expiry: bigint | null | undefined,
+  clockNow: bigint | null | undefined,
+): SolanaChallengeCountdown | null {
+  if (
+    !resolver ||
+    resolver.kind !== "PythPrice" ||
+    clockNow === null ||
+    clockNow === undefined ||
+    expiry === null ||
+    expiry === undefined
+  ) {
+    return null;
+  }
+  const config = resolver.config;
+  if (config.mode !== "TouchGte" && config.mode !== "TouchLte") return null;
+  if (config.touchChallengeWindow <= 0n) return null;
+  const end = expiry + config.touchChallengeWindow;
+  if (clockNow < expiry || clockNow > end) return null;
+  return { kind: "touch", remainingSeconds: end - clockNow };
+}
+
+export function formatCountdownRemaining(seconds: bigint): string {
+  const total = seconds > 0n ? seconds : 0n;
+  const hours = total / 3600n;
+  const minutes = (total % 3600n) / 60n;
+  const secs = total % 60n;
+  if (hours > 0n) return `${hours}h ${minutes}m ${secs}s`;
+  if (minutes > 0n) return `${minutes}m ${secs}s`;
+  return `${secs}s`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Solana OrderInvite precheck                                                */
+/* -------------------------------------------------------------------------- */
+
+export type SolanaOrderInvitePrecheckFailureCode =
+  | "missing-wallet"
+  | "missing-invite"
+  | "wrong-filler"
+  | "invalid-deadline"
+  | "loading-time"
+  | "expired"
+  | "invalid-signature";
+
+export interface SolanaOrderInvitePrecheckInput {
+  programId: string;
+  orderPda: string;
+  createdSlot: bigint;
+  gateSigner: string;
+  connectedWallet: string | null;
+  inviteFiller?: string | null;
+  inviteDeadline?: bigint | string | null;
+  inviteSig?: string | null;
+  solanaClockNow: bigint | null;
+}
+
+export type SolanaOrderInvitePrecheckResult =
+  | { ok: true; mode: "public" }
+  | { ok: true; mode: "direct-gate-signer" }
+  | {
+      ok: true;
+      mode: "ed25519";
+      filler: string;
+      deadline: bigint;
+      signatureBytes: Uint8Array;
+      messageUtf8: string;
+    }
+  | { ok: false; code: SolanaOrderInvitePrecheckFailureCode };
+
+function coerceI64(value: bigint | string | null | undefined): bigint | null {
+  const parsed = coerceUint64(value);
+  if (parsed === null || parsed > MAX_INT64) return null;
+  return parsed;
+}
+
+/**
+ * Pre-validates Solana OrderInvite gate parameters before building `FillOrder`.
+ * Public orders and direct gate-signer wallets bypass Ed25519 verification;
+ * every other filler must present a valid signature bound to this order,
+ * filler, created slot, and deadline.
+ */
+export function preValidateSolanaOrderInvite(
+  input: SolanaOrderInvitePrecheckInput,
+): SolanaOrderInvitePrecheckResult {
+  const parsedGateSigner = parseSolanaPubkey(input.gateSigner, {
+    allowDefault: true,
+  });
+  if (parsedGateSigner === null) {
+    return { ok: false, code: "invalid-signature" };
+  }
+  if (parsedGateSigner === SYS_PROGRAM_ID) {
+    return { ok: true, mode: "public" };
+  }
+  const connected =
+    typeof input.connectedWallet === "string"
+      ? parseSolanaPubkey(input.connectedWallet)
+      : null;
+  if (connected === null) {
+    return { ok: false, code: "missing-wallet" };
+  }
+  if (connected === parsedGateSigner) {
+    return { ok: true, mode: "direct-gate-signer" };
+  }
+
+  const rawFiller = input.inviteFiller;
+  const rawDeadline = input.inviteDeadline;
+  const rawSig = input.inviteSig;
+  const fillerMissing =
+    rawFiller === null || rawFiller === undefined || rawFiller.trim().length === 0;
+  const deadlineMissing =
+    rawDeadline === null ||
+    rawDeadline === undefined ||
+    (typeof rawDeadline === "string" && rawDeadline.trim().length === 0);
+  const sigMissing =
+    rawSig === null || rawSig === undefined || rawSig.trim().length === 0;
+  if (fillerMissing && deadlineMissing && sigMissing) {
+    return { ok: false, code: "missing-invite" };
+  }
+
+  const filler = fillerMissing ? null : parseSolanaPubkey(rawFiller);
+  if (filler === null || filler !== connected) {
+    return { ok: false, code: "wrong-filler" };
+  }
+  const deadline = coerceI64(rawDeadline);
+  if (deadline === null) {
+    return { ok: false, code: "invalid-deadline" };
+  }
+  if (input.solanaClockNow === null) {
+    return { ok: false, code: "loading-time" };
+  }
+  if (input.solanaClockNow > deadline) {
+    return { ok: false, code: "expired" };
+  }
+  const signatureBytes = sigMissing ? null : decodeSignature64(rawSig);
+  if (signatureBytes === null) {
+    return { ok: false, code: "invalid-signature" };
+  }
+
+  let messageUtf8: string;
+  try {
+    messageUtf8 = formatSolanaOrderInviteMessage({
+      programId: input.programId,
+      order: input.orderPda,
+      createdSlot: input.createdSlot,
+      filler: connected,
+      deadline,
+    });
+  } catch {
+    return { ok: false, code: "invalid-signature" };
+  }
+  const signatureHex = `0x${bytesToHex(signatureBytes)}`;
+  if (!verifySolanaOffchainSignature(parsedGateSigner, messageUtf8, signatureHex)) {
+    return { ok: false, code: "invalid-signature" };
+  }
+  return {
+    ok: true,
+    mode: "ed25519",
+    filler: connected,
+    deadline,
+    signatureBytes,
+    messageUtf8,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Main market closure instruction planner (CloseBet / ClosePool / CloseOrder)*/
+/* -------------------------------------------------------------------------- */
+
+export interface MainMarketCloseInstructionsParams {
+  rpc:
+    | Partial<Pick<SolanaRpcClient, "getAccountInfo">>
+    | null
+    | undefined;
+  programId: string;
+  kind: "core" | "pool" | "order";
+  marketPda: string;
+  mint: string;
+  signer: string;
+  destinationLamports: string;
+  optimisticStatePda?: string | null;
+}
+
+/**
+ * Builds the `CloseBet` / `ClosePool` / `CloseOrder` transaction instruction
+ * sequence including Classic SPL dust recipients. For native SOL collateral,
+ * an idempotent maker wSOL ATA creation is prepended; when the ATA was
+ * provably absent before this transaction, a trailing SPL `CloseAccount`
+ * unwraps any swept dust back into native SOL and reclaims its rent.
+ */
+export async function buildMainMarketCloseInstructions(
+  params: MainMarketCloseInstructionsParams,
+): Promise<SolanaInstruction[]> {
+  const {
+    rpc,
+    programId,
+    kind,
+    marketPda,
+    mint,
+    signer,
+    destinationLamports,
+  } = params;
+  const instructions: SolanaInstruction[] = [];
+  let dustRecipient: string;
+  let wsolAta: string | null = null;
+  let wsolAtaKnownAbsent = false;
+
+  if (isNativeSolMint(mint)) {
+    const ata = deriveAssociatedTokenAddress(signer, WSOL_MINT);
+    wsolAta = ata;
+    dustRecipient = ata;
+    if (rpc && typeof rpc.getAccountInfo === "function") {
+      try {
+        wsolAtaKnownAbsent = (await rpc.getAccountInfo(ata)) === null;
+      } catch {
+        wsolAtaKnownAbsent = false;
+      }
+    }
+    instructions.push(
+      buildCreateAssociatedTokenAccountIdempotentInstruction({
+        payer: signer,
+        owner: signer,
+        mint: WSOL_MINT,
+        ata,
+      }),
+    );
+  } else {
+    dustRecipient = deriveAssociatedTokenAddress(signer, mint);
+  }
+
+  const optimisticStatePda = params.optimisticStatePda ?? undefined;
+  if (kind === "core") {
+    instructions.push(
+      buildCloseBetInstruction({
+        programId,
+        maker: signer,
+        betPda: marketPda,
+        vaultAuthPda: deriveBetAuthPda(programId, marketPda),
+        vaultPda: deriveBetVaultPda(programId, marketPda),
+        mint,
+        dustRecipientTokenAccount: dustRecipient,
+        destinationLamports,
+        ...(optimisticStatePda ? { optimisticStatePda } : {}),
+      }),
+    );
+  } else if (kind === "pool") {
+    instructions.push(
+      buildClosePoolInstruction({
+        programId,
+        creator: signer,
+        poolPda: marketPda,
+        vaultAuthPda: derivePoolAuthPda(programId, marketPda),
+        vaultPda: derivePoolVaultPda(programId, marketPda),
+        mint,
+        dustRecipientTokenAccount: dustRecipient,
+        destinationLamports,
+        ...(optimisticStatePda ? { optimisticStatePda } : {}),
+      }),
+    );
+  } else {
+    instructions.push(
+      buildCloseOrderInstruction({
+        programId,
+        maker: signer,
+        orderPda: marketPda,
+        vaultAuthPda: deriveOrderAuthPda(programId, marketPda).address,
+        vaultPda: deriveOrderVaultPda(programId, marketPda).address,
+        mint,
+        dustRecipientTokenAccount: dustRecipient,
+        destinationLamports,
+        ...(optimisticStatePda ? { optimisticStatePda } : {}),
+      }),
+    );
+  }
+
+  if (wsolAta !== null && wsolAtaKnownAbsent) {
+    instructions.push(
+      buildSplCloseAccountInstruction({
+        account: wsolAta,
+        destination: signer,
+        authority: signer,
+      }),
+    );
+  }
+
+  return instructions;
 }

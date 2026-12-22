@@ -1,13 +1,23 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 
 import { buildSolanaMarketQuery } from "../../lib/links";
 import { parseSolanaPubkey } from "../../solana/base58";
-import type { SolanaBetMarketSummary, SolanaPoolMarketSummary } from "../../solana/rpc";
+import type {
+  BetAccountData,
+  OrderAccountData,
+  PoolAccountData,
+} from "../../solana/codecs";
+import type {
+  SolanaBetMarketSummary,
+  SolanaPoolMarketSummary,
+  SolanaUserAccount,
+} from "../../solana/rpc";
 import { useI18n, useSolana } from "../Providers";
 import { shortenAddress } from "../guards";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   Field,
@@ -20,9 +30,13 @@ import {
   StatusPill,
   useNavigateQuery,
 } from "../ui";
+import {
+  formatSolanaLiveSyncLabel,
+  useSolanaLiveSync,
+} from "./solana-view-helpers";
 
-type FilterKind = "all" | "core" | "pool";
-type MarketKind = "core" | "pool";
+type FilterKind = "all" | "core" | "pool" | "order";
+type MarketKind = "core" | "pool" | "order";
 
 interface ExplorerMarketItem {
   kind: MarketKind;
@@ -32,15 +46,22 @@ interface ExplorerMarketItem {
   primary: string;
   createdSlot: bigint;
   createdAt: bigint;
+  tombstoned?: boolean;
 }
 
-function compareMarketsDescending(a: ExplorerMarketItem, b: ExplorerMarketItem): number {
+const TOMBSTONED_STATUS = "Tombstoned";
+
+function compareMarketsDescending(
+  a: ExplorerMarketItem,
+  b: ExplorerMarketItem,
+): number {
+  if (a.tombstoned !== b.tombstoned) return a.tombstoned ? 1 : -1;
   if (a.createdSlot !== b.createdSlot) return a.createdSlot > b.createdSlot ? -1 : 1;
   if (a.createdAt !== b.createdAt) return a.createdAt > b.createdAt ? -1 : 1;
   return 0;
 }
 
-function toCoreItem(market: SolanaBetMarketSummary): ExplorerMarketItem {
+function toCoreSummaryItem(market: SolanaBetMarketSummary): ExplorerMarketItem {
   return {
     kind: "core",
     address: market.address,
@@ -52,7 +73,7 @@ function toCoreItem(market: SolanaBetMarketSummary): ExplorerMarketItem {
   };
 }
 
-function toPoolItem(market: SolanaPoolMarketSummary): ExplorerMarketItem {
+function toPoolSummaryItem(market: SolanaPoolMarketSummary): ExplorerMarketItem {
   return {
     kind: "pool",
     address: market.address,
@@ -64,9 +85,46 @@ function toPoolItem(market: SolanaPoolMarketSummary): ExplorerMarketItem {
   };
 }
 
+function toCoreAccountItem(entry: SolanaUserAccount<BetAccountData>): ExplorerMarketItem {
+  return {
+    kind: "core",
+    address: entry.address,
+    status: entry.account.status,
+    mint: entry.account.mint,
+    primary: entry.account.maker,
+    createdSlot: entry.account.createdSlot,
+    createdAt: entry.account.createdAt,
+  };
+}
+
+function toPoolAccountItem(entry: SolanaUserAccount<PoolAccountData>): ExplorerMarketItem {
+  return {
+    kind: "pool",
+    address: entry.address,
+    status: entry.account.status,
+    mint: entry.account.mint,
+    primary: entry.account.creator,
+    createdSlot: entry.account.createdSlot,
+    createdAt: entry.account.createdAt,
+  };
+}
+
+function toOrderAccountItem(entry: SolanaUserAccount<OrderAccountData>): ExplorerMarketItem {
+  return {
+    kind: "order",
+    address: entry.address,
+    status: entry.account.status,
+    mint: entry.account.mint,
+    primary: entry.account.maker,
+    createdSlot: entry.account.createdSlot,
+    createdAt: entry.account.createdAt,
+  };
+}
+
 export function SolanaMarketExplorer() {
   const { dict } = useI18n();
   const { activeCluster, resolvedSolanaDeployment, rpc } = useSolana();
+  const { companionUrl } = useRuntimeEndpoints();
   const navigateQuery = useNavigateQuery();
 
   const programId = resolvedSolanaDeployment.programId;
@@ -80,6 +138,13 @@ export function SolanaMarketExplorer() {
   const [marketInput, setMarketInput] = useState("");
   const [openError, setOpenError] = useState<string | null>(null);
 
+  const liveSync = useSolanaLiveSync({
+    companionUrl,
+    cluster: activeCluster,
+    onRefresh: () => setRefreshKey((value) => value + 1),
+    pollingIntervalMs: 20_000,
+  });
+
   useEffect(() => {
     let cancelled = false;
     if (programId === null) {
@@ -92,27 +157,51 @@ export function SolanaMarketExplorer() {
     setIsError(false);
     void (async () => {
       try {
-        const requests: Array<Promise<ExplorerMarketItem[]>> = [];
-        if (filter === "all" || filter === "core") {
-          requests.push(
-            rpc
-              .listRecentMarkets(programId, "core")
-              .then((markets) => markets.map(toCoreItem).sort(compareMarketsDescending)),
-          );
+        let nextItems: ExplorerMarketItem[] = [];
+        if (typeof rpc.listProgramMarkets === "function") {
+          const markets = await rpc.listProgramMarkets(programId);
+          nextItems = [
+            ...markets.bets.map(toCoreAccountItem),
+            ...markets.pools.map(toPoolAccountItem),
+            ...markets.orders.map(toOrderAccountItem),
+            ...markets.tombstones.map((tombstone): ExplorerMarketItem => ({
+              kind: tombstone.kindName,
+              address: tombstone.address,
+              status: TOMBSTONED_STATUS,
+              mint: "",
+              primary: "",
+              createdSlot: 0n,
+              createdAt: 0n,
+              tombstoned: true,
+            })),
+          ];
+        } else {
+          const requests: Array<Promise<ExplorerMarketItem[]>> = [];
+          if (filter === "all" || filter === "core") {
+            requests.push(
+              rpc
+                .listRecentMarkets(programId, "core")
+                .then((markets) => markets.map(toCoreSummaryItem)),
+            );
+          }
+          if (filter === "all" || filter === "pool") {
+            requests.push(
+              rpc
+                .listRecentMarkets(programId, "pool")
+                .then((markets) => markets.map(toPoolSummaryItem)),
+            );
+          }
+          const lists = await Promise.all(requests);
+          nextItems = lists.flat();
         }
-        if (filter === "all" || filter === "pool") {
-          requests.push(
-            rpc
-              .listRecentMarkets(programId, "pool")
-              .then((markets) => markets.map(toPoolItem).sort(compareMarketsDescending)),
-          );
-        }
-        const lists = await Promise.all(requests);
-        if (!cancelled) {
-          setItems(lists.flat());
-          setIsLoading(false);
-          setIsError(false);
-        }
+        if (cancelled) return;
+        const filtered =
+          filter === "all"
+            ? nextItems
+            : nextItems.filter((item) => item.kind === filter);
+        setItems(filtered.sort(compareMarketsDescending));
+        setIsLoading(false);
+        setIsError(false);
       } catch {
         if (!cancelled) {
           setItems([]);
@@ -128,6 +217,7 @@ export function SolanaMarketExplorer() {
 
   const coreItems = useMemo(() => items.filter((item) => item.kind === "core"), [items]);
   const poolItems = useMemo(() => items.filter((item) => item.kind === "pool"), [items]);
+  const orderItems = useMemo(() => items.filter((item) => item.kind === "order"), [items]);
 
   const handleOpenByPda = () => {
     setOpenError(null);
@@ -163,18 +253,31 @@ export function SolanaMarketExplorer() {
   };
 
   const renderItem = (item: ExplorerMarketItem) => {
-    const statusLabel =
-      item.kind === "core"
+    const statusLabel = item.tombstoned
+      ? dict.rentReclaim.tombstonedBadge
+      : item.kind === "core"
         ? (dict.solana.coreDetail.status[
             item.status as keyof typeof dict.solana.coreDetail.status
           ] ?? dict.common.unknown)
-        : (dict.solana.poolDetail.status[
-            item.status as keyof typeof dict.solana.poolDetail.status
-          ] ?? dict.common.unknown);
+        : item.kind === "order"
+          ? (dict.order.status[
+              item.status.toUpperCase() as keyof typeof dict.order.status
+            ] ?? dict.common.unknown)
+          : (dict.solana.poolDetail.status[
+              item.status as keyof typeof dict.solana.poolDetail.status
+            ] ?? dict.common.unknown);
     const kindLabel =
-      item.kind === "core" ? dict.solana.program.kindCore : dict.solana.program.kindPool;
+      item.kind === "core"
+        ? dict.solana.program.kindCore
+        : item.kind === "pool"
+          ? dict.solana.program.kindPool
+          : dict.nav.orderDesk;
     const primaryLabel =
-      item.kind === "core" ? dict.solana.coreDetail.makerLabel : dict.solana.poolDetail.creatorLabel;
+      item.kind === "core"
+        ? dict.solana.coreDetail.makerLabel
+        : item.kind === "pool"
+          ? dict.solana.poolDetail.creatorLabel
+          : dict.order.makerLabel;
     return (
       <button
         key={`${item.kind}:${item.address}`}
@@ -190,15 +293,21 @@ export function SolanaMarketExplorer() {
             <StatusPill>{statusLabel}</StatusPill>
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
-            <span className="font-mono-tabular">
-              {`${dict.common.token}: ${shortenAddress(item.mint)}`}
-            </span>
-            <span className="font-mono-tabular">
-              {`${primaryLabel}: ${shortenAddress(item.primary)}`}
-            </span>
-            <span className="font-mono-tabular">
-              {`${dict.solana.program.createdSlotLabel}: ${item.createdSlot.toString()}`}
-            </span>
+            {item.mint ? (
+              <span className="font-mono-tabular">
+                {`${dict.common.token}: ${shortenAddress(item.mint)}`}
+              </span>
+            ) : null}
+            {item.primary ? (
+              <span className="font-mono-tabular">
+                {`${primaryLabel}: ${shortenAddress(item.primary)}`}
+              </span>
+            ) : null}
+            {!item.tombstoned ? (
+              <span className="font-mono-tabular">
+                {`${dict.solana.program.createdSlotLabel}: ${item.createdSlot.toString()}`}
+              </span>
+            ) : null}
           </div>
         </div>
         <ArrowRight aria-hidden className="h-4 w-4 shrink-0 text-[var(--muted)]" />
@@ -214,6 +323,10 @@ export function SolanaMarketExplorer() {
           <p className="mt-1 text-sm text-[var(--muted)]">{dict.solana.explorer.description}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
+            liveSync.status,
+            dict,
+          )}`}</StatusPill>
           <button
             type="button"
             onClick={() => navigateQuery("family=solana&view=core")}
@@ -227,6 +340,13 @@ export function SolanaMarketExplorer() {
             className={SECONDARY_BUTTON_CLASS}
           >
             {dict.nav.createPool}
+          </button>
+          <button
+            type="button"
+            onClick={() => navigateQuery("family=solana&view=order")}
+            className={SECONDARY_BUTTON_CLASS}
+          >
+            {`${dict.order.createTitle} · ${dict.nav.orderDesk}`}
           </button>
         </div>
       </div>
@@ -250,6 +370,7 @@ export function SolanaMarketExplorer() {
             >
               <option value="core">{dict.solana.program.kindCore}</option>
               <option value="pool">{dict.solana.program.kindPool}</option>
+              <option value="order">{dict.nav.orderDesk}</option>
             </select>
           </Field>
           <Field
@@ -279,6 +400,7 @@ export function SolanaMarketExplorer() {
               { key: "all", label: dict.nav.home },
               { key: "core", label: dict.nav.core },
               { key: "pool", label: dict.nav.pool },
+              { key: "order", label: dict.nav.orderDesk },
             ] as Array<{ key: FilterKind; label: string }>
           ).map((tab) => {
             const active = filter === tab.key;
@@ -348,6 +470,14 @@ export function SolanaMarketExplorer() {
                 {dict.solana.explorer.recentPool}
               </h2>
               <div className="space-y-2">{poolItems.map(renderItem)}</div>
+            </section>
+          ) : null}
+          {orderItems.length > 0 ? (
+            <section className="space-y-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide">
+                {dict.nav.orderDesk}
+              </h2>
+              <div className="space-y-2">{orderItems.map(renderItem)}</div>
             </section>
           ) : null}
         </div>
