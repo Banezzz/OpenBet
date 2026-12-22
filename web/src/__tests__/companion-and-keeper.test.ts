@@ -18,6 +18,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 // @ts-ignore -- plain ESM Node 22 companion server.
 import { createCompanionServer } from "../../scripts/companion-server.mjs";
+// @ts-ignore -- plain ESM Node 22 social share card service.
+import { formatShareTokenAmount } from "../../scripts/companion/share-card.mjs";
 // @ts-ignore -- plain ESM Node 22 keeper.
 import {
   KeeperLockError,
@@ -37,7 +39,7 @@ import {
   // @ts-ignore -- declaration file is intentionally absent for this plain ESM module.
 } from "../../scripts/companion/sse-hub.mjs";
 // @ts-ignore -- plain ESM Node 22 Solana WS manager.
-import { SolanaWsManager } from "../../scripts/companion/solana-indexer.mjs";
+import { SolanaWsManager, deriveSolanaWsUrl } from "../../scripts/companion/solana-indexer.mjs";
 // @ts-ignore -- plain ESM lib.
 import * as wire from "../../scripts/lib/solana-wire.mjs";
 // @ts-ignore -- plain ESM lib.
@@ -6063,7 +6065,7 @@ describe("round 1 companion indexer/SSE/portfolio and keeper fixes", () => {
       const req = JSON.parse(String(init?.body ?? "{}"));
       if (req.method === "getSlot") {
         callOrder.push("getSlot");
-        return rpcJsonResponse(req, 102);
+        return rpcJsonResponse(req, 100);
       }
       if (req.method === "getProgramAccounts") {
         callOrder.push("getProgramAccounts");
@@ -6107,7 +6109,7 @@ describe("round 1 companion indexer/SSE/portfolio and keeper fixes", () => {
       .prepare("SELECT * FROM solana_orders WHERE address = ?")
       .get(order2Pda) as any;
     expect(snapshotRow.filled_taker_stake).toBe("7");
-    expect(Number(snapshotRow.updated_slot)).toBe(102);
+    expect(Number(snapshotRow.updated_slot)).toBe(100);
   });
 
   it("defaults EVM confirmations by chain, refuses latest fallback on pinned failures, and retains RESOLVED order proposals", async () => {
@@ -7192,5 +7194,440 @@ describe("round 1 companion indexer/SSE/portfolio and keeper fixes", () => {
     );
     expect(unsupportedDecision.reason).toBe("unsupported_resolver");
     expect(unsupportedDecision.contract).toBe(ORDER);
+  });
+});
+
+describe("companion EVM indexer and share card regressions", () => {
+  it("keeps the order log cursor unadvanced on getLogs timeout and recovers fillers on the next tick", async () => {
+    const filler = OTHER_ACCOUNT.address;
+    const orderFilledTopic = keccak256(
+      utf8ToBytes("OrderFilled(uint256,address,uint256,uint256,uint256,uint256)"),
+    );
+    const mock = createEvmMock({
+      nextBetId: 1n,
+      nextPoolId: 1n,
+      nextOrderId: 2n,
+      orderAddress: ORDER,
+      orders: {
+        "1": makeOrder({
+          maker: OPTIMISTIC_ACCOUNT.address,
+          status: 1,
+          filledTakerStake: 100n,
+          matchedMakerStake: 200n,
+          fillerCount: 1,
+        }),
+      },
+      orderFills: {
+        "1": { [filler.toLowerCase()]: { fillAmount: 100n, matchedMaker: 200n } },
+      },
+    });
+    let blockNumber = 100n;
+    let failOrderLogs = true;
+    const orderLogRanges: Array<{ fromBlock: string; toBlock: string }> = [];
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_blockNumber") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: req.id, result: `0x${blockNumber.toString(16)}` }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        req.method === "eth_getLogs" &&
+        String(req.params?.[0]?.address ?? "").toLowerCase() === ORDER.toLowerCase()
+      ) {
+        const filter = req.params?.[0] ?? {};
+        orderLogRanges.push({
+          fromBlock: String(filter.fromBlock ?? ""),
+          toBlock: String(filter.toBlock ?? ""),
+        });
+        if (failOrderLogs) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: req.id,
+              error: { code: -32005, message: "timeout" },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        const logs =
+          String(filter.topics?.[0] ?? "").toLowerCase() === orderFilledTopic.toLowerCase()
+            ? [
+                {
+                  address: ORDER,
+                  topics: [
+                    orderFilledTopic,
+                    `0x${(1n).toString(16).padStart(64, "0")}`,
+                    `0x${"0".repeat(24)}${filler.toLowerCase().slice(2)}`,
+                  ],
+                  data: "0x",
+                },
+              ]
+            : [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: logs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const { companion } = await startCompanion({
+      fetch: fetchImpl,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: orderEvmDeployment(),
+      nowSec: 1500,
+      pollMs: 0,
+    });
+    const orderCursorKey = `evm_order_logs:31337:${ORDER.toLowerCase()}`;
+
+    await expect(companion.syncEvmOnce(31337)).rejects.toThrow();
+    expect(orderLogRanges.length).toBeGreaterThan(0);
+    expect(
+      companion.db
+        .prepare("SELECT cursor_value FROM sync_cursors WHERE cursor_key = ?")
+        .get(orderCursorKey),
+    ).toBeUndefined();
+
+    blockNumber = 101n;
+    failOrderLogs = false;
+    orderLogRanges.length = 0;
+    const recovered = await companion.syncEvmOnce(31337);
+    expect(recovered.lagging).toBe(false);
+    expect(recovered.safeTip).toBe("101");
+    expect(BigInt(orderLogRanges[0].fromBlock)).toBe(0n);
+    const cursorRow = companion.db
+      .prepare("SELECT cursor_value FROM sync_cursors WHERE cursor_key = ?")
+      .get(orderCursorKey) as any;
+    expect(cursorRow?.cursor_value).toBe("101");
+    const rows = companion.db
+      .prepare(
+        "SELECT user_address, fill_amount, matched_maker FROM evm_order_positions WHERE chain_id = ?",
+      )
+      .all(31337) as any[];
+    expect(rows).toEqual([
+      expect.objectContaining({
+        user_address: filler.toLowerCase(),
+        fill_amount: "100",
+        matched_maker: "200",
+      }),
+    ]);
+  });
+
+  it("fails closed when confirmations > 0 and the latest block is unavailable", async () => {
+    let ethCallCount = 0;
+    const failingFetch = async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_call") ethCallCount += 1;
+      if (req.method === "eth_blockNumber") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32601, message: "method not found" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (req.method === "eth_getBlockByNumber") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: null }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code: -32601, message: "method not found" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const { companion } = await startCompanion({
+      fetch: failingFetch,
+      evmRpc: { 1: "http://mock-evm.local/rpc" },
+      evmDeployment: { 1: { chainId: 1, contracts: { core: CORE } } },
+      nowSec: 1500,
+      pollMs: 0,
+    });
+    const result = await companion.syncEvmOnce(1);
+    expect(result).toEqual(
+      expect.objectContaining({
+        chainId: 1,
+        nextBetId: "0",
+        nextPoolId: "0",
+        nextOrderId: "0",
+        markets: 0,
+        positions: 0,
+        orderPositions: 0,
+        lagging: true,
+        reorg: false,
+        safeTip: null,
+      }),
+    );
+    expect(ethCallCount).toBe(0);
+    expect(
+      (companion.db.prepare("SELECT COUNT(*) AS n FROM sync_cursors").get() as any).n,
+    ).toBe(0);
+  });
+
+  it("excludes maker 0-fill rows and includes wallets on market.updated", async () => {
+    const maker = OPTIMISTIC_ACCOUNT.address;
+    const filler = OTHER_ACCOUNT.address;
+    const orderFilledTopic = keccak256(
+      utf8ToBytes("OrderFilled(uint256,address,uint256,uint256,uint256,uint256)"),
+    );
+    const orderClaimedTopic = keccak256(
+      utf8ToBytes("OrderClaimed(uint256,address,address,uint256)"),
+    );
+    const mock = createEvmMock({
+      nextBetId: 1n,
+      nextPoolId: 1n,
+      nextOrderId: 2n,
+      orderAddress: ORDER,
+      orders: {
+        "1": makeOrder({
+          maker,
+          status: 1,
+          filledTakerStake: 100n,
+          matchedMakerStake: 200n,
+          fillerCount: 1,
+        }),
+      },
+      orderFills: {
+        "1": {
+          [maker.toLowerCase()]: { fillAmount: 0n, matchedMaker: 0n, claimed: true },
+          [filler.toLowerCase()]: { fillAmount: 100n, matchedMaker: 200n },
+        },
+      },
+    });
+    const orderFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (
+        req.method === "eth_getLogs" &&
+        String(req.params?.[0]?.address ?? "").toLowerCase() === ORDER.toLowerCase()
+      ) {
+        const filter = req.params?.[0] ?? {};
+        const topic = String(filter.topics?.[0] ?? "").toLowerCase();
+        const logs =
+          topic === orderFilledTopic.toLowerCase()
+            ? [
+                {
+                  address: ORDER,
+                  topics: [
+                    orderFilledTopic,
+                    `0x${(1n).toString(16).padStart(64, "0")}`,
+                    `0x${"0".repeat(24)}${filler.toLowerCase().slice(2)}`,
+                  ],
+                  data: "0x",
+                },
+              ]
+            : topic === orderClaimedTopic.toLowerCase()
+              ? [
+                  {
+                    address: ORDER,
+                    topics: [
+                      orderClaimedTopic,
+                      `0x${(1n).toString(16).padStart(64, "0")}`,
+                      `0x${"0".repeat(24)}${maker.toLowerCase().slice(2)}`,
+                    ],
+                    data: "0x",
+                  },
+                ]
+              : [];
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: logs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const { companion, baseUrl } = await startCompanion({
+      fetch: orderFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: orderEvmDeployment(),
+      nowSec: 1500,
+      pollMs: 0,
+    });
+    const sse = await openSse(`${baseUrl}/v1/events?wallet=${filler}`);
+    try {
+      await sse.readUntil("event: connected");
+      await companion.syncEvmOnce(31337);
+      await sse.readUntil("event: market.updated");
+    } finally {
+      sse.close();
+    }
+    const marketEvent = sse.buffer
+      .split("\n\n")
+      .map((frame) => {
+        const event = frame.match(/^event: (.*)$/m)?.[1];
+        const dataLine = frame.match(/^data: (.*)$/m)?.[1];
+        return { event, data: dataLine ? JSON.parse(dataLine) : null };
+      })
+      .find((entry) => entry.event === "market.updated");
+    expect(marketEvent?.data.wallets).toEqual(
+      expect.arrayContaining([maker.toLowerCase(), filler.toLowerCase()]),
+    );
+    expect(marketEvent?.data.wallets).not.toContain(ZERO);
+    const rows = companion.db
+      .prepare(
+        "SELECT user_address, fill_amount, matched_maker FROM evm_order_positions WHERE chain_id = ?",
+      )
+      .all(31337) as any[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toEqual(
+      expect.objectContaining({
+        user_address: filler.toLowerCase(),
+        fill_amount: "100",
+        matched_maker: "200",
+      }),
+    );
+  });
+
+  it("formats share card token amounts for canonical EVM tokens and Solana mints", () => {
+    expect(
+      formatShareTokenAmount("500000000000000000", {
+        family: "evm",
+        chainId: 1,
+        tokenAddress: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      }),
+    ).toBe("0.5 ETH");
+    expect(
+      formatShareTokenAmount("10000000", {
+        family: "evm",
+        chainId: 8453,
+        tokenAddress: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      }),
+    ).toBe("10 USDC");
+    expect(
+      formatShareTokenAmount("1250000000", {
+        family: "solana",
+        cluster: "mainnet-beta",
+        tokenAddress: "So11111111111111111111111111111111111111112",
+      }),
+    ).toBe("1.25 SOL");
+    expect(
+      formatShareTokenAmount("123456789", {
+        family: "evm",
+        chainId: 31337,
+        tokenAddress: "0x0000000000000000000000000000000000000001",
+      }),
+    ).toBe("123456789");
+  });
+
+  it("persists cold-start Solana OBCLOSED tombstones, supersedes stale-slot WS with snapshot tombstones, derives WS URLs, and isolates SSE clusters", async () => {
+    expect(deriveSolanaWsUrl("https://api.devnet.solana.com")).toBe("wss://api.devnet.solana.com");
+    expect(deriveSolanaWsUrl("http://127.0.0.1:8899")).toBe("ws://127.0.0.1:8899");
+
+    const solProgram = makeSolanaKey(141).pubkey;
+    const solMarket = makeSolanaKey(142).pubkey;
+    const solMarket2 = makeSolanaKey(143).pubkey;
+    expect(
+      matchesFilters(
+        { marketKey: `solana:mainnet-beta:${solProgram}:${solMarket}` },
+        {
+          family: "solana",
+          cluster: "devnet",
+          marketKey: `solana:devnet:${solProgram}:${solMarket}`,
+        },
+      ),
+    ).toBe(false);
+    expect(
+      matchesFilters(
+        { marketKey: `solana:devnet:${solProgram}:${solMarket}` },
+        {
+          family: "solana",
+          cluster: "devnet",
+          marketKey: `solana:devnet:${solProgram}:${solMarket}`,
+        },
+      ),
+    ).toBe(true);
+
+    const tombstoneBytes = wire.concatBytes([
+      wire.CLOSED_MARKET_DISCRIMINATOR,
+      new Uint8Array([3]),
+    ]);
+    const liveOrderBytes = encodeOrderAccountForTest({
+      maker: makeSolanaKey(144).pubkey,
+      mint: "So11111111111111111111111111111111111111112",
+      status: "Open",
+      finalOutcome: "Void",
+      createdSlot: 10n,
+      totalMakerStake: 200n,
+      totalTakerStake: 200n,
+      filledTakerStake: 100n,
+      matchedMakerStake: 100n,
+      resolver: {
+        kind: "SocialMultisigInline",
+        config: {
+          witnesses: [makeSolanaKey(145).pubkey],
+          threshold: 1,
+          allowEarlyResolve: true,
+          forbidStakedWitness: false,
+        },
+      },
+    });
+
+    let releaseSnapshot: (entries: any[]) => void = () => {};
+    let signalStarted: (() => void) | null = null;
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const pendingEntries = new Promise<any[]>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    const solFetch = async (_url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "getSlot") return rpcJsonResponse(req, 100);
+      if (req.method === "getProgramAccounts") {
+        signalStarted?.();
+        return rpcJsonResponse(req, await pendingEntries);
+      }
+      return rpcJsonError(req, -32601, "unsupported");
+    };
+    const { companion } = await startCompanion({
+      fetch: solFetch,
+      solanaRpc: { localnet: "http://mock-solana.local" },
+      solanaProgram: { localnet: solProgram },
+      nowSec: 1_900_000_000,
+      pollMs: 0,
+    });
+    const syncPromise = companion.syncSolanaOnce("localnet", solProgram);
+    await started;
+    // Deliver a stale-slot (99 < 100) live Open order during snapshot flight for solMarket2.
+    companion.solanaIndexer.applyProgramNotification({
+      cluster: "localnet",
+      programId: solProgram,
+      pubkey: solMarket2,
+      account: {
+        owner: solProgram,
+        data: [Buffer.from(liveOrderBytes).toString("base64"), "base64"],
+        lamports: 2_000_000,
+      },
+      slot: 99,
+    });
+    // Snapshot returns cold-start tombstone for solMarket AND newer tombstone for solMarket2.
+    const toEntry = (pubkey: string, raw: Uint8Array) => ({
+      pubkey,
+      account: {
+        data: [Buffer.from(raw).toString("base64"), "base64"],
+        owner: solProgram,
+        lamports: 953_520,
+        executable: false,
+        rentEpoch: 0,
+      },
+    });
+    releaseSnapshot([toEntry(solMarket, tombstoneBytes), toEntry(solMarket2, tombstoneBytes)]);
+    const res = await syncPromise;
+    expect(res.tombstones).toBe(2);
+    const coldRow = companion.db
+      .prepare("SELECT is_tombstoned, status FROM solana_orders WHERE address = ?")
+      .get(solMarket) as any;
+    const supersededRow = companion.db
+      .prepare("SELECT is_tombstoned, status FROM solana_orders WHERE address = ?")
+      .get(solMarket2) as any;
+    expect(coldRow).toEqual({ is_tombstoned: 1, status: "Resolved" });
+    expect(supersededRow).toEqual({ is_tombstoned: 1, status: "Resolved" });
   });
 });

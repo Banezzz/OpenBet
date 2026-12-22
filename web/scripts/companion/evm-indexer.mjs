@@ -302,6 +302,20 @@ export function createEvmIndexer({
     }
 
     const confirmations = getConfirmations(chainId, deployment);
+    if (confirmations > 0 && latestBlock === null) {
+      return {
+        chainId,
+        nextBetId: "0",
+        nextPoolId: "0",
+        nextOrderId: "0",
+        markets: 0,
+        positions: 0,
+        orderPositions: 0,
+        lagging: true,
+        reorg: false,
+        safeTip: null,
+      };
+    }
     const safeTip =
       latestBlock !== null
         ? latestBlock > BigInt(confirmations)
@@ -605,7 +619,19 @@ export function createEvmIndexer({
 
     const allLogs = [];
     const orderLogs = [];
-    const scanTarget = safeTip !== null ? safeTip : latestBlock;
+    const toBlockNum = safeTip !== null ? safeTip : latestBlock;
+    const orderLogsCursorKey = orderAddress
+      ? `evm_order_logs:${chainId}:${orderAddress.toLowerCase()}`
+      : null;
+    let storedOrderLogsCursor = null;
+    if (orderLogsCursorKey) {
+      const orderCursorRow = db
+        .prepare("SELECT cursor_value FROM sync_cursors WHERE cursor_key = ?")
+        .get(orderLogsCursorKey);
+      if (orderCursorRow && /^\d+$/.test(String(orderCursorRow.cursor_value))) {
+        storedOrderLogsCursor = BigInt(orderCursorRow.cursor_value);
+      }
+    }
 
     async function getLogsWithFallback(filter) {
       try {
@@ -621,7 +647,7 @@ export function createEvmIndexer({
       }
     }
 
-    if (scanTarget !== null) {
+    if (toBlockNum !== null) {
       const cursorRow = db
         .prepare("SELECT cursor_value FROM sync_cursors WHERE cursor_key = ?")
         .get(cursorKey);
@@ -638,11 +664,11 @@ export function createEvmIndexer({
           : deployment?.startBlock !== undefined
             ? BigInt(deployment.startBlock)
             : nextPoolId <= 1n && nextBetId <= 1n && nextOrderId <= 1n
-              ? scanTarget
+              ? toBlockNum
               : 0n;
-      for (let fromBlock = startBlock; fromBlock <= scanTarget; fromBlock += maxLogChunk) {
+      for (let fromBlock = startBlock; fromBlock <= toBlockNum; fromBlock += maxLogChunk) {
         const toBlock =
-          fromBlock + maxLogChunk - 1n < scanTarget ? fromBlock + maxLogChunk - 1n : scanTarget;
+          fromBlock + maxLogChunk - 1n < toBlockNum ? fromBlock + maxLogChunk - 1n : toBlockNum;
         if (poolAddress) {
           const chunkLogs = await getLogsWithFallback({
             address: poolAddress,
@@ -652,46 +678,95 @@ export function createEvmIndexer({
           });
           for (const item of chunkLogs) allLogs.push(item);
         }
+      }
+    } else if (poolAddress) {
+      const fullLogs = await getLogsWithFallback({
+        address: poolAddress,
+        fromBlock: "0x0",
+        toBlock: "latest",
+        topics: [BET_PLACED_TOPIC],
+      });
+      for (const item of fullLogs) allLogs.push(item);
+    }
 
-        if (orderAddress) {
-          for (const topic of [ORDER_FILLED_TOPIC, ORDER_CLAIMED_TOPIC]) {
-            try {
-              const chunkOrderLogs = await getLogsWithFallback({
-                address: orderAddress,
-                fromBlock: `0x${fromBlock.toString(16)}`,
-                toBlock: `0x${toBlock.toString(16)}`,
-                topics: [topic],
-              });
-              for (const item of chunkOrderLogs) orderLogs.push(item);
-            } catch {
-              // Order log discovery is best effort; persisted fillers and direct
-              // reads still produce accurate per-filler positions.
-            }
+    if (orderAddress) {
+      const isUnsupportedLogMethodError = (logErr) => {
+        const code =
+          logErr?.code ??
+          logErr?.cause?.code ??
+          logErr?.cause?.data?.code ??
+          logErr?.data?.code ??
+          logErr?.rpcError?.code ??
+          null;
+        const message = `${String(logErr?.message ?? logErr)} ${String(logErr?.cause?.message ?? "")}`;
+        return code === -32601 || /method not found|unsupported|not implemented/i.test(message);
+      };
+      const canIgnoreUnsupportedOrderLogs = async (logErr) => {
+        if (!isUnsupportedLogMethodError(logErr)) return false;
+        if (typeof client.getLogs !== "function") return true;
+        for (let id = 1n; id < nextOrderId; id += 1n) {
+          try {
+            const order = await readContractAt({
+              address: orderAddress,
+              abi: OPENBET_ORDER_ABI,
+              functionName: "getOrder",
+              args: [id],
+            });
+            if (Number(order?.fillerCount ?? 0) > 0) return false;
+          } catch {
+            // Fail closed when order state cannot be inspected.
+            return false;
           }
         }
+        return true;
+      };
+      const fetchOrderLogs = async (filter) => {
+        if (typeof client.getLogs !== "function") return [];
+        try {
+          return await getLogsWithFallback(filter);
+        } catch (logErr) {
+          if (await canIgnoreUnsupportedOrderLogs(logErr)) return [];
+          throw logErr;
+        }
+      };
+
+      const configuredStart = BigInt(deployment?.startBlock ?? 0);
+      let logsFromBlock;
+      if (reorgAncestor !== null) {
+        logsFromBlock =
+          storedOrderLogsCursor !== null && storedOrderLogsCursor < reorgAncestor
+            ? storedOrderLogsCursor
+            : reorgAncestor;
+      } else if (storedOrderLogsCursor !== null) {
+        logsFromBlock = storedOrderLogsCursor + 1n;
+      } else {
+        logsFromBlock = configuredStart;
       }
-    } else {
-      if (poolAddress) {
-        const fullLogs = await getLogsWithFallback({
-          address: poolAddress,
-          fromBlock: "0x0",
-          toBlock: "latest",
-          topics: [BET_PLACED_TOPIC],
-        });
-        for (const item of fullLogs) allLogs.push(item);
-      }
-      if (orderAddress) {
+
+      if (toBlockNum === null) {
         for (const topic of [ORDER_FILLED_TOPIC, ORDER_CLAIMED_TOPIC]) {
-          try {
-            const fullOrderLogs = await getLogsWithFallback({
+          const fullOrderLogs = await fetchOrderLogs({
+            address: orderAddress,
+            fromBlock: "0x0",
+            toBlock: "latest",
+            topics: [topic],
+          });
+          for (const item of fullOrderLogs) orderLogs.push(item);
+        }
+      } else if (logsFromBlock <= toBlockNum) {
+        for (let fromBlock = logsFromBlock; fromBlock <= toBlockNum; fromBlock += maxLogChunk) {
+          const toBlock =
+            fromBlock + maxLogChunk - 1n < toBlockNum
+              ? fromBlock + maxLogChunk - 1n
+              : toBlockNum;
+          for (const topic of [ORDER_FILLED_TOPIC, ORDER_CLAIMED_TOPIC]) {
+            const chunkOrderLogs = await fetchOrderLogs({
               address: orderAddress,
-              fromBlock: "0x0",
-              toBlock: "latest",
+              fromBlock: `0x${fromBlock.toString(16)}`,
+              toBlock: `0x${toBlock.toString(16)}`,
               topics: [topic],
             });
-            for (const item of fullOrderLogs) orderLogs.push(item);
-          } catch {
-            // Best effort.
+            for (const item of chunkOrderLogs) orderLogs.push(item);
           }
         }
       }
@@ -1037,9 +1112,11 @@ export function createEvmIndexer({
           proposalStatus,
         });
 
+        const makerAddress = String(order.maker).toLowerCase();
         const fillers = new Set(orderFillersByOrder.get(marketId) ?? []);
         for (const filler of claimLogSet.get(marketId) ?? []) fillers.add(filler);
         for (const filler of fillers) {
+          if (filler.toLowerCase() === makerAddress) continue;
           const fillAmount = BigInt(
             await readContractAt({
               address: orderAddress,
@@ -1056,6 +1133,7 @@ export function createEvmIndexer({
               args: [id, filler],
             }),
           );
+          if (fillAmount === 0n && matchedMaker === 0n) continue;
           const claimed = Boolean(
             await readContractAt({
               address: orderAddress,
@@ -1064,7 +1142,6 @@ export function createEvmIndexer({
               args: [id, filler],
             }),
           );
-          if (fillAmount === 0n && matchedMaker === 0n && !claimed) continue;
           orderPositions.push({
             chainId,
             contract: orderAddress,
@@ -1098,6 +1175,26 @@ export function createEvmIndexer({
         // Ignore serialization differences.
       }
     }
+
+    const walletSet = new Set();
+    const addWallet = (value) => {
+      if (typeof value !== "string") return;
+      const normalized = value.trim().toLowerCase();
+      if (!/^0x[0-9a-f]{40}$/.test(normalized) || normalized === ZERO_EVM_ADDRESS) return;
+      walletSet.add(normalized);
+    };
+    for (const market of markets) {
+      addWallet(market.maker);
+      addWallet(market.taker);
+      addWallet(market.creator);
+      if (market.proposal) {
+        addWallet(market.proposal.proposer);
+        addWallet(market.proposal.challenger);
+      }
+    }
+    for (const position of positions) addWallet(position.account);
+    for (const position of orderPositions) addWallet(position.account);
+    const wallets = Array.from(walletSet);
 
     const orderedBlocks = hashesToStore.sort((a, b) =>
       a.number === b.number ? 0 : a.number < b.number ? -1 : 1,
@@ -1247,11 +1344,15 @@ export function createEvmIndexer({
       }
 
       if (safeTip !== null) {
-        db.prepare(
+        const upsertCursor = db.prepare(
           `INSERT INTO sync_cursors (cursor_key, chain_or_cluster, cursor_value, updated_at)
            VALUES (?, ?, ?, ?)
            ON CONFLICT(cursor_key) DO UPDATE SET cursor_value=excluded.cursor_value, updated_at=excluded.updated_at`,
-        ).run(cursorKey, String(chainId), safeTip.toString(), nowMs);
+        );
+        upsertCursor.run(cursorKey, String(chainId), safeTip.toString(), nowMs);
+        if (orderLogsCursorKey) {
+          upsertCursor.run(orderLogsCursorKey, String(chainId), safeTip.toString(), nowMs);
+        }
       }
     });
 
@@ -1267,6 +1368,7 @@ export function createEvmIndexer({
           ),
           positions: positions.length,
           orderPositions: orderPositions.length,
+          wallets,
           reorg: reorgAncestor !== null,
         });
       } catch {

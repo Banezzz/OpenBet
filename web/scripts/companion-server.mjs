@@ -39,6 +39,7 @@ import { createEvmIndexer, ensureEvmIndexerSchema } from "./companion/evm-indexe
 import {
   SolanaWsManager,
   createSolanaIndexer,
+  deriveSolanaWsUrl,
   ensureSolanaIndexerSchema,
 } from "./companion/solana-indexer.mjs";
 import {
@@ -98,6 +99,13 @@ function parseSolanaPubkeyExact(value, label, { allowDefault = false } = {}) {
 /* -------------------------------------------------------------------------- */
 /* Configuration loading                                                      */
 /* -------------------------------------------------------------------------- */
+
+function normalizeSolanaClusterName(value) {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/_/g, "-");
+}
 
 function normalizeKeyedMap(input, aliases = []) {
   const result = {};
@@ -915,6 +923,7 @@ export function createCompanionServer(options = {}) {
   });
   const shareService = createShareCardService({
     db,
+    deployments: evmDeployments,
     publicUrl: options.publicUrl ?? options.sharePublicUrl,
     webUrl: options.webUrl ?? options.shareWebUrl,
     maxRequestsPerMinute:
@@ -951,26 +960,53 @@ export function createCompanionServer(options = {}) {
     onProposalUpdate: (payload) => sseHub.broadcast("proposal.updated", payload),
   });
   const solanaWsManagers = [];
+  const lastLogSignatureByCluster = new Map();
   {
     const rawWs = options.solanaWsUrl ?? options.solanaWsUrls;
     const wsMap = {};
+    let globalWsUrl = null;
     if (typeof rawWs === "string" && rawWs.trim().length > 0) {
+      globalWsUrl = rawWs.trim();
       const clusters = [
         ...new Set([...Object.keys(solanaPrograms), ...Object.keys(solanaRpcs)]),
       ];
       if (clusters.length <= 1) {
-        wsMap[clusters[0] ?? "localnet"] = rawWs.trim();
+        wsMap[normalizeSolanaClusterName(clusters[0] ?? "localnet")] = globalWsUrl;
       } else {
-        for (const cluster of clusters) wsMap[cluster] = rawWs.trim();
+        for (const cluster of clusters) {
+          wsMap[normalizeSolanaClusterName(cluster)] = globalWsUrl;
+        }
       }
-    } else if (isPlainObject(rawWs)) {
-      Object.assign(wsMap, normalizeKeyedMap(rawWs));
+    } else if (isPlainObject(rawWs) || rawWs instanceof Map) {
+      for (const [key, value] of Object.entries(normalizeKeyedMap(rawWs))) {
+        if (typeof value !== "string" || value.trim().length === 0) continue;
+        wsMap[normalizeSolanaClusterName(key)] = value.trim();
+      }
     }
     const WebSocketImpl = options.WebSocketImpl ?? options.WebSocket ?? globalThis.WebSocket;
+    const allowDerivedSolanaWs =
+      options.solanaWs !== false && (pollMs > 0 || options.deriveSolanaWs === true);
     for (const cluster of Object.keys(solanaPrograms)) {
-      const wsUrl = wsMap[cluster];
       const programId = solanaPrograms[cluster];
+      const normalizedCluster = normalizeSolanaClusterName(cluster);
+      let wsUrl = wsMap[normalizedCluster] ?? globalWsUrl ?? null;
+      if (!wsUrl && allowDerivedSolanaWs) {
+        const rpcUrl = solanaRpcs[cluster] ?? solanaRpcs[normalizedCluster];
+        const rpcCandidates = Array.isArray(rpcUrl)
+          ? rpcUrl
+          : typeof rpcUrl === "string"
+            ? rpcUrl.split(",").map((part) => part.trim()).filter(Boolean)
+            : [];
+        for (const candidate of rpcCandidates) {
+          const derived = deriveSolanaWsUrl(candidate);
+          if (derived) {
+            wsUrl = derived;
+            break;
+          }
+        }
+      }
       if (!wsUrl || !WebSocketImpl) continue;
+      const logSignatureKey = `${cluster}:${programId}`;
       solanaWsManagers.push(
         new SolanaWsManager({
           cluster,
@@ -980,6 +1016,16 @@ export function createCompanionServer(options = {}) {
           commitment: options.solanaWsCommitment ?? options.solanaCommitment ?? "confirmed",
           reconnectBaseMs: options.wsReconnectBaseMs,
           reconnectMaxMs: options.wsReconnectMaxMs,
+          onOpen: ({ isReconnect }) => {
+            if (!isReconnect) return;
+            const lastSignature = lastLogSignatureByCluster.get(logSignatureKey) ?? null;
+            try {
+              const pending = solanaIndexer.catchUpReconnect?.(cluster, programId, lastSignature);
+              if (pending && typeof pending.catch === "function") pending.catch(() => {});
+            } catch {
+              // Reconnect catch-up is best-effort.
+            }
+          },
           onProgramNotification: ({ pubkey, account, slot }) =>
             solanaIndexer.applyProgramNotification({
               cluster,
@@ -988,12 +1034,16 @@ export function createCompanionServer(options = {}) {
               account,
               slot,
             }),
-          onLogsNotification: (payload) =>
-            solanaIndexer.handleLogsNotification({
+          onLogsNotification: (payload) => {
+            if (typeof payload?.signature === "string" && payload.signature.length > 0) {
+              lastLogSignatureByCluster.set(logSignatureKey, payload.signature);
+            }
+            return solanaIndexer.handleLogsNotification({
               cluster,
               programId,
               ...payload,
-            }),
+            });
+          },
           onError: (error) => {
             if (options.verbose) {
               console.error(`[companion] Solana WS ${cluster} error: ${error?.message ?? error}`);
@@ -4204,6 +4254,27 @@ export function parseCompanionCliArgs(argv) {
   const envPollMs = Number(process.env.OPENBET_COMPANION_POLL_MS ?? 15_000);
   const envWriteRate = process.env.OPENBET_COMPANION_WRITE_RATE_LIMIT;
   const envMaxTickets = process.env.OPENBET_COMPANION_MAX_TICKETS_PER_MARKET;
+  const envSolanaWsUrl = {};
+  for (const [envName, envValue] of Object.entries(process.env)) {
+    if (typeof envValue !== "string" || envValue.trim().length === 0) continue;
+    let suffix = null;
+    if (envName.startsWith("SOLANA_WS_URL_")) {
+      suffix = envName.slice("SOLANA_WS_URL_".length);
+    } else if (envName.startsWith("OPENBET_SOLANA_WS_URL_")) {
+      suffix = envName.slice("OPENBET_SOLANA_WS_URL_".length);
+    }
+    if (!suffix) continue;
+    const cluster = normalizeSolanaClusterName(suffix);
+    if (!cluster) continue;
+    envSolanaWsUrl[cluster] = envValue.trim();
+  }
+  for (const [envName, envValue] of Object.entries(process.env)) {
+    if (typeof envValue !== "string" || envValue.trim().length === 0) continue;
+    if (!envName.startsWith("OPENBET_SOLANA_WS_URL_")) continue;
+    const cluster = normalizeSolanaClusterName(envName.slice("OPENBET_SOLANA_WS_URL_".length));
+    if (!cluster) continue;
+    envSolanaWsUrl[cluster] = envValue.trim();
+  }
   const options = {
     port: Number.isFinite(envPort) ? envPort : 8787,
     host: process.env.OPENBET_COMPANION_HOST || "127.0.0.1",
@@ -4218,7 +4289,7 @@ export function parseCompanionCliArgs(argv) {
     solanaRpc: {},
     solanaRpcFallbacks: {},
     solanaProgram: {},
-    solanaWsUrl: undefined,
+    solanaWsUrl: Object.keys(envSolanaWsUrl).length > 0 ? envSolanaWsUrl : undefined,
     evmConfirmations: undefined,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -4265,9 +4336,9 @@ export function parseCompanionCliArgs(argv) {
       else if (arg === "--sse-heartbeat-ms") options.sseHeartbeatMs = Number(value);
       else if (arg === "--solana-ws-url") {
         const eq = value.indexOf("=");
-        if (eq > 0 && /^[a-z0-9-]+$/i.test(value.slice(0, eq))) {
-          options.solanaWsUrl = options.solanaWsUrl ?? {};
-          options.solanaWsUrl[value.slice(0, eq)] = value.slice(eq + 1);
+        if (eq > 0 && /^[a-z0-9_-]+$/i.test(value.slice(0, eq))) {
+          if (!isPlainObject(options.solanaWsUrl)) options.solanaWsUrl = {};
+          options.solanaWsUrl[normalizeSolanaClusterName(value.slice(0, eq))] = value.slice(eq + 1);
         } else {
           options.solanaWsUrl = value;
         }

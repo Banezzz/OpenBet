@@ -404,7 +404,173 @@ function formatTimestamp(value) {
   }
 }
 
-export function resolveCardData({ db, params, resolveNowSeconds = () => Math.floor(Date.now() / 1000) }) {
+const SHARE_EVM_TOKENS = new Map([
+  // WETH9 / wrapped native ETH
+  ["0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", { decimals: 18, symbol: "ETH" }],
+  ["0x4200000000000000000000000000000000000006", { decimals: 18, symbol: "ETH" }],
+  ["0x82af49447d8a07e3bd95bd0d56f35241523fbab1", { decimals: 18, symbol: "ETH" }],
+  ["0xfff9976782d46cc05630d1f6ebab18b2324d6b14", { decimals: 18, symbol: "ETH" }],
+  ["0x980b62da83eff3d4576c647993b0c1d7faf17c73", { decimals: 18, symbol: "ETH" }],
+  ["0xa513e6e4b8f2a923d98304ec87f64353c4d5c853", { decimals: 18, symbol: "ETH" }],
+  // USDC
+  ["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", { decimals: 6, symbol: "USDC" }],
+  ["0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", { decimals: 6, symbol: "USDC" }],
+  ["0xaf88d065e77c8cc2239327c5edb3a432268e5831", { decimals: 6, symbol: "USDC" }],
+  ["0x0b2c639c533813f4aa9d7837caf62653d097ff85", { decimals: 6, symbol: "USDC" }],
+  ["0x036cbd53842c5426634e7929541ec2318f3dcf7e", { decimals: 6, symbol: "USDC" }],
+  ["0x75faf114eafb1bdbe2f0316df893fd58ce46aa4d", { decimals: 6, symbol: "USDC" }],
+  ["0x5fd84259d66cd46123540766be93dfe6d43130d7", { decimals: 6, symbol: "USDC" }],
+  ["0x1c7d4b196cb0c7b01d743fbc6116a902379c7238", { decimals: 6, symbol: "USDC" }],
+  ["0x5fbdb2315678afecb367f032d93f642f64180aa3", { decimals: 6, symbol: "USDC" }],
+  // USDT
+  ["0xdac17f958d2ee523a2206206994597c13d831ec7", { decimals: 6, symbol: "USDT" }],
+  ["0xfde4c96c8593536e31f229ea8f37b2ada2699bb2", { decimals: 6, symbol: "USDT" }],
+  ["0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9", { decimals: 6, symbol: "USDT" }],
+  ["0x94b008aa00579c1307b0ef2c499ad98a8ce58e58", { decimals: 6, symbol: "USDT" }],
+  ["0xdc64a140aa3e981100a9beca4e685f962f0cf6c9", { decimals: 6, symbol: "USDT" }],
+]);
+
+const SHARE_SOLANA_TOKENS = new Map([
+  ["So11111111111111111111111111111111111111112", { decimals: 9, symbol: "SOL" }],
+  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", { decimals: 6, symbol: "USDC" }],
+  ["4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU", { decimals: 6, symbol: "USDC" }],
+  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", { decimals: 6, symbol: "USDT" }],
+  ["EJwZgeZrdC8TXTQbQBoL6bfuAnFUUy1PVCMB4DYPzVaS", { decimals: 6, symbol: "USDT" }],
+]);
+
+const SHARE_SAMPLE_TOKEN_META = {
+  weth: { decimals: 18, symbol: "ETH" },
+  weth9: { decimals: 18, symbol: "ETH" },
+  wsol: { decimals: 9, symbol: "SOL" },
+  usdc: { decimals: 6, symbol: "USDC" },
+  usdt: { decimals: 6, symbol: "USDT" },
+};
+
+function resolveShareTokenMeta({ chainId, tokenAddress, deployments }) {
+  const rawAddress = typeof tokenAddress === "string" ? tokenAddress.trim() : "";
+  if (!rawAddress) return null;
+  const isEvmAddress = /^0x[0-9a-fA-F]{40}$/.test(rawAddress);
+  const normalizedEvm = isEvmAddress ? rawAddress.toLowerCase() : null;
+
+  if (deployments && typeof deployments === "object") {
+    const entries = [];
+    const chainKey = chainId !== null && chainId !== undefined ? String(chainId) : null;
+    if (chainKey) {
+      if (deployments[chainKey] && typeof deployments[chainKey] === "object") {
+        entries.push(deployments[chainKey]);
+      }
+      if (
+        deployments[chainId] &&
+        typeof deployments[chainId] === "object" &&
+        deployments[chainId] !== deployments[chainKey]
+      ) {
+        entries.push(deployments[chainId]);
+      }
+    } else {
+      for (const entry of Object.values(deployments)) entries.push(entry);
+    }
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") continue;
+      for (const source of [entry.tokens, entry.samples]) {
+        if (!source || typeof source !== "object") continue;
+        for (const [key, value] of Object.entries(source)) {
+          if (value === null || value === undefined) continue;
+          const valueAddress =
+            typeof value === "string"
+              ? value
+              : typeof value === "object"
+                ? value.address ?? value.mint ?? value.contractAddress ?? null
+                : null;
+          if (typeof valueAddress !== "string") continue;
+          const matches = isEvmAddress
+            ? /^0x[0-9a-fA-F]{40}$/.test(valueAddress) &&
+              valueAddress.toLowerCase() === normalizedEvm
+            : valueAddress === rawAddress;
+          if (!matches) continue;
+          const preset = SHARE_SAMPLE_TOKEN_META[key.toLowerCase()] ?? null;
+          const objectDecimals =
+            typeof value === "object" &&
+            value.decimals !== null &&
+            value.decimals !== undefined &&
+            value.decimals !== "" &&
+            Number.isInteger(Number(value.decimals))
+              ? Number(value.decimals)
+              : null;
+          const objectSymbol =
+            typeof value === "object" &&
+            typeof value.symbol === "string" &&
+            value.symbol.trim().length > 0
+              ? value.symbol.trim()
+              : null;
+          const decimals = objectDecimals ?? preset?.decimals ?? null;
+          const symbol = objectSymbol ?? preset?.symbol ?? null;
+          if (decimals !== null && decimals >= 0 && symbol) return { decimals, symbol };
+        }
+      }
+    }
+  }
+
+  if (normalizedEvm && SHARE_EVM_TOKENS.has(normalizedEvm)) {
+    return SHARE_EVM_TOKENS.get(normalizedEvm);
+  }
+  if (!isEvmAddress && SHARE_SOLANA_TOKENS.has(rawAddress)) {
+    return SHARE_SOLANA_TOKENS.get(rawAddress);
+  }
+  return null;
+}
+
+export function formatShareTokenAmount(
+  rawAmount,
+  {
+    family = null,
+    chainId = null,
+    cluster = null,
+    tokenAddress = null,
+    deployments = null,
+    tokenDecimals = null,
+    tokenSymbol = null,
+  } = {},
+) {
+  if (rawAmount === null || rawAmount === undefined || rawAmount === "") return "0";
+  const rawText = String(rawAmount);
+  if (!/^\d+$/.test(rawText)) return rawText;
+
+  let decimals = null;
+  if (tokenDecimals !== null && tokenDecimals !== undefined && tokenDecimals !== "") {
+    const parsed = Number(tokenDecimals);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 36) decimals = parsed;
+  }
+  let symbol =
+    typeof tokenSymbol === "string" && tokenSymbol.trim().length > 0
+      ? tokenSymbol.trim()
+      : null;
+  if (decimals === null || symbol === null) {
+    const known = resolveShareTokenMeta({ family, chainId, cluster, tokenAddress, deployments });
+    if (known) {
+      if (decimals === null) decimals = known.decimals;
+      if (symbol === null) symbol = known.symbol;
+    }
+  }
+  if (decimals === null || symbol === null) return rawText;
+
+  const value = BigInt(rawText);
+  const scale = 10n ** BigInt(decimals);
+  const whole = value / scale;
+  const fraction = value % scale;
+  let formatted = whole.toString();
+  if (fraction !== 0n) {
+    const fractionDigits = fraction.toString().padStart(decimals, "0").replace(/0+$/, "");
+    formatted = `${formatted}.${fractionDigits}`;
+  }
+  return `${formatted} ${symbol}`;
+}
+
+export function resolveCardData({
+  db,
+  params,
+  deployments = null,
+  resolveNowSeconds = () => Math.floor(Date.now() / 1000),
+}) {
   const marketKey = readParam(params, ["marketKey", "market_key"]);
   const fromMarketKey = parseMarketKey(marketKey);
   let family = (readParam(params, ["family"]) ?? fromMarketKey.family ?? "").toLowerCase();
@@ -515,28 +681,38 @@ export function resolveCardData({ db, params, resolveNowSeconds = () => Math.flo
         label: "MARKET",
         value: `#${marketRow.market_id} ${kindLabel}`,
       });
+      const formatAmount = (value) =>
+        formatShareTokenAmount(value, {
+          family: "evm",
+          chainId: chainRaw ?? marketRow.chain_id,
+          cluster,
+          tokenAddress: marketRow.token ?? marketRow.mint ?? null,
+          deployments,
+          tokenDecimals: marketRow.token_decimals ?? null,
+          tokenSymbol: marketRow.token_symbol ?? null,
+        });
       if (kindName === "order") {
         metrics.push({
           label: "MAKER STAKE",
-          value: String(marketRow.maker_stake ?? "0"),
+          value: formatAmount(marketRow.maker_stake ?? "0"),
         });
         metrics.push({
           label: "TAKER STAKE",
-          value: String(marketRow.taker_stake ?? "0"),
+          value: formatAmount(marketRow.taker_stake ?? "0"),
         });
         metrics.push({
           label: "FILLED",
-          value: `${String(marketRow.filled_taker_stake ?? "0")} / ${String(marketRow.taker_stake ?? "0")}`,
+          value: `${formatAmount(marketRow.filled_taker_stake ?? "0")} / ${formatAmount(marketRow.taker_stake ?? "0")}`,
         });
       } else if (kindName === "pool") {
-        metrics.push({ label: "TOTAL POOL", value: String(marketRow.total_pool ?? "0") });
+        metrics.push({ label: "TOTAL POOL", value: formatAmount(marketRow.total_pool ?? "0") });
         metrics.push({
           label: "OUTCOMES",
           value: `${String(marketRow.active_outcomes_count ?? 0)} / ${String(marketRow.num_outcomes ?? 0)}`,
         });
       } else {
-        metrics.push({ label: "MAKER STAKE", value: String(marketRow.maker_stake ?? "0") });
-        metrics.push({ label: "TAKER STAKE", value: String(marketRow.taker_stake ?? "0") });
+        metrics.push({ label: "MAKER STAKE", value: formatAmount(marketRow.maker_stake ?? "0") });
+        metrics.push({ label: "TAKER STAKE", value: formatAmount(marketRow.taker_stake ?? "0") });
       }
     } else {
       badge = `SOLANA - ${(cluster || marketRow.cluster || "SOLANA").toUpperCase()}`;
@@ -546,22 +722,31 @@ export function resolveCardData({ db, params, resolveNowSeconds = () => Math.flo
         label: "MARKET",
         value: `${marketAddress} (${kindLabel})`,
       });
+      const formatAmount = (value) =>
+        formatShareTokenAmount(value, {
+          family: "solana",
+          cluster: cluster ?? marketRow.cluster ?? null,
+          tokenAddress: marketRow.mint ?? marketRow.token ?? marketRow.token_mint ?? null,
+          deployments,
+          tokenDecimals: marketRow.token_decimals ?? null,
+          tokenSymbol: marketRow.token_symbol ?? null,
+        });
       if (marketKind === "order") {
-        metrics.push({ label: "MAKER STAKE", value: String(marketRow.total_maker_stake ?? "0") });
-        metrics.push({ label: "TAKER STAKE", value: String(marketRow.total_taker_stake ?? "0") });
+        metrics.push({ label: "MAKER STAKE", value: formatAmount(marketRow.total_maker_stake ?? "0") });
+        metrics.push({ label: "TAKER STAKE", value: formatAmount(marketRow.total_taker_stake ?? "0") });
         metrics.push({
           label: "FILLED",
-          value: `${String(marketRow.filled_taker_stake ?? "0")} / ${String(marketRow.total_taker_stake ?? "0")}`,
+          value: `${formatAmount(marketRow.filled_taker_stake ?? "0")} / ${formatAmount(marketRow.total_taker_stake ?? "0")}`,
         });
       } else if (marketKind === "pool") {
-        metrics.push({ label: "TOTAL POOL", value: String(marketRow.total_pool ?? "0") });
+        metrics.push({ label: "TOTAL POOL", value: formatAmount(marketRow.total_pool ?? "0") });
         metrics.push({
           label: "OUTCOMES",
           value: `${String(marketRow.active_outcomes_count ?? 0)} / ${String(marketRow.num_outcomes ?? 0)}`,
         });
       } else {
-        metrics.push({ label: "MAKER STAKE", value: String(marketRow.maker_stake ?? "0") });
-        metrics.push({ label: "TAKER STAKE", value: String(marketRow.taker_stake ?? "0") });
+        metrics.push({ label: "MAKER STAKE", value: formatAmount(marketRow.maker_stake ?? "0") });
+        metrics.push({ label: "TAKER STAKE", value: formatAmount(marketRow.taker_stake ?? "0") });
       }
     }
   } else {
@@ -821,6 +1006,7 @@ export function renderShareHtml(card, query, { publicUrl, webUrl }) {
 
 export function createShareCardService({
   db,
+  deployments = null,
   publicUrl = "http://127.0.0.1:8787",
   webUrl = "http://127.0.0.1:3000",
   maxRequestsPerMinute = 120,
@@ -850,7 +1036,7 @@ export function createShareCardService({
   }
 
   function resolve(params) {
-    return resolveCardData({ db, params, resolveNowSeconds });
+    return resolveCardData({ db, params, deployments, resolveNowSeconds });
   }
 
   function renderPng(params) {

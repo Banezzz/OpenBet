@@ -34,6 +34,14 @@ export function expandSseMarketKeyAliases(key, { cluster = null } = {}) {
       if (!chainId || !kind || !contract || !marketId) return [key.toLowerCase()];
       const normalizedKind = kind.toLowerCase();
       const normalizedContract = contract.toLowerCase();
+      if (normalizedKind === "market") {
+        return [
+          `evm:${chainId}:${normalizedContract}:${marketId}`,
+          `evm:${chainId}:core:${normalizedContract}:${marketId}`,
+          `evm:${chainId}:pool:${normalizedContract}:${marketId}`,
+          `evm:${chainId}:order:${normalizedContract}:${marketId}`,
+        ];
+      }
       return [
         `evm:${chainId}:${normalizedKind}:${normalizedContract}:${marketId}`,
         `evm:${chainId}:${normalizedContract}:${marketId}`,
@@ -77,6 +85,99 @@ export function expandSseMarketKeyAliases(key, { cluster = null } = {}) {
     return [key];
   }
   return [key];
+}
+
+function parseSseEvmMarketKey(key) {
+  if (typeof key !== "string") return null;
+  const parts = key.split(":");
+  if ((parts[0] ?? "").toLowerCase() !== "evm") return null;
+  if (parts.length === 4) {
+    const [, chainId, contract, marketId] = parts;
+    if (!chainId || !contract || !marketId) return null;
+    return {
+      family: "evm",
+      chainId,
+      kind: null,
+      contract: contract.toLowerCase(),
+      marketId,
+    };
+  }
+  if (parts.length === 5) {
+    const [, chainId, kind, contract, marketId] = parts;
+    if (!chainId || !kind || !contract || !marketId) return null;
+    const normalizedKind = kind.toLowerCase();
+    return {
+      family: "evm",
+      chainId,
+      kind: normalizedKind === "market" ? null : normalizedKind,
+      contract: contract.toLowerCase(),
+      marketId,
+    };
+  }
+  return null;
+}
+
+function parseSseSolanaMarketKey(key) {
+  if (typeof key !== "string") return null;
+  const parts = key.split(":");
+  if ((parts[0] ?? "").toLowerCase() !== "solana") return null;
+  if (parts.length === 3) {
+    const [, programId, marketAddress] = parts;
+    if (!programId || !marketAddress) return null;
+    return { family: "solana", cluster: null, programId, marketAddress };
+  }
+  if (parts.length === 4) {
+    const [, cluster, programId, marketAddress] = parts;
+    if (!cluster || !programId || !marketAddress) return null;
+    return {
+      family: "solana",
+      cluster: cluster.toLowerCase(),
+      programId,
+      marketAddress,
+    };
+  }
+  return null;
+}
+
+export function sseMarketKeysMatch(
+  filterKey,
+  payloadKey,
+  { payloadCluster = null } = {},
+) {
+  if (typeof filterKey !== "string" || typeof payloadKey !== "string") return false;
+  const filterFamily = (filterKey.split(":")[0] ?? "").toLowerCase();
+  const payloadFamily = (payloadKey.split(":")[0] ?? "").toLowerCase();
+  if (filterFamily !== payloadFamily) return false;
+  if (filterFamily === "solana") {
+    const filter = parseSseSolanaMarketKey(filterKey);
+    const candidate = parseSseSolanaMarketKey(payloadKey);
+    if (!filter || !candidate) return false;
+    if (filter.programId !== candidate.programId) return false;
+    if (filter.marketAddress !== candidate.marketAddress) return false;
+    const candidateCluster =
+      candidate.cluster ?? (payloadCluster ? String(payloadCluster).toLowerCase() : null);
+    if (
+      filter.cluster !== null &&
+      candidateCluster !== null &&
+      filter.cluster !== candidateCluster
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (filterFamily === "evm") {
+    const filter = parseSseEvmMarketKey(filterKey);
+    const candidate = parseSseEvmMarketKey(payloadKey);
+    if (!filter || !candidate) return false;
+    if (filter.chainId !== candidate.chainId) return false;
+    if (filter.contract !== candidate.contract) return false;
+    if (filter.marketId !== candidate.marketId) return false;
+    if (filter.kind !== null && candidate.kind !== null && filter.kind !== candidate.kind) {
+      return false;
+    }
+    return true;
+  }
+  return filterKey === payloadKey;
 }
 
 function collectWalletCandidates(payload) {
@@ -204,15 +305,14 @@ function matchesFilters(filters, payload) {
   const clusterHint = payload.cluster ?? activeFilters.cluster ?? null;
   let marketMatched = false;
   if (hasMarketFilter && payloadHasMarketKeys) {
-    const expandedFilterKeys = new Set(
-      expandSseMarketKeyAliases(activeFilters.marketKey, { cluster: clusterHint }),
-    );
-    outer: for (const payloadKey of marketKeys) {
-      for (const alias of expandSseMarketKeyAliases(payloadKey, { cluster: clusterHint })) {
-        if (expandedFilterKeys.has(alias)) {
-          marketMatched = true;
-          break outer;
-        }
+    for (const payloadKey of marketKeys) {
+      if (
+        sseMarketKeysMatch(activeFilters.marketKey, payloadKey, {
+          payloadCluster: clusterHint,
+        })
+      ) {
+        marketMatched = true;
+        break;
       }
     }
   }

@@ -214,6 +214,24 @@ function normalizeWsUrl(url) {
   return url;
 }
 
+export function deriveSolanaWsUrl(httpUrl) {
+  if (typeof httpUrl !== "string") return null;
+  const trimmed = httpUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.host) return null;
+  const schemeSeparator = trimmed.indexOf("://");
+  if (schemeSeparator < 0) return null;
+  const scheme = parsed.protocol === "https:" ? "wss" : "ws";
+  return `${scheme}://${trimmed.slice(schemeSeparator + 3)}`;
+}
+
 export class SolanaWsManager {
   constructor({
     cluster,
@@ -246,6 +264,7 @@ export class SolanaWsManager {
     this.reconnectTimer = null;
     this.subscriptionIds = [];
     this.sentSubscriptions = false;
+    this.hasConnectedOnce = false;
   }
 
   start() {
@@ -273,10 +292,12 @@ export class SolanaWsManager {
       if (this.opened) return;
       this.opened = true;
       this.attempt = 0;
+      const isReconnect = this.hasConnectedOnce;
+      this.hasConnectedOnce = true;
       this.subscribe(socket);
       if (typeof this.onOpen === "function") {
         try {
-          this.onOpen();
+          this.onOpen({ isReconnect, cluster: this.cluster, programId: this.programId });
         } catch {
           // Ignore observer failures.
         }
@@ -482,6 +503,28 @@ export function createSolanaIndexer({
   ensureSolanaIndexerSchema(db);
 
   const activeSyncs = new Set();
+  const SOLANA_SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+  const SOLANA_PUBKEY_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+  const SOLANA_PARTICIPANT_FIELDS = [
+    "maker",
+    "taker",
+    "creator",
+    "bettor",
+    "filler",
+    "proposer",
+    "challenger",
+  ];
+
+  function addSolanaParticipantWallets(target, source) {
+    if (!source || typeof source !== "object") return;
+    for (const field of SOLANA_PARTICIPANT_FIELDS) {
+      const value = source[field];
+      if (typeof value !== "string" || value.length === 0) continue;
+      if (value === SOLANA_SYSTEM_PROGRAM_ID) continue;
+      if (!SOLANA_PUBKEY_PATTERN.test(value)) continue;
+      if (!target.includes(value)) target.push(value);
+    }
+  }
 
   function buildSolanaMarketKeyList(cluster, programId, addresses) {
     const keys = [];
@@ -497,12 +540,17 @@ export function createSolanaIndexer({
     return keys;
   }
 
-  function recordConcurrentWsMutation(cluster, programId, pubkey) {
+  function recordConcurrentWsMutation(cluster, programId, pubkey, slot = 0, tombstoned = false) {
     if (activeSyncs.size === 0) return;
+    const sqlSlot = toSqlSlot(slot);
     for (const context of activeSyncs) {
       if (context.cluster !== cluster) continue;
       if (String(context.programId) !== String(programId)) continue;
-      context.concurrentWsPubkeys.add(pubkey);
+      const previous = context.concurrentWsUpdates.get(pubkey);
+      context.concurrentWsUpdates.set(pubkey, {
+        slot: Math.max(previous?.slot ?? 0, sqlSlot),
+        tombstoned: Boolean(previous?.tombstoned || tombstoned),
+      });
     }
   }
 
@@ -932,42 +980,33 @@ export function createSolanaIndexer({
             ? "solana_orders"
             : null;
     if (!table) return false;
-    if (generation !== null) {
-      const result = db
-        .prepare(
-          `UPDATE ${table}
-           SET is_tombstoned = 1, rent_reclaimed = 1, tombstone_kind = ?,
-               lamports = COALESCE(?, lamports),
-               updated_slot = ?, updated_at = ?, sync_generation = ?
-           WHERE cluster = ? AND program_id = ? AND address = ? AND updated_slot <= ?`,
-        )
-        .run(
-          marketKind,
-          lamports,
-          slot,
-          nowMs,
-          generation,
-          cluster,
-          programId,
-          address,
-          slot,
-        );
-      return result.changes > 0;
-    }
-    const result = db
-      .prepare(
-        `UPDATE ${table}
-         SET is_tombstoned = 1, rent_reclaimed = 1, tombstone_kind = ?,
-             lamports = COALESCE(?, lamports),
-             updated_slot = ?, updated_at = ?
-         WHERE cluster = ? AND program_id = ? AND address = ? AND updated_slot <= ?`,
-      )
-      .run(marketKind, lamports, slot, nowMs, cluster, programId, address, slot);
-    if (result.changes > 0) return true;
     const existing = db
-      .prepare(`SELECT 1 AS found FROM ${table} WHERE cluster = ? AND program_id = ? AND address = ?`)
+      .prepare(
+        `SELECT updated_slot, is_tombstoned FROM ${table}
+         WHERE cluster = ? AND program_id = ? AND address = ?`,
+      )
       .get(cluster, programId, address);
-    if (existing) return false;
+    if (existing) {
+      if (Number(existing.is_tombstoned) === 0) {
+        db.prepare(
+          `UPDATE ${table}
+           SET is_tombstoned = 1, rent_reclaimed = 1, tombstone_kind = ?, status = 'Resolved',
+               sync_generation = COALESCE(?, sync_generation),
+               lamports = COALESCE(?, lamports),
+               updated_at = ?, updated_slot = MAX(updated_slot, ?)
+           WHERE cluster = ? AND program_id = ? AND address = ?`,
+        ).run(marketKind, generation, lamports, nowMs, slot, cluster, programId, address);
+        return true;
+      }
+      db.prepare(
+        `UPDATE ${table}
+         SET sync_generation = COALESCE(?, sync_generation),
+             lamports = COALESCE(?, lamports),
+             updated_at = ?, updated_slot = MAX(updated_slot, ?)
+         WHERE cluster = ? AND program_id = ? AND address = ?`,
+      ).run(generation, lamports, nowMs, slot, cluster, programId, address);
+      return false;
+    }
     // A tombstone can arrive before the live account was ever observed (for
     // example on a cold-start snapshot). Keep a tombstoned placeholder row so
     // closed children still discover their parent through LEFT JOIN semantics.
@@ -1089,7 +1128,7 @@ export function createSolanaIndexer({
     const syncContext = {
       cluster,
       programId,
-      concurrentWsPubkeys: new Set(),
+      concurrentWsUpdates: new Map(),
     };
     activeSyncs.add(syncContext);
     try {
@@ -1185,7 +1224,11 @@ export function createSolanaIndexer({
     }
 
     const nowMs = resolveNowMs();
-    const concurrentWsPubkeys = syncContext.concurrentWsPubkeys;
+    const concurrentWsUpdates = syncContext.concurrentWsUpdates;
+    const wsSupersedesSnapshot = (address) => {
+      const ws = concurrentWsUpdates.get(address);
+      return Boolean(ws && (ws.tombstoned || ws.slot >= snapshotSlot));
+    };
     withTransaction(db, () => {
       const stateRow = db
         .prepare("SELECT generation FROM solana_sync_state WHERE cluster = ? AND program_id = ?")
@@ -1193,7 +1236,7 @@ export function createSolanaIndexer({
       const nextGeneration = Number(stateRow?.generation ?? 0) + 1;
 
       for (const item of snapshot.witnessSets) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaWitnessSet(
           cluster,
           programId,
@@ -1206,7 +1249,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.bets) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaBet(
           cluster,
           programId,
@@ -1219,7 +1262,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.pools) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaPool(
           cluster,
           programId,
@@ -1232,7 +1275,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.orders) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaOrder(
           cluster,
           programId,
@@ -1245,7 +1288,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.orderFills) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaOrderFill(
           cluster,
           programId,
@@ -1258,7 +1301,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.positions) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaPosition(
           cluster,
           programId,
@@ -1271,7 +1314,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.voteTallies) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaVoteTally(
           cluster,
           programId,
@@ -1284,7 +1327,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.optimisticStates) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaOptimisticState(
           cluster,
           programId,
@@ -1297,7 +1340,7 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.optimisticTallies) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
+        if (wsSupersedesSnapshot(item.address)) continue;
         upsertSolanaOptimisticTally(
           cluster,
           programId,
@@ -1310,7 +1353,6 @@ export function createSolanaIndexer({
         );
       }
       for (const item of snapshot.tombstones) {
-        if (concurrentWsPubkeys.has(item.address)) continue;
         applyTombstone(
           cluster,
           programId,
@@ -1334,7 +1376,10 @@ export function createSolanaIndexer({
         "solana_optimistic_states",
         "solana_optimistic_tallies",
       ];
-      const concurrentAddresses = [...concurrentWsPubkeys];
+      const concurrentAddresses = [];
+      for (const [address, ws] of concurrentWsUpdates.entries()) {
+        if (ws.tombstoned || ws.slot >= snapshotSlot) concurrentAddresses.push(address);
+      }
       const concurrentGuard =
         concurrentAddresses.length > 0
           ? ` AND address NOT IN (${concurrentAddresses.map(() => "?").join(", ")})`
@@ -1364,11 +1409,24 @@ export function createSolanaIndexer({
           ...snapshot.orders.map((item) => item.address),
           ...snapshot.tombstones.map((item) => item.address),
         ]);
+        const wallets = [];
+        for (const group of [
+          snapshot.bets,
+          snapshot.pools,
+          snapshot.orders,
+          snapshot.positions,
+          snapshot.orderFills,
+          snapshot.witnessSets,
+          snapshot.optimisticStates,
+        ]) {
+          for (const item of group) addSolanaParticipantWallets(wallets, item.data);
+        }
         onMarketUpdate({
           family: "solana",
           cluster,
           programId,
           marketKeys,
+          wallets,
           markets:
             snapshot.bets.length + snapshot.pools.length + snapshot.orders.length,
           orders: snapshot.orders.length,
@@ -1419,7 +1477,7 @@ export function createSolanaIndexer({
         sqlSlot,
         nowMs,
       );
-      if (changed) recordConcurrentWsMutation(cluster, programId, pubkey);
+      recordConcurrentWsMutation(cluster, programId, pubkey, sqlSlot, true);
       if (changed && typeof onMarketUpdate === "function") {
         try {
           onMarketUpdate({
@@ -1432,6 +1490,7 @@ export function createSolanaIndexer({
               `solana:${cluster}:${programId}:${pubkey}`,
               `solana:${programId}:${pubkey}`,
             ],
+            wallets: [],
             tombstoned: true,
             marketKind: tombstone.marketKind,
           });
@@ -1446,13 +1505,16 @@ export function createSolanaIndexer({
     let changed = false;
     let type = null;
     let parentMarket = null;
+    let participantSource = null;
     try {
       if (header === bytesToHex(BET_DISCRIMINATOR)) {
+        const decoded = decodeBetAccount(data);
+        participantSource = decoded;
         changed = upsertSolanaBet(
           cluster,
           programId,
           pubkey,
-          decodeBetAccount(data),
+          decoded,
           lamports,
           generation,
           nowMs,
@@ -1460,11 +1522,13 @@ export function createSolanaIndexer({
         );
         type = "bet";
       } else if (header === bytesToHex(POOL_DISCRIMINATOR)) {
+        const decoded = decodePoolAccount(data);
+        participantSource = decoded;
         changed = upsertSolanaPool(
           cluster,
           programId,
           pubkey,
-          decodePoolAccount(data),
+          decoded,
           lamports,
           generation,
           nowMs,
@@ -1472,11 +1536,13 @@ export function createSolanaIndexer({
         );
         type = "pool";
       } else if (header === bytesToHex(ORDER_DISCRIMINATOR)) {
+        const decoded = decodeOrderAccount(data);
+        participantSource = decoded;
         changed = upsertSolanaOrder(
           cluster,
           programId,
           pubkey,
-          decodeOrderAccount(data),
+          decoded,
           lamports,
           generation,
           nowMs,
@@ -1485,6 +1551,7 @@ export function createSolanaIndexer({
         type = "order";
       } else if (header === bytesToHex(ORDER_FILL_DISCRIMINATOR)) {
         const decoded = decodeOrderFillAccount(data);
+        participantSource = decoded;
         parentMarket = decoded.order ?? null;
         changed = upsertSolanaOrderFill(
           cluster,
@@ -1499,6 +1566,7 @@ export function createSolanaIndexer({
         type = "order_fill";
       } else if (header === bytesToHex(POOL_POSITION_DISCRIMINATOR)) {
         const decoded = decodePoolPositionAccount(data);
+        participantSource = decoded;
         parentMarket = decoded.pool ?? null;
         changed = upsertSolanaPosition(
           cluster,
@@ -1512,11 +1580,13 @@ export function createSolanaIndexer({
         );
         type = "pool_position";
       } else if (header === bytesToHex(WITNESS_SET_DISCRIMINATOR)) {
+        const decoded = decodeWitnessSetAccount(data);
+        participantSource = decoded;
         changed = upsertSolanaWitnessSet(
           cluster,
           programId,
           pubkey,
-          decodeWitnessSetAccount(data),
+          decoded,
           lamports,
           generation,
           nowMs,
@@ -1539,6 +1609,7 @@ export function createSolanaIndexer({
         type = "vote_tally";
       } else if (header === bytesToHex(OPTIMISTIC_STATE_DISCRIMINATOR)) {
         const decoded = decodeOptimisticStateAccount(data);
+        participantSource = decoded;
         parentMarket = decoded.market ?? null;
         changed = upsertSolanaOptimisticState(
           cluster,
@@ -1573,8 +1644,10 @@ export function createSolanaIndexer({
 
     let eventMarketKey = null;
     let eventMarketKeys = [];
+    const wallets = [];
+    addSolanaParticipantWallets(wallets, participantSource);
+    recordConcurrentWsMutation(cluster, programId, pubkey, sqlSlot, false);
     if (changed) {
-      recordConcurrentWsMutation(cluster, programId, pubkey);
       const targetMarket = parentMarket ?? pubkey;
       eventMarketKey = `solana:${cluster}:${programId}:${targetMarket}`;
       eventMarketKeys = buildSolanaMarketKeyList(
@@ -1593,6 +1666,7 @@ export function createSolanaIndexer({
           address: pubkey,
           marketKey: eventMarketKey,
           marketKeys: eventMarketKeys,
+          wallets,
           type,
           slot: sqlSlot,
         });
@@ -1618,6 +1692,28 @@ export function createSolanaIndexer({
     return { changed, type };
   }
 
+  async function catchUpReconnect(clusterInput, programIdInput, lastSignature = null) {
+    const cluster = String(clusterInput ?? "");
+    if (!cluster) throw new Error("solana cluster is required");
+    const programRaw = programIdInput ?? programs[cluster];
+    const programId = parseSolanaPubkey(programRaw);
+    if (!programId) throw new Error(`Invalid Solana programId for cluster ${cluster}: ${String(programRaw)}`);
+    const client = getClient(cluster);
+    const requestOptions = lastSignature
+      ? { until: lastSignature, limit: 100 }
+      : { limit: 100 };
+    try {
+      if (typeof client?.getSignaturesForAddress === "function") {
+        await client.getSignaturesForAddress(programId, requestOptions);
+      } else if (typeof client?.request === "function") {
+        await client.request("getSignaturesForAddress", [programId, requestOptions]);
+      }
+    } catch {
+      // Best-effort gap scan; the snapshot below still reconciles state.
+    }
+    return syncSolanaOnce(cluster, programId);
+  }
+
   let reconcileInFlight = null;
   async function handleLogsNotification({ cluster, programId, slot, logs, signature }) {
     // Close instructions (CloseBet/ClosePool/CloseOrder/CloseOrderFill/
@@ -1637,6 +1733,7 @@ export function createSolanaIndexer({
   return {
     syncSolanaOnce,
     applyProgramNotification,
+    catchUpReconnect,
     handleLogsNotification,
     reconcileClosedChildAccounts,
     ensureSchema: () => ensureSolanaIndexerSchema(db),
