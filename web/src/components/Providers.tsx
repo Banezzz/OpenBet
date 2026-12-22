@@ -55,6 +55,7 @@ export const wagmiConfig = createConfig({
   chains: SUPPORTED_CHAINS,
   transports,
   connectors: [injected({ shimDisconnect: true })],
+  multiInjectedProviderDiscovery: true,
   ssr: true,
 });
 
@@ -195,6 +196,8 @@ function sanitizeStoredOverrides(input: unknown): Record<string, Partial<ChainCo
       "socialMultisigResolver",
       "chainlinkPriceResolver",
       "optimisticBondResolver",
+      "order",
+      "nativeRouter",
     ] as const) {
       if (typeof entry[key] === "string") {
         const address = parseAddressField(entry[key] as string);
