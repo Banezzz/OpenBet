@@ -344,8 +344,18 @@ export async function signAndSendSolanaTransaction<T = unknown>(
     return response;
   }
   const raw = (response as { signature?: unknown })?.signature;
-  if (typeof raw === "string") return raw;
-  if (raw instanceof Uint8Array) return encodeBase58(raw);
+  if (typeof raw === "string") {
+    if (parseSolanaSignature(raw) === null) {
+      throw new SolanaWalletError(`Wallet returned a malformed Base58 signature: ${raw}`);
+    }
+    return raw;
+  }
+  if (raw instanceof Uint8Array) {
+    if (raw.length !== 64) {
+      throw new SolanaWalletError(`Wallet signature must be 64 bytes, got ${raw.length}`);
+    }
+    return encodeBase58(raw);
+  }
   throw new SolanaWalletError("Wallet returned an unsupported signature payload");
 }
 

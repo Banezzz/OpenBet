@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 
 import { formatTemplate } from "../i18n";
 import { en as enDictionary } from "../i18n/en";
+import { formatPythPrice } from "../lib/links";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   BET_DISCRIMINATOR,
@@ -2134,6 +2135,84 @@ describe("SolanaRpcClient", () => {
     });
   });
 
+  it("handles LoaderV4 deployed/finalized states and fails closed for unknown loader owners", async () => {
+    const LOADER_V4_ID = "LoaderV411111111111111111111111111111111111";
+    const BPF_LOADER_2_ID = "BPFLoader2111111111111111111111111111111111";
+    const loaderV4Data = (status: number): Uint8Array => {
+      const data = new Uint8Array(44);
+      data.set(encodeU64LE(555n), 0);
+      data.set(pubkeyToBytes(MAKER), 8);
+      data[40] = status; // 0 = Retracted, 1 = Deployed, 2 = Finalized
+      return data;
+    };
+    const clientFor = (owner: string, data: Uint8Array, executable = true) =>
+      mockRpc({
+        getAccountInfo: () => ({
+          context: { slot: 1 },
+          value: {
+            data: b64(data),
+            executable,
+            lamports: 1,
+            owner,
+            rentEpoch: 0,
+          },
+        }),
+      }).client;
+
+    const deployed = await clientFor(LOADER_V4_ID, loaderV4Data(1)).inspectProgramImmutability(
+      PROGRAM_ID,
+    );
+    expect(deployed).toEqual({
+      programId: PROGRAM_ID,
+      exists: true,
+      executable: true,
+      owner: LOADER_V4_ID,
+      programDataAddress: null,
+      upgradeAuthority: MAKER,
+      isImmutable: false,
+    });
+
+    const finalized = await clientFor(LOADER_V4_ID, loaderV4Data(2)).inspectProgramImmutability(
+      PROGRAM_ID,
+    );
+    expect(finalized).toEqual({
+      programId: PROGRAM_ID,
+      exists: true,
+      executable: true,
+      owner: LOADER_V4_ID,
+      programDataAddress: null,
+      upgradeAuthority: null,
+      isImmutable: true,
+    });
+
+    const truncated = await clientFor(
+      LOADER_V4_ID,
+      loaderV4Data(2).subarray(0, 43),
+    ).inspectProgramImmutability(PROGRAM_ID);
+    expect(truncated).toMatchObject({
+      upgradeAuthority: null,
+      isImmutable: false,
+    });
+
+    const legacy = await clientFor(BPF_LOADER_2_ID, new Uint8Array(0)).inspectProgramImmutability(
+      PROGRAM_ID,
+    );
+    expect(legacy).toMatchObject({ upgradeAuthority: null, isImmutable: true });
+
+    const unknown = await clientFor(TAKER, new Uint8Array(44)).inspectProgramImmutability(
+      PROGRAM_ID,
+    );
+    expect(unknown).toEqual({
+      programId: PROGRAM_ID,
+      exists: true,
+      executable: true,
+      owner: TAKER,
+      programDataAddress: null,
+      upgradeAuthority: null,
+      isImmutable: false,
+    });
+  });
+
   it("reads Classic SPL mint decimals and aggregated owner balances", async () => {
     const mintData = new Uint8Array(82);
     mintData.set([0, 0, 0, 0], 0); // mint authority = None
@@ -2147,6 +2226,9 @@ describe("SolanaRpcClient", () => {
     tokenAccountData.set(pubkeyToBytes(TAKER), 32);
     tokenAccountData.set(encodeU64LE(250_000n), 64);
     tokenAccountData[108] = 1; // initialized
+    const frozenTokenAccountData = tokenAccountData.slice();
+    frozenTokenAccountData.set(encodeU64LE(999_999n), 64);
+    frozenTokenAccountData[108] = 2; // frozen
 
     const { client, calls } = mockRpc({
       getAccountInfo: (params) => {
@@ -2163,6 +2245,17 @@ describe("SolanaRpcClient", () => {
             pubkey: deriveAssociatedTokenAddress(TAKER, MINT),
             account: {
               data: b64(tokenAccountData),
+              executable: false,
+              lamports: 1,
+              owner: SPL_TOKEN_PROGRAM_ID,
+              rentEpoch: 0,
+            },
+          },
+          {
+            // Frozen Classic SPL accounts must never count toward spendable balances.
+            pubkey: WITNESS_2,
+            account: {
+              data: b64(frozenTokenAccountData),
               executable: false,
               lamports: 1,
               owner: SPL_TOKEN_PROGRAM_ID,
@@ -2284,6 +2377,23 @@ describe("SolanaRpcClient", () => {
     expect(config.filters).toEqual([{ memcmp: { offset: 0, bytes: encodeBase58(BET_DISCRIMINATOR) } }]);
     expect(config.dataSlice).toEqual({ offset: 0, length: 168 });
     expect(config).not.toHaveProperty("withContext");
+
+    // Standard Solana JSON-RPC returns getProgramAccounts as a top-level array.
+    const arrayRpc = mockRpc({
+      getProgramAccounts: () => [
+        {
+          pubkey: betPda,
+          account: {
+            data: b64(slice),
+            executable: false,
+            lamports: 1,
+            owner: PROGRAM_ID,
+            space: fullBet.length,
+          },
+        },
+      ],
+    });
+    await expect(arrayRpc.client.listRecentMarkets(PROGRAM_ID, "core")).resolves.toEqual(markets);
   });
 
   it("returns PoolAccount list summaries and defaults missing pool positions to zero stake", async () => {
@@ -2741,5 +2851,45 @@ describe("injected Solana wallet helpers", () => {
     expect(seen.current?.signatures).toHaveLength(1);
     expect(Array.from(seen.current?.serialize() ?? [])).toEqual(Array.from(packet));
     expect(signature).toBe(encodeBase58(signatureBytes));
+  });
+
+  it("validates { signature } payloads consistently with top-level string returns", async () => {
+    const providerFor = (raw: string | Uint8Array) => ({
+      async connect() {
+        return {};
+      },
+      async disconnect() {},
+      async signAndSendTransaction(_transaction: unknown, _options?: unknown) {
+        return { signature: raw };
+      },
+    });
+    const validSignature = encodeBase58(new Uint8Array(64).fill(6));
+
+    await expect(
+      signAndSendSolanaTransaction(providerFor("bad!"), {}),
+    ).rejects.toBeInstanceOf(SolanaWalletError);
+    await expect(
+      signAndSendSolanaTransaction(providerFor("bad!"), {}),
+    ).rejects.toThrow(/malformed Base58 signature/);
+    await expect(
+      signAndSendSolanaTransaction(providerFor(new Uint8Array(1)), {}),
+    ).rejects.toThrow(/64 bytes/);
+    await expect(
+      signAndSendSolanaTransaction(providerFor(validSignature), {}),
+    ).resolves.toBe(validSignature);
+    await expect(
+      signAndSendSolanaTransaction(providerFor(new Uint8Array(64).fill(6)), {}),
+    ).resolves.toBe(validSignature);
+  });
+});
+
+describe("Pyth price formatting bounds", () => {
+  it("formats extreme exponents in O(1) without BigInt blowup", () => {
+    expect(formatPythPrice(1000n, 2147483647)).toBe("1000e+2147483647");
+    expect(formatPythPrice(1000n, -2147483648)).toBe("1000e-2147483648");
+    expect(formatPythPrice(1000n, 50_000_000)).toBe("1000e+50000000");
+    expect(formatPythPrice(0n, 2147483647)).toBe("0");
+    expect(formatPythPrice(-1000n, 2147483647)).toBe("-1000e+2147483647");
+    expect(formatPythPrice(1000n, 2)).toBe("100000");
   });
 });

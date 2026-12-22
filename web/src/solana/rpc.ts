@@ -221,6 +221,11 @@ const COMMITMENT_RANK: Record<SolanaCommitment, number> = {
 
 const MAX_MULTIPLE_ACCOUNTS = 100;
 
+const BPF_LOADER_DEPRECATED_ID = "BPFLoader1111111111111111111111111111111111";
+const BPF_LOADER_2_ID = "BPFLoader2111111111111111111111111111111111";
+const NATIVE_LOADER_ID = "NativeLoader1111111111111111111111111111111";
+const LOADER_V4_ID = "LoaderV411111111111111111111111111111111111";
+
 interface RawAccountValue {
   readonly data?: [string, string] | string;
   readonly executable?: boolean;
@@ -452,7 +457,59 @@ export class SolanaRpcClient {
       };
     }
     if (programInfo.owner !== BPF_UPGRADEABLE_LOADER_ID) {
-      // Native or legacy BPF loader programs cannot be upgraded by an authority.
+      if (
+        programInfo.owner === BPF_LOADER_2_ID ||
+        programInfo.owner === BPF_LOADER_DEPRECATED_ID ||
+        programInfo.owner === NATIVE_LOADER_ID
+      ) {
+        // Native or legacy BPF loader programs cannot be upgraded by an authority.
+        return {
+          programId: canonical,
+          exists: true,
+          executable: programInfo.executable,
+          owner: programInfo.owner,
+          programDataAddress: null,
+          upgradeAuthority: null,
+          isImmutable: programInfo.executable,
+        };
+      }
+      if (programInfo.owner === LOADER_V4_ID) {
+        // LoaderV4State { slot: u64, authority_address_or_next_version: Pubkey, status: u32 }
+        // where status: 0 = Retracted, 1 = Deployed, 2 = Finalized.
+        if (programInfo.data.length < 44) {
+          return {
+            programId: canonical,
+            exists: true,
+            executable: programInfo.executable,
+            owner: programInfo.owner,
+            programDataAddress: null,
+            upgradeAuthority: null,
+            isImmutable: false,
+          };
+        }
+        const status = readU32LE(programInfo.data, 40);
+        if (status === 2) {
+          return {
+            programId: canonical,
+            exists: true,
+            executable: programInfo.executable,
+            owner: programInfo.owner,
+            programDataAddress: null,
+            upgradeAuthority: null,
+            isImmutable: programInfo.executable,
+          };
+        }
+        return {
+          programId: canonical,
+          exists: true,
+          executable: programInfo.executable,
+          owner: programInfo.owner,
+          programDataAddress: null,
+          upgradeAuthority: bytesToPubkey(programInfo.data.subarray(8, 40)),
+          isImmutable: false,
+        };
+      }
+      // Fail closed for any unknown loader owner.
       return {
         programId: canonical,
         exists: true,
@@ -460,7 +517,7 @@ export class SolanaRpcClient {
         owner: programInfo.owner,
         programDataAddress: null,
         upgradeAuthority: null,
-        isImmutable: programInfo.executable,
+        isImmutable: false,
       };
     }
 
@@ -572,6 +629,8 @@ export class SolanaRpcClient {
       if (info === null) continue;
       if (info.owner !== SPL_TOKEN_PROGRAM_ID) continue;
       if (info.data.length < 165) continue;
+      // Classic SPL Token `Account.state`: 0 = Uninitialized, 1 = Initialized, 2 = Frozen.
+      if (info.data[108] !== 1) continue;
       const accountOwner = bytesToPubkey(info.data.subarray(32, 64));
       if (accountOwner !== canonicalOwner) continue;
       balances.push({
@@ -617,9 +676,10 @@ export class SolanaRpcClient {
   ): Promise<Array<SolanaBetMarketSummary | SolanaPoolMarketSummary>> {
     const canonical = requirePubkey(programId, "programId");
     const discriminator = kind === "core" ? BET_DISCRIMINATOR : POOL_DISCRIMINATOR;
-    const result = await this.request<{
-      value: Array<{ pubkey: string; account: RawAccountValue }>;
-    }>("getProgramAccounts", [
+    const rawResult = await this.request<
+      | Array<{ pubkey: string; account: RawAccountValue }>
+      | { value?: Array<{ pubkey: string; account: RawAccountValue }> }
+    >("getProgramAccounts", [
       canonical,
       {
         encoding: "base64",
@@ -628,8 +688,9 @@ export class SolanaRpcClient {
         dataSlice: { offset: 0, length: MARKET_EXPLORER_SLICE_LENGTH },
       },
     ]);
+    const entries = Array.isArray(rawResult) ? rawResult : (rawResult?.value ?? []);
     const markets: Array<SolanaBetMarketSummary | SolanaPoolMarketSummary> = [];
-    for (const entry of result.value ?? []) {
+    for (const entry of entries) {
       const info = decodeAccountValue(entry.account);
       if (info === null) continue;
       if (info.data.length < 167) continue;

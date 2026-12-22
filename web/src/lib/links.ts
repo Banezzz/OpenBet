@@ -691,6 +691,8 @@ const PYTH_MODE_KEYS = {
   TouchLte: "TOUCH_LTE",
 } as const;
 
+const MAX_PYTH_FORMAT_EXPONENT = 38;
+
 /**
  * Formats a Pyth integer price scaled by `10^expo` using pure bigint decimal
  * arithmetic (zero floating point).
@@ -698,6 +700,12 @@ const PYTH_MODE_KEYS = {
 export function formatPythPrice(targetPrice: bigint, expectedExpo: number): string {
   if (!Number.isInteger(expectedExpo)) {
     throw new RangeError(`Pyth expectedExpo must be an integer, got: ${String(expectedExpo)}`);
+  }
+  if (Math.abs(expectedExpo) > MAX_PYTH_FORMAT_EXPONENT) {
+    // Bounding the bigint exponent keeps extreme/untrusted on-chain exponents
+    // O(1) instead of allocating multi-megabyte powers of ten or throwing.
+    if (targetPrice === 0n) return "0";
+    return `${targetPrice.toString()}e${expectedExpo > 0 ? "+" : ""}${expectedExpo.toString()}`;
   }
   const negative = targetPrice < 0n;
   const absolute = negative ? -targetPrice : targetPrice;
