@@ -161,6 +161,91 @@ export function computePoolProjectedPayout(
   return { payout, multiplierBps, shareBps };
 }
 
+export interface PariMutuelSlippageParams {
+  additionalStake: bigint;
+  existingUserOutcomeStake: bigint;
+  existingUserTotalStake: bigint;
+  existingOutcomePool: bigint;
+  existingTotalPool: bigint;
+}
+
+export interface PariMutuelSlippageSimulation {
+  preBetMultiplierBps: bigint | null;
+  postBetMultiplierBps: bigint | null;
+  dilutionImpactBps: bigint | null;
+  projectedPayout: bigint;
+  projectedNetProfit: bigint;
+  shareOfOutcomeBps: bigint;
+  hasCounterLiquidity: boolean;
+}
+
+/**
+ * Simulates pari-mutuel slippage and dilution using scalar pool balances, so
+ * outcome-index bookkeeping cannot introduce an off-by-one bug. All arithmetic
+ * uses bigint floor division and safely handles empty pools / zero stakes.
+ */
+export function simulatePariMutuelSlippage(
+  params: PariMutuelSlippageParams,
+): PariMutuelSlippageSimulation {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("simulatePariMutuelSlippage requires a params object");
+  }
+  const {
+    additionalStake,
+    existingUserOutcomeStake,
+    existingUserTotalStake,
+    existingOutcomePool,
+    existingTotalPool,
+  } = params;
+  for (const [label, value] of [
+    ["additionalStake", additionalStake],
+    ["existingUserOutcomeStake", existingUserOutcomeStake],
+    ["existingUserTotalStake", existingUserTotalStake],
+    ["existingOutcomePool", existingOutcomePool],
+    ["existingTotalPool", existingTotalPool],
+  ] as const) {
+    if (typeof value !== "bigint" || value < 0n) {
+      throw new RangeError(`${label} must be a non-negative bigint`);
+    }
+  }
+
+  const newOutcomePool = existingOutcomePool + additionalStake;
+  const newTotalPool = existingTotalPool + additionalStake;
+  const preBetMultiplierBps =
+    existingOutcomePool > 0n
+      ? (existingTotalPool * 10_000n) / existingOutcomePool
+      : null;
+  const postBetMultiplierBps =
+    newOutcomePool > 0n ? (newTotalPool * 10_000n) / newOutcomePool : null;
+  const dilutionImpactBps =
+    preBetMultiplierBps !== null &&
+    preBetMultiplierBps > 0n &&
+    postBetMultiplierBps !== null &&
+    additionalStake > 0n
+      ? ((preBetMultiplierBps - postBetMultiplierBps) * 10_000n) /
+        preBetMultiplierBps
+      : null;
+
+  const projected = computePoolProjectedPayout(
+    additionalStake,
+    existingUserOutcomeStake,
+    existingOutcomePool,
+    existingTotalPool,
+  );
+  const projectedNetProfit =
+    projected.payout - (existingUserTotalStake + additionalStake);
+
+  return {
+    preBetMultiplierBps,
+    postBetMultiplierBps,
+    dilutionImpactBps,
+    projectedPayout: projected.payout,
+    projectedNetProfit,
+    shareOfOutcomeBps: projected.shareBps,
+    hasCounterLiquidity: existingTotalPool > existingOutcomePool,
+  };
+}
+
 export interface PhaseRoundId {
   phaseId: bigint;
   aggRoundId: bigint;

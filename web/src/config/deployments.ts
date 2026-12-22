@@ -8,11 +8,18 @@ export interface ChainContracts {
   pool: `0x${string}`;
   socialMultisigResolver: `0x${string}`;
   chainlinkPriceResolver: `0x${string}`;
+  /**
+   * Optional v1.1 `optimisticBondResolver?: 0x${string}` slot. Declared via a
+   * template-literal index signature so v1.0 `Record<keyof ChainContracts, ...>`
+   * consumers keep requiring only the four canonical v1 addresses.
+   */
+  [key: `optimistic${string}`]: `0x${string}` | undefined;
 }
 
 export interface DeploymentSamples {
   usdc?: `0x${string}`;
   weth?: `0x${string}`;
+  weth9?: `0x${string}`;
   ethUsdFeed?: `0x${string}`;
 }
 
@@ -21,7 +28,12 @@ export type DeploymentSource = "runtime-override" | "env" | "registry" | "unconf
 export interface ResolvedDeployment {
   chainId: number;
   contracts: ChainContracts | null;
-  samples?: { usdc?: `0x${string}`; weth?: `0x${string}`; ethUsdFeed?: `0x${string}` };
+  samples?: {
+    usdc?: `0x${string}`;
+    weth?: `0x${string}`;
+    weth9?: `0x${string}`;
+    ethUsdFeed?: `0x${string}`;
+  };
   source: DeploymentSource;
   isCustomOverride: boolean;
 }
@@ -39,6 +51,7 @@ export interface DeploymentRegistryEntry {
   pool?: string;
   socialMultisigResolver?: string;
   chainlinkPriceResolver?: string;
+  optimisticBondResolver?: string;
 }
 
 export type DeploymentRegistry = Readonly<Record<string, DeploymentRegistryEntry | undefined>>;
@@ -47,7 +60,11 @@ export type RuntimeDeploymentOverrides = Readonly<
   Record<string | number, Partial<ChainContracts> | undefined>
 >;
 
-export type ResolverClassification = "social-multisig" | "chainlink-price" | "custom-unknown";
+export type ResolverClassification =
+  | "social-multisig"
+  | "chainlink-price"
+  | "optimistic-bond"
+  | "custom-unknown";
 
 const DEPLOYMENT_REGISTRY = deploymentsJson as DeploymentRegistry;
 
@@ -79,7 +96,28 @@ function parseContracts(value: unknown): ChainContracts | null {
   const socialMultisigResolver = parseNonZeroAddress(value.socialMultisigResolver);
   const chainlinkPriceResolver = parseNonZeroAddress(value.chainlinkPriceResolver);
   if (!core || !pool || !socialMultisigResolver || !chainlinkPriceResolver) return null;
-  return { core, pool, socialMultisigResolver, chainlinkPriceResolver };
+
+  // optimisticBondResolver is optional so v1.0 fixtures and overrides remain
+  // valid. When a non-empty value is supplied it must be a valid non-zero
+  // address; malformed values fail closed instead of silently dropping it.
+  let optimisticBondResolver: `0x${string}` | undefined;
+  const rawOptimisticBondResolver = value.optimisticBondResolver;
+  if (rawOptimisticBondResolver !== undefined && rawOptimisticBondResolver !== null) {
+    if (typeof rawOptimisticBondResolver !== "string") return null;
+    if (rawOptimisticBondResolver.trim() !== "") {
+      const parsedOptimistic = parseNonZeroAddress(rawOptimisticBondResolver);
+      if (!parsedOptimistic) return null;
+      optimisticBondResolver = parsedOptimistic;
+    }
+  }
+
+  return {
+    core,
+    pool,
+    socialMultisigResolver,
+    chainlinkPriceResolver,
+    ...(optimisticBondResolver ? { optimisticBondResolver } : {}),
+  };
 }
 
 function parseSamples(value: unknown): DeploymentSamples | undefined {
@@ -87,9 +125,11 @@ function parseSamples(value: unknown): DeploymentSamples | undefined {
   const samples: DeploymentSamples = {};
   const usdc = parseNonZeroAddress(value.usdc);
   const weth = parseNonZeroAddress(value.weth);
+  const weth9 = parseNonZeroAddress(value.weth9);
   const ethUsdFeed = parseNonZeroAddress(value.ethUsdFeed);
   if (usdc) samples.usdc = usdc;
   if (weth) samples.weth = weth;
+  if (weth9) samples.weth9 = weth9;
   if (ethUsdFeed) samples.ethUsdFeed = ethUsdFeed;
   return Object.keys(samples).length > 0 ? samples : undefined;
 }
@@ -100,6 +140,7 @@ function parseEnvContracts(env: EnvRecord): ChainContracts | null {
     pool: env.NEXT_PUBLIC_OPENBET_POOL_ADDRESS,
     socialMultisigResolver: env.NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS,
     chainlinkPriceResolver: env.NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS,
+    optimisticBondResolver: env.NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS,
   });
 }
 
@@ -186,6 +227,12 @@ export function classifyResolver(
   if (!candidate) return "custom-unknown";
   if (candidate === contracts.socialMultisigResolver.toLowerCase()) return "social-multisig";
   if (candidate === contracts.chainlinkPriceResolver.toLowerCase()) return "chainlink-price";
+  if (
+    contracts.optimisticBondResolver &&
+    candidate === contracts.optimisticBondResolver.toLowerCase()
+  ) {
+    return "optimistic-bond";
+  }
   return "custom-unknown";
 }
 

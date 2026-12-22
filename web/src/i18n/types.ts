@@ -80,6 +80,38 @@ export interface ErrorMessages {
   InvalidNextRound: string;
   TouchConditionNotMet: string;
 
+  InvalidCoreContract: string;
+  InvalidMarketKind: string;
+  InvalidBondAmount: string;
+  InvalidChallengeWindow: string;
+  InvalidSettlementBuffer: string;
+  InvalidArbiterList: string;
+  InvalidArbiterThreshold: string;
+  MarketResolverMismatch: string;
+  MarketNotOpenForProposal: string;
+  PoolUnmatched: string;
+  ObservationNotStarted: string;
+  EarlyProposeNotAllowed: string;
+  ProposalWindowClosed: string;
+  ProposalAlreadyExists: string;
+  NoExistingProposal: string;
+  ProposalNotProposed: string;
+  ProposalNotChallenged: string;
+  SelfChallengeForbidden: string;
+  ChallengeWindowClosed: string;
+  ChallengeWindowActive: string;
+  MarketAlreadySettled: string;
+  ProposalNotFinalized: string;
+  ProposalChallengedNotArbitrated: string;
+  /** Placeholders: {signer} */
+  NotAnArbiter: string;
+  /** Placeholders: {signer} */
+  DuplicateArbiter: string;
+  /** Placeholders: {signer} */
+  StakedArbiterForbidden: string;
+  /** Placeholders: {signer} */
+  InvalidArbiterSignature: string;
+
   /** Placeholders: {spender}, {allowance}, {needed} */
   ERC20InsufficientAllowance: string;
   /** Placeholders: {sender}, {balance}, {needed} */
@@ -147,6 +179,13 @@ export interface SolanaErrorMessages {
   ExpiryNotReached: string;
   TouchChallengeWindowActive: string;
   PythPublishTimeInvalid: string;
+  InvalidOptimisticConfig: string;
+  ProposalWindowClosed: string;
+  ProposalAlreadyExists: string;
+  ChallengeWindowActive: string;
+  SelfChallengeForbidden: string;
+  OptimisticNotFinalized: string;
+  OptimisticBondsUnclaimed: string;
 }
 
 export interface SolanaMessages {
@@ -717,6 +756,48 @@ export interface TranslationDictionary {
         healthy: string;
       };
     };
+    optimisticBond: {
+      title: string;
+      description: string;
+      bondAmount: string;
+      challengeWindow: string;
+      settlementBuffer: string;
+      arbiters: string;
+      arbiterPlaceholder: string;
+      addArbiter: string;
+      removeArbiter: string;
+      arbiterThreshold: string;
+      allowEarlyPropose: string;
+      forbidStakedArbiter: string;
+      proposedOutcomeLabel: string;
+      proposeAction: string;
+      challengeAction: string;
+      rulingOutcomeLabel: string;
+      arbitrateAction: string;
+      refundBothBondsLabel: string;
+      claimBondAction: string;
+      closeStateAction: string;
+      status: {
+        NONE: string;
+        PROPOSED: string;
+        CHALLENGED: string;
+        ARBITRATED: string;
+        FINALIZED: string;
+        DEADLOCKED: string;
+      };
+      ticketLabel: string;
+      copyTicketAction: string;
+      ticketExportAction: string;
+      ticketImportLabel: string;
+      ticketImportPlaceholder: string;
+      ticketImportAction: string;
+      invalidTicket: string;
+      ticketRelayLabel: string;
+      relayPublishAction: string;
+      relayFetchAction: string;
+      ticketRelayPublishAction: string;
+      ticketRelayFetchAction: string;
+    };
   };
   core: {
     title: string;
@@ -915,6 +996,49 @@ export interface TranslationDictionary {
       uncommitted: string;
       missingPayload: string;
     };
+  };
+  portfolio: {
+    navLabel: string;
+    title: string;
+    subtitle: string;
+    sourceIndexer: string;
+    sourceDirectRpc: string;
+    activePositions: string;
+    pendingActions: string;
+    claimablePayouts: string;
+    reclaimableRent: string;
+    emptySection: string;
+    refreshAction: string;
+  };
+  v11: {
+    termsRecoveredFromCache: string;
+    termsRecoveredFromCompanion: string;
+    termsRecoveredFromIpfs: string;
+    publishTermsAction: string;
+    cidLabel: string;
+    publishToRelayAction: string;
+    fetchFromRelayAction: string;
+    /** Placeholder: {count} */
+    relaySyncedCount: string;
+    useNativeEthLabel: string;
+    unwrapWethAction: string;
+    useNativeSolLabel: string;
+    unwrapWsolLabel: string;
+    atomicBatchBadge: string;
+    paymasterActiveBadge: string;
+    companionUrlLabel: string;
+    ipfsGatewayUrlLabel: string;
+    paymasterUrlLabel: string;
+    hermesUrlLabel: string;
+    discoverPythAction: string;
+    checkHermesAction: string;
+    hermesLatestLabel: string;
+    noMatchingOnChainPyth: string;
+    preBetMultiplierLabel: string;
+    postBetMultiplierLabel: string;
+    dilutionImpactLabel: string;
+    projectedNetProfitLabel: string;
+    noCounterLiquidityWarning: string;
   };
   errors: ErrorMessages;
 }
