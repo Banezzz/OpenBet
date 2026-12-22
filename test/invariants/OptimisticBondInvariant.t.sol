@@ -240,7 +240,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
-            if (m.core != address(core) && m.core != address(pool)) continue;
+            if (m.core != address(core) && m.core != address(pool) && m.core != address(fakeCore)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.NONE) continue;
             if (!_marketProposable(m)) continue;
@@ -265,7 +265,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
-            if (m.core != address(core) && m.core != address(pool)) continue;
+            if (m.core != address(core) && m.core != address(pool) && m.core != address(fakeCore)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.PROPOSED) continue;
             if (p.proposerClaimed || p.challengerClaimed) continue;
@@ -295,7 +295,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
-            if (m.core != address(core) && m.core != address(pool)) continue;
+            if (m.core != address(core) && m.core != address(pool) && m.core != address(fakeCore)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.CHALLENGED) continue;
             if (p.proposerClaimed || p.challengerClaimed || p.refundBothBonds) continue;
