@@ -61,13 +61,15 @@ vars ==
       vaultDust, vaultOpen>>
 
 ------------------------------------------------------------------------------
--- Derived accounting and lifecycle predicates
+\* Derived accounting and lifecycle predicates
 ------------------------------------------------------------------------------
 
 Phases == {"OPEN_PARTICIPATION", "LOCKED_ACTIVE", "CANCELLED", "RESOLVED"}
 Paths == {"NONE", "CANCELLED", "UNMATCHED_VOID", "RESOLVER", "MUTUAL", "TIMEOUT_VOID"}
 OptStatuses == {"NONE", "PROPOSED", "CHALLENGED", "ARBITRATED"}
 ArbModes == {"NONE", "WINNER", "SPLIT"}
+
+terminalMarket == marketPhase \in {"CANCELLED", "RESOLVED"}
 
 proposerBond == IF optStatus = "NONE" THEN 0 ELSE ProposerBond
 
@@ -79,14 +81,17 @@ bondClaimed == proposerPaid + challengerPaid
 
 payableEscrow == MarketDeposited - marketRoundingDust
 
+bondClaimable ==
+    \/ (optStatus = "PROPOSED" /\ (clock > challengeDeadline \/ terminalMarket))
+    \/ (optStatus = "CHALLENGED" /\ (clock > ResolveDeadlineEpoch \/ terminalMarket))
+    \/ (optStatus = "ARBITRATED")
+
 proposerWinsArbitration ==
-    /\ marketPath = "RESOLVER"
     /\ optStatus = "ARBITRATED"
     /\ arbMode = "WINNER"
     /\ arbOutcome = propOutcome
 
 challengerWinsArbitration ==
-    /\ marketPath = "RESOLVER"
     /\ optStatus = "ARBITRATED"
     /\ arbMode = "WINNER"
     /\ arbOutcome /= propOutcome
@@ -108,8 +113,6 @@ bondsSettled ==
     /\ (proposerBond = 0 \/ proposerClaimed)
     /\ (challengerBond = 0 \/ challengerClaimed)
 
-terminalMarket == marketPhase \in {"CANCELLED", "RESOLVED"}
-
 optimisticOutcome ==
     IF optStatus = "PROPOSED" THEN propOutcome ELSE arbOutcome
 
@@ -121,7 +124,7 @@ TerminalQuiescent ==
     /\ vaultDust = 0
 
 ------------------------------------------------------------------------------
--- Initial state
+\* Initial state
 ------------------------------------------------------------------------------
 
 Init ==
@@ -148,7 +151,7 @@ Init ==
     /\ vaultOpen = TRUE
 
 ------------------------------------------------------------------------------
--- Market lifecycle transitions
+\* Market lifecycle transitions
 ------------------------------------------------------------------------------
 
 TickClock ==
@@ -210,7 +213,7 @@ DonateUnsolicitedVaultDust ==
                     challengerPaid, vaultOpen>>
 
 ------------------------------------------------------------------------------
--- OptimisticBondResolver transitions
+\* OptimisticBondResolver transitions
 ------------------------------------------------------------------------------
 
 Propose(o) ==
@@ -232,6 +235,8 @@ Propose(o) ==
 Challenge ==
     /\ marketPhase = "LOCKED_ACTIVE"
     /\ optStatus = "PROPOSED"
+    /\ ~proposerClaimed
+    /\ ~challengerClaimed
     /\ clock <= challengeDeadline
     /\ optStatus' = "CHALLENGED"
     /\ UNCHANGED <<clock, allowEarlyPropose, marketPhase, marketPath,
@@ -245,6 +250,8 @@ ArbitrateWinner(o) ==
     /\ o \in Outcomes
     /\ marketPhase = "LOCKED_ACTIVE"
     /\ optStatus = "CHALLENGED"
+    /\ ~proposerClaimed
+    /\ ~challengerClaimed
     /\ clock <= ResolveDeadlineEpoch
     /\ optStatus' = "ARBITRATED"
     /\ arbOutcome' = o
@@ -259,6 +266,8 @@ ArbitrateWinner(o) ==
 ArbitrateSplit ==
     /\ marketPhase = "LOCKED_ACTIVE"
     /\ optStatus = "CHALLENGED"
+    /\ ~proposerClaimed
+    /\ ~challengerClaimed
     /\ clock <= ResolveDeadlineEpoch
     /\ optStatus' = "ARBITRATED"
     /\ arbOutcome' = 0
@@ -315,7 +324,7 @@ TriggerTimeoutVoid ==
                     vaultDust, vaultOpen>>
 
 ------------------------------------------------------------------------------
--- Pull claims and dust-proof vault closure
+\* Pull claims and dust-proof vault closure
 ------------------------------------------------------------------------------
 
 ClaimMarketEscrow ==
@@ -330,7 +339,7 @@ ClaimMarketEscrow ==
                     vaultDust, vaultOpen>>
 
 ClaimProposerBond ==
-    /\ terminalMarket
+    /\ bondClaimable
     /\ proposerBond > 0
     /\ ~proposerClaimed
     /\ proposerEntitlement > 0
@@ -344,7 +353,7 @@ ClaimProposerBond ==
                     challengerPaid, vaultDust, vaultOpen>>
 
 ClaimChallengerBond ==
-    /\ terminalMarket
+    /\ bondClaimable
     /\ challengerBond > 0
     /\ ~challengerClaimed
     /\ challengerEntitlement > 0
@@ -357,6 +366,7 @@ ClaimChallengerBond ==
                     marketOutcome, marketClaimed, marketRoundingDust,
                     proposerPaid, vaultDust, vaultOpen>>
 
+\* Proposer-signed Tag 25 CloseOptimisticState on Solana once market is terminal and bonds are settled
 SweepDustAndCloseOptimisticVault ==
     /\ vaultOpen
     /\ terminalMarket
@@ -375,7 +385,7 @@ TerminalStutter ==
     /\ UNCHANGED vars
 
 ------------------------------------------------------------------------------
--- Next-state relation and specification
+\* Next-state relation and specification
 ------------------------------------------------------------------------------
 
 Next ==
@@ -400,7 +410,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 ------------------------------------------------------------------------------
--- Safety invariants
+\* Safety invariants
 ------------------------------------------------------------------------------
 
 TypeOK ==

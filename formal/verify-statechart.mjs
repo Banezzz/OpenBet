@@ -15,6 +15,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const FORMAL_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TLA_PATH = path.join(FORMAL_DIR, "OptimisticEscrow.tla");
+const CFG_PATH = path.join(FORMAL_DIR, "OptimisticEscrow.cfg");
 const STATECHART_PATH = path.join(FORMAL_DIR, "statechart.mmd");
 const AUDIT_PATH = path.join(FORMAL_DIR, "..", "SECURITY_AUDIT.md");
 
@@ -142,9 +144,22 @@ function bondClaimed(s) {
   return s.proposerPaid + s.challengerPaid;
 }
 
+function isTerminalMarket(s) {
+  return s.marketPhase === "CANCELLED" || s.marketPhase === "RESOLVED";
+}
+
+function isBondClaimable(s) {
+  if (s.optStatus === "PROPOSED") {
+    return s.clock > s.challengeDeadline || isTerminalMarket(s);
+  }
+  if (s.optStatus === "CHALLENGED") {
+    return s.clock > C.ResolveDeadlineEpoch || isTerminalMarket(s);
+  }
+  return s.optStatus === "ARBITRATED";
+}
+
 function proposerWinsArbitration(s) {
   return (
-    s.marketPath === "RESOLVER" &&
     s.optStatus === "ARBITRATED" &&
     s.arbMode === "WINNER" &&
     s.arbOutcome === s.propOutcome
@@ -153,7 +168,6 @@ function proposerWinsArbitration(s) {
 
 function challengerWinsArbitration(s) {
   return (
-    s.marketPath === "RESOLVER" &&
     s.optStatus === "ARBITRATED" &&
     s.arbMode === "WINNER" &&
     s.arbOutcome !== s.propOutcome
@@ -180,10 +194,6 @@ function bondsSettled(s) {
     (proposerBond(s) === 0 || s.proposerClaimed) &&
     (challengerBond(s) === 0 || s.challengerClaimed)
   );
-}
-
-function isTerminalMarket(s) {
-  return s.marketPhase === "CANCELLED" || s.marketPhase === "RESOLVED";
 }
 
 function isTerminalQuiescent(s) {
@@ -332,14 +342,19 @@ function generateTransitions(s, params) {
   if (
     s.marketPhase === "LOCKED_ACTIVE" &&
     s.optStatus === "PROPOSED" &&
+    !s.proposerClaimed &&
+    !s.challengerClaimed &&
     s.clock <= s.challengeDeadline
   ) {
     push("Challenge", { optStatus: "CHALLENGED" });
   }
 
+  const arbitrateClaimLatchOk =
+    params.mutation === "E" || (!s.proposerClaimed && !s.challengerClaimed);
   if (
     s.marketPhase === "LOCKED_ACTIVE" &&
     s.optStatus === "CHALLENGED" &&
+    arbitrateClaimLatchOk &&
     s.clock <= C.ResolveDeadlineEpoch
   ) {
     for (const outcome of C.Outcomes) {
@@ -353,6 +368,21 @@ function generateTransitions(s, params) {
       optStatus: "ARBITRATED",
       arbOutcome: 0,
       arbMode: "SPLIT",
+    });
+  }
+
+  // Mutation E models a malicious FakeCore reopening RESOLVED -> LOCKED_ACTIVE
+  // without the claimed-flag latch in arbitrateDispute.
+  if (
+    params.mutation === "E" &&
+    s.marketPhase === "RESOLVED" &&
+    s.optStatus === "CHALLENGED" &&
+    s.proposerClaimed &&
+    !s.challengerClaimed
+  ) {
+    push("FakeCoreReopenAfterRefund", {
+      marketPhase: "LOCKED_ACTIVE",
+      marketPath: "NONE",
     });
   }
 
@@ -399,8 +429,9 @@ function generateTransitions(s, params) {
     push("ClaimMarketEscrow", { marketClaimed: payableEscrow(s) });
   }
 
+  const claimable = isBondClaimable(s);
   if (
-    terminal &&
+    claimable &&
     proposerBond(s) > 0 &&
     !s.proposerClaimed &&
     proposerEntitlement(s) > 0
@@ -417,7 +448,7 @@ function generateTransitions(s, params) {
   }
 
   if (
-    terminal &&
+    claimable &&
     challengerBond(s) > 0 &&
     !s.challengerClaimed &&
     challengerEntitlement(s) > 0
@@ -656,6 +687,13 @@ const MUTATIONS = Object.freeze([
     kind: "recovery",
     expected: "UniversalFundRecovery",
   },
+  {
+    id: "E",
+    title: "Allow non-monotonic FakeCore reopen + arbitrate after early CHALLENGED refund",
+    mutation: "E",
+    kind: "invariant",
+    expected: "BondVaultSolvency",
+  },
 ]);
 
 function runMutations() {
@@ -792,6 +830,125 @@ function verifyAuditDocument(generated) {
   return problems;
 }
 
+function verifyTlaAndCfgParity() {
+  const problems = [];
+  if (!fs.existsSync(TLA_PATH)) {
+    return ["formal/OptimisticEscrow.tla is missing"];
+  }
+  if (!fs.existsSync(CFG_PATH)) {
+    return ["formal/OptimisticEscrow.cfg is missing"];
+  }
+
+  const tla = fs.readFileSync(TLA_PATH, "utf8");
+  const cfg = fs.readFileSync(CFG_PATH, "utf8");
+
+  if (!/^-{4,}\s*MODULE\s+OptimisticEscrow\s*-{4,}/m.test(tla)) {
+    problems.push("OptimisticEscrow.tla is missing valid MODULE OptimisticEscrow header");
+  }
+  if (!/^={4,}\s*$/m.test(tla)) {
+    problems.push("OptimisticEscrow.tla is missing closing ==== module delimiter");
+  }
+
+  // Detect invalid Ada/SQL-style `--` comments outside `(* ... *)` block comments.
+  let inBlockComment = false;
+  const tlaLines = tla.split(/\r?\n/);
+  for (let idx = 0; idx < tlaLines.length; idx += 1) {
+    const line = tlaLines[idx];
+    if (line.includes("(*")) inBlockComment = true;
+    if (!inBlockComment) {
+      const trimmed = line.trim();
+      if (
+        trimmed.startsWith("--") &&
+        !/^-+$/.test(trimmed) &&
+        !/^-{4,}\s*MODULE\b/.test(trimmed)
+      ) {
+        problems.push(
+          `OptimisticEscrow.tla:${idx + 1} uses invalid '--' comment syntax instead of '\\*'`,
+        );
+      }
+    }
+    if (line.includes("*)")) inBlockComment = false;
+  }
+
+  for (const constantName of Object.keys(C)) {
+    if (!new RegExp(`\\b${constantName}\\b`).test(tla)) {
+      problems.push(`OptimisticEscrow.tla is missing CONSTANT ${constantName}`);
+    }
+  }
+
+  for (const varName of Object.keys(initialState(false))) {
+    if (!new RegExp(`\\b${varName}\\b`).test(tla)) {
+      problems.push(`OptimisticEscrow.tla is missing VARIABLE ${varName}`);
+    }
+  }
+
+  const expectedActions = [
+    "TickClock",
+    "AcceptOrCloseBetting",
+    "CancelOpenBet",
+    "VoidUnmatchedPool",
+    "DonateUnsolicitedVaultDust",
+    "Propose",
+    "Challenge",
+    "ArbitrateWinner",
+    "ArbitrateSplit",
+    "ResolveViaOptimistic",
+    "MutualResolve",
+    "TriggerTimeoutVoid",
+    "ClaimMarketEscrow",
+    "ClaimProposerBond",
+    "ClaimChallengerBond",
+    "SweepDustAndCloseOptimisticVault",
+    "TerminalStutter",
+  ];
+  for (const action of expectedActions) {
+    if (!new RegExp(`^${action}(?:\\([^)]*\\))?\\s*==`, "m").test(tla)) {
+      problems.push(`OptimisticEscrow.tla is missing operator definition ${action}`);
+    }
+  }
+
+  if (!/^bondClaimable\s*==/m.test(tla)) {
+    problems.push("OptimisticEscrow.tla is missing bondClaimable operator");
+  }
+  if (/proposerWinsArbitration[\s\S]{0,120}marketPath\s*=\s*"RESOLVER"/.test(tla)) {
+    problems.push(
+      "OptimisticEscrow.tla proposerWinsArbitration must not depend on marketPath = \"RESOLVER\"",
+    );
+  }
+
+  const expectedInvariants = ["TypeOK", ...INVARIANTS.map((i) => i.name)];
+  for (const invName of expectedInvariants) {
+    if (!new RegExp(`^${invName}\\s*==`, "m").test(tla)) {
+      problems.push(`OptimisticEscrow.tla is missing invariant ${invName}`);
+    }
+  }
+
+  if (!/^SPECIFICATION\s+Spec\s*$/m.test(cfg)) {
+    problems.push("OptimisticEscrow.cfg is missing 'SPECIFICATION Spec'");
+  }
+
+  for (const [key, value] of Object.entries(C)) {
+    const expectedLiteral = Array.isArray(value)
+      ? `{${value.join(", ")}}`
+      : String(value);
+    const escaped = expectedLiteral.replace(/[{}]/g, "\\$&").replace(/,\s*/g, ",\\s*");
+    const re = new RegExp(`^\\s*${key}\\s*=\\s*${escaped}\\s*$`, "m");
+    if (!re.test(cfg)) {
+      problems.push(
+        `OptimisticEscrow.cfg CONSTANT ${key} does not match expected '${expectedLiteral}'`,
+      );
+    }
+  }
+
+  for (const invName of expectedInvariants) {
+    if (!new RegExp(`^\\s*${invName}\\s*$`, "m").test(cfg)) {
+      problems.push(`OptimisticEscrow.cfg is missing INVARIANT ${invName}`);
+    }
+  }
+
+  return problems;
+}
+
 function verifyAuditCounts(result) {
   const problems = [];
   if (!fs.existsSync(AUDIT_PATH)) return ["SECURITY_AUDIT.md is missing"];
@@ -883,9 +1040,10 @@ function main() {
     statechartStatus = "written";
   }
 
+  const tlaCfgProblems = verifyTlaAndCfgParity();
   const auditProblems = verifyAuditCounts(mainResult);
   const auditDiagramProblems = verifyAuditDocument(generated);
-  failures.push(...auditProblems, ...auditDiagramProblems);
+  failures.push(...tlaCfgProblems, ...auditProblems, ...auditDiagramProblems);
 
   console.log("OpenBet v1.1 formal model checker (zero-dependency exhaustive BFS)");
   console.log(
@@ -923,6 +1081,13 @@ function main() {
     }
   }
   console.log(`  formal/statechart.mmd: ${statechartStatus}`);
+  if (tlaCfgProblems.length === 0) {
+    console.log("  formal/OptimisticEscrow.{tla,cfg}: syntax, constants, actions, and invariants verified");
+  } else {
+    for (const problem of tlaCfgProblems) {
+      console.log(`  formal/OptimisticEscrow.{tla,cfg}: ${problem}`);
+    }
+  }
   if (auditProblems.length === 0 && auditDiagramProblems.length === 0) {
     console.log("  SECURITY_AUDIT.md: counts and embedded Mermaid diagram up to date");
   } else {
@@ -937,7 +1102,7 @@ function main() {
     process.exit(1);
   }
   console.log(
-    `\nRESULT: PASS (${checkMode ? "check mode" : "write mode"}) — states=${mainResult.statesCount}, transitions=${mainResult.transitionsCount}, mutations=4/4 caught, deadlockedStates=0, unrecoverableStates=0`,
+    `\nRESULT: PASS (${checkMode ? "check mode" : "write mode"}) — states=${mainResult.statesCount}, transitions=${mainResult.transitionsCount}, mutations=${MUTATIONS.length}/${MUTATIONS.length} caught, deadlockedStates=0, unrecoverableStates=0`,
   );
 }
 

@@ -5,7 +5,7 @@
 **Document status:** Engineering audit specification and exhaustive formal verification report for Wave 1C (coupled Core/Pool escrow, `OptimisticBondResolver`, and Solana optimistic-vault dust/close semantics).
 **Verification gate:** `node formal/verify-statechart.mjs --check` (zero npm dependencies, Node.js 22+).
 
-<!-- formal-verify-counts: states=62474 transitions=135860 -->
+<!-- formal-verify-counts: states=52178 transitions=119360 -->
 
 ---
 
@@ -20,25 +20,25 @@ There are no owner roles, no upgrade proxies, no pause switches, no protocol fee
 
 ### 1.1 Exhaustive Formal Verification Result
 
-The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker enumerates 100% of reachable states and transitions, checks all safety invariants on every state, runs four intentional negative bug mutations, and proves `AG EF TerminalQuiescent` by reverse reachability:
+The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker verifies `.tla`/`.cfg` syntax and constant/invariant parity, enumerates 100% of reachable states and transitions, checks all safety invariants on every state, runs five intentional negative bug mutations, and proves `AG EF TerminalQuiescent` by reverse reachability:
 
 | Metric | Verified value |
 | --- | --- |
 | Model bounds | `Outcomes = {0,1,2}`, `ExpiryEpoch = 2`, `ChallengeDuration = 1`, `SettlementBuffer = 1`, `ResolveDeadlineEpoch = 5`, `clock = 0..6`, `allowEarlyPropose ∈ {false, true}` |
 | Accounting bounds | `MarketDeposited = 10`, `RoundingDust = 1`, `WinnerCount = 2`, `ProposerBond = 2`, `ChallengerBond = 2`, `MaxVaultDust = 1` |
-| Reachable states | **62,474** |
-| Reachable transitions (including terminal stutter self-loops) | **135,860** |
-| Non-stutter transitions (`135,860 - 3,872`) | **131,988** |
+| Reachable states | **52,178** |
+| Reachable transitions (including terminal stutter self-loops) | **119,360** |
+| Non-stutter transitions (`119,360 - 3,872`) | **115,488** |
 | Terminal stutter self-loops | **3,872** |
 | Quiescent terminal states | **3,872** |
 | Deadlocked states (`NoDeadlock`) | **0** |
 | Unrecoverable states (`AG EF TerminalQuiescent`) | **0** |
 | Safety invariants (`MarketSolvency`, `BondVaultSolvency`, `NoPrematureProposal`, `ChallengeWindowIntegrity`, `UnchallengedProposalResolvability`) | **5 / 5 PASS** |
-| Negative mutation self-tests (A–D) | **4 / 4 caught with shortest counterexample traces** |
+| Negative mutation self-tests (A–E) | **5 / 5 caught with shortest counterexample traces** |
 
 Machine-readable count marker (verified by `--check` against the generated model):
 
-`states=62474 transitions=135860`
+`states=52178 transitions=119360`
 
 ### 1.2 Key Conclusions
 
@@ -46,7 +46,7 @@ Machine-readable count marker (verified by `--check` against the generated model
 2. **Every unchallenged proposal has a non-empty settlement window.** `Propose` requires `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch`, so every reachable `PROPOSED` state in `LOCKED_ACTIVE` satisfies `challengeDeadline < ResolveDeadlineEpoch` and `ResolveDeadlineEpoch - challengeDeadline >= SettlementBuffer`. Mutation B (`SettlementBuffer = 0`) is caught by `UnchallengedProposalResolvability` at `clock = 4`, `challengeDeadline = ResolveDeadlineEpoch = 5`.
 3. **Bond and market-locked funds are conserved and cannot be double-claimed.** `bondClaimed <= bondDeposited` and per-party payouts never exceed deposited bonds. Mutation C (omitting `proposerClaimed = true` on a `TIMEOUT_VOID` refund) is caught by `BondVaultSolvency` after a second `ClaimProposerBond` (`bondClaimed = 4 > bondDeposited = 2`).
 4. **Adversarial Solana vault dust cannot strand funds or brick account closure.** `CloseOptimisticState` / `SweepDustAndCloseOptimisticVault` atomically sweeps all unsolicited SPL token dust and closes the vault after owed bonds are settled, rather than requiring the token balance to already be zero. Mutation D (gating close on `vaultDust == 0` without sweeping) is caught by `UniversalFundRecovery` (`AG EF TerminalQuiescent`) with shortest trace `[DonateUnsolicitedVaultDust]`.
-5. **Every reachable state can eventually reach a fully settled quiescent state.** Reverse BFS over the complete 62,474-state graph reaches 100% of states from the 3,872 quiescent terminal states (`unrecoverableStates = 0`), and no state is deadlocked (`deadlockedStates = 0`).
+5. **Every reachable state can eventually reach a fully settled quiescent state.** Reverse BFS over the complete 52,178-state graph reaches 100% of states from the 3,872 quiescent terminal states (`unrecoverableStates = 0`), and no state is deadlocked (`deadlockedStates = 0`).
 
 ---
 
@@ -92,10 +92,10 @@ The protocol's security rests on the following explicit assumptions:
 
 #### Solana
 
-* No admin, pause, fee, or emergency instruction exists in the `OpenBetInstruction` enum (tags `0..19`).
+* No admin, pause, fee, or emergency instruction exists in the `OpenBetInstruction` enum (tags `0..26`).
 * Mainnet immutability is enforced operationally and programmatically: `solana program deploy --final` / `set-upgrade-authority --final` clears `ProgramData.upgrade_authority_address`; `web/scripts/sync-solana-deployment.mjs` refuses to publish a mainnet receipt with a non-null upgrade authority; the web app inspects live `BPFLoaderUpgradeable` `ProgramData` and flags any active upgrade authority.
 * Deterministic PDA seeds, 8-byte ASCII account discriminators, permanent tombstones for `BetAccount`/`PoolAccount`, and frozen `WitnessSetAccount` prevent account substitution or seed replay.
-* v1.1 optimistic vault closure must be permissionless and deterministic: once a market is terminal and all owed bonds are settled, anyone can invoke the close/sweep path to sweep unsolicited token dust and reclaim the vault's rent lamports; no admin key is required.
+* v1.1 optimistic bond recovery and vault closure have zero admin keys: `ClaimOptimisticBond` (`Tag 24`) is independently pull-claimable by proposer and challenger as soon as their entitlement becomes finalizable, and `CloseOptimisticState` (`Tag 25`) is signed by `state.proposer` (who originally funded the `OptimisticStateAccount` and `OptimisticVault` rent at proposal time) once the market is terminal and all owed bonds are settled, atomically sweeping any unsolicited SPL token dust and reclaiming the state and vault rent lamports.
 
 ---
 
@@ -171,14 +171,13 @@ Bond accounting is isolated from market escrow and unsolicited vault dust. Let:
 
 Settlement rules modelled and verified:
 
-| Resolution path | Proposer entitlement | Challenger entitlement |
+| Proposal / arbitration state | Proposer entitlement | Challenger entitlement |
 | --- | --- | --- |
-| Unchallenged finality (`ResolveViaOptimistic` while `PROPOSED`, `clock > challengeDeadline`) | own `proposerBond` | none (`0`) |
-| `MutualResolve` (any clock while `LOCKED_ACTIVE`) | own `proposerBond` (if proposed) | own `challengerBond` (if challenged) |
-| `ResolveViaOptimistic` after `ArbitrateWinner(o)` with `o == propOutcome` | `proposerBond + challengerBond` (winner takes both) | `0` (bond settled by proposer claim) |
-| `ResolveViaOptimistic` after `ArbitrateWinner(o)` with `o != propOutcome` | `0` (bond settled by challenger claim) | `proposerBond + challengerBond` (winner takes both) |
-| `ResolveViaOptimistic` after `ArbitrateSplit` | own `proposerBond` | own `challengerBond` |
-| Post-`ResolveDeadlineEpoch` deadlock `TriggerTimeoutVoid` (including unarbitrated `CHALLENGED` or `ARBITRATED`) | own `proposerBond` | own `challengerBond` |
+| `PROPOSED` with `clock > challengeDeadline` or terminal market (including unchallenged `ResolveViaOptimistic`, `MutualResolve`, or `TriggerTimeoutVoid`) | own `proposerBond` | none (`0`) |
+| `CHALLENGED` (unarbitrated) with `clock > ResolveDeadlineEpoch` or terminal market (`MutualResolve` / `TriggerTimeoutVoid`) | own `proposerBond` | own `challengerBond` |
+| `ARBITRATED` after `ArbitrateWinner(o)` with `o == propOutcome` (claimable immediately; invariant across subsequent `ResolveViaOptimistic`, `MutualResolve`, or `TriggerTimeoutVoid`) | `proposerBond + challengerBond` (winner takes both) | `0` (bond settled by proposer claim) |
+| `ARBITRATED` after `ArbitrateWinner(o)` with `o != propOutcome` (claimable immediately; invariant across subsequent `ResolveViaOptimistic`, `MutualResolve`, or `TriggerTimeoutVoid`) | `0` (bond settled by challenger claim) | `proposerBond + challengerBond` (winner takes both) |
+| `ARBITRATED` after `ArbitrateSplit` (claimable immediately; invariant across subsequent market resolution paths) | own `proposerBond` | own `challengerBond` |
 
 Required invariants (proven on every reachable state):
 
@@ -192,7 +191,7 @@ Required invariants (proven on every reachable state):
 
 * Solana SPL token accounts and program PDAs require rent-exempt lamport balances. `BetVault` and `PoolVault` are PDAs owned by the Classic SPL Token program; their token accounts cannot be closed while the SPL token balance is non-zero.
 * Classic SPL Token allows any holder of the mint to transfer arbitrary token units to any initialized token account, including the protocol vault. An attacker can therefore send `1` unit of unsolicited SPL token dust to an optimistic vault at any time while it exists.
-* **Mitigation (`CloseOptimisticState` / `SweepDustAndCloseOptimisticVault`):** closure is gated on market terminality and all owed bonds being settled, then atomically transfers the entire remaining vault token balance (`vaultDust`) to a designated destination and closes the SPL token account, reclaiming its rent lamports. Gating closure on `vaultBalance == 0` without sweeping would permanently strand any state containing unsolicited dust and make closure unrecoverable — exactly the bug exposed by Mutation D.
+* **Mitigation (`CloseOptimisticState` / `SweepDustAndCloseOptimisticVault`):** closure is authorized by `state.proposer` (the original rent payer) and gated on market terminality and all owed bonds being settled, then atomically transfers the entire remaining vault token balance (`vaultDust`) to a designated destination token account and closes both the SPL token account and `OptimisticStateAccount`, reclaiming their rent lamports. Because `ClaimOptimisticBond` (`Tag 24`) is an independent pull claim, challenger bond payouts never depend on `proposer` closing the state account. Gating closure on `vaultBalance == 0` without sweeping would permanently strand any state containing unsolicited dust and make closure unrecoverable — exactly the bug exposed by Mutation D.
 * Rent-exempt PDA creation uses `create_pda_account_safe`: it tolerates pre-existing lamports on a 0-byte system-owned account (`account.lamports() > 0 && account.data_is_empty() && account.owner == system_program::ID`), tops up only `rent_minimum.saturating_sub(current_lamports)`, and then performs signed `allocate` + `assign`. This defeats 1-lamport pre-funding griefing.
 * Closed accounts are restricted:
   * `PoolPositionAccount` only after `pool.status == Resolved` and either `position.claimed` or `compute_pool_payout(pool, position) == 0`.
@@ -210,7 +209,7 @@ Required invariants (proven on every reachable state):
 | --- | --- |
 | `formal/OptimisticEscrow.tla` | Standard TLA+ coupled state machine (`EXTENDS Naturals, FiniteSets`): market phases, optimistic resolver lifecycle, pull claims, bond entitlements, unsolicited vault dust donation, sweep-and-close, and terminal stutter |
 | `formal/OptimisticEscrow.cfg` | TLC configuration matching all JS model bounds and safety invariants |
-| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing the exact transition relation, exhaustive forward BFS, all five safety invariants, four negative mutation self-tests, reverse BFS for `AG EF TerminalQuiescent`, and deterministic `formal/statechart.mmd` generation/checking |
+| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing `.tla`/`.cfg` syntax & parity validation, the exact transition relation, exhaustive forward BFS, all five safety invariants, five negative mutation self-tests, reverse BFS for `AG EF TerminalQuiescent`, and deterministic `formal/statechart.mmd` generation/checking |
 | `formal/statechart.mmd` | Generated business-readable grouped Mermaid `stateDiagram-v2` with verified counts |
 
 ### 4.2 Model State and Bounds
@@ -259,15 +258,15 @@ All transitions in `formal/OptimisticEscrow.tla` and `formal/verify-statechart.m
 | `VoidUnmatchedPool` | `marketPhase = OPEN_PARTICIPATION` | `marketPhase' = RESOLVED`, `marketPath' = UNMATCHED_VOID`, `marketOutcome' = 0`, `marketRoundingDust' = 0`, `resolvedAt' = clock` (single-sided refund via `ClaimMarketEscrow`) |
 | `DonateUnsolicitedVaultDust` | `vaultOpen`, `vaultDust < MaxVaultDust` | `vaultDust' = vaultDust + 1` (allowed at any time while vault is open) |
 | `Propose(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = NONE`, `(allowEarlyPropose \/ clock >= ExpiryEpoch)`, `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch` | `optStatus' = PROPOSED`, `propOutcome' = o`, `proposedAt' = clock`, `challengeDeadline' = clock + ChallengeDuration` |
-| `Challenge` | `marketPhase = LOCKED_ACTIVE`, `optStatus = PROPOSED`, `clock <= challengeDeadline` | `optStatus' = CHALLENGED` |
-| `ArbitrateWinner(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = o`, `arbMode' = WINNER` |
-| `ArbitrateSplit` | `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = 0`, `arbMode' = SPLIT` |
+| `Challenge` | `marketPhase = LOCKED_ACTIVE`, `optStatus = PROPOSED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= challengeDeadline` | `optStatus' = CHALLENGED` |
+| `ArbitrateWinner(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = o`, `arbMode' = WINNER` |
+| `ArbitrateSplit` | `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = 0`, `arbMode' = SPLIT` |
 | `ResolveViaOptimistic` | `marketPhase = LOCKED_ACTIVE`, `clock <= ResolveDeadlineEpoch`, `((optStatus = PROPOSED /\ clock > challengeDeadline) \/ optStatus = ARBITRATED)` | `marketPhase' = RESOLVED`, `marketPath' = RESOLVER`, `resolvedAt' = clock`, `marketOutcome' = optimisticOutcome`, `marketRoundingDust' = (outcome == 0 ? 0 : RoundingDust)` |
 | `MutualResolve(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE` (any `clock`) | `marketPhase' = RESOLVED`, `marketPath' = MUTUAL`, `resolvedAt' = clock`, `marketOutcome' = o`, `marketRoundingDust' = (o == 0 ? 0 : RoundingDust)` |
 | `TriggerTimeoutVoid` | `marketPhase = LOCKED_ACTIVE`, `clock > ResolveDeadlineEpoch` | `marketPhase' = RESOLVED`, `marketPath' = TIMEOUT_VOID`, `resolvedAt' = clock`, `marketOutcome' = 0`, `marketRoundingDust' = 0` |
 | `ClaimMarketEscrow` | `marketPhase = RESOLVED`, `marketClaimed < payableEscrow` | `marketClaimed' = payableEscrow` (aggregate pull claim of all payable escrow; rounding dust is never claimed) |
-| `ClaimProposerBond` | terminal market, `proposerBond > 0`, `!proposerClaimed`, `proposerEntitlement > 0` | adds entitlement to `proposerPaid`, sets `proposerClaimed' = TRUE`, and if proposer wins arbitration sets `challengerClaimed' = TRUE` (winner takes both bonds) |
-| `ClaimChallengerBond` | terminal market, `challengerBond > 0`, `!challengerClaimed`, `challengerEntitlement > 0` | adds entitlement to `challengerPaid`, sets `challengerClaimed' = TRUE`, and if challenger wins arbitration sets `proposerClaimed' = TRUE` |
+| `ClaimProposerBond` | `bondClaimable` (`PROPOSED /\ (clock > challengeDeadline \/ terminalMarket)`, `CHALLENGED /\ (clock > ResolveDeadlineEpoch \/ terminalMarket)`, or `ARBITRATED`), `proposerBond > 0`, `!proposerClaimed`, `proposerEntitlement > 0` | adds entitlement to `proposerPaid`, sets `proposerClaimed' = TRUE`, and if proposer wins arbitration sets `challengerClaimed' = TRUE` (winner takes both bonds) |
+| `ClaimChallengerBond` | `bondClaimable`, `challengerBond > 0`, `!challengerClaimed`, `challengerEntitlement > 0` | adds entitlement to `challengerPaid`, sets `challengerClaimed' = TRUE`, and if challenger wins arbitration sets `proposerClaimed' = TRUE` |
 | `SweepDustAndCloseOptimisticVault` | `vaultOpen`, terminal market, `bondsSettled` | `vaultOpen' = FALSE`, `vaultDust' = 0` (atomic dust sweep and close) |
 | `TerminalStutter` | `TerminalQuiescent` | state unchanged (self-loop only on valid quiescent states) |
 
@@ -319,13 +318,13 @@ TerminalQuiescent ==
    ```
    Guaranteed by the `Propose` guard `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch`; verified on every reachable state.
 6. **`UniversalFundRecovery` (`CTL: AG EF TerminalQuiescent`)**
-   Reverse BFS from all reachable `TerminalQuiescent` states over the complete transition graph marks every reachable state as recoverable. Verified result: 3,872 quiescent states, 62,474 reachable states, `unrecoverableStates = 0`, `deadlockedStates = 0`.
+   Reverse BFS from all reachable `TerminalQuiescent` states over the complete transition graph marks every reachable state as recoverable. Verified result: 3,872 quiescent states, 52,178 reachable states, `unrecoverableStates = 0`, `deadlockedStates = 0`.
 
 In TLA+, `TerminalQuiescent` is the target predicate and the CTL branching-time property is checked by the reverse-reachability algorithm in `formal/verify-statechart.mjs` (standard TLA+ LTL cannot directly express `AG EF`). TLC can consume `formal/OptimisticEscrow.tla` + `formal/OptimisticEscrow.cfg` for independent safety-invariant checking.
 
 ### 4.5 Reverse-Proven Negative Mutation Self-Tests
 
-`formal/verify-statechart.mjs` injects four intentional bugs into its in-memory transition relation and verifies that the corresponding property fails with a concrete shortest counterexample trace (BFS discovery order). A checker that passes these mutations would be tautological; all four are caught:
+`formal/verify-statechart.mjs` injects five intentional bugs into its in-memory transition relation and verifies that the corresponding property fails with a concrete shortest counterexample trace (BFS discovery order). A checker that passes these mutations would be tautological; all five are caught:
 
 | ID | Injected bug | Caught by | Shortest counterexample trace (from `verify-statechart.mjs`) | Violating state evidence |
 | --- | --- | --- | --- | --- |
@@ -333,6 +332,7 @@ In TLA+, `TerminalQuiescent` is the target predicate and the CTL branching-time 
 | B | Allow `Propose` with `SettlementBuffer = 0` | `UnchallengedProposalResolvability` | `allowEarlyPropose=false; [TickClock -> AcceptOrCloseBetting -> TickClock -> TickClock -> TickClock -> Propose(0)]` | `clock=4`, `marketPhase=LOCKED_ACTIVE`, `optStatus=PROPOSED`, `challengeDeadline=5 == ResolveDeadlineEpoch` |
 | C | Forget to set `proposerClaimed = true` on `TIMEOUT_VOID` refund | `BondVaultSolvency` | `allowEarlyPropose=false; [TickClock -> AcceptOrCloseBetting -> TickClock -> TickClock -> Propose(0) -> TickClock -> TickClock -> TickClock -> TriggerTimeoutVoid -> ClaimProposerBond -> ClaimProposerBond]` | `clock=6`, `marketPath=TIMEOUT_VOID`, `optStatus=PROPOSED`, `bondClaimed=4 > bondDeposited=2`, `proposerPaid=4` |
 | D | Gate vault close on `vaultDust == 0` without sweeping unsolicited dust | `UniversalFundRecovery` (`AG EF TerminalQuiescent`) | `allowEarlyPropose=false; [DonateUnsolicitedVaultDust]` | `clock=0`, `marketPhase=OPEN_PARTICIPATION`, `vaultDust=1`, `vaultOpen=true`; no action can reduce dust or close the vault, so the state is unrecoverable |
+| E | Allow non-monotonic `FakeCore` reopen + arbitrate after early `CHALLENGED` refund without claimed-flag latch | `BondVaultSolvency` | `allowEarlyPropose=true; [AcceptOrCloseBetting -> Propose(0) -> Challenge -> MutualResolve(0) -> ClaimProposerBond -> FakeCoreReopenAfterRefund -> ArbitrateWinner(1) -> ClaimChallengerBond]` | `optStatus=ARBITRATED`, `bondClaimed=6 > bondDeposited=4`, `proposerPaid=2`, `challengerPaid=4` |
 
 ### 4.6 Verified Statechart
 
@@ -343,8 +343,8 @@ The diagram below is embedded byte-for-byte from `formal/statechart.mmd` and is 
 %% Generated by formal/verify-statechart.mjs; edit the model or template, never this file.
 %% Bounds: Outcomes={0,1,2}, ExpiryEpoch=2, ChallengeDuration=1, SettlementBuffer=1, ResolveDeadlineEpoch=5, clock=0..6
 %% allowEarlyPropose={false,true}; MarketDeposited=10; WinnerCount=2; RoundingDust=1; MaxVaultDust=1
-%% Reachable states: 62474
-%% Reachable transitions (including terminal stutter): 135860
+%% Reachable states: 52178
+%% Reachable transitions (including terminal stutter): 119360
 %% Terminal stutter self-loops: 3872
 %% Deadlocked states: 0
 %% Unrecoverable states (AG EF TerminalQuiescent): 0
@@ -400,8 +400,8 @@ stateDiagram-v2
         Therefore challengeDeadline < ResolveDeadlineEpoch always holds.
     end note
     note right of RESOLVED
-        Verified reachable states: 62474
-        Verified reachable transitions (incl. TerminalStutter): 135860
+        Verified reachable states: 52178
+        Verified reachable transitions (incl. TerminalStutter): 119360
         Invariants: MarketSolvency, BondVaultSolvency, NoPrematureProposal,
         ChallengeWindowIntegrity, UnchallengedProposalResolvability.
         Graph: deadlockedStates=0, unrecoverableStates=0.
@@ -419,7 +419,7 @@ export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
 node formal/verify-statechart.mjs --check
 ```
 
-Expected exit code `0`, with all 5 invariants, `NoDeadlock`, `UniversalFundRecovery`, all 4 negative mutations, and the statechart/audit drift checks passing. To regenerate `formal/statechart.mmd` after a model change, run:
+Expected exit code `0`, with `.tla`/`.cfg` syntax & parity validation, all 5 invariants, `NoDeadlock`, `UniversalFundRecovery`, all 5 negative mutations, and the statechart/audit drift checks passing. To regenerate `formal/statechart.mmd` after a model change, run:
 
 ```bash
 node formal/verify-statechart.mjs
@@ -450,7 +450,7 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 | 11 | **EIP-5792 / wSOL atomic transaction safety** | Wallet batch execution (`wallet_sendCalls`) partially executes or reorders approve/deposit calls; wrapped SOL (`wSOL`) is left in a temporary account, deposited with wrong amount, or submitted through an insecure multi-transaction flow; retry double-bet | Do not assume hidden cross-call atomicity beyond what the wallet/EIP-5792 provider guarantees; each protocol call independently validates state and exact balance delta; use exact allowance approvals (avoid unbounded approvals), simulate/verify every call and receipt, and reconcile all batch call IDs; Solana transactions are atomic per transaction, but multi-transaction flows must use CAS (`expected_user_total_before`) and confirm receipts; for wSOL use the Classic SPL Token native mint (`So111...1112`), wrap via system transfer + `syncNative`, then `TransferChecked` deposit in the same atomic transaction (or verified sequential flow), verify vault delta, explicitly close/unwrap temporary wSOL token accounts (`closeAccount`) to recover SOL/rent, and never trust a Relay/Companion to assert wrap/deposit state; same-chain EVM batch flows must bind chainId/contract and verify final on-chain balances | `web/src/solana/tx.ts`, `web/src/components/solana/*`, `solana/SPEC.md` §1–2, `src/OpenBetCore.sol` / `src/OpenBetPool.sol` exact deltas, CAS guard in `processor.rs` |
 | 12 | **Optimistic resolver: premature proposal / settlement-buffer starvation** | Proposer locks an outcome while market is still `OPEN_PARTICIPATION`, or proposes too late so `challengeDeadline == ResolveDeadlineEpoch`, leaving no unchallenged settlement window and bricking resolution | `Propose` requires `LOCKED_ACTIVE`, `(allowEarlyPropose \/ clock >= ExpiryEpoch)`, and `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch`; `observationStart` set only by `AcceptOrCloseBetting`; invariants `NoPrematureProposal` and `UnchallengedProposalResolvability` checked on every state; Mutation A and Mutation B self-tests prove detection | `formal/OptimisticEscrow.tla`, `formal/verify-statechart.mjs`, §4.4–§4.5 |
 | 13 | **Optimistic resolver: challenge/arbitration race, resolution without finality, or timeout deadlock** | Challenger submits after deadline; resolver resolves a challenged proposal before arbitration; disputed proposal is neither arbitrated nor voided by `ResolveDeadlineEpoch`; mutual resolution bypass leaves funds locked | `Challenge` only in `PROPOSED` with `clock <= challengeDeadline`; `ArbitrateWinner`/`ArbitrateSplit` only in `CHALLENGED` with `clock <= ResolveDeadlineEpoch`; `ResolveViaOptimistic` requires `(PROPOSED /\ clock > challengeDeadline)` or `ARBITRATED`, and sets `resolvedAt = clock`; `MutualResolve` allowed at any clock while `LOCKED_ACTIVE` and dual-signed; `TriggerTimeoutVoid` allowed for `clock > ResolveDeadlineEpoch`; `ChallengeWindowIntegrity` + `UniversalFundRecovery` proven; Mutation C and timeout deadlock refunds proven | `formal/OptimisticEscrow.tla`, `formal/verify-statechart.mjs`, §4.4–§4.5 |
-| 14 | **Optimistic resolver: bond double-claim / shared-pool or dust confusion** | Reentrancy or missing claimed flag lets proposer/challenger claim a bond twice; implementation uses contract/vault raw token balance (including market escrow or unsolicited SPL dust) to cap payouts | Explicit `proposerClaimed`/`challengerClaimed` flags and per-party paid accounting; payouts based solely on recorded `proposerBond`/`challengerBond` entitlements; winner-takes-all branch settles both flags atomically; `BondVaultSolvency` proven; Mutation C self-test proves detection | `formal/OptimisticEscrow.tla`, `formal/verify-statechart.mjs`, §3.3, §4.5 |
+| 14 | **Optimistic resolver: bond double-claim / non-monotonic `FakeCore` status flip / shared-pool confusion** | Reentrancy, missing claimed flag, or a malicious custom `core` contract flipping `LOCKED -> RESOLVED -> LOCKED` after an early `1x` refund attempts to trigger `challengeOutcome` or `arbitrateDispute` (`2x` winner payout) and drain `1x` from other markets' shared ERC-20 bonds | Explicit `proposerClaimed`/`challengerClaimed` flags, irreversible `refundBothBonds` latch on `CHALLENGED` refund, permanent `MarketAlreadySettled` guard in `challengeOutcome`/`arbitrateDispute` whenever `proposerClaimed || challengerClaimed`, and per-proposal `maxRemaining` conservation guard in `claimBond`; `BondVaultSolvency` proven; Mutations C and E + Foundry unit & invariant tests with `AdversarialFlippableCore` prove detection | `src/resolvers/OptimisticBondResolver.sol`, `test/OptimisticBondResolver.t.sol`, `test/invariants/OptimisticBondInvariant.t.sol`, `formal/OptimisticEscrow.tla`, `formal/verify-statechart.mjs` |
 | 15 | **Solana optimistic vault dust / rent-close DoS** | Adversary sends 1 unit of unsolicited SPL token dust to the optimistic vault, making `vaultBalance != 0`; a naive close path gated on zero balance can never close or reclaim rent; owed bonds become inaccessible | `CloseOptimisticState` / `SweepDustAndCloseOptimisticVault` requires terminal market + all bonds settled, then atomically sweeps entire vault token balance to destination and closes the token account, reclaiming rent; dust donation is modelled adversarially and `UniversalFundRecovery` (AG EF TerminalQuiescent) proven; Mutation D self-test proves detection; Solana PDA init handles 1-lamport pre-funding via `create_pda_account_safe` | `formal/OptimisticEscrow.tla`, `formal/verify-statechart.mjs`, §3.4, §4.5, `solana/programs/openbet-solana/src/pda.rs` |
 | 16 | **Pull-payment blacklist, double-claim, zero-recipient, reentrancy** | Token blacklists a claimant; reentrancy during claim; double claim; zero recipient burns funds; zero payout claim drains gas or leaves state inconsistent | Pull-payment `claim(marketId, recipient)` allows arbitrary non-zero `recipient` (claimant remains the rightful beneficiary); `claimed` flag set before transfer; `nonReentrant`; `NothingToClaim` and `AlreadyClaimed` checks; `resolve`/`voidUnmatchedPool`/`triggerTimeoutVoid` never push tokens; Solana claims require beneficiary signer and destination != vault | `src/OpenBetCore.sol`, `src/OpenBetPool.sol`, `solana/programs/openbet-solana/src/processor.rs`, `solana/SPEC.md` §1–2, tests |
 | 17 | **Admin / upgrade / pause backdoor** | Operator pauses markets, upgrades code to drain funds, adds fee, or rescues user funds | No admin roles, proxy, pause, fee, or emergency withdrawal in EVM contracts; Solana mainnet program must be finalized (`upgrade_authority_address == None`) and sync script refuses upgradeable mainnet receipts; live UI inspects `ProgramData` and flags non-immutable programs; deterministic deploy scripts | `src/`, `solana/`, `DEPLOYMENT.md`, `web/scripts/sync-solana-deployment.mjs`, `web/src/solana/rpc.ts` |
@@ -462,8 +462,8 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 
 | Protocol requirement | Formal element | Verification result |
 | --- | --- | --- |
-| Market escrow solvency including pari-mutuel rounding dust | `MarketSolvency` + `ClaimMarketEscrow` + `RoundingDust` accounting | PASS on 62,474 states |
-| Bond vault solvency and per-party bounds | `BondVaultSolvency` + `ClaimProposerBond`/`ClaimChallengerBond` | PASS; Mutation C caught |
+| Market escrow solvency including pari-mutuel rounding dust | `MarketSolvency` + `ClaimMarketEscrow` + `RoundingDust` accounting | PASS on 52,178 states |
+| Bond vault solvency, non-monotonic `FakeCore` latch, and per-party bounds | `BondVaultSolvency` + `ClaimProposerBond`/`ClaimChallengerBond` + claimed-flag latch | PASS; Mutations C and E caught |
 | No optimistic proposal before lock/observation | `NoPrematureProposal` + `AcceptOrCloseBetting` setting `observationStart` | PASS; Mutation A caught |
 | Challenge window and resolution path integrity | `ChallengeWindowIntegrity` + `ResolveViaOptimistic` guards | PASS |
 | Non-empty settlement window for unchallenged proposals | `UnchallengedProposalResolvability` + `Propose` buffer guard | PASS; Mutation B caught |
@@ -481,7 +481,7 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
    * Clients recompute EIP-712 typed data and Solana canonical UTF-8 messages from chain/contract parameters and on-chain state before signing.
    * Every returned signature is verified locally against the expected signer set (including ERC-1271/ERC-6492 and Ed25519), and threshold/duplicate/stake rules are rechecked.
    * Proofs are validated against the referenced market (`core`/`pool` address, `marketId`, PDA, `created_slot`, outcome, deadlines) before submission.
-   * A malicious relay cannot forge signatures or change outcomes; it can only censor or delay, which is recoverable because all protocol paths are permissionless and permissionlessly claimable/closeable.
+   * A malicious relay cannot forge signatures or change outcomes; it can only censor or delay, which is recoverable because all settlement and timeout-void paths are permissionless, stakes and bonds are independently pull-claimable by each beneficiary, and rent accounts are closeable by their original rent payers (`payer` / `proposer`).
 2. **EIP-5792 wallet batching.** Wallet batch calls must not be treated as a substitute for protocol atomicity guarantees. Approvals should be exact and bounded; clients should verify all returned call IDs/receipts and the resulting on-chain state; batch ordering must not assume one call's effect before another unless the wallet guarantees atomic execution. EVM contracts independently enforce exact balance deltas, `nonReentrant`, state checks, and deadlines on each call.
 3. **Solana wSOL and transaction lifecycle.**
    * wSOL uses the Classic SPL Token native mint (`So11111111111111111111111111111111111111112`); Token-2022 accounts are rejected by the program.
@@ -498,9 +498,9 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 2. **Economic security.** Bond sizing, arbitrator incentives, and cost-of-attack are deployment/parameter choices, not formally proven here. Operators must choose `ProposerBond`/`ChallengerBond` and arbitration response times appropriate to the chain and market values.
 3. **Oracle and witness trust.** Chainlink/Pyth feed correctness, sequencer uptime feed behavior, and witness/arbitrator threshold honesty are trusted assumptions. Oracle outages are handled by deadlines and `triggerTimeoutVoid` refunds, but prolonged outage cannot be disproven by the protocol.
 4. **Token behavior.** EVM exact-deposit checks reject fee-on-transfer/rebasing tokens, and Solana rejects Token-2022. Tokens with external transfer restrictions or blacklists can still prevent a specific user from transferring to a recipient; pull-payment supports arbitrary non-zero recipients to mitigate recipient-side blacklists, but cannot override issuer-level freeze of the user's own accounts.
-5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `.cfg` are provided as a standard TLA+ specification matching the executable JS model. The CI gate executes the zero-dependency Node.js exhaustive checker; TLC/TLAPS was not executed in this environment. The two representations must be kept in lockstep (the JS script asserts audit/statechart consistency, and reviewers can run TLC independently).
-6. **v1.1 implementation parity.** At the Wave 1C baseline, the formal model is the normative coupled specification for the v1.1 optimistic resolver and Solana optimistic-vault semantics. Parallel EVM/Solana implementation workstreams must match these guards, claim semantics, and close/sweep behavior; any implementation divergence should be checked against the invariants and mutation tests here.
-7. **Unmodeled liveness under adversarial scheduling.** The model proves every reachable state has a finite path to `TerminalQuiescent` and no deadlocks; it does not prove that an adversary cannot delay termination indefinitely (standard fairness is not assumed). Users can always permissionlessly advance time, resolve/void, claim, and close.
+5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `.cfg` are provided as a standard TLA+ specification matching the executable JS model. Because Java/TLC (`tla2tools.jar`) is not preinstalled in the default developer/CI runtime, the CI gate executes `node formal/verify-statechart.mjs --check`, which both parses and validates `formal/OptimisticEscrow.tla` and `formal/OptimisticEscrow.cfg` (module syntax, comments, constants, operators, named actions, and `INVARIANT` entries) and exhaustively model-checks the identical finite state space (`52,178` states, `119,360` transitions, `5/5` negative mutations caught). Reviewers with Java 11+ and `tla2tools.jar` can also run `tlc2.TLC` directly on `formal/OptimisticEscrow.tla`.
+6. **v1.1 implementation parity.** The formal model reflects the shipped coupled semantics of `OpenBetCore`/`OpenBetPool`, `OptimisticBondResolver` (EVM), and `openbet-solana` (`Tags 20..=26`), including immediate post-window bond claims before market resolution, path-independent `ARBITRATED` bond distribution across `RESOLVER`/`MUTUAL`/`TIMEOUT_VOID`, and proposer-signed `CloseOptimisticState` dust sweep + rent recovery.
+7. **Unmodeled liveness under adversarial scheduling.** The model proves every reachable state has a finite path to `TerminalQuiescent` and no deadlocks; it does not prove that an adversary cannot delay termination indefinitely (standard fairness is not assumed). Users can always permissionlessly advance time, resolve/void, pull-claim their own stakes and bonds, and reclaim rent on accounts they funded.
 8. **Deployment and operational security.** Contract/program immutability, RPC integrity, key management, and upgrade-authority finalization depend on operational discipline and deployment receipt checks documented in `DEPLOYMENT.md`.
 
 ---
@@ -509,9 +509,9 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 
 - [x] `formal/OptimisticEscrow.tla` models Core/Pool escrow, `OptimisticBondResolver`, Solana vault dust/close, and terminal stutter with bounded constants.
 - [x] `formal/OptimisticEscrow.cfg` matches the executable model bounds and lists all safety invariants.
-- [x] Forward BFS checks 5 safety invariants on 100% of 62,474 reachable states (135,860 transitions including 3,872 terminal stutter self-loops, 131,988 non-stutter transitions).
+- [x] Forward BFS checks 5 safety invariants on 100% of 52,178 reachable states (119,360 transitions including 3,872 terminal stutter self-loops, 115,488 non-stutter transitions).
 - [x] Reverse BFS proves `AG EF TerminalQuiescent` over the complete reachable graph: 3,872 quiescent terminal states, 0 deadlocks, 0 unrecoverable states.
-- [x] Four negative mutation self-tests (A premature proposal, B zero settlement buffer, C double-claim on timeout refund, D dust-stranding close) each fail with a shortest concrete counterexample trace.
+- [x] Five negative mutation self-tests (A premature proposal, B zero settlement buffer, C double-claim on timeout refund, D dust-stranding close, E non-monotonic `FakeCore` reopen after early refund) each fail with a shortest concrete counterexample trace.
 - [x] `formal/statechart.mmd` is generated deterministically and matches the embedded Mermaid diagram in this document byte-for-byte.
-- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=62474 transitions=135860`) and `node formal/verify-statechart.mjs --check` exits `0`.
+- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=52178 transitions=119360`), `verify-statechart.mjs --check` validates `.tla`/`.cfg` syntax and parity, and `node formal/verify-statechart.mjs --check` exits `0`.
 - [x] Cross-layer threat matrix covers token hooks/fees, cross-contract/cross-cluster replay, ERC-1271/Ed25519 offset attacks, Chainlink cross-phase/sequencer checks, Pyth Full verification/crossing anchor, 1-lamport PDA pre-funding, Companion/Relay untrusted server re-verification, EIP-5792/wSOL atomic safety, and optimistic resolver/vault risks.
