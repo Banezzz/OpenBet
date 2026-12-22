@@ -8,6 +8,7 @@ import {
   verifySolanaProgram,
   type ResolvedSolanaDeployment,
 } from "../../config/solana";
+import { getSupportedSolanaMints, isSupportedSolanaMint } from "../../config/tokens";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
   buildSolanaMarketQuery,
@@ -328,6 +329,8 @@ export function SolanaPoolDesk() {
   );
 
   const parsedMint = parseSolanaPubkey(mintInput);
+  const supportedMints = getSupportedSolanaMints(activeCluster);
+  const mintSupported = parsedMint ? isSupportedSolanaMint(activeCluster, parsedMint) : true;
   const decimals =
     typeof mintState.decimals === "number" &&
     Number.isInteger(mintState.decimals) &&
@@ -418,9 +421,13 @@ export function SolanaPoolDesk() {
   });
 
   const mintError =
-    mintInput.trim() !== "" && parsedMint === null
-      ? dict.solana.tx.invalidPubkey
-      : null;
+    mintInput.trim() === ""
+      ? null
+      : parsedMint === null
+        ? dict.solana.tx.invalidPubkey
+        : !mintSupported
+          ? dict.errors.solana.UnsupportedMint
+          : null;
   const seedError =
     poolSeedInput.trim() !== "" && poolSeed === null ? dict.solana.tx.invalidSeed : null;
   const numOutcomesError =
@@ -448,6 +455,7 @@ export function SolanaPoolDesk() {
       poolSeed !== null &&
       poolPda !== null &&
       vaultPda !== null &&
+      mintSupported &&
       mintReady &&
       mintPubkey !== null &&
       mintDecimals !== null &&
@@ -778,12 +786,28 @@ export function SolanaPoolDesk() {
               />
               <button
                 type="button"
-                onClick={() => setMintInput(WSOL_MINT)}
-                title={WSOL_MINT}
+                onClick={() => setMintInput(supportedMints.sol)}
+                title={supportedMints.sol}
                 aria-label={dict.v11.useNativeSolLabel}
                 className={SMALL_BUTTON_CLASS}
               >
                 Native SOL (wSOL)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdc)}
+                title={supportedMints.usdc}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDC
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdt)}
+                title={supportedMints.usdt}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDT
               </button>
             </div>
           </Field>

@@ -928,6 +928,7 @@ export const zhCN: TranslationDictionary = {
     ResolveDeadlineNotReached: "尚未到达裁决截止时间。",
     SignatureExpired: "签名截止时间已过。",
     InvalidSignature: "所需签名者的签名无效。",
+    UnsupportedToken: "不支持该抵押代币：OpenBet（EVM）仅支持 ETH（WETH9）、USDC 与 USDT。",
     UnsupportedTokenTransfer: "不支持该代币：实际到账数量与请求入金数量不一致。",
     AlreadyClaimed: "该笔赔付已被领取。",
     NothingToClaim: "当前地址没有可领取的赔付。",
@@ -1049,6 +1050,7 @@ export const zhCN: TranslationDictionary = {
       SelfChallengeForbidden: "提议者不能挑战自己的乐观提议。",
       OptimisticNotFinalized: "乐观提议已被挑战或尚未最终确定。",
       OptimisticBondsUnclaimed: "关闭乐观状态前必须领取所有应付的乐观保证金权益。",
+      UnsupportedMint: "不支持该抵押代币：OpenBet（Solana）仅支持 SOL（wSOL）、USDC 与 USDT。",
     },
   },
 };

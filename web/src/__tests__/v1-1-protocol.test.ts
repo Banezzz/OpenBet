@@ -26,6 +26,16 @@ import {
 } from "../config/deployments";
 import { dictionaries, formatTemplate, type Locale, type TranslationDictionary } from "../i18n";
 import {
+  getSupportedEvmTokens,
+  getSupportedSolanaMints,
+  isSupportedEvmToken,
+  isSupportedSolanaMint,
+  SOLANA_USDC_DEVNET_MINT,
+  SOLANA_USDC_MAINNET_MINT,
+  SOLANA_USDT_DEVNET_MINT,
+  SOLANA_USDT_MAINNET_MINT,
+} from "../config/tokens";
+import {
   CANONICAL_WETH9_ADDRESSES,
   MAX_UINT128,
   MAX_TERMS_BYTES,
@@ -1302,9 +1312,11 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
       for (const key of expectedErrors) {
         expect(dict.errors[key].trim().length, `${locale}:${key}`).toBeGreaterThan(0);
       }
+      expect(dict.errors.UnsupportedToken.trim().length).toBeGreaterThan(0);
       expect(dict.errors.solana.InvalidOptimisticConfig.trim().length).toBeGreaterThan(0);
       expect(dict.errors.solana.OptimisticNotFinalized.trim().length).toBeGreaterThan(0);
       expect(dict.errors.solana.OptimisticBondsUnclaimed.trim().length).toBeGreaterThan(0);
+      expect(dict.errors.solana.UnsupportedMint.trim().length).toBeGreaterThan(0);
       expect(dict.resolvers.optimisticBond.status.NONE.trim().length).toBeGreaterThan(0);
       expect(dict.resolvers.optimisticBond.status.PROPOSED.trim().length).toBeGreaterThan(0);
       expect(dict.resolvers.optimisticBond.status.CHALLENGED.trim().length).toBeGreaterThan(0);
@@ -1319,5 +1331,35 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
       expect(dict.v11.discoverPythAction.trim().length).toBeGreaterThan(0);
       expect(dict.v11.noCounterLiquidityWarning.trim().length).toBeGreaterThan(0);
     }
+  });
+
+  it("enforces the strict {ETH/WETH9, USDC, USDT} and {SOL/wSOL, USDC, USDT} collateral allowlists", () => {
+    const baseSet = getSupportedEvmTokens(8453);
+    expect(baseSet.weth).toBe("0x4200000000000000000000000000000000000006");
+    expect(baseSet.usdc).toBe("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+    expect(baseSet.usdt).toBe("0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2");
+    expect(isSupportedEvmToken(8453, baseSet.weth)).toBe(true);
+    expect(isSupportedEvmToken(8453, baseSet.usdc)).toBe(true);
+    expect(isSupportedEvmToken(8453, baseSet.usdt)).toBe(true);
+    expect(isSupportedEvmToken(8453, "0x1111111111111111111111111111111111111111")).toBe(false);
+
+    const mainnetSol = getSupportedSolanaMints("mainnet-beta");
+    expect(mainnetSol).toEqual({
+      sol: "So11111111111111111111111111111111111111112",
+      usdc: SOLANA_USDC_MAINNET_MINT,
+      usdt: SOLANA_USDT_MAINNET_MINT,
+    });
+    expect(isSupportedSolanaMint("mainnet-beta", mainnetSol.sol)).toBe(true);
+    expect(isSupportedSolanaMint("mainnet-beta", mainnetSol.usdc)).toBe(true);
+    expect(isSupportedSolanaMint("mainnet-beta", mainnetSol.usdt)).toBe(true);
+    expect(isSupportedSolanaMint("mainnet-beta", SOLANA_USDC_DEVNET_MINT)).toBe(false);
+    expect(isSupportedSolanaMint("mainnet-beta", "11111111111111111111111111111111")).toBe(false);
+
+    const devnetSol = getSupportedSolanaMints("devnet");
+    expect(devnetSol.usdc).toBe(SOLANA_USDC_DEVNET_MINT);
+    expect(devnetSol.usdt).toBe(SOLANA_USDT_DEVNET_MINT);
+    expect(isSupportedSolanaMint("devnet", SOLANA_USDC_DEVNET_MINT)).toBe(true);
+    expect(isSupportedSolanaMint("devnet", SOLANA_USDT_DEVNET_MINT)).toBe(true);
+    expect(isSupportedSolanaMint("devnet", "11111111111111111111111111111111")).toBe(false);
   });
 });

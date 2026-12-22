@@ -98,7 +98,7 @@ export const MIN_OPTIMISTIC_CHALLENGE_WINDOW = 3_600n;
 export const MIN_OPTIMISTIC_SETTLEMENT_BUFFER = 3_600n;
 const MAX_U64 = (1n << 64n) - 1n;
 
-/** `OpenBetSolanaError::ProgramError::Custom(code)` names, indexed by code 0..=45. */
+/** `OpenBetSolanaError::ProgramError::Custom(code)` names, indexed by code 0..=46. */
 export const OPENBET_SOLANA_ERROR_NAMES = [
   "ZeroAddress",
   "ZeroAmount",
@@ -146,6 +146,7 @@ export const OPENBET_SOLANA_ERROR_NAMES = [
   "SelfChallengeForbidden",
   "OptimisticNotFinalized",
   "OptimisticBondsUnclaimed",
+  "UnsupportedMint",
 ] as const;
 
 export type OpenBetSolanaErrorName = (typeof OPENBET_SOLANA_ERROR_NAMES)[number];

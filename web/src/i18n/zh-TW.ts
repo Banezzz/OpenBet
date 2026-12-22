@@ -928,6 +928,7 @@ export const zhTW: TranslationDictionary = {
     ResolveDeadlineNotReached: "尚未到達裁決截止時間。",
     SignatureExpired: "簽章截止時間已過。",
     InvalidSignature: "所需簽署者的簽章無效。",
+    UnsupportedToken: "不支援此抵押代幣：OpenBet（EVM）僅支援 ETH（WETH9）、USDC 與 USDT。",
     UnsupportedTokenTransfer: "不支援此代幣：實際到帳數量與請求入金數量不一致。",
     AlreadyClaimed: "該筆賠付已被領取。",
     NothingToClaim: "目前地址沒有可領取的賠付。",
@@ -1049,6 +1050,7 @@ export const zhTW: TranslationDictionary = {
       SelfChallengeForbidden: "提議者不能挑戰自己的樂觀提議。",
       OptimisticNotFinalized: "樂觀提議已被挑戰或尚未最終確定。",
       OptimisticBondsUnclaimed: "關閉樂觀狀態前必須領取所有應付的樂觀保證金權益。",
+      UnsupportedMint: "不支援此抵押代幣：OpenBet（Solana）僅支援 SOL（wSOL）、USDC 與 USDT。",
     },
   },
 };

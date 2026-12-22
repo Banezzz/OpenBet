@@ -3195,8 +3195,8 @@ describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
 });
 
 describe("OpenBet custom error table", () => {
-  it("maps codes 0..=45 to their exact variant names", () => {
-    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(46);
+  it("maps codes 0..=46 to their exact variant names", () => {
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(47);
     expect(getOpenBetSolanaErrorName(0)).toBe("ZeroAddress");
     expect(getOpenBetSolanaErrorName(14)).toBe("CasStakeMismatch");
     expect(getOpenBetSolanaErrorName(19)).toBe("UnsupportedTokenProgram");
@@ -3210,7 +3210,8 @@ describe("OpenBet custom error table", () => {
     expect(getOpenBetSolanaErrorName(43)).toBe("SelfChallengeForbidden");
     expect(getOpenBetSolanaErrorName(44)).toBe("OptimisticNotFinalized");
     expect(getOpenBetSolanaErrorName(45)).toBe("OptimisticBondsUnclaimed");
-    expect(getOpenBetSolanaErrorName(46)).toBeNull();
+    expect(getOpenBetSolanaErrorName(46)).toBe("UnsupportedMint");
+    expect(getOpenBetSolanaErrorName(47)).toBeNull();
     expect(getOpenBetSolanaErrorName(-1)).toBeNull();
     expect(
       decodeSolanaOpenBetError({ InstructionError: [0, { Custom: 39 }] }, enDictionary),
@@ -3507,6 +3508,29 @@ describe("SolanaRpcClient", () => {
     expect(await client.getClockUnixTimestamp()).toBe(1_760_000_123n);
     expect(calls[0].params[0]).toBe(SYSVAR_CLOCK_ID);
     expect((calls[0].params[1] as { encoding: string }).encoding).toBe("base64");
+
+    // Browser WebIDL Window.fetch regression guard: calling `window.fetch` with
+    // `this === SolanaRpcClient` throws `TypeError: Illegal invocation` in Chromium.
+    const webIdlFetch = function (this: unknown) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              context: { slot: 1 },
+              value: { data: b64(clock), executable: false, lamports: 1, owner: SYS_PROGRAM_ID, rentEpoch: 0 },
+            },
+          }),
+          { status: 200 },
+        ),
+      );
+    } as unknown as typeof fetch;
+    const browserClient = new SolanaRpcClient({ url: "http://127.0.0.1:8899", fetch: webIdlFetch });
+    expect(await browserClient.getClockUnixTimestamp()).toBe(1_760_000_123n);
   });
 
   function upgradeableProgramAccounts(options: { authority: string | null }): Record<string, Uint8Array> {

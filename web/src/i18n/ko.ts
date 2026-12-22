@@ -964,6 +964,7 @@ export const ko: TranslationDictionary = {
     ResolveDeadlineNotReached: "아직 정산 마감 시간에 도달하지 않았습니다.",
     SignatureExpired: "서명 마감 시간이 만료되었습니다.",
     InvalidSignature: "필요한 서명자의 서명이 유효하지 않습니다.",
+    UnsupportedToken: "지원되지 않는 담보 토큰입니다. EVM OpenBet은 ETH(WETH9), USDC, USDT만 지원합니다.",
     UnsupportedTokenTransfer:
       "지원되지 않는 토큰입니다. 실제 입금 수량이 요청 수량과 일치하지 않았습니다.",
     AlreadyClaimed: "이 지급금은 이미 청구되었습니다.",
@@ -1097,6 +1098,7 @@ export const ko: TranslationDictionary = {
       SelfChallengeForbidden: "제안자는 자신의 낙관적 제안에 챌린지할 수 없습니다.",
       OptimisticNotFinalized: "낙관적 제안이 챌린지 중이거나 아직 확정되지 않았습니다.",
       OptimisticBondsUnclaimed: "낙관적 상태를 닫기 전에 지급해야 할 모든 본드 권리를 청구해야 합니다.",
+      UnsupportedMint: "지원되지 않는 담보 민트입니다. Solana OpenBet은 SOL(wSOL), USDC, USDT만 지원합니다.",
     },
   },
 };

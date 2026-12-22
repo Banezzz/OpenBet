@@ -8,6 +8,7 @@ import {
   resolveSolanaDeployment,
   verifySolanaProgram,
 } from "../../config/solana";
+import { getSupportedSolanaMints, isSupportedSolanaMint } from "../../config/tokens";
 import { formatTemplate } from "../../i18n";
 import {
   buildSolanaMarketQuery,
@@ -193,6 +194,8 @@ export function SolanaCoreDesk() {
   }, [resolverState.feedId]);
 
   const parsedMint = mintState.parsedMint ?? parseSolanaPubkey(mintInput);
+  const supportedMints = getSupportedSolanaMints(activeCluster);
+  const mintSupported = parsedMint ? isSupportedSolanaMint(activeCluster, parsedMint) : true;
   const nativeSolSelected = isNativeSolMint(parsedMint);
   const useNativeSolForFunding = nativeSolSelected && useNativeSol;
   const liveDecimals =
@@ -396,6 +399,7 @@ export function SolanaCoreDesk() {
     programId &&
       makerPubkey &&
       parsedMint &&
+      mintSupported &&
       !mintState.isLoading &&
       liveDecimals !== null &&
       mintMatchesInput &&
@@ -619,9 +623,13 @@ export function SolanaCoreDesk() {
             label={dict.solana.desks.common.mintLabel}
             hint={dict.solana.desks.common.mintHint}
             error={
-              mintInput.trim() !== "" && parsedMint === null
-                ? dict.solana.tx.invalidPubkey
-                : undefined
+              mintInput.trim() === ""
+                ? undefined
+                : parsedMint === null
+                  ? dict.solana.tx.invalidPubkey
+                  : !mintSupported
+                    ? dict.errors.solana.UnsupportedMint
+                    : undefined
             }
           >
             <div className="flex flex-wrap items-center gap-2">
@@ -635,12 +643,31 @@ export function SolanaCoreDesk() {
               />
               <button
                 type="button"
-                onClick={() => setMintInput(WSOL_MINT)}
-                title={WSOL_MINT}
+                onClick={() => {
+                  setMintInput(supportedMints.sol);
+                  setUseNativeSol(true);
+                }}
+                title={supportedMints.sol}
                 aria-label={dict.v11.useNativeSolLabel}
                 className={SMALL_BUTTON_CLASS}
               >
                 Native SOL (wSOL)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdc)}
+                title={supportedMints.usdc}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDC
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdt)}
+                title={supportedMints.usdt}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDT
               </button>
             </div>
           </Field>

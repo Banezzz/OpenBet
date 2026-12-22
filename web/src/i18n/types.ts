@@ -41,6 +41,7 @@ export interface ErrorMessages {
   ResolveDeadlineNotReached: string;
   SignatureExpired: string;
   InvalidSignature: string;
+  UnsupportedToken: string;
   UnsupportedTokenTransfer: string;
   AlreadyClaimed: string;
   NothingToClaim: string;
@@ -186,6 +187,7 @@ export interface SolanaErrorMessages {
   SelfChallengeForbidden: string;
   OptimisticNotFinalized: string;
   OptimisticBondsUnclaimed: string;
+  UnsupportedMint: string;
 }
 
 export interface SolanaMessages {

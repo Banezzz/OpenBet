@@ -7,6 +7,7 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
+import { getSupportedEvmTokens, isSupportedEvmToken } from "../config/tokens";
 import { formatTemplate } from "../i18n";
 import {
   buildMarketQuery,
@@ -18,7 +19,6 @@ import {
 } from "../lib";
 import {
   detectEvmBatchCapabilities,
-  getCanonicalWeth9Address,
   type Eip1193RequestFn,
 } from "../lib/evm-batch";
 import {
@@ -179,7 +179,10 @@ export function PoolDesk() {
   );
   const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
-  const weth9Address = getCanonicalWeth9Address(activeChainId, resolvedDeployment);
+  const supportedTokens = getSupportedEvmTokens(activeChainId, resolvedDeployment);
+  const tokenSupported = tokenAddress
+    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment)
+    : true;
 
   const maxStakePerUser =
     decimals !== null && maxStakeInput.trim() !== ""
@@ -228,9 +231,15 @@ export function PoolDesk() {
   }, [termsPayload]);
 
   const tokenError =
-    tokenInput.trim() !== "" && (!tokenAddress || tokenInfo.isError)
-      ? dict.common.invalidInput
-      : null;
+    tokenInput.trim() === ""
+      ? null
+      : !tokenAddress
+        ? dict.common.invalidInput
+        : !tokenSupported
+          ? dict.errors.UnsupportedToken
+          : tokenInfo.isError
+            ? dict.common.invalidInput
+            : null;
   const maxStakeError =
     maxStakeInput.trim() === ""
       ? dict.common.invalidInput
@@ -256,6 +265,7 @@ export function PoolDesk() {
       walletClient &&
       !walletChainMismatch &&
       tokenAddress &&
+      tokenSupported &&
       decimals !== null &&
       tokenReady &&
       !tokenInfo.isLoading &&
@@ -529,33 +539,33 @@ export function PoolDesk() {
               />
             </Field>
             <div className="space-y-2">
-              {samples?.usdc || samples?.weth || weth9Address ? (
+              {supportedTokens.weth || supportedTokens.usdc || supportedTokens.usdt ? (
                 <div className="flex flex-wrap gap-2">
-                  {samples?.usdc ? (
+                  {supportedTokens.weth ? (
                     <button
                       type="button"
-                      onClick={() => setTokenInput(samples.usdc ?? "")}
+                      onClick={() => setTokenInput(supportedTokens.weth ?? "")}
                       className={SMALL_BUTTON_CLASS}
                     >
-                      {`mUSDC · ${samples.usdc.slice(0, 6)}…${samples.usdc.slice(-4)}`}
+                      {`${supportedTokens.isLocalMocks ? "WETH9" : "ETH (WETH9)"} · ${supportedTokens.weth.slice(0, 6)}…${supportedTokens.weth.slice(-4)}`}
                     </button>
                   ) : null}
-                  {samples?.weth ? (
+                  {supportedTokens.usdc ? (
                     <button
                       type="button"
-                      onClick={() => setTokenInput(samples.weth ?? "")}
+                      onClick={() => setTokenInput(supportedTokens.usdc ?? "")}
                       className={SMALL_BUTTON_CLASS}
                     >
-                      {`mWETH · ${samples.weth.slice(0, 6)}…${samples.weth.slice(-4)}`}
+                      {`${supportedTokens.isLocalMocks ? "mUSDC" : "USDC"} · ${supportedTokens.usdc.slice(0, 6)}…${supportedTokens.usdc.slice(-4)}`}
                     </button>
                   ) : null}
-                  {weth9Address ? (
+                  {supportedTokens.usdt ? (
                     <button
                       type="button"
-                      onClick={() => setTokenInput(weth9Address)}
+                      onClick={() => setTokenInput(supportedTokens.usdt ?? "")}
                       className={SMALL_BUTTON_CLASS}
                     >
-                      {`WETH9 · ${weth9Address.slice(0, 6)}…${weth9Address.slice(-4)}`}
+                      {`${supportedTokens.isLocalMocks ? "mUSDT" : "USDT"} · ${supportedTokens.usdt.slice(0, 6)}…${supportedTokens.usdt.slice(-4)}`}
                     </button>
                   ) : null}
                 </div>

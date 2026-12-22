@@ -966,6 +966,7 @@ export const en: TranslationDictionary = {
     ResolveDeadlineNotReached: "The resolve deadline has not been reached yet.",
     SignatureExpired: "The signature deadline has expired.",
     InvalidSignature: "The signature is invalid for the required signer.",
+    UnsupportedToken: "Unsupported collateral token: OpenBet on EVM only accepts ETH (WETH9), USDC, and USDT.",
     UnsupportedTokenTransfer: "This token is unsupported: the received amount did not match the requested deposit.",
     AlreadyClaimed: "This payout has already been claimed.",
     NothingToClaim: "There is no payout available for this address.",
@@ -1087,6 +1088,7 @@ export const en: TranslationDictionary = {
       SelfChallengeForbidden: "A proposer cannot challenge their own optimistic proposal.",
       OptimisticNotFinalized: "The optimistic proposal is challenged or not finalized yet.",
       OptimisticBondsUnclaimed: "All owed optimistic bond entitlements must be claimed before closing the optimistic state.",
+      UnsupportedMint: "Unsupported collateral mint: OpenBet on Solana only accepts SOL (wSOL), USDC, and USDT.",
     },
   },
 };

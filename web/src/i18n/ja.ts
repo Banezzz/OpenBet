@@ -968,6 +968,7 @@ export const ja: TranslationDictionary = {
     ResolveDeadlineNotReached: "まだ決済締切に達していません。",
     SignatureExpired: "署名締切が切れています。",
     InvalidSignature: "必要な署名者の署名が無効です。",
+    UnsupportedToken: "非対応の担保トークンです。EVM 版 OpenBet は ETH（WETH9）、USDC、USDT のみ対応しています。",
     UnsupportedTokenTransfer:
       "このトークンは非対応です。実際の入金額が要求額と一致しませんでした。",
     AlreadyClaimed: "この払い出しはすでにクレーム済みです。",
@@ -1102,6 +1103,7 @@ export const ja: TranslationDictionary = {
       SelfChallengeForbidden: "提案者は自分のオプティミスティック提案にチャレンジできません。",
       OptimisticNotFinalized: "オプティミスティック提案はチャレンジ中か、まだ確定していません。",
       OptimisticBondsUnclaimed: "オプティミスティック状態を閉じる前に、負っているすべてのボンド権利をクレームする必要があります。",
+      UnsupportedMint: "非対応の担保ミントです。Solana 版 OpenBet は SOL（wSOL）、USDC、USDT のみ対応しています。",
     },
   },
 };
