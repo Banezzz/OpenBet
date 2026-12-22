@@ -37,6 +37,8 @@ SO_PATH=""
 SO_PATH_REQUESTED=0
 FINALIZE=0
 REFRESH_RECEIPT=0
+REFRESH_PROGRAM_ID=""
+REFRESH_DEPLOYMENT_SIGNATURE=""
 
 usage() {
   cat <<'EOF'
@@ -61,9 +63,16 @@ Options:
                              clears the upgrade authority so ProgramData is immutable
   --refresh-receipt          Refresh an existing RECEIPT_PATH JSON from live on-chain
                              state (ProgramData + getGenesisHash) without deploying,
-                             then run sync-solana-deployment.mjs. Requires --cluster and
-                             an existing receipt; does not require --program-keypair,
+                             then run sync-solana-deployment.mjs. Requires --cluster;
+                             when RECEIPT_PATH does not exist yet, pass --program-id,
+                             --deployment-signature, and --so to bootstrap it after an
+                             interrupted deploy. Does not require --program-keypair,
                              cargo build-sbf, or solana program deploy.
+  --program-id <pubkey>      With --refresh-receipt when RECEIPT_PATH does not exist:
+                             program id used to bootstrap the receipt
+  --deployment-signature <sig>
+                             With --refresh-receipt when RECEIPT_PATH does not exist:
+                             deployment signature used to bootstrap the receipt
   -h, --help                 Show this help
 
 Environment:
@@ -133,6 +142,24 @@ while [ "$#" -gt 0 ]; do
     --so=*)
       SO_PATH="${1#*=}"
       SO_PATH_REQUESTED=1
+      shift
+      ;;
+    --program-id)
+      require_value "$@"
+      REFRESH_PROGRAM_ID="$2"
+      shift 2
+      ;;
+    --program-id=*)
+      REFRESH_PROGRAM_ID="${1#*=}"
+      shift
+      ;;
+    --deployment-signature)
+      require_value "$@"
+      REFRESH_DEPLOYMENT_SIGNATURE="$2"
+      shift 2
+      ;;
+    --deployment-signature=*)
+      REFRESH_DEPLOYMENT_SIGNATURE="${1#*=}"
       shift
       ;;
     --final)
@@ -237,6 +264,22 @@ json_eval() {
   ' "$1"
 }
 
+redact_rpc_url() {
+  # Strips credentials, query strings, fragments, and non-root path segments
+  # before an RPC URL is ever written to stdout/stderr.
+  "$NODE_BIN" -e '
+    const raw = process.argv[1] ?? "";
+    try {
+      const url = new URL(raw);
+      if (!url.protocol || !url.host) throw new Error("not a hierarchical URL");
+      const path = url.pathname && url.pathname !== "/" ? "/<redacted>" : "";
+      process.stdout.write(`${url.protocol}//${url.host}${path}`);
+    } catch {
+      process.stdout.write(raw.replace(/[?#].*$/, ""));
+    }
+  ' "$1"
+}
+
 rpc_call() {
   # $1: JSON-RPC method, $2: params array JSON. Prints the raw JSON response.
   local method="$1"
@@ -245,7 +288,7 @@ rpc_call() {
   payload="$("$NODE_BIN" -e 'process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: process.argv[1], params: JSON.parse(process.argv[2]) }))' "$method" "$params_json")"
   if command -v curl >/dev/null 2>&1; then
     response="$(curl -fsS --max-time 60 -H "Content-Type: application/json" -d "$payload" "$RPC_URL")" \
-      || die "JSON-RPC $method request failed for $RPC_URL"
+      || die "JSON-RPC $method request failed for $(redact_rpc_url "$RPC_URL")"
   else
     response="$("$NODE_BIN" -e '
       const [url, body] = process.argv.slice(1);
@@ -255,11 +298,31 @@ rpc_call() {
           process.stdout.write(await r.text());
         })
         .catch((e) => { console.error(e.message); process.exit(1); });
-    ' "$RPC_URL" "$payload")" || die "JSON-RPC $method request failed for $RPC_URL"
+    ' "$RPC_URL" "$payload")" || die "JSON-RPC $method request failed for $(redact_rpc_url "$RPC_URL")"
   fi
   if [ "$(printf '%s' "$response" | json_eval 'data && data.error ? "error" : "ok"')" != "ok" ]; then
     die "JSON-RPC $method returned an error: $response"
   fi
+  printf '%s' "$response"
+}
+
+rpc_get_account_info_confirmed() {
+  # $1: account pubkey. Uses `confirmed` commitment because a fresh deploy is
+  # visible at confirmed while finalized lags behind, and retries `value: null`
+  # up to 5 times before returning the last (null) response.
+  local pubkey="$1"
+  local attempt response has_value
+  for attempt in 1 2 3 4 5 6; do
+    response="$(rpc_call getAccountInfo "[\"$pubkey\", {\"encoding\": \"base64\", \"commitment\": \"confirmed\"}]")"
+    has_value="$(printf '%s' "$response" | json_eval 'data?.result?.value !== null && data?.result?.value !== undefined ? "true" : "false"')"
+    if [ "$has_value" = "true" ]; then
+      printf '%s' "$response"
+      return 0
+    fi
+    if [ "$attempt" -lt 6 ]; then
+      sleep 1
+    fi
+  done
   printf '%s' "$response"
 }
 
@@ -412,17 +475,17 @@ check_genesis_binding() {
   case "$CLUSTER" in
     mainnet-beta)
       if [ "$genesis" != "$MAINNET_BETA_GENESIS_HASH" ]; then
-        die "mainnet-beta receipt genesisHash must equal $MAINNET_BETA_GENESIS_HASH (getGenesisHash returned $genesis for $RPC_URL)"
+        die "mainnet-beta receipt genesisHash must equal $MAINNET_BETA_GENESIS_HASH (getGenesisHash returned $genesis for $(redact_rpc_url "$RPC_URL"))"
       fi
       ;;
     devnet)
       if [ "$genesis" != "$DEVNET_GENESIS_HASH" ]; then
-        die "devnet receipt genesisHash must equal $DEVNET_GENESIS_HASH (getGenesisHash returned $genesis for $RPC_URL)"
+        die "devnet receipt genesisHash must equal $DEVNET_GENESIS_HASH (getGenesisHash returned $genesis for $(redact_rpc_url "$RPC_URL"))"
       fi
       ;;
     localnet)
       if [ "$genesis" = "$MAINNET_BETA_GENESIS_HASH" ] || [ "$genesis" = "$DEVNET_GENESIS_HASH" ]; then
-        die "localnet genesisHash must not equal a public cluster genesis hash (getGenesisHash returned $genesis for $RPC_URL); refusing to mislabel mainnet-beta/devnet as localnet"
+        die "localnet genesisHash must not equal a public cluster genesis hash (getGenesisHash returned $genesis for $(redact_rpc_url "$RPC_URL")); refusing to mislabel mainnet-beta/devnet as localnet"
       fi
       ;;
   esac
@@ -434,7 +497,7 @@ check_genesis_binding() {
 # be empty in --refresh-receipt mode) is only a fallback.
 verify_onchain_program() {
   GENESIS_HASH="$(rpc_call getGenesisHash '[]' | json_eval 'data?.result ?? ""')"
-  [ -n "$GENESIS_HASH" ] || die "getGenesisHash returned an empty result for $RPC_URL"
+  [ -n "$GENESIS_HASH" ] || die "getGenesisHash returned an empty result for $(redact_rpc_url "$RPC_URL")"
   check_genesis_binding "$GENESIS_HASH"
 
   local show_authority=""
@@ -449,7 +512,7 @@ verify_onchain_program() {
   fi
 
   local account_json account_summary account_space onchain_pd_addr
-  account_json="$(rpc_call getAccountInfo "[\"$PROGRAM_ID\", {\"encoding\": \"base64\"}]")"
+  account_json="$(rpc_get_account_info_confirmed "$PROGRAM_ID")"
   account_summary="$(printf '%s' "$account_json" | decode_program_account_json)"
   local account_executable
   account_executable="$(printf '%s' "$account_summary" | json_eval 'data?.executable === true ? "true" : "false"')"
@@ -467,7 +530,7 @@ verify_onchain_program() {
   fi
   if [ -n "$pd_addr" ]; then
     local pd_json pd_summary pd_exists pd_error pd_state_tag pd_slot pd_authority pd_data_len
-    pd_json="$(rpc_call getAccountInfo "[\"$pd_addr\", {\"encoding\": \"base64\"}]")"
+    pd_json="$(rpc_get_account_info_confirmed "$pd_addr")"
     pd_summary="$(printf '%s' "$pd_json" | decode_program_data_json)"
     pd_exists="$(printf '%s' "$pd_summary" | json_eval 'data?.exists === true ? "true" : "false"')"
     if [ "$pd_exists" = "true" ]; then
@@ -538,27 +601,37 @@ RECEIPT_PATH="${RECEIPT_PATH:-$REPO_ROOT/solana/target/deploy/receipt-${CLUSTER}
 
 if [ "$REFRESH_RECEIPT" -eq 1 ]; then
   # -------------------------------------------------------------------------
-  # Refresh an existing receipt from live on-chain state (no deploy/build).
+  # Refresh an existing receipt (or bootstrap one from explicit deploy flags)
+  # from live on-chain state (no deploy/build).
   # -------------------------------------------------------------------------
-  if [ ! -f "$RECEIPT_PATH" ]; then
-    die "--refresh-receipt requires an existing receipt file: $RECEIPT_PATH"
-  fi
-  EXISTING_RECEIPT_JSON="$(cat "$RECEIPT_PATH")"
-  PROGRAM_ID="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.programId === "string" ? data.programId : ""')"
-  DEPLOY_SIGNATURE="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.deploymentSignature === "string" ? data.deploymentSignature : ""')"
-  BINARY_SHA256="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.binarySha256 === "string" ? data.binarySha256 : ""')"
-  DEPLOYED_AT="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.deployedAt === "string" ? data.deployedAt : ""')"
-  EXISTING_CLUSTER="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.cluster === "string" ? data.cluster : ""')"
+  if [ -f "$RECEIPT_PATH" ]; then
+    EXISTING_RECEIPT_JSON="$(cat "$RECEIPT_PATH")"
+    PROGRAM_ID="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.programId === "string" ? data.programId : ""')"
+    DEPLOY_SIGNATURE="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.deploymentSignature === "string" ? data.deploymentSignature : ""')"
+    BINARY_SHA256="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.binarySha256 === "string" ? data.binarySha256 : ""')"
+    DEPLOYED_AT="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.deployedAt === "string" ? data.deployedAt : ""')"
+    EXISTING_CLUSTER="$(printf '%s' "$EXISTING_RECEIPT_JSON" | json_eval 'typeof data?.cluster === "string" ? data.cluster : ""')"
 
-  [ -n "$PROGRAM_ID" ] || die "existing receipt $RECEIPT_PATH is missing programId"
+    [ -n "$PROGRAM_ID" ] || die "existing receipt $RECEIPT_PATH is missing programId"
+    [ -n "$DEPLOY_SIGNATURE" ] || die "existing receipt $RECEIPT_PATH is missing deploymentSignature"
+    if [ -n "$EXISTING_CLUSTER" ] && [ "$EXISTING_CLUSTER" != "$CLUSTER" ]; then
+      die "cluster mismatch: --cluster $CLUSTER but existing receipt $RECEIPT_PATH says $EXISTING_CLUSTER"
+    fi
+  else
+    if [ -z "$REFRESH_PROGRAM_ID" ] && [ -z "$REFRESH_DEPLOYMENT_SIGNATURE" ] && [ "$SO_PATH_REQUESTED" -ne 1 ]; then
+      die "--refresh-receipt requires an existing receipt file: $RECEIPT_PATH (or pass --program-id, --deployment-signature, and --so to bootstrap one after an interrupted deploy)"
+    fi
+    [ -n "$REFRESH_PROGRAM_ID" ] || die "--refresh-receipt without an existing receipt requires --program-id <PUBKEY>"
+    [ -n "$REFRESH_DEPLOYMENT_SIGNATURE" ] || die "--refresh-receipt without an existing receipt requires --deployment-signature <SIG>"
+    [ "$SO_PATH_REQUESTED" -eq 1 ] || die "--refresh-receipt without an existing receipt requires --so <path> to compute binarySha256"
+    PROGRAM_ID="$REFRESH_PROGRAM_ID"
+    DEPLOY_SIGNATURE="$REFRESH_DEPLOYMENT_SIGNATURE"
+    BINARY_SHA256=""
+    DEPLOYED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  fi
+
   if [ "$PROGRAM_ID" = "11111111111111111111111111111111" ]; then
     die "refusing to refresh a receipt whose programId is the System Program id"
-  fi
-  [ -n "$DEPLOY_SIGNATURE" ] || die "existing receipt $RECEIPT_PATH is missing deploymentSignature"
-  [ -n "$BINARY_SHA256" ] || die "existing receipt $RECEIPT_PATH is missing binarySha256"
-  [ -n "$DEPLOYED_AT" ] || die "existing receipt $RECEIPT_PATH is missing deployedAt"
-  if [ -n "$EXISTING_CLUSTER" ] && [ "$EXISTING_CLUSTER" != "$CLUSTER" ]; then
-    die "cluster mismatch: --cluster $CLUSTER but existing receipt $RECEIPT_PATH says $EXISTING_CLUSTER"
   fi
 
   if [ "$SO_PATH_REQUESTED" -eq 1 ]; then
@@ -566,6 +639,9 @@ if [ "$REFRESH_RECEIPT" -eq 1 ]; then
     [ -f "$SO_PATH" ] || die "SBF artifact not found: $SO_PATH (--refresh-receipt --so expects an existing file)"
     BINARY_SHA256="$(sha256_of_file "$SO_PATH")"
   fi
+
+  [ -n "$BINARY_SHA256" ] || die "receipt is missing binarySha256 (pass --so <path> to compute it)"
+  [ -n "$DEPLOYED_AT" ] || die "receipt is missing deployedAt"
 
   SHOW_JSON=""
   if command -v "$SOLANA_BIN" >/dev/null 2>&1; then
@@ -651,14 +727,15 @@ else
   # pointing `--cluster mainnet-beta --final` at a devnet RPC must abort before
   # the finalized program keypair is irreversibly deployed.
   PREFLIGHT_GENESIS="$(rpc_call getGenesisHash '[]' | json_eval 'data?.result ?? ""')"
-  [ -n "$PREFLIGHT_GENESIS" ] || die "getGenesisHash returned an empty result for $RPC_URL"
+  [ -n "$PREFLIGHT_GENESIS" ] || die "getGenesisHash returned an empty result for $(redact_rpc_url "$RPC_URL")"
   check_genesis_binding "$PREFLIGHT_GENESIS"
 
-  echo "deploy-solana: deploying $SO_PATH to $CLUSTER ($RPC_URL)"
+  echo "deploy-solana: deploying $SO_PATH to $CLUSTER ($(redact_rpc_url "$RPC_URL"))"
   DEPLOY_JSON="$("$SOLANA_BIN" "${DEPLOY_ARGS[@]}")"
 
   PROGRAM_ID="$(printf '%s' "$DEPLOY_JSON" | json_eval 'data?.programId ?? (Array.isArray(data) ? data[0]?.programId : "") ?? ""')"
   DEPLOY_SIGNATURE="$(printf '%s' "$DEPLOY_JSON" | json_eval 'data?.signature ?? (Array.isArray(data) ? data[0]?.signature : "") ?? ""')"
+  echo "deploy-solana: deployed programId=$PROGRAM_ID signature=$DEPLOY_SIGNATURE"
 
   [ -n "$PROGRAM_ID" ] || die "solana program deploy did not return a programId (output: $DEPLOY_JSON)"
   if [ "$PROGRAM_ID" != "$KEYPAIR_PUBKEY" ]; then
@@ -697,8 +774,8 @@ SYNC_STATUS=0
 if [ "$SYNC_STATUS" -ne 0 ]; then
   echo "deploy-solana: receipt written to $RECEIPT_PATH but sync-solana-deployment failed (exit $SYNC_STATUS)." >&2
   if [ "$CLUSTER" = "mainnet-beta" ] && [ -n "$UPGRADE_AUTHORITY" ]; then
-    echo "deploy-solana: finalize with: solana program set-upgrade-authority $PROGRAM_ID --final --url $RPC_URL" >&2
-    echo "deploy-solana: then refresh the receipt and sync with: ./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url \"$RPC_URL\"" >&2
+    echo "deploy-solana: finalize with: solana program set-upgrade-authority $PROGRAM_ID --final --url \"\$RPC_URL\"" >&2
+    echo "deploy-solana: then refresh the receipt and sync with: ./solana/scripts/deploy-solana.sh --cluster mainnet-beta --refresh-receipt --rpc-url \"\$RPC_URL\"" >&2
   fi
   exit "$SYNC_STATUS"
 fi

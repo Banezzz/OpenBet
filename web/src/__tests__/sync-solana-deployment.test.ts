@@ -381,6 +381,79 @@ describe("sync-solana-deployment", () => {
     ).toThrow(/Cross-cluster programId reuse forbidden/);
   });
 
+  it("rejects mismatched registry cluster keys and normalized padded programId reuse", () => {
+    const devnetEntry = buildSolanaDeploymentEntry({
+      receipt: makeReceipt("devnet"),
+      updatedAt: "2026-02-01T00:00:00.000Z",
+    });
+    const localnetEntry = buildSolanaDeploymentEntry({
+      receipt: makeReceipt("localnet"),
+      updatedAt: "2026-02-02T00:00:00.000Z",
+    });
+
+    expect(() =>
+      mergeSolanaDeploymentRegistry(
+        {
+          devnet: {
+            ...devnetEntry,
+            cluster: "localnet",
+          },
+        },
+        "localnet",
+        localnetEntry,
+      ),
+    ).toThrow(/cluster mismatch/i);
+
+    const paddedDevnet = {
+      ...devnetEntry,
+      programId: ` ${PROGRAM_BY_CLUSTER.devnet} `,
+    };
+    expect(() =>
+      mergeSolanaDeploymentRegistry({ devnet: paddedDevnet }, "localnet", {
+        ...localnetEntry,
+        programId: PROGRAM_BY_CLUSTER.devnet,
+      }),
+    ).toThrow(/Cross-cluster programId reuse forbidden/);
+
+    const duplicateMainnet = {
+      ...devnetEntry,
+      cluster: "mainnet-beta",
+      genesisHash: GENESIS_HASHES["mainnet-beta"],
+    };
+    expect(() =>
+      mergeSolanaDeploymentRegistry(
+        { devnet: paddedDevnet, "mainnet-beta": duplicateMainnet },
+        "localnet",
+        localnetEntry,
+      ),
+    ).toThrow(/Cross-cluster programId reuse forbidden/);
+
+    const normalized = mergeSolanaDeploymentRegistry(
+      { devnet: paddedDevnet },
+      "localnet",
+      localnetEntry,
+    );
+    expect(normalized.devnet.programId).toBe(PROGRAM_BY_CLUSTER.devnet);
+    expect(normalized.localnet.programId).toBe(PROGRAM_BY_CLUSTER.localnet);
+
+    const repoRoot = makeTempRepo();
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(deploymentsDir, "solana-devnet.json"),
+      `${JSON.stringify(paddedDevnet, null, 2)}\n`,
+      "utf8",
+    );
+    writeReceiptFile(
+      repoRoot,
+      "localnet",
+      makeReceipt("localnet", { programId: PROGRAM_BY_CLUSTER.devnet }),
+    );
+    expect(() => syncSolanaDeployment({ repoRoot, cluster: "localnet" })).toThrow(
+      /Cross-cluster programId reuse forbidden/,
+    );
+  });
+
   it("rejects symlinked receipts, outputs, ancestors, and in-repo ..evil symlinks", () => {
     const repoRoot = makeTempRepo();
     const receiptPath = writeReceiptFile(repoRoot, "devnet", makeReceipt("devnet"));
@@ -693,16 +766,24 @@ describe("sync-solana-deployment", () => {
     readonly dataLen: number;
   }
 
+  interface RecordedRpcRequest {
+    readonly method: string;
+    readonly params: unknown[];
+  }
+
   interface MockSolanaRpcOptions {
     readonly getGenesisHash: () => string;
     readonly programId: string;
     readonly programDataAddress: string;
     readonly getProgramData: () => MockProgramDataState;
+    readonly programAccountUnavailableReads?: number;
   }
 
   async function startMockSolanaRpc(
     options: MockSolanaRpcOptions,
-  ): Promise<{ url: string; close: () => Promise<void> }> {
+  ): Promise<{ url: string; close: () => Promise<void>; requests: RecordedRpcRequest[] }> {
+    const requests: RecordedRpcRequest[] = [];
+    let programAccountReads = 0;
     const server = http.createServer((req, res) => {
       let body = "";
       req.on("data", (chunk: Buffer) => {
@@ -726,26 +807,32 @@ describe("sync-solana-deployment", () => {
         const id = payload.id ?? 1;
         const method = payload.method ?? "";
         const params = Array.isArray(payload.params) ? payload.params : [];
+        requests.push({ method, params });
         let result: unknown;
         if (method === "getGenesisHash") {
           result = options.getGenesisHash();
         } else if (method === "getAccountInfo") {
           const pubkey = String(params[0] ?? "");
           if (pubkey === options.programId) {
-            const programAccount = new Uint8Array(36);
-            programAccount.set([2, 0, 0, 0], 0);
-            programAccount.set(pubkeyToBytes(options.programDataAddress), 4);
-            result = {
-              context: { slot: 1 },
-              value: {
-                data: [Buffer.from(programAccount).toString("base64"), "base64"],
-                executable: true,
-                lamports: 1,
-                owner: "BPFLoaderUpgradeab1e11111111111111111111111",
-                rentEpoch: 0,
-                space: 36,
-              },
-            };
+            programAccountReads += 1;
+            if (programAccountReads <= (options.programAccountUnavailableReads ?? 0)) {
+              result = { context: { slot: 1 }, value: null };
+            } else {
+              const programAccount = new Uint8Array(36);
+              programAccount.set([2, 0, 0, 0], 0);
+              programAccount.set(pubkeyToBytes(options.programDataAddress), 4);
+              result = {
+                context: { slot: 1 },
+                value: {
+                  data: [Buffer.from(programAccount).toString("base64"), "base64"],
+                  executable: true,
+                  lamports: 1,
+                  owner: "BPFLoaderUpgradeab1e11111111111111111111111",
+                  rentEpoch: 0,
+                  space: 36,
+                },
+              };
+            }
           } else if (pubkey === options.programDataAddress) {
             const state = options.getProgramData();
             if (state.present === false) {
@@ -798,6 +885,7 @@ describe("sync-solana-deployment", () => {
     }
     return {
       url: `http://127.0.0.1:${address.port}`,
+      requests,
       close: () =>
         new Promise<void>((resolve, reject) => {
           server.close((error) => {
@@ -1097,6 +1185,174 @@ exit 0
           upgradeAuthority: null,
           genesisHash: MAINNET_BETA_GENESIS_HASH,
         });
+      } finally {
+        await rpc.close();
+      }
+    },
+    20_000,
+  );
+
+  it(
+    "requests confirmed commitment with retry and redacts RPC credentials in deploy-solana.sh logs",
+    async () => {
+      const programId = PROGRAM_BY_CLUSTER["mainnet-beta"];
+      const programDataAddress = deriveProgramDataAddress(programId);
+      let genesisHash = DEVNET_GENESIS_HASH;
+      const rpc = await startMockSolanaRpc({
+        getGenesisHash: () => genesisHash,
+        programId,
+        programDataAddress,
+        getProgramData: () => ({ authority: null, slot: 456789, dataLen: 98304 }),
+        programAccountUnavailableReads: 1,
+      });
+      try {
+        const fixture = makeDeployFixture(programId, {
+          programId,
+          authority: "none",
+          lastDeploySlot: 456789,
+          dataLen: 98304,
+          programDataAddress,
+        });
+        const secretRpcUrl = `${rpc.url}?api-key=SECRET`;
+
+        const mismatched = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--final", "--rpc-url", secretRpcUrl],
+          {
+            SKIP_BUILD: "true",
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: fixture.solanaBin,
+            KEYGEN_BIN: fixture.keygenBin,
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(mismatched.code).not.toBe(0);
+        expect(mismatched.stderr).toContain(
+          `mainnet-beta receipt genesisHash must equal ${MAINNET_BETA_GENESIS_HASH}`,
+        );
+        expect(mismatched.stderr).not.toContain("SECRET");
+        expect(mismatched.stderr).not.toContain("api-key");
+        expect(mismatched.stderr).toContain(rpc.url);
+        expect(fs.existsSync(fixture.deployMarkerPath)).toBe(false);
+
+        genesisHash = MAINNET_BETA_GENESIS_HASH;
+        const deployed = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          ["--cluster", "mainnet-beta", "--final", "--rpc-url", secretRpcUrl],
+          {
+            SKIP_BUILD: "true",
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: fixture.solanaBin,
+            KEYGEN_BIN: fixture.keygenBin,
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(deployed.code, deployed.stderr).toBe(0);
+        expect(deployed.stdout).toContain(
+          `deploy-solana: deployed programId=${programId} signature=${DEPLOYMENT_SIGNATURE}`,
+        );
+        const combinedLogs = `${deployed.stdout}\n${deployed.stderr}`;
+        expect(combinedLogs).not.toContain("SECRET");
+        expect(combinedLogs).not.toContain("api-key");
+        expect(combinedLogs).toContain(rpc.url);
+
+        const accountRequests = rpc.requests.filter(
+          (request) => request.method === "getAccountInfo",
+        );
+        expect(
+          accountRequests.filter((request) => request.params[0] === programId).length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(accountRequests.some((request) => request.params[0] === programDataAddress)).toBe(
+          true,
+        );
+        for (const request of accountRequests) {
+          expect(request.params[1]).toEqual({
+            encoding: "base64",
+            commitment: "confirmed",
+          });
+        }
+        expect(fs.existsSync(fixture.receiptPath)).toBe(true);
+      } finally {
+        await rpc.close();
+      }
+    },
+    20_000,
+  );
+
+  it(
+    "bootstraps a missing receipt with --refresh-receipt --program-id --deployment-signature --so",
+    async () => {
+      const programId = PROGRAM_BY_CLUSTER["mainnet-beta"];
+      const programDataAddress = deriveProgramDataAddress(programId);
+      const rpc = await startMockSolanaRpc({
+        getGenesisHash: () => MAINNET_BETA_GENESIS_HASH,
+        programId,
+        programDataAddress,
+        getProgramData: () => ({ authority: null, slot: 456790, dataLen: 99999 }),
+      });
+      try {
+        const fixture = makeDeployFixture(programId, {
+          programId,
+          authority: "none",
+          lastDeploySlot: 456790,
+          dataLen: 99999,
+          programDataAddress,
+        });
+        const soPath = path.join(
+          fixture.repoRoot,
+          "solana",
+          "target",
+          "deploy",
+          "openbet_solana.so",
+        );
+        expect(fs.existsSync(fixture.receiptPath)).toBe(false);
+
+        const before = Date.now();
+        const run = await runDeployScript(
+          path.join(fixture.repoRoot, "solana", "scripts", "deploy-solana.sh"),
+          [
+            "--cluster",
+            "mainnet-beta",
+            "--refresh-receipt",
+            "--program-id",
+            programId,
+            "--deployment-signature",
+            DEPLOYMENT_SIGNATURE,
+            "--so",
+            soPath,
+            "--rpc-url",
+            `${rpc.url}?api-key=SECRET`,
+          ],
+          {
+            SKIP_SYNC: "true",
+            RECEIPT_PATH: fixture.receiptPath,
+            SOLANA_BIN: path.join(fixture.repoRoot, "solana-cli-absent"),
+            NODE_BIN: process.execPath,
+          },
+          fixture.repoRoot,
+        );
+        expect(run.code, run.stderr).toBe(0);
+        expect(`${run.stdout}\n${run.stderr}`).not.toContain("SECRET");
+        const receipt = JSON.parse(fs.readFileSync(fixture.receiptPath, "utf8"));
+        expect(receipt).toMatchObject({
+          cluster: "mainnet-beta",
+          programId,
+          deploymentSignature: DEPLOYMENT_SIGNATURE,
+          slot: 456790,
+          executable: true,
+          dataLen: 99999,
+          upgradeAuthority: null,
+          genesisHash: MAINNET_BETA_GENESIS_HASH,
+          binarySha256: Buffer.from(sha256(fixture.soBytes)).toString("hex"),
+        });
+        const deployedAt = Date.parse(receipt.deployedAt);
+        expect(Number.isNaN(deployedAt)).toBe(false);
+        expect(deployedAt).toBeGreaterThanOrEqual(before - 1000);
+        expect(deployedAt).toBeLessThanOrEqual(Date.now() + 1000);
       } finally {
         await rpc.close();
       }

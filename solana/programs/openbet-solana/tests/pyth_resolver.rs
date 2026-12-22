@@ -1091,20 +1091,16 @@ fn pyth_test_oracle_owner_accepted_only_with_feature() {
         .expect("test oracle owner accepted under test-oracle feature");
 }
 
-#[cfg(not(feature = "test-oracle"))]
-#[test]
-fn pyth_test_oracle_owner_rejected_without_feature() {
-    // `PythTest...` owner must be rejected when `test-oracle` is not enabled.
+fn assert_create_bet_rejects_oracle_owner(owner: Pubkey, seed: u8) {
     let mut env = Env::new();
     let maker = TestKey::new(11);
     let maker_ata = env.fund_token_account(maker.pubkey(), 10_000);
     let taker = TestKey::new(12);
     let params = base_bet_params(taker.pubkey(), expiry_config(PriceMode::ExpiryGte));
     let pdas = bet_pdas(&maker.pubkey(), params.bet_seed);
-    let test_oracle_owner = Pubkey::new_from_array([0x99; 32]);
-    let key = oracle_key(91);
+    let key = oracle_key(seed);
     let record = build_price_update_v2(
-        test_oracle_owner,
+        owner,
         Pubkey::new_from_array([0x9u8; 32]),
         1,
         FEED_ID,
@@ -1130,4 +1126,17 @@ fn pyth_test_oracle_owner_rejected_without_feature() {
         ),
         Err(err_code(OpenBetSolanaError::InvalidPythAccount))
     );
+}
+
+#[test]
+fn pyth_arbitrary_foreign_oracle_owner_rejected_in_both_feature_modes() {
+    assert_create_bet_rejects_oracle_owner(Pubkey::new_from_array([0x99; 32]), 91);
+}
+
+#[cfg(not(feature = "test-oracle"))]
+#[test]
+fn pyth_test_oracle_owner_rejected_without_feature() {
+    // `PythTest...` owner must be rejected when `test-oracle` is not enabled.
+    let test_oracle_owner = solana_program::pubkey!("PythTest11111111111111111111111111111111111");
+    assert_create_bet_rejects_oracle_owner(test_oracle_owner, 92);
 }

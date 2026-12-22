@@ -4,10 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// The deterministic JSON serializer (and any future shared primitives) comes
-// from the EVM sync script. Everything else is implemented locally so the
-// Solana receipt/lock invariants below stay explicit and auditable.
-import { stringifySortedJson } from "./sync-deployment.mjs";
+// Kept fully self-contained (Node built-ins only) so this script runs on clean
+// checkouts without `web/node_modules` or any transitive dependency such as viem.
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, "../..");
@@ -208,6 +206,37 @@ function isPlainObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function sortJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonValue);
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value);
+    const numericKeys = keys.length > 0 && keys.every((key) => /^\d+$/.test(key));
+    keys.sort((a, b) => {
+      if (numericKeys) {
+        const diff = Number(a) - Number(b);
+        if (diff !== 0) return diff;
+      }
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    const sorted = {};
+    for (const key of keys) {
+      sorted[key] = sortJsonValue(value[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
+ * Deterministic, key-sorted JSON serialization with a trailing newline
+ * (identical to `stringifySortedJson` in `sync-deployment.mjs`).
+ */
+export function stringifySortedJson(value) {
+  return `${JSON.stringify(sortJsonValue(value), null, 2)}\n`;
+}
+
 /**
  * Validates a Solana deployment receipt and returns its normalized form.
  * Pure function: does not touch the filesystem.
@@ -308,7 +337,9 @@ function normalizeDeploymentEntry(value, label) {
     typeof value.updatedAt === "string" && value.updatedAt.length > 0
       ? value.updatedAt
       : normalized.deployedAt;
-  return { ...normalized, updatedAt };
+  // Canonical fields override any raw/whitespace-padded input, while unknown
+  // manifest metadata is retained so reconciliation can heal the registry.
+  return { ...value, ...normalized, updatedAt };
 }
 
 function assertNoCrossClusterProgramIdReuse(entriesByCluster, incomingCluster, incomingProgramId) {
@@ -343,10 +374,27 @@ export function mergeSolanaDeploymentRegistry(existingRegistry, cluster, entry) 
   const merged = {};
   const existing = isPlainObject(existingRegistry) ? existingRegistry : {};
   for (const [key, value] of Object.entries(existing)) {
-    if (key !== cluster && isPlainObject(value)) {
-      assertExistingEntryValid(value, key);
+    if (!isPlainObject(value)) {
+      if (key !== cluster) merged[key] = value;
+      continue;
     }
-    merged[key] = value;
+    const normalized = assertExistingEntryValid(key, value);
+    if (key !== cluster) merged[key] = normalized;
+  }
+
+  // Existing entries were normalized above, so padded/aliased programIds
+  // cannot evade either this pairwise check or the incoming-entry check.
+  const existingClusters = Object.keys(merged);
+  for (let i = 0; i < existingClusters.length; i += 1) {
+    for (let j = i + 1; j < existingClusters.length; j += 1) {
+      const a = merged[existingClusters[i]];
+      const b = merged[existingClusters[j]];
+      if (isPlainObject(a) && isPlainObject(b) && a.programId === b.programId) {
+        throw new Error(
+          `Cross-cluster programId reuse forbidden: ${a.programId} is used on both ${existingClusters[i]} and ${existingClusters[j]}`,
+        );
+      }
+    }
   }
 
   assertNoCrossClusterProgramIdReuse(merged, cluster, normalizedEntry.programId);
@@ -354,12 +402,24 @@ export function mergeSolanaDeploymentRegistry(existingRegistry, cluster, entry) 
   return merged;
 }
 
-function assertExistingEntryValid(value, cluster) {
-  try {
-    normalizeDeploymentEntry(value, `Existing registry entry ${cluster}`);
-  } catch (error) {
-    throw new Error(`Existing registry entry ${cluster} is invalid: ${error.message}`);
+function assertExistingEntryValid(clusterKey, value, label = `Existing registry entry ${clusterKey}`) {
+  if (isPlainObject(value) && typeof value.cluster === "string" && value.cluster !== clusterKey) {
+    throw new Error(
+      `Existing registry entry ${clusterKey} cluster mismatch: entry says ${value.cluster}`,
+    );
   }
+  let normalized;
+  try {
+    normalized = normalizeDeploymentEntry(value, label);
+  } catch (error) {
+    throw new Error(`Existing registry entry ${clusterKey} is invalid: ${error.message}`);
+  }
+  if (normalized.cluster !== clusterKey) {
+    throw new Error(
+      `Existing registry entry ${clusterKey} cluster mismatch: entry says ${normalized.cluster}`,
+    );
+  }
+  return normalized;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -797,10 +857,13 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
       throw new Error(`Canonical Solana deployment file must contain a JSON object: ${filePath}`);
     }
     if (parsedFile.cluster !== fileCluster) continue;
-    normalizeDeploymentEntry(parsedFile, `Canonical Solana deployment file ${name}`);
-    // Keep the on-disk canonical object verbatim (including any extra fields)
-    // so reconciliation heals the registry byte-for-byte.
-    reconciled[fileCluster] = parsedFile;
+    const normalized = normalizeDeploymentEntry(
+      parsedFile,
+      `Canonical Solana deployment file ${name}`,
+    );
+    // Store the normalized entry so padded/aliased fields cannot bypass the
+    // cross-cluster `programId` check during reconciliation.
+    reconciled[fileCluster] = normalized;
   }
 
   // Validate that pre-existing canonical manifests never collide either.
