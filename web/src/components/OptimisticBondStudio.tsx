@@ -1,0 +1,1715 @@
+"use client";
+
+import { useEffect, useMemo, useReducer, useState } from "react";
+import { AlertTriangle, Trash2 } from "lucide-react";
+import { encodeFunctionData, zeroAddress, type Address, type Hex } from "viem";
+import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
+
+import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
+import { getSupportedChain } from "../config/chains";
+import { formatTemplate } from "../i18n";
+import {
+  buildArbitrateDisputeTypedData,
+  buildEvmTicketMarketKey,
+  canUnwrapWethClaim,
+  decodeOpenBetError,
+  executeEvmBatchOrSequential,
+  fetchTicketsFromRelay,
+  formatTokenAmount,
+  getCanonicalWeth9Address,
+  inspectAndUnwrapSignature,
+  parseOptimisticArbitrateTicket,
+  planEvmFundingCalls,
+  publishTicketToRelay,
+  serializeOptimisticArbitrateTicket,
+  verifyOptimisticArbitrateSignature,
+  type Eip1193RequestFn,
+  type OptimisticArbitrateTicket,
+  type OptimisticConfig,
+  type PlannedEvmCall,
+} from "../lib";
+import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
+import { useTokenInfo } from "./hooks";
+import { useRuntimeEndpoints } from "./runtime-settings";
+import {
+  createClaimRecipientState,
+  formatUtcTimestamp,
+  parseAddressField,
+  parseSignatureHex,
+  reduceRecipientState,
+} from "./guards";
+import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import {
+  Card,
+  CopyButton,
+  DataRow,
+  Field,
+  InlineAlert,
+  INPUT_CLASS,
+  PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
+  Spinner,
+  StatusPill,
+} from "./ui";
+
+const WETH9_WITHDRAW_ABI = [
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "amount", type: "uint256" }],
+    outputs: [],
+  },
+] as const;
+
+export interface OptimisticBondStudioProps {
+  kind: "core" | "pool";
+  chainId: number;
+  coreAddress: Address;
+  resolverAddress: Address;
+  marketId: bigint;
+  marketStatus: "OPEN" | "LOCKED" | "CANCELLED" | "RESOLVED";
+  tokenAddress: Address;
+  tokenDecimals: number | null;
+  tokenSymbol: string;
+  numOutcomes: number;
+  outcomeLabels: readonly string[];
+  observationStart: bigint;
+  expiry: bigint;
+  resolveDeadline: bigint;
+  chainNow: bigint | null;
+  optimisticConfig: OptimisticConfig;
+  writeDisabled?: boolean;
+  onUpdated: () => void | Promise<void>;
+}
+
+interface OptimisticProposal {
+  marketKind: number;
+  status: number;
+  proposedOutcome: number;
+  finalOutcome: number;
+  refundBothBonds: boolean;
+  proposerClaimed: boolean;
+  challengerClaimed: boolean;
+  token: Address;
+  proposer: Address;
+  challenger: Address;
+  bondAmount: bigint;
+  observationStart: bigint;
+  proposedAt: bigint;
+  challengeDeadline: bigint;
+  resolveDeadline: bigint;
+}
+
+function readBigIntField(value: unknown): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) return BigInt(value);
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    try {
+      return BigInt(value.trim());
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
+}
+
+function readNumberField(value: unknown): number {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "bigint") return Number(value);
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return 0;
+}
+
+function readAddressField(value: unknown): Address {
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = parseAddressField(value, { allowZero: true });
+    if (parsed) return parsed;
+  }
+  return zeroAddress;
+}
+
+function normalizeProposal(raw: unknown): OptimisticProposal | null {
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    const status = readNumberField(raw[1]);
+    if (!Number.isInteger(status) || status < 0 || status > 3) return null;
+    return {
+      marketKind: readNumberField(raw[0]),
+      status,
+      proposedOutcome: readNumberField(raw[2]),
+      finalOutcome: readNumberField(raw[3]),
+      refundBothBonds: Boolean(raw[4]),
+      proposerClaimed: Boolean(raw[5]),
+      challengerClaimed: Boolean(raw[6]),
+      token: readAddressField(raw[7]),
+      proposer: readAddressField(raw[8]),
+      challenger: readAddressField(raw[9]),
+      bondAmount: readBigIntField(raw[10]),
+      observationStart: readBigIntField(raw[11]),
+      proposedAt: readBigIntField(raw[12]),
+      challengeDeadline: readBigIntField(raw[13]),
+      resolveDeadline: readBigIntField(raw[14]),
+    };
+  }
+  if (typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const status = readNumberField(record.status);
+  if (!Number.isInteger(status) || status < 0 || status > 3) return null;
+  return {
+    marketKind: readNumberField(record.marketKind),
+    status,
+    proposedOutcome: readNumberField(record.proposedOutcome),
+    finalOutcome: readNumberField(record.finalOutcome),
+    refundBothBonds: Boolean(record.refundBothBonds),
+    proposerClaimed: Boolean(record.proposerClaimed),
+    challengerClaimed: Boolean(record.challengerClaimed),
+    token: readAddressField(record.token),
+    proposer: readAddressField(record.proposer),
+    challenger: readAddressField(record.challenger),
+    bondAmount: readBigIntField(record.bondAmount),
+    observationStart: readBigIntField(record.observationStart),
+    proposedAt: readBigIntField(record.proposedAt),
+    challengeDeadline: readBigIntField(record.challengeDeadline),
+    resolveDeadline: readBigIntField(record.resolveDeadline),
+  };
+}
+
+function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
+  return Boolean(a && b && a.toLowerCase() === b.toLowerCase());
+}
+
+function ticketStorageKey(ticket: OptimisticArbitrateTicket): string {
+  return `${ticket.signer.toLowerCase()}:${ticket.rulingOutcome}:${ticket.refundBothBonds ? "1" : "0"}`;
+}
+
+function mergeTickets(
+  previous: readonly OptimisticArbitrateTicket[],
+  incoming: readonly OptimisticArbitrateTicket[],
+): OptimisticArbitrateTicket[] {
+  const map = new Map<string, OptimisticArbitrateTicket>();
+  for (const ticket of previous) {
+    const key = ticketStorageKey(ticket);
+    if (!map.has(key)) map.set(key, ticket);
+  }
+  for (const ticket of incoming) {
+    const key = ticketStorageKey(ticket);
+    if (!map.has(key)) map.set(key, ticket);
+  }
+  return Array.from(map.values());
+}
+
+function ticketResolverAddress(ticket: OptimisticArbitrateTicket): Address | null {
+  const candidate =
+    ticket.resolver ?? ticket.verifyingContract ?? ticket.resolverAddress ?? null;
+  return candidate ? parseAddressField(candidate) : null;
+}
+
+function parseArbitrationTickets(text: string): OptimisticArbitrateTicket[] {
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error("empty");
+  const tickets: OptimisticArbitrateTicket[] = [];
+  const parseChunk = (value: string) => {
+    const parsed = parseOptimisticArbitrateTicket(value);
+    tickets.push(parsed);
+  };
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) throw new Error("empty");
+      for (const item of parsed) {
+        parseChunk(JSON.stringify(item));
+      }
+      return tickets;
+    }
+    parseChunk(trimmed);
+    return tickets;
+  } catch (error) {
+    if (error instanceof Error && error.message === "empty") throw error;
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length <= 1) throw new Error("invalid");
+    for (const line of lines) {
+      parseChunk(line);
+    }
+    return tickets;
+  }
+}
+
+function computeClaimableBond(
+  proposal: OptimisticProposal | null,
+  options: {
+    marketResolved: boolean;
+    chainNow: bigint | null;
+    connected: Address | null;
+  },
+): bigint {
+  if (!proposal || !options.connected) return 0n;
+  const account = options.connected.toLowerCase();
+  const proposer = (proposal.proposer ?? zeroAddress).toLowerCase();
+  const challenger = (proposal.challenger ?? zeroAddress).toLowerCase();
+  const now = options.chainNow;
+
+  if (proposal.status === 1) {
+    if (account !== proposer || proposal.proposerClaimed) return 0n;
+    const finalizable =
+      options.marketResolved ||
+      (now !== null && now > proposal.challengeDeadline);
+    return finalizable ? proposal.bondAmount : 0n;
+  }
+
+  if (proposal.status === 2) {
+    const refundable =
+      options.marketResolved || (now !== null && now > proposal.resolveDeadline);
+    if (!refundable) return 0n;
+    if (account === proposer) {
+      return proposal.proposerClaimed ? 0n : proposal.bondAmount;
+    }
+    if (challenger !== zeroAddress.toLowerCase() && account === challenger) {
+      return proposal.challengerClaimed ? 0n : proposal.bondAmount;
+    }
+    return 0n;
+  }
+
+  if (proposal.status === 3) {
+    let proposerShare = 0n;
+    let challengerShare = 0n;
+    if (proposal.refundBothBonds) {
+      proposerShare = proposal.bondAmount;
+      challengerShare = proposal.bondAmount;
+    } else if (proposal.finalOutcome === proposal.proposedOutcome) {
+      proposerShare = proposal.bondAmount * 2n;
+    } else {
+      challengerShare = proposal.bondAmount * 2n;
+    }
+    if (account === proposer) {
+      return proposal.proposerClaimed ? 0n : proposerShare;
+    }
+    if (challenger !== zeroAddress.toLowerCase() && account === challenger) {
+      return proposal.challengerClaimed ? 0n : challengerShare;
+    }
+    return 0n;
+  }
+
+  return 0n;
+}
+
+function waitForBatchStatus(
+  request: Eip1193RequestFn | undefined,
+  batchId: string,
+): Promise<void> {
+  if (!request || !batchId) return Promise.resolve();
+  const delay = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (typeof setTimeout === "function") setTimeout(resolve, ms);
+      else resolve();
+    });
+  return (async () => {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        const status = await request({
+          method: "wallet_getCallsStatus",
+          params: [batchId],
+        });
+        if (status && typeof status === "object") {
+          const record = status as Record<string, unknown>;
+          const rawStatus = record.status;
+          const statusText =
+            typeof rawStatus === "string"
+              ? rawStatus.toLowerCase()
+              : typeof rawStatus === "number"
+                ? String(rawStatus)
+                : "";
+          if (
+            statusText === "confirmed" ||
+            statusText === "success" ||
+            statusText === "200" ||
+            statusText === "completed"
+          ) {
+            return;
+          }
+          if (
+            statusText === "failed" ||
+            statusText === "reverted" ||
+            statusText === "500" ||
+            statusText === "400"
+          ) {
+            throw new Error("Batch failed");
+          }
+        }
+      } catch (error) {
+        if (error instanceof Error && error.message === "Batch failed") throw error;
+      }
+      await delay(400);
+    }
+  })();
+}
+
+export function OptimisticBondStudio({
+  kind,
+  chainId,
+  coreAddress,
+  resolverAddress,
+  marketId,
+  marketStatus,
+  tokenAddress,
+  tokenDecimals,
+  tokenSymbol,
+  numOutcomes,
+  outcomeLabels,
+  observationStart,
+  expiry,
+  resolveDeadline,
+  chainNow,
+  optimisticConfig,
+  writeDisabled = false,
+  onUpdated,
+}: OptimisticBondStudioProps) {
+  const { dict } = useI18n();
+  const { walletChainId, resolvedDeployment } = useDeploymentOverride();
+  const { refreshChainTimestamp } = useChainTimestamp(chainId);
+  const { companionUrl, evmPaymasterUrl } = useRuntimeEndpoints();
+  const { address, isConnected } = useAccount();
+  const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
+  const publicClient = usePublicClient({ chainId });
+  const { data: walletClient } = useWalletClient();
+  const expectedChain = getSupportedChain(chainId);
+  const expectedChainName = expectedChain?.name ?? `#${chainId}`;
+  const walletChainMismatch = isConnected && walletChainId !== chainId;
+  const connectedChainUnsupported =
+    isConnected && (walletChainId === null || !getSupportedChain(walletChainId));
+  const connectedChainLabel =
+    walletChainId !== null
+      ? (getSupportedChain(walletChainId)?.name ?? `#${walletChainId}`)
+      : isConnected
+        ? `#${walletChainId ?? "?"}`
+        : `#${chainId}`;
+  const connected = address ? parseAddressField(address) : null;
+
+  const [proposalState, setProposalState] = useState<unknown>(null);
+  const proposal = useMemo(() => normalizeProposal(proposalState), [proposalState]);
+  const [proposalLoading, setProposalLoading] = useState(false);
+  const [proposalRefreshKey, setProposalRefreshKey] = useState(0);
+  const [proposedOutcome, setProposedOutcome] = useState(1);
+  const [useNativeEth, setUseNativeEth] = useState(false);
+  const [rulingOutcome, setRulingOutcome] = useState(1);
+  const [refundBothBonds, setRefundBothBonds] = useState(false);
+  const [arbiterTickets, setArbiterTickets] = useState<OptimisticArbitrateTicket[]>([]);
+  const [lastSignedTicket, setLastSignedTicket] = useState<OptimisticArbitrateTicket | null>(
+    null,
+  );
+  const [pastedTickets, setPastedTickets] = useState("");
+  const [ticketImportError, setTicketImportError] = useState<string | null>(null);
+  const [signingTicket, setSigningTicket] = useState(false);
+  const [erc6492Warning, setErc6492Warning] = useState(false);
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [stakedBySigner, setStakedBySigner] = useState<
+    Record<string, boolean | "unknown">
+  >({});
+  const [checkingStakes, setCheckingStakes] = useState(false);
+  const [stakeCheckNonce, setStakeCheckNonce] = useState(0);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [relayMessage, setRelayMessage] = useState<string | null>(null);
+  const [lastClaimPayout, setLastClaimPayout] = useState<bigint | null>(null);
+  const [claimRecipientState, dispatchClaimRecipient] = useReducer(
+    reduceRecipientState,
+    connected,
+    createClaimRecipientState,
+  );
+
+  const claimRecipient = claimRecipientState.recipient;
+  const claimRecipientAddress = parseAddressField(claimRecipient);
+  const claimRecipientError =
+    claimRecipient.trim() !== "" && !claimRecipientAddress ? dict.common.invalidInput : null;
+
+  const bondTokenAddress: Address =
+    proposal && proposal.token !== zeroAddress ? proposal.token : tokenAddress;
+  const tokenInfo = useTokenInfo(
+    bondTokenAddress,
+    connected ?? undefined,
+    resolverAddress,
+    chainId,
+  );
+  const weth9Address = getCanonicalWeth9Address(chainId, resolvedDeployment);
+  const weth9TokenForPropose = Boolean(
+    weth9Address && tokenAddress.toLowerCase() === weth9Address.toLowerCase(),
+  );
+  const weth9TokenForBond = Boolean(
+    weth9Address && bondTokenAddress.toLowerCase() === weth9Address.toLowerCase(),
+  );
+  const decimals = tokenDecimals ?? tokenInfo.decimals;
+
+  const outcomeLabel = (outcome: number): string => {
+    if (outcome === 0) return dict.core.outcomeLabels.VOID;
+    return (
+      outcomeLabels[outcome] ??
+      formatTemplate(dict.pool.outcomeLabel, { index: outcome })
+    );
+  };
+
+  const formatBond = (amount: bigint): string => {
+    if (decimals !== null) {
+      return `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim();
+    }
+    return amount.toString();
+  };
+
+  const isMarketResolved = marketStatus === "RESOLVED";
+  const isMarketUnresolved =
+    kind === "core" ? marketStatus === "LOCKED" : marketStatus === "OPEN";
+  const rawStatus = proposal?.status ?? 0;
+
+  let displayStatus:
+    | "NONE"
+    | "PROPOSED"
+    | "CHALLENGED"
+    | "ARBITRATED"
+    | "FINALIZED"
+    | "DEADLOCKED" = "NONE";
+  if (
+    rawStatus === 2 &&
+    (isMarketResolved || (chainNow !== null && chainNow > resolveDeadline))
+  ) {
+    displayStatus = "DEADLOCKED";
+  } else if (isMarketResolved && (rawStatus === 1 || rawStatus === 3)) {
+    displayStatus = "FINALIZED";
+  } else if (rawStatus === 1) {
+    displayStatus = "PROPOSED";
+  } else if (rawStatus === 2) {
+    displayStatus = "CHALLENGED";
+  } else if (rawStatus === 3) {
+    displayStatus = "ARBITRATED";
+  }
+
+  const statusLabel = dict.resolvers.optimisticBond.status[displayStatus];
+  const proposalBondAmount = proposal?.bondAmount ?? optimisticConfig.bondAmount;
+
+  const claimableBond = useMemo(
+    () =>
+      computeClaimableBond(proposal, {
+        marketResolved: isMarketResolved,
+        chainNow,
+        connected,
+      }),
+    [proposal, isMarketResolved, chainNow, connected],
+  );
+
+  const unwrapAmount =
+    tokenInfo.balance !== null && tokenInfo.balance > 0n
+      ? tokenInfo.balance
+      : (lastClaimPayout ?? 0n);
+  const canUnwrapBond =
+    rawStatus !== 0 &&
+    canUnwrapWethClaim({
+      chainId,
+      tokenAddress: bondTokenAddress,
+      connectedAddress: connected,
+      recipientAddress: claimRecipientAddress,
+      resolvedDeployment,
+    }) &&
+    unwrapAmount > 0n;
+
+  useEffect(() => {
+    dispatchClaimRecipient({ type: "account-changed", connected });
+  }, [connected]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const client = publicClient as unknown as {
+      readContract?: (args: Record<string, unknown>) => Promise<unknown>;
+    } | null;
+    if (!client || typeof client.readContract !== "function") {
+      setProposalState(null);
+      setProposalLoading(false);
+      return;
+    }
+    const readContract = client.readContract.bind(client);
+    setProposalLoading(true);
+    void (async () => {
+      try {
+        const raw = await readContract({
+          address: resolverAddress,
+          abi: OptimisticBondResolverABI,
+          functionName: "getProposal",
+          args: [coreAddress, marketId],
+        });
+        if (cancelled) return;
+        const normalized = normalizeProposal(raw);
+        setProposalState(normalized && normalized.status !== 0 ? normalized : null);
+      } catch {
+        if (!cancelled) setProposalState(null);
+      } finally {
+        if (!cancelled) setProposalLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [publicClient, resolverAddress, coreAddress, marketId, proposalRefreshKey]);
+
+  const uniqueArbiterSigners = useMemo(() => {
+    const map = new Map<string, Address>();
+    for (const ticket of arbiterTickets) {
+      map.set(ticket.signer.toLowerCase(), ticket.signer);
+    }
+    return Array.from(map.values());
+  }, [arbiterTickets]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const client = publicClient as unknown as {
+      readContract?: (args: Record<string, unknown>) => Promise<unknown>;
+    } | null;
+    if (!client || typeof client.readContract !== "function" || uniqueArbiterSigners.length === 0) {
+      setStakedBySigner({});
+      setCheckingStakes(false);
+      return;
+    }
+    const readContract = client.readContract.bind(client);
+    setStakedBySigner({});
+    setCheckingStakes(true);
+    void (async () => {
+      const next: Record<string, boolean | "unknown"> = {};
+      await Promise.all(
+        uniqueArbiterSigners.map(async (signer) => {
+          try {
+            const staked = await readContract({
+              address: coreAddress,
+              abi: kind === "core" ? OpenBetCoreABI : OpenBetPoolABI,
+              functionName: "hasStake",
+              args: [marketId, signer],
+            });
+            next[signer.toLowerCase()] = Boolean(staked);
+          } catch {
+            next[signer.toLowerCase()] = "unknown";
+          }
+        }),
+      );
+      if (!cancelled) {
+        setStakedBySigner(next);
+        setCheckingStakes(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    publicClient,
+    uniqueArbiterSigners,
+    kind,
+    coreAddress,
+    marketId,
+    stakeCheckNonce,
+  ]);
+
+  const stakedArbiterSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const [signer, status] of Object.entries(stakedBySigner)) {
+      if (status === true || status === "unknown") set.add(signer);
+    }
+    return set;
+  }, [stakedBySigner]);
+
+  const stakeCheckError =
+    optimisticConfig.forbidStakedArbiter &&
+    Object.values(stakedBySigner).some((status) => status === "unknown");
+
+  const arbitrateProof = useMemo(() => {
+    const bySigner = new Map<string, OptimisticArbitrateTicket>();
+    for (const ticket of arbiterTickets) {
+      if (ticket.chainId !== chainId) continue;
+      if (ticket.rulingOutcome !== rulingOutcome) continue;
+      if (ticket.refundBothBonds !== refundBothBonds) continue;
+      const resolver = ticketResolverAddress(ticket);
+      if (!resolver || resolver.toLowerCase() !== resolverAddress.toLowerCase()) continue;
+      if (ticket.core.toLowerCase() !== coreAddress.toLowerCase()) continue;
+      if (ticket.marketId !== marketId.toString()) continue;
+      if (!parseSignatureHex(ticket.signature)) continue;
+      const key = ticket.signer.toLowerCase();
+      if (!bySigner.has(key)) bySigner.set(key, ticket);
+    }
+    const signers: Address[] = [];
+    const signatures: Hex[] = [];
+    for (const arbiter of optimisticConfig.arbiters) {
+      const key = arbiter.toLowerCase();
+      if (optimisticConfig.forbidStakedArbiter && stakedArbiterSet.has(key)) continue;
+      const ticket = bySigner.get(key);
+      if (!ticket) continue;
+      signers.push(arbiter);
+      signatures.push(ticket.signature);
+      if (signers.length === optimisticConfig.arbiterThreshold) break;
+    }
+    if (signers.length < optimisticConfig.arbiterThreshold) return null;
+    return { signers, signatures };
+  }, [
+    arbiterTickets,
+    chainId,
+    rulingOutcome,
+    refundBothBonds,
+    resolverAddress,
+    coreAddress,
+    marketId,
+    optimisticConfig,
+    stakedArbiterSet,
+  ]);
+
+  const walletRequest = useMemo(() => {
+    if (!walletClient) return undefined;
+    const request = (walletClient as unknown as { request?: Eip1193RequestFn }).request;
+    return typeof request === "function" ? request : undefined;
+  }, [walletClient]);
+
+  const refreshStudio = async () => {
+    setProposalRefreshKey((value) => value + 1);
+    tokenInfo.refresh();
+    await refreshChainTimestamp();
+    await onUpdated();
+  };
+
+  const executeBundle = async (calls: readonly PlannedEvmCall[]) => {
+    if (!connected || !walletClient || !publicClient) {
+      throw new Error(dict.wallet.connect);
+    }
+    const result = await executeEvmBatchOrSequential({
+      chainId,
+      calls,
+      request: walletRequest,
+      address: connected,
+      paymasterUrl: evmPaymasterUrl,
+      sendSequentialCall: async (call) => {
+        const hash = await walletClient.sendTransaction({
+          account: connected,
+          to: call.to,
+          data: call.data,
+          ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+        });
+        await waitForSuccessfulReceipt(publicClient, hash);
+        return hash;
+      },
+    });
+    if (result.mode === "eip5792" && result.batchId) {
+      await waitForBatchStatus(walletRequest, result.batchId);
+    }
+  };
+
+  const buildFundingCalls = (requiredStake: bigint): PlannedEvmCall[] => {
+    if (!connected) return [];
+    const nativeWrap = useNativeEth && weth9TokenForBond;
+    const calls = planEvmFundingCalls({
+      requiredStake,
+      currentAllowance: tokenInfo.allowance ?? 0n,
+      spender: resolverAddress,
+      useNativeEth: nativeWrap,
+      currentWethBalance: tokenInfo.balance ?? 0n,
+      tokenAddress: bondTokenAddress,
+      weth9Address: weth9Address ?? undefined,
+      chainId,
+      resolvedDeployment,
+    });
+    return calls.map((call) => ({
+      to: call.to,
+      data: call.data,
+      ...(call.value !== undefined ? { value: call.value } : {}),
+    }));
+  };
+
+  const handleSwitchNetwork = async () => {
+    try {
+      await switchChainAsync({ chainId });
+    } catch {
+      // Keep the studio gated; the wallet surfaces any chain-switch rejection.
+    }
+  };
+
+  const isConnectedArbiter = Boolean(
+    connected &&
+      optimisticConfig.arbiters.some(
+        (arbiter) => arbiter.toLowerCase() === connected.toLowerCase(),
+      ),
+  );
+
+  const handleSignTicket = async () => {
+    setActionError(null);
+    setErc6492Warning(false);
+    if (!connected) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (!walletClient || !publicClient) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (!isConnectedArbiter) {
+      setActionError(formatTemplate(dict.errors.NotAnArbiter, { signer: connected }));
+      return;
+    }
+    setSigningTicket(true);
+    try {
+      const typed = buildArbitrateDisputeTypedData({
+        chainId,
+        verifyingContract: resolverAddress,
+        core: coreAddress,
+        marketId,
+        rulingOutcome,
+        refundBothBonds,
+      });
+      const signature = await walletClient.signTypedData({
+        account: connected,
+        domain: typed.domain,
+        types: typed.types,
+        primaryType: typed.primaryType,
+        message: typed.message,
+      });
+      const deployed = await isContractDeployed(publicClient, connected);
+      const inspected = inspectAndUnwrapSignature(signature, deployed);
+      if (inspected.status === "undeployed-erc6492") {
+        setErc6492Warning(true);
+        return;
+      }
+      const candidate: OptimisticArbitrateTicket = {
+        ticketKind: "evm-optimistic-arbitrate",
+        chainId,
+        resolver: resolverAddress,
+        core: coreAddress,
+        marketId: marketId.toString(),
+        rulingOutcome,
+        refundBothBonds,
+        signer: connected,
+        signature: inspected.unwrappedSignature,
+      };
+      const verification = await verifyOptimisticArbitrateSignature({
+        publicClient,
+        ticket: candidate,
+      });
+      if (verification.undeployedErc6492) {
+        setErc6492Warning(true);
+        return;
+      }
+      if (!verification.valid) {
+        throw new Error("invalid-sig");
+      }
+      const verified: OptimisticArbitrateTicket = {
+        ...candidate,
+        signature: verification.unwrappedSignature,
+      };
+      setLastSignedTicket(verified);
+      setArbiterTickets((previous) => mergeTickets(previous, [verified]));
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setSigningTicket(false);
+    }
+  };
+
+  const verifyTicketForMarket = async (
+    ticket: OptimisticArbitrateTicket,
+  ): Promise<OptimisticArbitrateTicket> => {
+    if (!publicClient) throw new Error("missing-client");
+    if (ticket.chainId !== chainId) throw new Error("wrong-chain");
+    const resolver = ticketResolverAddress(ticket);
+    if (!resolver || resolver.toLowerCase() !== resolverAddress.toLowerCase()) {
+      throw new Error("wrong-resolver");
+    }
+    if (ticket.core.toLowerCase() !== coreAddress.toLowerCase()) throw new Error("wrong-core");
+    if (ticket.marketId !== marketId.toString()) throw new Error("wrong-market");
+    if (!Number.isInteger(ticket.rulingOutcome) || ticket.rulingOutcome < 0 || ticket.rulingOutcome > numOutcomes) {
+      throw new Error("wrong-outcome");
+    }
+    const authorized = optimisticConfig.arbiters.some(
+      (arbiter) => arbiter.toLowerCase() === ticket.signer.toLowerCase(),
+    );
+    if (!authorized) {
+      throw new Error(formatTemplate(dict.errors.NotAnArbiter, { signer: ticket.signer }));
+    }
+    if (!parseSignatureHex(ticket.signature)) throw new Error("invalid-sig");
+    const verification = await verifyOptimisticArbitrateSignature({
+      publicClient,
+      ticket,
+    });
+    if (verification.undeployedErc6492) {
+      throw new Error("undeployed-erc6492");
+    }
+    if (!verification.valid) throw new Error("invalid-sig");
+    return { ...ticket, signature: verification.unwrappedSignature };
+  };
+
+  const handleImportTickets = async () => {
+    setTicketImportError(null);
+    setErc6492Warning(false);
+    try {
+      const parsed = parseArbitrationTickets(pastedTickets);
+      const verified: OptimisticArbitrateTicket[] = [];
+      for (const ticket of parsed) {
+        try {
+          verified.push(await verifyTicketForMarket(ticket));
+        } catch (error) {
+          if (error instanceof Error && error.message === "undeployed-erc6492") {
+            setErc6492Warning(true);
+          }
+          throw error;
+        }
+      }
+      setArbiterTickets((previous) => mergeTickets(previous, verified));
+      setPastedTickets("");
+    } catch {
+      setTicketImportError(dict.resolvers.optimisticBond.invalidTicket);
+    }
+  };
+
+  const publishableTicket = useMemo(() => {
+    if (!connected) return null;
+    const current = connected.toLowerCase();
+    if (lastSignedTicket && lastSignedTicket.signer.toLowerCase() === current) {
+      return lastSignedTicket;
+    }
+    const matching = arbiterTickets.filter(
+      (ticket) => ticket.signer.toLowerCase() === current,
+    );
+    return matching.length > 0 ? matching[matching.length - 1] : null;
+  }, [connected, lastSignedTicket, arbiterTickets]);
+
+  const handlePublishTicket = async () => {
+    setRelayError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !publishableTicket) return;
+    setPendingAction("relay-publish");
+    try {
+      const rawTicket = serializeOptimisticArbitrateTicket(publishableTicket);
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "evm-optimistic-arbitrate",
+        marketKey: buildEvmTicketMarketKey(chainId, coreAddress, marketId),
+        rawTicket,
+      });
+      if (!ok) throw new Error("relay-rejected");
+      setRelayMessage(formatTemplate(dict.v11.relaySyncedCount, { count: 1 }));
+    } catch (error) {
+      setRelayError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleFetchTickets = async () => {
+    setRelayError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !publicClient) return;
+    setPendingAction("relay-fetch");
+    try {
+      const verifiedByRaw = new Map<string, OptimisticArbitrateTicket>();
+      const raws = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "evm-optimistic-arbitrate",
+        marketKey: buildEvmTicketMarketKey(chainId, coreAddress, marketId),
+        verifyTicket: async (rawTicket) => {
+          try {
+            const parsed = parseOptimisticArbitrateTicket(rawTicket);
+            const verified = await verifyTicketForMarket(parsed);
+            verifiedByRaw.set(rawTicket, verified);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      const incoming: OptimisticArbitrateTicket[] = [];
+      for (const rawTicket of raws) {
+        const verified = verifiedByRaw.get(rawTicket);
+        if (verified) incoming.push(verified);
+      }
+      setArbiterTickets((previous) => mergeTickets(previous, incoming));
+      setRelayMessage(
+        formatTemplate(dict.v11.relaySyncedCount, { count: incoming.length }),
+      );
+    } catch (error) {
+      setRelayError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handlePropose = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (!isMarketUnresolved || rawStatus !== 0 || writeDisabled || walletChainMismatch) {
+      return;
+    }
+    if (
+      chainNow === null ||
+      (!optimisticConfig.allowEarlyPropose && chainNow < expiry) ||
+      chainNow < observationStart ||
+      chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer >
+        resolveDeadline
+    ) {
+      return;
+    }
+    setPendingAction("propose");
+    try {
+      const funding = buildFundingCalls(optimisticConfig.bondAmount);
+      const actionData = encodeFunctionData({
+        abi: OptimisticBondResolverABI,
+        functionName: "proposeOutcome",
+        args: [coreAddress, kind === "core" ? 1 : 2, marketId, proposedOutcome],
+      });
+      const calls: PlannedEvmCall[] = [
+        ...funding,
+        { to: resolverAddress, data: actionData },
+      ];
+      await executeBundle(calls);
+      await refreshStudio();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleChallenge = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (!proposal || rawStatus !== 1) return;
+    if (
+      !isMarketUnresolved ||
+      chainNow === null ||
+      chainNow > proposal.challengeDeadline ||
+      sameAddress(connected, proposal.proposer) ||
+      writeDisabled ||
+      walletChainMismatch
+    ) {
+      return;
+    }
+    setPendingAction("challenge");
+    try {
+      const funding = buildFundingCalls(proposal.bondAmount);
+      const actionData = encodeFunctionData({
+        abi: OptimisticBondResolverABI,
+        functionName: "challengeOutcome",
+        args: [coreAddress, marketId],
+      });
+      const calls: PlannedEvmCall[] = [
+        ...funding,
+        { to: resolverAddress, data: actionData },
+      ];
+      await executeBundle(calls);
+      await refreshStudio();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleArbitrate = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (
+      rawStatus !== 2 ||
+      !isMarketUnresolved ||
+      chainNow === null ||
+      chainNow > resolveDeadline ||
+      !arbitrateProof ||
+      writeDisabled ||
+      walletChainMismatch
+    ) {
+      return;
+    }
+    setPendingAction("arbitrate");
+    try {
+      const hash = await walletClient.writeContract({
+        account: connected,
+        address: resolverAddress,
+        abi: OptimisticBondResolverABI,
+        functionName: "arbitrateDispute",
+        args: [
+          coreAddress,
+          marketId,
+          rulingOutcome,
+          refundBothBonds,
+          arbitrateProof.signers,
+          arbitrateProof.signatures,
+        ],
+      });
+      await waitForSuccessfulReceipt(publicClient, hash);
+      await refreshStudio();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleFinalize = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient) {
+      setActionError(dict.wallet.connect);
+      return;
+    }
+    if (!isMarketUnresolved || chainNow === null || chainNow > resolveDeadline) {
+      return;
+    }
+    const finalizable =
+      rawStatus === 3 ||
+      (rawStatus === 1 && proposal !== null && chainNow > proposal.challengeDeadline);
+    if (!finalizable || writeDisabled || walletChainMismatch) return;
+    setPendingAction("finalize");
+    try {
+      const hash =
+        kind === "core"
+          ? await walletClient.writeContract({
+              account: connected,
+              address: coreAddress,
+              abi: OpenBetCoreABI,
+              functionName: "resolve",
+              args: [marketId, "0x"],
+            })
+          : await walletClient.writeContract({
+              account: connected,
+              address: coreAddress,
+              abi: OpenBetPoolABI,
+              functionName: "resolve",
+              args: [marketId, "0x"],
+            });
+      await waitForSuccessfulReceipt(publicClient, hash);
+      await refreshStudio();
+      setActionSuccess(
+        kind === "core" ? dict.core.resolve.success : dict.pool.resolve.success,
+      );
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleClaimBond = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient || !claimRecipientAddress) return;
+    if (
+      rawStatus === 0 ||
+      claimableBond <= 0n ||
+      writeDisabled ||
+      walletChainMismatch ||
+      pendingAction !== null
+    ) {
+      return;
+    }
+    const payoutPreview = claimableBond;
+    setPendingAction("claim-bond");
+    try {
+      const hash = await walletClient.writeContract({
+        account: connected,
+        address: resolverAddress,
+        abi: OptimisticBondResolverABI,
+        functionName: "claimBond",
+        args: [coreAddress, marketId, claimRecipientAddress],
+      });
+      await waitForSuccessfulReceipt(publicClient, hash);
+      setLastClaimPayout(payoutPreview);
+      await refreshStudio();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const handleUnwrapWeth = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient || unwrapAmount <= 0n) return;
+    if (!canUnwrapBond || pendingAction !== null) return;
+    setPendingAction("unwrap-bond");
+    try {
+      const hash = await walletClient.writeContract({
+        account: connected,
+        address: bondTokenAddress,
+        abi: WETH9_WITHDRAW_ABI,
+        functionName: "withdraw",
+        args: [unwrapAmount],
+      });
+      await waitForSuccessfulReceipt(publicClient, hash);
+      await refreshStudio();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const canPropose =
+    rawStatus === 0 &&
+    isMarketUnresolved &&
+    connected !== null &&
+    walletClient !== undefined &&
+    publicClient !== undefined &&
+    chainNow !== null &&
+    !writeDisabled &&
+    !walletChainMismatch &&
+    pendingAction === null &&
+    (optimisticConfig.allowEarlyPropose || chainNow >= expiry) &&
+    chainNow >= observationStart &&
+    chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer <=
+      resolveDeadline;
+
+  const canChallenge =
+    rawStatus === 1 &&
+    proposal !== null &&
+    isMarketUnresolved &&
+    connected !== null &&
+    walletClient !== undefined &&
+    publicClient !== undefined &&
+    chainNow !== null &&
+    chainNow <= proposal.challengeDeadline &&
+    !sameAddress(connected, proposal.proposer) &&
+    !writeDisabled &&
+    !walletChainMismatch &&
+    pendingAction === null;
+
+  const canArbitrate =
+    rawStatus === 2 &&
+    proposal !== null &&
+    isMarketUnresolved &&
+    connected !== null &&
+    walletClient !== undefined &&
+    publicClient !== undefined &&
+    chainNow !== null &&
+    chainNow <= resolveDeadline &&
+    arbitrateProof !== null &&
+    !writeDisabled &&
+    !walletChainMismatch &&
+    pendingAction === null &&
+    !signingTicket &&
+    !(optimisticConfig.forbidStakedArbiter && (checkingStakes || stakeCheckError));
+
+  const canFinalize =
+    rawStatus !== 0 &&
+    proposal !== null &&
+    isMarketUnresolved &&
+    connected !== null &&
+    walletClient !== undefined &&
+    publicClient !== undefined &&
+    chainNow !== null &&
+    chainNow <= resolveDeadline &&
+    !writeDisabled &&
+    !walletChainMismatch &&
+    pendingAction === null &&
+    (rawStatus === 3 || (rawStatus === 1 && chainNow > proposal.challengeDeadline));
+
+  const canClaimBond =
+    rawStatus !== 0 &&
+    proposal !== null &&
+    connected !== null &&
+    walletClient !== undefined &&
+    publicClient !== undefined &&
+    claimableBond > 0n &&
+    claimRecipientAddress !== null &&
+    !writeDisabled &&
+    !walletChainMismatch &&
+    pendingAction === null &&
+    !proposalLoading;
+
+  const signedTicketJson = useMemo(() => {
+    if (!lastSignedTicket) return null;
+    try {
+      return serializeOptimisticArbitrateTicket(lastSignedTicket);
+    } catch {
+      return null;
+    }
+  }, [lastSignedTicket]);
+
+  const visibleStakedHints = arbiterTickets
+    .map((ticket) => ticket.signer)
+    .filter(
+      (signer, index, array) =>
+        optimisticConfig.forbidStakedArbiter &&
+        stakedBySigner[signer.toLowerCase()] === true &&
+        array.findIndex((other) => other.toLowerCase() === signer.toLowerCase()) === index,
+    );
+
+  return (
+    <Card
+      title={dict.resolvers.optimisticBond.title}
+      description={dict.resolvers.optimisticBond.description}
+      badge={<StatusPill>{statusLabel}</StatusPill>}
+    >
+      <div className="space-y-5">
+        {isConnected && walletChainMismatch ? (
+          <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+            <div className="space-y-2">
+              <p>
+                {connectedChainUnsupported
+                  ? dict.wallet.unsupportedChain
+                  : formatTemplate(dict.wallet.networkMismatchDescription, {
+                      chain: expectedChainName,
+                    })}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchExpected}: ${expectedChainName} (${chainId})`}
+              </p>
+              <p className="font-mono-tabular text-xs">
+                {`${dict.wallet.networkMismatchConnected}: ${connectedChainLabel} (${walletChainId ?? "?"})`}
+              </p>
+              <button
+                type="button"
+                disabled={switchingChain}
+                onClick={() => void handleSwitchNetwork()}
+                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+              >
+                {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
+              </button>
+            </div>
+          </InlineAlert>
+        ) : null}
+
+        {actionError ? <InlineAlert tone="plain">{actionError}</InlineAlert> : null}
+        {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+
+        <dl>
+          <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
+            {formatBond(proposalBondAmount)}
+          </DataRow>
+          <DataRow label={dict.resolvers.optimisticBond.challengeWindow}>
+            {optimisticConfig.challengeWindow.toString()}
+          </DataRow>
+          <DataRow label={dict.resolvers.optimisticBond.settlementBuffer}>
+            {optimisticConfig.settlementBuffer.toString()}
+          </DataRow>
+          <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+            {`${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`}
+          </DataRow>
+          {proposal ? (
+            <>
+              <DataRow label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
+                {`${proposal.proposedOutcome} · ${outcomeLabel(proposal.proposedOutcome)}`}
+              </DataRow>
+              <DataRow label={dict.core.makerLabel}>{proposal.proposer}</DataRow>
+              {proposal.challenger !== zeroAddress ? (
+                <DataRow label={dict.core.takerLabel}>{proposal.challenger}</DataRow>
+              ) : null}
+              <DataRow label={dict.core.resolveDeadlineLabel}>
+                {`${formatUtcTimestamp(proposal.challengeDeadline)} · ${proposal.challengeDeadline.toString()}`}
+              </DataRow>
+            </>
+          ) : null}
+        </dl>
+
+        {rawStatus === 0 && isMarketUnresolved ? (
+          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+            <h3 className="text-sm font-semibold uppercase tracking-wide">
+              {dict.resolvers.optimisticBond.proposeAction}
+            </h3>
+            <Field label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
+              <select
+                value={proposedOutcome}
+                onChange={(event) => setProposedOutcome(Number(event.target.value))}
+                className={INPUT_CLASS}
+              >
+                {Array.from({ length: numOutcomes + 1 }, (_, index) => index).map(
+                  (outcome) => (
+                    <option key={outcome} value={outcome}>
+                      {`${outcome} · ${outcomeLabel(outcome)}`}
+                    </option>
+                  ),
+                )}
+              </select>
+            </Field>
+            {weth9TokenForPropose ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={useNativeEth}
+                  onChange={(event) => setUseNativeEth(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.v11.useNativeEthLabel}</span>
+              </label>
+            ) : null}
+            {!optimisticConfig.allowEarlyPropose &&
+            chainNow !== null &&
+            chainNow < expiry ? (
+              <InlineAlert tone="plain">{dict.errors.EarlyProposeNotAllowed}</InlineAlert>
+            ) : null}
+            {kind === "pool" && chainNow !== null && chainNow < observationStart ? (
+              <InlineAlert tone="plain">{dict.errors.BettingNotClosed}</InlineAlert>
+            ) : null}
+            {chainNow !== null &&
+            chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer >
+              resolveDeadline ? (
+              <InlineAlert tone="plain">{dict.errors.ProposalWindowClosed}</InlineAlert>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handlePropose()}
+              disabled={!canPropose}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "propose" ? <Spinner /> : null}
+              {dict.resolvers.optimisticBond.proposeAction}
+            </button>
+          </div>
+        ) : null}
+
+        {rawStatus === 1 && proposal && isMarketUnresolved ? (
+          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+            <h3 className="text-sm font-semibold uppercase tracking-wide">
+              {dict.resolvers.optimisticBond.challengeAction}
+            </h3>
+            {weth9TokenForBond ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={useNativeEth}
+                  onChange={(event) => setUseNativeEth(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.v11.useNativeEthLabel}</span>
+              </label>
+            ) : null}
+            {connected && sameAddress(connected, proposal.proposer) ? (
+              <InlineAlert tone="plain">{dict.errors.SelfChallengeForbidden}</InlineAlert>
+            ) : null}
+            {chainNow !== null && chainNow > proposal.challengeDeadline ? (
+              <InlineAlert tone="plain">{dict.errors.ChallengeWindowClosed}</InlineAlert>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleChallenge()}
+              disabled={!canChallenge}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "challenge" ? <Spinner /> : null}
+              {dict.resolvers.optimisticBond.challengeAction}
+            </button>
+          </div>
+        ) : null}
+
+        {rawStatus === 2 &&
+        proposal &&
+        isMarketUnresolved &&
+        chainNow !== null &&
+        chainNow <= resolveDeadline ? (
+          <div className="space-y-4 border-t border-[var(--border)] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold uppercase tracking-wide">
+                {dict.resolvers.optimisticBond.arbitrateAction}
+              </h3>
+              <span className="border border-[var(--border)] px-2 py-0.5 text-xs font-mono-tabular">
+                {`${optimisticConfig.arbiterThreshold}/${optimisticConfig.arbiters.length}`}
+              </span>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label={dict.resolvers.optimisticBond.rulingOutcomeLabel}>
+                <select
+                  value={rulingOutcome}
+                  onChange={(event) => setRulingOutcome(Number(event.target.value))}
+                  className={INPUT_CLASS}
+                >
+                  {Array.from({ length: numOutcomes + 1 }, (_, index) => index).map(
+                    (outcome) => (
+                      <option key={outcome} value={outcome}>
+                        {`${outcome} · ${outcomeLabel(outcome)}`}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </Field>
+              <label className="flex items-start gap-2 pt-7 text-sm">
+                <input
+                  type="checkbox"
+                  checked={refundBothBonds}
+                  onChange={(event) => setRefundBothBonds(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.resolvers.optimisticBond.refundBothBondsLabel}</span>
+              </label>
+            </div>
+
+            <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleSignTicket()}
+                  disabled={signingTicket || !connected || !isConnectedArbiter || pendingAction !== null}
+                  className={PRIMARY_BUTTON_CLASS}
+                >
+                  {signingTicket ? <Spinner /> : null}
+                  {`${dict.resolvers.optimisticBond.ticketLabel} · ${dict.common.submit}`}
+                </button>
+                {connected && !isConnectedArbiter ? (
+                  <p className="text-xs">
+                    {formatTemplate(dict.errors.NotAnArbiter, { signer: connected })}
+                  </p>
+                ) : null}
+              </div>
+
+              {erc6492Warning ? (
+                <InlineAlert
+                  tone="strong"
+                  title={dict.resolvers.socialMultisig.erc6492WarningTitle}
+                >
+                  {dict.resolvers.socialMultisig.erc6492WarningDescription}
+                </InlineAlert>
+              ) : null}
+
+              {signedTicketJson ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                      {dict.resolvers.optimisticBond.ticketLabel}
+                    </p>
+                    <CopyButton
+                      value={signedTicketJson}
+                      label={dict.resolvers.optimisticBond.copyTicketAction}
+                      className={SMALL_BUTTON_CLASS}
+                    />
+                  </div>
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
+                    {signedTicketJson}
+                  </pre>
+                </div>
+              ) : null}
+
+              <Field
+                label={dict.resolvers.optimisticBond.ticketImportLabel}
+                error={ticketImportError}
+              >
+                <textarea
+                  value={pastedTickets}
+                  onChange={(event) => setPastedTickets(event.target.value)}
+                  placeholder={dict.resolvers.optimisticBond.ticketImportPlaceholder}
+                  rows={3}
+                  spellCheck={false}
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <button
+                type="button"
+                onClick={() => void handleImportTickets()}
+                className={SMALL_BUTTON_CLASS}
+              >
+                {dict.resolvers.optimisticBond.ticketImportAction}
+              </button>
+
+              {companionUrl ? (
+                <div className="space-y-2 border-t border-[var(--border)] pt-3">
+                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                    {dict.resolvers.optimisticBond.ticketRelayLabel}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handlePublishTicket()}
+                      disabled={pendingAction !== null || !publishableTicket}
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {pendingAction === "relay-publish" ? <Spinner /> : null}
+                      {dict.resolvers.optimisticBond.relayPublishAction}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchTickets()}
+                      disabled={pendingAction !== null || !publicClient}
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {pendingAction === "relay-fetch" ? <Spinner /> : null}
+                      {dict.resolvers.optimisticBond.relayFetchAction}
+                    </button>
+                  </div>
+                  {relayError ? <InlineAlert tone="plain">{relayError}</InlineAlert> : null}
+                  {relayMessage ? <InlineAlert tone="plain">{relayMessage}</InlineAlert> : null}
+                </div>
+              ) : null}
+            </div>
+
+            {arbiterTickets.length > 0 ? (
+              <ul className="space-y-2">
+                {arbiterTickets.map((ticket) => {
+                  const staked =
+                    optimisticConfig.forbidStakedArbiter &&
+                    stakedBySigner[ticket.signer.toLowerCase()] === true;
+                  return (
+                    <li
+                      key={ticketStorageKey(ticket)}
+                      className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-medium">
+                          {`${ticket.rulingOutcome} · ${outcomeLabel(ticket.rulingOutcome)}${
+                            ticket.refundBothBonds
+                              ? ` · ${dict.resolvers.optimisticBond.refundBothBondsLabel}`
+                              : ""
+                          }`}
+                        </p>
+                        <p className="break-all font-mono-tabular text-[var(--muted)]">
+                          {ticket.signer}
+                        </p>
+                        {staked ? (
+                          <span className="inline-flex border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
+                            {dict.resolvers.optimisticBond.forbidStakedArbiter}
+                          </span>
+                        ) : null}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setArbiterTickets((previous) =>
+                            previous.filter(
+                              (item) => ticketStorageKey(item) !== ticketStorageKey(ticket),
+                            ),
+                          )
+                        }
+                        aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                        title={dict.resolvers.optimisticBond.removeArbiter}
+                        className={SMALL_BUTTON_CLASS}
+                      >
+                        <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            ) : null}
+
+            {stakeCheckError ? (
+              <InlineAlert tone="strong">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{dict.resolvers.socialMultisig.stakeCheckErrorNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setStakeCheckNonce((value) => value + 1)}
+                    className={SMALL_BUTTON_CLASS}
+                  >
+                    {dict.common.retry}
+                  </button>
+                </div>
+              </InlineAlert>
+            ) : null}
+
+            {visibleStakedHints.map((signer) => (
+              <p key={signer} className="flex items-start gap-2 text-xs text-[var(--muted)]">
+                <AlertTriangle aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                {formatTemplate(dict.errors.StakedArbiterForbidden, { signer })}
+              </p>
+            ))}
+
+            <button
+              type="button"
+              onClick={() => void handleArbitrate()}
+              disabled={!canArbitrate}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "arbitrate" ? <Spinner /> : null}
+              {dict.resolvers.optimisticBond.arbitrateAction}
+            </button>
+          </div>
+        ) : null}
+
+        {rawStatus === 2 &&
+        proposal &&
+        (isMarketResolved || (chainNow !== null && chainNow > resolveDeadline)) ? (
+          <InlineAlert tone="plain">
+            {dict.resolvers.optimisticBond.status.DEADLOCKED}
+          </InlineAlert>
+        ) : null}
+
+        {canFinalize ? (
+          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+            <button
+              type="button"
+              onClick={() => void handleFinalize()}
+              disabled={!canFinalize}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "finalize" ? <Spinner /> : null}
+              {dict.resolvers.optimisticBond.closeStateAction}
+            </button>
+          </div>
+        ) : null}
+
+        {(rawStatus !== 0 && proposal) ||
+        isMarketResolved ||
+        (isMarketUnresolved && chainNow !== null && chainNow > resolveDeadline) ? (
+          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold uppercase tracking-wide">
+                {dict.resolvers.optimisticBond.claimBondAction}
+              </h3>
+              <span className="font-mono-tabular text-xs">
+                {formatBond(claimableBond)}
+              </span>
+            </div>
+            <Field
+              label={
+                kind === "core"
+                  ? dict.core.claim.recipientLabel
+                  : dict.pool.claim.recipientLabel
+              }
+              hint={
+                kind === "core"
+                  ? dict.core.claim.recipientHint
+                  : dict.pool.claim.recipientHint
+              }
+              error={claimRecipientError}
+            >
+              <input
+                type="text"
+                value={claimRecipient}
+                onChange={(event) =>
+                  dispatchClaimRecipient({ type: "user-input", value: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleClaimBond()}
+              disabled={!canClaimBond}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "claim-bond" ? <Spinner /> : null}
+              {dict.resolvers.optimisticBond.claimBondAction}
+            </button>
+            {canUnwrapBond ? (
+              <button
+                type="button"
+                onClick={() => void handleUnwrapWeth()}
+                disabled={pendingAction !== null || !connected || !walletClient || !publicClient}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {pendingAction === "unwrap-bond" ? <Spinner /> : null}
+                {dict.v11.unwrapWethAction}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </Card>
+  );
+}

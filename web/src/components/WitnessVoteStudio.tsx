@@ -11,16 +11,20 @@ import { getSupportedChain } from "../config/chains";
 import { formatTemplate } from "../i18n";
 import {
   aggregateWitnessVotes,
+  buildEvmTicketMarketKey,
   buildWitnessVoteTypedData,
   encodeMultisigProof,
+  fetchTicketsFromRelay,
   hashWitnessVoteTypedData,
   inspectAndUnwrapSignature,
+  publishTicketToRelay,
   verifyOnChainCompatibleTypedSignature,
   type MultisigConfig,
   type WitnessVoteTicket,
 } from "../lib";
 import { decodeOpenBetError } from "../lib/errors";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
+import { useRuntimeEndpoints } from "./runtime-settings";
 import {
   parseAddressField,
   parseSignatureHex,
@@ -33,6 +37,7 @@ import {
   InlineAlert,
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
+  SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
 } from "./ui";
@@ -136,9 +141,10 @@ export function WitnessVoteStudio({
   writeDisabled = false,
   onResolved,
 }: WitnessVoteStudioProps) {
-  const { dict } = useI18n();
-  const { walletChainId } = useDeploymentOverride();
-  const { refreshChainTimestamp } = useChainTimestamp(chainId);
+   const { dict } = useI18n();
+   const { walletChainId } = useDeploymentOverride();
+   const { companionUrl } = useRuntimeEndpoints();
+   const { refreshChainTimestamp } = useChainTimestamp(chainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
   const publicClient = usePublicClient({ chainId });
@@ -172,6 +178,9 @@ export function WitnessVoteStudio({
   >({});
   const [checkingStakes, setCheckingStakes] = useState(false);
   const [stakeCheckNonce, setStakeCheckNonce] = useState(0);
+  const [relayBusy, setRelayBusy] = useState<string | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [relayMessage, setRelayMessage] = useState<string | null>(null);
 
   const connected = address ? parseAddressField(address) : null;
   const isWitness = connected
@@ -440,7 +449,107 @@ export function WitnessVoteStudio({
     }
   };
 
-  const handleRemoveTicket = (signer: Address, outcome: number) => {
+  const handlePublishRelay = async () => {
+    setRelayError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !lastSignedTicket) return;
+    setRelayBusy("publish");
+    try {
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "evm-witness-vote",
+        marketKey: buildEvmTicketMarketKey(chainId, coreAddress, marketId),
+        rawTicket: JSON.stringify(lastSignedTicket),
+      });
+      if (!ok) throw new Error("relay-rejected");
+      setRelayMessage(formatTemplate(dict.v11.relaySyncedCount, { count: 1 }));
+    } catch (error) {
+      setRelayError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setRelayBusy(null);
+    }
+  };
+
+  const handleFetchRelay = async () => {
+    setRelayError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !publicClient) return;
+    setRelayBusy("fetch");
+    try {
+      const verifiedByRaw = new Map<string, WitnessVoteTicket>();
+      const raws = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "evm-witness-vote",
+        marketKey: buildEvmTicketMarketKey(chainId, coreAddress, marketId),
+        verifyTicket: async (rawTicket) => {
+          try {
+            const parsedRaw: unknown = JSON.parse(rawTicket);
+            const ticket = normalizeTicket(parsedRaw);
+            if (!ticket) return false;
+            if (ticket.chainId !== chainId) return false;
+            if (ticket.resolver.toLowerCase() !== resolverAddress.toLowerCase()) return false;
+            if (ticket.core.toLowerCase() !== coreAddress.toLowerCase()) return false;
+            if (ticket.marketId !== marketId.toString()) return false;
+            if (ticket.outcome < 0 || ticket.outcome > numOutcomes) return false;
+            const authorizedWitness = multisigConfig.witnesses.some(
+              (witness) => witness.toLowerCase() === ticket.signer.toLowerCase(),
+            );
+            if (!authorizedWitness) return false;
+            if (parseSignatureHex(ticket.signature) === null) return false;
+            const verification = await verifyOnChainCompatibleTypedSignature({
+              publicClient,
+              signer: ticket.signer,
+              digest: hashWitnessVoteTypedData({
+                chainId: ticket.chainId,
+                resolverAddress: ticket.resolver,
+                coreAddress: ticket.core,
+                marketId: BigInt(ticket.marketId),
+                outcome: ticket.outcome,
+              }),
+              signature: ticket.signature,
+            });
+            if (verification.undeployedErc6492) {
+              setErc6492Warning(true);
+              return false;
+            }
+            if (!verification.valid) return false;
+            verifiedByRaw.set(rawTicket, {
+              ...ticket,
+              signature: verification.unwrappedSignature,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      const verifiedTickets: WitnessVoteTicket[] = [];
+      for (const rawTicket of raws) {
+        const ticket = verifiedByRaw.get(rawTicket);
+        if (ticket) verifiedTickets.push(ticket);
+      }
+      setTickets((previous) => {
+        const next = previous.slice();
+        for (const ticket of verifiedTickets) {
+          const key = `${ticket.signer.toLowerCase()}:${ticket.outcome}`;
+          const index = next.findIndex(
+            (item) => `${item.signer.toLowerCase()}:${item.outcome}` === key,
+          );
+          if (index < 0) next.push(ticket);
+        }
+        return next;
+      });
+      setRelayMessage(
+        formatTemplate(dict.v11.relaySyncedCount, { count: verifiedTickets.length }),
+      );
+    } catch (error) {
+      setRelayError(decodeOpenBetError(error, kind, dict));
+    } finally {
+      setRelayBusy(null);
+    }
+  };
+
+   const handleRemoveTicket = (signer: Address, outcome: number) => {
     setTickets((previous) =>
       previous.filter(
         (item) =>
@@ -619,6 +728,33 @@ export function WitnessVoteStudio({
               <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
                 {signedTicketJson}
               </pre>
+            </div>
+          ) : null}
+
+          {companionUrl ? (
+            <div className="space-y-2 border border-[var(--border)] p-3">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePublishRelay()}
+                  disabled={!lastSignedTicket || relayBusy !== null}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {relayBusy === "publish" ? <Spinner /> : null}
+                  {dict.v11.publishToRelayAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFetchRelay()}
+                  disabled={!publicClient || relayBusy !== null}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {relayBusy === "fetch" ? <Spinner /> : null}
+                  {dict.v11.fetchFromRelayAction}
+                </button>
+              </div>
+              {relayError ? <InlineAlert tone="plain">{relayError}</InlineAlert> : null}
+              {relayMessage ? <InlineAlert tone="plain">{relayMessage}</InlineAlert> : null}
             </div>
           ) : null}
         </div>

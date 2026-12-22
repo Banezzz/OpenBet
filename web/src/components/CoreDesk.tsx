@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { parseEventLogs, zeroAddress } from "viem";
-import type { Address } from "viem";
+import { encodeFunctionData, parseEventLogs, zeroAddress } from "viem";
+import type { Address, TransactionReceipt } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
@@ -16,7 +16,22 @@ import {
   parseTokenAmount,
   type MarketRef,
 } from "../lib";
+import {
+  detectEvmBatchCapabilities,
+  executeEvmBatchOrSequential,
+  getCanonicalWeth9Address,
+  planEvmFundingCalls,
+  type Eip1193RequestFn,
+  type PlannedEvmCall,
+} from "../lib/evm-batch";
+import {
+  cacheVerifiedTermsPayload,
+  computeIpfsRawCidV1,
+  encodeCanonicalTermsBytes,
+  publishTermsToCompanion,
+} from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { formatTemplate } from "../i18n";
 import {
   useChainTimestamp,
@@ -33,7 +48,7 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
-import { ensureErc20Allowance, waitForSuccessfulReceipt } from "./tx";
+import { waitForSuccessfulReceipt } from "./tx";
 import { ResolverConfigForm } from "./ResolverConfigForm";
 import {
   buildShareUrl,
@@ -48,6 +63,7 @@ import {
   SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
+  StatusPill,
 } from "./ui";
 
 interface CreatedBet {
@@ -55,7 +71,54 @@ interface CreatedBet {
   query: string;
   payload: string;
   termsHash: string;
+  cid: string;
   betId: bigint;
+}
+
+async function pollEvmBatchStatus(
+  request: Eip1193RequestFn | undefined,
+  batchId: string | null,
+): Promise<void> {
+  if (!request || !batchId) return;
+  const delay = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (typeof setTimeout === "function") setTimeout(resolve, ms);
+      else resolve();
+    });
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      const status = await request({ method: "wallet_getCallsStatus", params: [batchId] });
+      if (status && typeof status === "object") {
+        const record = status as Record<string, unknown>;
+        const rawStatus = record.status;
+        const statusText =
+          typeof rawStatus === "string"
+            ? rawStatus.toLowerCase()
+            : typeof rawStatus === "number"
+              ? String(rawStatus)
+              : "";
+        if (
+          statusText === "confirmed" ||
+          statusText === "success" ||
+          statusText === "200" ||
+          statusText === "completed"
+        ) {
+          return;
+        }
+        if (
+          statusText === "failed" ||
+          statusText === "reverted" ||
+          statusText === "500" ||
+          statusText === "400"
+        ) {
+          throw new Error("Batch failed");
+        }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === "Batch failed") throw error;
+    }
+    await delay(400);
+  }
 }
 
 export function CoreDesk() {
@@ -65,6 +128,7 @@ export function CoreDesk() {
     walletChainId,
     resolvedDeployment,
   } = useDeploymentOverride();
+  const { companionUrl, evmPaymasterUrl } = useRuntimeEndpoints();
   const { refreshChainTimestamp, chainNow } = useChainTimestamp(activeChainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
@@ -103,6 +167,14 @@ export function CoreDesk() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedBet | null>(null);
+  const [useNativeEth, setUseNativeEth] = useState(false);
+  const [publishingTerms, setPublishingTerms] = useState(false);
+  const [termsPublishMessage, setTermsPublishMessage] = useState<string | null>(null);
+  const [termsPublishError, setTermsPublishError] = useState<string | null>(null);
+  const [batchCapabilities, setBatchCapabilities] = useState({
+    atomic: false,
+    paymaster: false,
+  });
   const deadlinesInitialized = useRef(false);
 
   useEffect(() => {
@@ -123,6 +195,35 @@ export function CoreDesk() {
     );
   }, [samples?.ethUsdFeed]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const request = walletClient
+      ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
+      : undefined;
+    if (typeof request !== "function" || !connected) {
+      setBatchCapabilities({ atomic: false, paymaster: false });
+      return;
+    }
+    void detectEvmBatchCapabilities({
+      request,
+      chainId: activeChainId,
+      address: connected,
+    })
+      .then((capabilities) => {
+        if (cancelled) return;
+        setBatchCapabilities({
+          atomic: capabilities.atomicBatchSupported,
+          paymaster: capabilities.paymasterServiceSupported && Boolean(evmPaymasterUrl),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setBatchCapabilities({ atomic: false, paymaster: false });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [walletClient, connected, activeChainId, evmPaymasterUrl]);
+
   const tokenAddress = parseAddressField(tokenInput);
   const tokenInfo = useTokenInfo(
     tokenAddress,
@@ -135,6 +236,11 @@ export function CoreDesk() {
   );
   const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
+  const weth9Address = getCanonicalWeth9Address(activeChainId, resolvedDeployment);
+  const tokenIsWeth9 = Boolean(
+    tokenAddress && weth9Address && tokenAddress.toLowerCase() === weth9Address.toLowerCase(),
+  );
+  const useNativeWrap = useNativeEth && tokenIsWeth9;
 
   const makerStake =
     decimals !== null && makerStakeInput.trim() !== ""
@@ -164,6 +270,15 @@ export function CoreDesk() {
       return null;
     }
   }, [title, description]);
+
+  const termsCid = useMemo(() => {
+    if (!termsPayload) return null;
+    try {
+      return computeIpfsRawCidV1(encodeCanonicalTermsBytes(termsPayload.envelope));
+    } catch {
+      return null;
+    }
+  }, [termsPayload]);
 
   const impliedOdds = useMemo(() => {
     if (makerStake === null || takerStake === null || makerStake <= 0n || takerStake <= 0n) {
@@ -213,6 +328,7 @@ export function CoreDesk() {
 
   const insufficientBalance =
     connected &&
+    !useNativeWrap &&
     tokenInfo.balance !== null &&
     makerStake !== null &&
     makerStake > 0n &&
@@ -262,6 +378,22 @@ export function CoreDesk() {
     }
   };
 
+  const handlePublishTerms = async (payload: string, termsHash: string) => {
+    if (!companionUrl) return;
+    setPublishingTerms(true);
+    setTermsPublishError(null);
+    setTermsPublishMessage(null);
+    try {
+      const ok = await publishTermsToCompanion({ companionUrl, payload, termsHash });
+      if (!ok) throw new Error("publish-rejected");
+      setTermsPublishMessage(dict.terms.verificationStates.verified);
+    } catch (err) {
+      setTermsPublishError(decodeOpenBetError(err, "core", dict));
+    } finally {
+      setPublishingTerms(false);
+    }
+  };
+
   const handleSubmit = async () => {
     setError(null);
     setCreated(null);
@@ -288,63 +420,124 @@ export function CoreDesk() {
 
     setPending(true);
     try {
-      const currentAllowance = tokenInfo.allowance ?? 0n;
-      if (currentAllowance < makerStake) {
-        await ensureErc20Allowance({
-          walletClient,
-          publicClient,
-          token: tokenAddress,
-          spender: coreAddress,
-          owner: connected,
-          currentAllowance,
-          needed: makerStake,
-        });
-        tokenInfo.refresh();
-      }
-
-      const hash = await walletClient.writeContract({
-        account: connected,
-        address: coreAddress,
+      const createBetParams = {
+        taker: openLink ? zeroAddress : (designatedTaker as Address),
+        token: tokenAddress,
+        resolver: resolverResolution.resolverAddress,
+        makerStake,
+        takerStake,
+        acceptDeadline: acceptDeadlineTs,
+        expiry: expiryTs,
+        resolveDeadline: resolveDeadlineTs,
+        termsHash: termsPayload.termsHash,
+        resolverData: resolverResolution.resolverData,
+      } as const;
+      const createBetData = encodeFunctionData({
         abi: OpenBetCoreABI,
         functionName: "createBet",
-        args: [
-          {
-            taker: openLink ? zeroAddress : (designatedTaker as Address),
-            token: tokenAddress,
-            resolver: resolverResolution.resolverAddress,
-            makerStake,
-            takerStake,
-            acceptDeadline: acceptDeadlineTs,
-            expiry: expiryTs,
-            resolveDeadline: resolveDeadlineTs,
-            termsHash: termsPayload.termsHash,
-            resolverData: resolverResolution.resolverData,
-          },
-        ],
+        args: [createBetParams],
       });
-      const receipt = await waitForSuccessfulReceipt(publicClient, hash);
-      const logs = parseEventLogs({
-        abi: OpenBetCoreABI,
-        eventName: "BetCreated",
-        logs: receipt.logs,
+      const request = walletClient
+        ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
+        : undefined;
+      const fundingPlan = planEvmFundingCalls({
+        requiredStake: makerStake,
+        currentAllowance: tokenInfo.allowance ?? 0n,
+        spender: coreAddress,
+        useNativeEth: useNativeWrap,
+        currentWethBalance: tokenInfo.balance ?? 0n,
+        tokenAddress,
+        weth9Address: weth9Address ?? undefined,
+        chainId: activeChainId,
+        resolvedDeployment,
       });
-      const matching =
-        logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
-      if (!matching) {
+      const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
+        to: call.to,
+        data: call.data,
+        ...(call.value !== undefined ? { value: call.value } : {}),
+      }));
+      const receiptBox: { receipt: TransactionReceipt | null } = { receipt: null };
+      const result = await executeEvmBatchOrSequential({
+        chainId: activeChainId,
+        calls: [...fundingCalls, { to: coreAddress, data: createBetData }],
+        request,
+        address: connected,
+        paymasterUrl: evmPaymasterUrl,
+        sendSequentialCall: async (call) => {
+          if (
+            call.to.toLowerCase() === coreAddress.toLowerCase() &&
+            call.data === createBetData
+          ) {
+            const hash = await walletClient.writeContract({
+              account: connected,
+              address: coreAddress,
+              abi: OpenBetCoreABI,
+              functionName: "createBet",
+              args: [createBetParams],
+            });
+            receiptBox.receipt = await waitForSuccessfulReceipt(publicClient, hash);
+            return hash;
+          }
+          const hash = await walletClient.sendTransaction({
+            account: connected,
+            to: call.to,
+            data: call.data,
+            ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+          });
+          await waitForSuccessfulReceipt(publicClient, hash);
+          return hash;
+        },
+      });
+
+      let betId: bigint | null = null;
+      if (receiptBox.receipt) {
+        const logs = parseEventLogs({
+          abi: OpenBetCoreABI,
+          eventName: "BetCreated",
+          logs: receiptBox.receipt.logs,
+        });
+        const matching =
+          logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
+        if (matching) betId = matching.args.betId;
+      }
+      if (betId === null) {
+        if (result.mode === "eip5792") {
+          await pollEvmBatchStatus(request, result.batchId);
+        }
+        const rawNextId = await publicClient.readContract({
+          address: coreAddress,
+          abi: OpenBetCoreABI,
+          functionName: "nextBetId",
+        });
+        const nextId = BigInt(rawNextId);
+        if (nextId > 0n) betId = nextId - 1n;
+      }
+      if (betId === null) {
         setError(dict.common.notFound);
         return;
       }
-      const betId = matching.args.betId;
       const ref: MarketRef = {
         chainId: activeChainId,
         kind: "core",
         contract: coreAddress,
         id: betId,
       };
-      try {
-        window.localStorage.setItem(marketStorageKey(ref), termsPayload.payload);
-      } catch {
-        // Local storage is a best-effort cache; the deep link carries the payload too.
+      const cid = computeIpfsRawCidV1(encodeCanonicalTermsBytes(termsPayload.envelope));
+      cacheVerifiedTermsPayload(termsPayload.payload, termsPayload.termsHash, marketStorageKey(ref));
+      trackLocalEvmMarket({
+        chainId: activeChainId,
+        kind: "core",
+        contract: coreAddress,
+        id: betId,
+      });
+      if (companionUrl) {
+        void publishTermsToCompanion({
+          companionUrl,
+          payload: termsPayload.payload,
+          termsHash: termsPayload.termsHash,
+        }).catch(() => {
+          // Companion publishing is best-effort; the deep link remains authoritative.
+        });
       }
       const query = buildMarketQuery({
         chainId: activeChainId,
@@ -352,14 +545,20 @@ export function CoreDesk() {
         contract: coreAddress,
         id: betId,
         payload: termsPayload.payload,
+        cid,
       });
       setCreated({
         ref,
         query,
         payload: termsPayload.payload,
         termsHash: termsPayload.termsHash,
+        cid,
         betId,
       });
+      setBatchCapabilities((previous) => ({
+        atomic: result.mode === "eip5792" ? true : previous.atomic,
+        paymaster: previous.paymaster || result.paymasterUsed,
+      }));
       tokenInfo.refresh();
       await refreshChainTimestamp();
     } catch (err) {
@@ -432,7 +631,7 @@ export function CoreDesk() {
               />
             </Field>
             <div className="space-y-2">
-              {samples?.usdc || samples?.weth ? (
+              {samples?.usdc || samples?.weth || weth9Address ? (
                 <div className="flex flex-wrap gap-2">
                   {samples?.usdc ? (
                     <button
@@ -450,6 +649,15 @@ export function CoreDesk() {
                       className={SMALL_BUTTON_CLASS}
                     >
                       {`mWETH · ${samples.weth.slice(0, 6)}…${samples.weth.slice(-4)}`}
+                    </button>
+                  ) : null}
+                  {weth9Address ? (
+                    <button
+                      type="button"
+                      onClick={() => setTokenInput(weth9Address)}
+                      className={SMALL_BUTTON_CLASS}
+                    >
+                      {`WETH9 · ${weth9Address.slice(0, 6)}…${weth9Address.slice(-4)}`}
                     </button>
                   ) : null}
                 </div>
@@ -479,6 +687,18 @@ export function CoreDesk() {
               ) : null}
             </div>
           </div>
+
+          {tokenIsWeth9 ? (
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={useNativeEth}
+                onChange={(event) => setUseNativeEth(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.v11.useNativeEthLabel}</span>
+            </label>
+          ) : null}
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field
@@ -600,7 +820,7 @@ export function CoreDesk() {
           </Field>
 
           {termsPayload ? (
-            <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
+            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
                   {dict.terms.hashLabel}
@@ -612,6 +832,35 @@ export function CoreDesk() {
                 />
               </div>
               <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
+              {termsCid ? (
+                <div className="space-y-1 border-t border-[var(--border)] pt-2">
+                  <p className="font-medium uppercase tracking-wide text-[var(--muted)]">
+                    {dict.v11.cidLabel}
+                  </p>
+                  <p className="break-all font-mono-tabular">{termsCid}</p>
+                </div>
+              ) : null}
+              {companionUrl ? (
+                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
+                    }
+                    disabled={publishingTerms}
+                    className={SMALL_BUTTON_CLASS}
+                  >
+                    {publishingTerms ? <Spinner /> : null}
+                    {dict.v11.publishTermsAction}
+                  </button>
+                  {termsPublishMessage ? (
+                    <span className="text-[var(--muted)]">{termsPublishMessage}</span>
+                  ) : null}
+                  {termsPublishError ? (
+                    <span className="text-[var(--muted)]">{termsPublishError}</span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -623,10 +872,26 @@ export function CoreDesk() {
         numOutcomes={2}
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
+        stakeTokenDecimals={decimals}
+        stakeTokenSymbol={tokenReady ? (tokenInfo.symbol ?? undefined) : undefined}
         onResolutionChange={setResolverResolution}
       />
 
-      <Card title={dict.core.createAction}>
+      <Card
+        title={dict.core.createAction}
+        badge={
+          batchCapabilities.atomic || batchCapabilities.paymaster ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {batchCapabilities.atomic ? (
+                <StatusPill>{dict.v11.atomicBatchBadge}</StatusPill>
+              ) : null}
+              {batchCapabilities.paymaster ? (
+                <StatusPill>{dict.v11.paymasterActiveBadge}</StatusPill>
+              ) : null}
+            </div>
+          ) : null
+        }
+      >
         <div className="space-y-3">
           {connected && insufficientBalance && decimals !== null && tokenInfo.balance !== null && makerStake !== null ? (
             <InlineAlert tone="plain">
@@ -668,7 +933,27 @@ export function CoreDesk() {
             <dl>
               <DataRow label={dict.core.betIdLabel}>{created.betId.toString()}</DataRow>
               <DataRow label={dict.terms.hashLabel}>{created.termsHash}</DataRow>
+              <DataRow label={dict.v11.cidLabel}>{created.cid}</DataRow>
             </dl>
+            {companionUrl ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePublishTerms(created.payload, created.termsHash)}
+                  disabled={publishingTerms}
+                  className={SMALL_BUTTON_CLASS}
+                >
+                  {publishingTerms ? <Spinner /> : null}
+                  {dict.v11.publishTermsAction}
+                </button>
+                {termsPublishMessage ? (
+                  <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
+                ) : null}
+                {termsPublishError ? (
+                  <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
+                ) : null}
+              </div>
+            ) : null}
             <div className="space-y-1">
               <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
                 {dict.nav.joinByLink}
