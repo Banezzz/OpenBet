@@ -1046,7 +1046,7 @@ export function syncDeployment(options = {}) {
         ? options.updatedAt
         : new Date().toISOString();
 
-  const entry = buildDeploymentEntry({
+  let finalEntry = buildDeploymentEntry({
     chainId,
     contracts: parsed.contracts,
     mockTokens: parsed.mockTokens,
@@ -1054,7 +1054,6 @@ export function syncDeployment(options = {}) {
     startBlock: options.startBlock,
     updatedAt,
   });
-  const canonicalContent = stringifySortedJson(entry);
 
   const mergedRegistry = withSyncLock(lockPath, "Sync lock", () => {
     assertNoSymlinkChain(repoRoot, deploymentsDir, "Deployments directory");
@@ -1072,7 +1071,50 @@ export function syncDeployment(options = {}) {
       existingRegistry,
       chainId,
     );
-    const merged = mergeDeploymentRegistry(reconciledRegistry, chainId, entry);
+    if (options.startBlock === undefined || options.startBlock === null) {
+      let existingStartBlock = null;
+      const existingCanonicalStat = lstatIfExists(canonicalPath);
+      if (existingCanonicalStat && existingCanonicalStat.isFile()) {
+        try {
+          const prevCanonical = readJsonFile(canonicalPath, "Canonical deployment file", repoRoot);
+          if (
+            isPlainObject(prevCanonical) &&
+            typeof prevCanonical.contracts?.pool === "string" &&
+            prevCanonical.contracts.pool.toLowerCase() === finalEntry.contracts.pool.toLowerCase() &&
+            prevCanonical.startBlock !== undefined &&
+            prevCanonical.startBlock !== null
+          ) {
+            existingStartBlock = prevCanonical.startBlock;
+          }
+        } catch {
+          existingStartBlock = null;
+        }
+      }
+      if (existingStartBlock === null) {
+        const prevReg = existingRegistry[String(chainId)];
+        if (
+          isPlainObject(prevReg) &&
+          typeof prevReg.contracts?.pool === "string" &&
+          prevReg.contracts.pool.toLowerCase() === finalEntry.contracts.pool.toLowerCase() &&
+          prevReg.startBlock !== undefined &&
+          prevReg.startBlock !== null
+        ) {
+          existingStartBlock = prevReg.startBlock;
+        }
+      }
+      if (existingStartBlock !== null) {
+        finalEntry = buildDeploymentEntry({
+          chainId,
+          contracts: parsed.contracts,
+          mockTokens: parsed.mockTokens,
+          mockPriceFeed: parsed.mockPriceFeed,
+          startBlock: existingStartBlock,
+          updatedAt,
+        });
+      }
+    }
+    const canonicalContent = stringifySortedJson(finalEntry);
+    const merged = mergeDeploymentRegistry(reconciledRegistry, chainId, finalEntry);
     const registryContent = stringifySortedJson(merged);
     writeCanonicalAndRegistry({
       canonicalPath,
@@ -1086,7 +1128,7 @@ export function syncDeployment(options = {}) {
 
   return {
     chainId,
-    entry,
+    entry: finalEntry,
     canonicalPath,
     registryPath,
     registry: mergedRegistry,

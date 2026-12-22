@@ -333,6 +333,10 @@ function parseOptionalBlockHeight(raw) {
 
 function inferStartBlockFromBroadcast(repoRoot, chainId, poolAddress) {
   if (!repoRoot) return null;
+  const targetPool = typeof poolAddress === "string" && poolAddress.length > 0
+    ? poolAddress.toLowerCase()
+    : null;
+  if (!targetPool) return null;
   const scripts = ["DeployOpenBet.s.sol", "DeployLocalDev.s.sol"];
   for (const scriptName of scripts) {
     const candidate = path.join(repoRoot, "broadcast", scriptName, String(chainId), "run-latest.json");
@@ -340,24 +344,20 @@ function inferStartBlockFromBroadcast(repoRoot, chainId, poolAddress) {
     try {
       const broadcast = JSON.parse(fs.readFileSync(candidate, "utf8"));
       if (!Array.isArray(broadcast?.receipts)) continue;
-      const targetPool = typeof poolAddress === "string" ? poolAddress.toLowerCase() : null;
-      let minBlock = null;
       for (const receipt of broadcast.receipts) {
-        const blockStr = parseOptionalBlockHeight(receipt?.blockNumber);
-        if (blockStr === null) continue;
-        const blockVal = BigInt(blockStr);
         if (
-          targetPool &&
-          typeof receipt?.contractAddress === "string" &&
-          receipt.contractAddress.toLowerCase() === targetPool
+          typeof receipt?.contractAddress !== "string" ||
+          receipt.contractAddress.toLowerCase() !== targetPool
         ) {
-          return blockVal.toString();
+          continue;
         }
-        if (minBlock === null || blockVal < minBlock) minBlock = blockVal;
+        const blockStr = parseOptionalBlockHeight(receipt?.blockNumber);
+        if (blockStr !== null) {
+          return BigInt(blockStr).toString();
+        }
       }
-      if (minBlock !== null) return minBlock.toString();
     } catch {
-      // Ignore unreadable broadcast artifacts; fall back to explicit startBlock or live state.
+      // Ignore unreadable broadcast artifacts; try the next script or fall back safely.
     }
   }
   return null;
@@ -2893,23 +2893,24 @@ export function createCompanionServer(options = {}) {
     const positions = [];
     const nowMs = resolveNowMs();
 
-    const isExplicitContractRevert = (error) => {
-      const code = error?.code ?? error?.rpcError?.code ?? null;
-      const msg = String(error?.message ?? "");
-      if (
-        /timeout|timed out|fetch|network|econn|enotfound|429|502|503|504|rate limit|returned 0x\b|empty/i.test(
-          msg,
-        )
-      ) {
-        return false;
+    const prevProposalByMarket = new Map();
+    const existingProposalRows = db
+      .prepare(
+        "SELECT kind, contract_address, market_id, proposal_json FROM evm_markets WHERE chain_id = ? AND proposal_json IS NOT NULL",
+      )
+      .all(chainId);
+    for (const row of existingProposalRows) {
+      try {
+        prevProposalByMarket.set(
+          `${row.kind}:${String(row.contract_address).toLowerCase()}:${row.market_id}`,
+          JSON.parse(row.proposal_json),
+        );
+      } catch {
+        // Ignore malformed legacy proposal_json.
       }
-      if (code === 3) return true;
-      const errData = error?.data ?? error?.rpcError?.data;
-      if (typeof errData === "string" && errData.startsWith("0x")) return true;
-      return /execution reverted|vm exception|revert/i.test(msg);
-    };
+    }
 
-    const readOptimisticProposal = async (marketResolver, targetContract, id) => {
+    const readOptimisticProposal = async (marketKind, marketResolver, targetContract, id) => {
       const isKnownOptimistic = Boolean(optimisticAddress && marketResolver === optimisticAddress);
       try {
         const rawProposal = await client.readContract({
@@ -2936,8 +2937,17 @@ export function createCompanionServer(options = {}) {
           resolveDeadline: BigInt(rawProposal.resolveDeadline).toString(),
         };
       } catch (error) {
-        if (!isKnownOptimistic && isExplicitContractRevert(error)) {
-          return null;
+        if (!isKnownOptimistic) {
+          // For unconfigured custom resolver addresses, a hostile permissive-fallback
+          // contract can accept createBet (returning 0x on validateConfig) and return
+          // 0x or revert/OOG on getProposal. Preserve any prior proposal snapshot for
+          // legitimate custom optimistic resolvers without letting a foreign contract
+          // block chain-wide indexing.
+          return (
+            prevProposalByMarket.get(
+              `${marketKind}:${targetContract.toLowerCase()}:${id.toString()}`,
+            ) ?? null
+          );
         }
         throw error;
       }
@@ -2962,10 +2972,11 @@ export function createCompanionServer(options = {}) {
       let proposal = null;
       let proposalStatus = null;
       if (
-        decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
-        (optimisticAddress && resolver === optimisticAddress)
+        status !== 3 &&
+        (decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
+          (optimisticAddress && resolver === optimisticAddress))
       ) {
-        proposal = await readOptimisticProposal(resolver, coreAddress, id);
+        proposal = await readOptimisticProposal("core", resolver, coreAddress, id);
         if (proposal) proposalStatus = proposal.status;
       }
       markets.push({
@@ -3047,7 +3058,7 @@ export function createCompanionServer(options = {}) {
         decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
         (optimisticAddress && resolver === optimisticAddress)
       ) {
-        proposal = await readOptimisticProposal(resolver, poolAddress, id);
+        proposal = await readOptimisticProposal("pool", resolver, poolAddress, id);
         if (proposal) proposalStatus = proposal.status;
       }
 

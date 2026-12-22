@@ -966,6 +966,16 @@ describe("sync-deployment", () => {
     });
     expect(opRes.entry.startBlock).toBeUndefined();
     expect(opRes.registry["8453"].startBlock).toBe(256);
+
+    // Re-syncing chain 8453 for the same pool without --start-block preserves startBlock=256.
+    const resyncedBase = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-03-03T00:00:00.000Z",
+    });
+    expect(resyncedBase.entry.startBlock).toBe(256);
+    expect(resyncedBase.registry["8453"].startBlock).toBe(256);
   });
 
   it("never steals an aged lockfile held by another live local process", async () => {

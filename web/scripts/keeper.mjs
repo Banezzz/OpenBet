@@ -108,6 +108,69 @@ function isPidMissing(pid) {
   }
 }
 
+const KEEPER_RECLAIM_GUARD_STALE_MS = 5000;
+
+function reclaimStaleKeeperLock(lockPath, staleStat, staleMetadata) {
+  const reclaimGuard = `${lockPath}.reclaim`;
+  let guardFd;
+  try {
+    guardFd = fs.openSync(reclaimGuard, "wx", 0o600);
+  } catch (error) {
+    if (error && error.code === "EEXIST") {
+      try {
+        const guardStat = fs.lstatSync(reclaimGuard);
+        if (Date.now() - guardStat.mtimeMs >= KEEPER_RECLAIM_GUARD_STALE_MS) {
+          fs.rmSync(reclaimGuard, { force: true });
+        }
+      } catch {
+        // Another contender may have already removed the stale guard.
+      }
+      return false;
+    }
+    return false;
+  }
+
+  try {
+    let recheckStat = null;
+    try {
+      recheckStat = fs.lstatSync(lockPath);
+    } catch (statError) {
+      if (statError && statError.code === "ENOENT") return true;
+      return false;
+    }
+    if (recheckStat && staleStat && recheckStat.ino === staleStat.ino) {
+      const recheckMeta = readKeeperLockMetadata(lockPath);
+      const sameToken = (recheckMeta?.token ?? null) === (staleMetadata?.token ?? null);
+      const sameHost = !recheckMeta?.host || recheckMeta.host === os.hostname();
+      const ownerAliveLocally =
+        recheckMeta !== null &&
+        sameHost &&
+        (recheckMeta.pid === process.pid || !isPidMissing(recheckMeta.pid));
+      if (sameToken && !ownerAliveLocally) {
+        try {
+          fs.rmSync(lockPath, { force: true });
+          return true;
+        } catch (removeError) {
+          return Boolean(removeError && removeError.code === "ENOENT");
+        }
+      }
+      return false;
+    }
+    return false;
+  } finally {
+    try {
+      fs.closeSync(guardFd);
+    } catch {
+      // Ignore close error during guard cleanup.
+    }
+    try {
+      fs.rmSync(reclaimGuard, { force: true });
+    } catch {
+      // Best-effort guard cleanup.
+    }
+  }
+}
+
 export function acquireKeeperLock(lockPath, options = {}) {
   const resolved = path.resolve(lockPath);
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
@@ -213,12 +276,9 @@ export function acquireKeeperLock(lockPath, options = {}) {
     // Only reclaim a lock when no live local owner holds it and either it has
     // exceeded staleMs or its dead owner process exited >5s ago.
     if (attempt === 0 && !ownerAliveLocally && (stale || (deadOwner && ageMs > 5000))) {
-      try {
-        fs.rmSync(resolved, { force: true });
-      } catch {
-        // Race with another process; fall through to lock-held error.
+      if (reclaimStaleKeeperLock(resolved, stat, metadata)) {
+        continue;
       }
-      continue;
     }
     throw new KeeperLockError(`Keeper lock is already held: ${resolved}`);
   }
@@ -2267,8 +2327,12 @@ async function main() {
     const resolved = path.resolve(cli.configPath);
     config = JSON.parse(fs.readFileSync(resolved, "utf8"));
   }
-  const privateKey = cli.privateKey ?? process.env.KEEPER_PRIVATE_KEY;
-  const solanaSecretKey = cli.solanaSecretKey ?? process.env.KEEPER_SOLANA_SECRET_KEY;
+  const privateKey =
+    cli.privateKey ?? process.env.KEEPER_PRIVATE_KEY ?? process.env.KEEPER_EVM_PRIVATE_KEY;
+  const solanaSecretKey =
+    cli.solanaSecretKey ??
+    process.env.KEEPER_SOLANA_SECRET_KEY ??
+    process.env.KEEPER_SOLANA_KEYPAIR_PATH;
   config = {
     ...config,
     ...(cli.dryRun ? { dryRun: true } : {}),

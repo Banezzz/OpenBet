@@ -3802,5 +3802,101 @@ describe("keeper", () => {
       ],
     });
     expect(validReport.solana[0].decisions[0].reason).toBe("hermes_update_available_needs_post");
+
+    // 5. Hostile fallback-only custom resolver returning empty '0x' on getProposal cannot DoS chain indexing,
+    //    and inferStartBlockFromBroadcast skips unrelated broadcasts that lack the manifest pool address.
+    const hostileResolver = "0x7777777777777777777777777777777777777777";
+    const tmpRepo = makeTempDir();
+    const deployPath = path.join(tmpRepo, "deployments", "31337.json");
+    fs.mkdirSync(path.dirname(deployPath), { recursive: true });
+    fs.writeFileSync(
+      deployPath,
+      JSON.stringify({
+        chainId: 31337,
+        contracts: evmDeploymentRegistry()[31337].contracts,
+      }),
+      "utf8",
+    );
+    const strayBroadcastDir = path.join(tmpRepo, "broadcast", "DeployOpenBet.s.sol", "31337");
+    const matchingBroadcastDir = path.join(tmpRepo, "broadcast", "DeployLocalDev.s.sol", "31337");
+    fs.mkdirSync(strayBroadcastDir, { recursive: true });
+    fs.mkdirSync(matchingBroadcastDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(strayBroadcastDir, "run-latest.json"),
+      JSON.stringify({
+        receipts: [{ contractAddress: "0x1111111111111111111111111111111111111111", blockNumber: "0x1f4" }],
+      }),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(matchingBroadcastDir, "run-latest.json"),
+      JSON.stringify({
+        receipts: [{ contractAddress: POOL, blockNumber: "0x0a" }],
+      }),
+      "utf8",
+    );
+
+    const inferredFromBlocks: string[] = [];
+    const hostileMock = createEvmMock({
+      nextBetId: 3n,
+      nextPoolId: 2n,
+      bets: {
+        "1": makeBet({
+          maker: proposerOnly.address,
+          taker: challengerTwo.address,
+          status: 2,
+          resolver: hostileResolver,
+          resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address] }),
+        }),
+        "2": makeBet({
+          maker: OPTIMISTIC_ACCOUNT.address,
+          taker: OTHER_ACCOUNT.address,
+          status: 2,
+          resolver: OPTIMISTIC,
+          resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address] }),
+        }),
+      },
+      pools: { "1": makePool() },
+    });
+    const hostileFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_blockNumber") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x200" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (req.method === "eth_getLogs") {
+        inferredFromBlocks.push(String(req.params?.[0]?.fromBlock ?? ""));
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (
+        req.method === "eth_call" &&
+        String(req.params?.[0]?.to ?? "").toLowerCase() === hostileResolver.toLowerCase()
+      ) {
+        // Hostile fallback-only contract returns 0-length bytes ("0x") on getProposal.
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return hostileMock.fetchImpl(url, init);
+    };
+
+    const { companion: resilientComp, baseUrl: resilientUrl } = await startCompanion({
+      repoRoot: tmpRepo,
+      fetch: hostileFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: deployPath,
+      evmLogChunkSize: 1000,
+      nowSec: 1500,
+    });
+    await resilientComp.syncEvmOnce(31337);
+    expect(BigInt(inferredFromBlocks[0])).toBe(10n);
+    const resilientMarkets = await jsonRequest(`${resilientUrl}/v1/markets?family=evm`);
+    expect(resilientMarkets.body.markets.length).toBe(3);
   });
 });
