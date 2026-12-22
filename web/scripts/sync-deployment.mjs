@@ -15,7 +15,13 @@ const REQUIRED_CONTRACTS = [
   { contractName: "ChainlinkPriceResolver", key: "chainlinkPriceResolver" },
 ];
 
+// Optional v1.1 contracts: older broadcast fixtures without them remain valid.
+const OPTIONAL_CONTRACTS = [
+  { contractName: "OptimisticBondResolver", key: "optimisticBondResolver" },
+];
+
 const MOCK_TOKEN_CONTRACT = "LocalDevERC20";
+const MOCK_WETH9_CONTRACT = "LocalDevWETH9";
 const MOCK_PRICE_FEED_CONTRACT = "LocalDevAggregatorV3";
 const DEFAULT_SCRIPTS = ["DeployOpenBet.s.sol", "DeployLocalDev.s.sol"];
 
@@ -140,11 +146,14 @@ function extractMocks(transactions, receipts) {
   const mockPriceFeed = null;
   const tokenAddresses = [];
   const feedAddresses = [];
+  const weth9Addresses = [];
 
   transactions.forEach((tx) => {
     if (!isCreateTransaction(tx)) return;
     if (tx.contractName === MOCK_TOKEN_CONTRACT) {
       tokenAddresses.push(validateCreateTransaction(tx, receipts, MOCK_TOKEN_CONTRACT));
+    } else if (tx.contractName === MOCK_WETH9_CONTRACT) {
+      weth9Addresses.push(validateCreateTransaction(tx, receipts, MOCK_WETH9_CONTRACT));
     } else if (tx.contractName === MOCK_PRICE_FEED_CONTRACT) {
       feedAddresses.push(validateCreateTransaction(tx, receipts, MOCK_PRICE_FEED_CONTRACT));
     }
@@ -155,6 +164,9 @@ function extractMocks(transactions, receipts) {
   }
   if (tokenAddresses.length > 1) {
     mockTokens.weth = tokenAddresses[1];
+  }
+  if (weth9Addresses.length > 0) {
+    mockTokens.weth9 = weth9Addresses[0];
   }
 
   return {
@@ -208,6 +220,22 @@ export function parseBroadcastDeployment(broadcast, { chainId: expectedChainId }
     contracts[key] = address;
   }
 
+  for (const { contractName, key } of OPTIONAL_CONTRACTS) {
+    const matching = [];
+    for (const tx of broadcast.transactions) {
+      if (isCreateTransaction(tx) && tx.contractName === contractName) {
+        matching.push(tx);
+      }
+    }
+    if (matching.length === 0) continue;
+
+    let address = null;
+    for (const tx of matching) {
+      address = validateCreateTransaction(tx, broadcast.receipts, contractName);
+    }
+    contracts[key] = address;
+  }
+
   const { mockTokens, mockPriceFeed } = extractMocks(broadcast.transactions, broadcast.receipts);
 
   return {
@@ -231,6 +259,10 @@ export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPrice
   for (const { contractName, key } of REQUIRED_CONTRACTS) {
     normalizedContracts[key] = normalizeAddress(contracts[key], `${contractName} (${key})`);
   }
+  for (const { contractName, key } of OPTIONAL_CONTRACTS) {
+    if (contracts[key] === undefined || contracts[key] === null) continue;
+    normalizedContracts[key] = normalizeAddress(contracts[key], `${contractName} (${key})`);
+  }
 
   const entry = {
     chainId: normalizedChainId,
@@ -244,6 +276,9 @@ export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPrice
     }
     if (mockTokens.weth !== undefined && mockTokens.weth !== null) {
       samples.weth = normalizeAddress(mockTokens.weth, "samples.weth");
+    }
+    if (mockTokens.weth9 !== undefined && mockTokens.weth9 !== null) {
+      samples.weth9 = normalizeAddress(mockTokens.weth9, "samples.weth9");
     }
   }
   if (mockPriceFeed !== undefined && mockPriceFeed !== null) {
@@ -744,7 +779,7 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
     buildDeploymentEntry({
       chainId: fileChainId,
       contracts: parsedFile.contracts,
-      mockTokens: samples ? { usdc: samples.usdc, weth: samples.weth } : undefined,
+      mockTokens: samples ? { usdc: samples.usdc, weth: samples.weth, weth9: samples.weth9 } : undefined,
       mockPriceFeed: samples?.ethUsdFeed,
       updatedAt: typeof parsedFile.updatedAt === "string" ? parsedFile.updatedAt : undefined,
     });
@@ -1069,6 +1104,9 @@ function main() {
   console.log(`  pool: ${result.entry.contracts.pool}`);
   console.log(`  socialMultisigResolver: ${result.entry.contracts.socialMultisigResolver}`);
   console.log(`  chainlinkPriceResolver: ${result.entry.contracts.chainlinkPriceResolver}`);
+  if (result.entry.contracts.optimisticBondResolver) {
+    console.log(`  optimisticBondResolver: ${result.entry.contracts.optimisticBondResolver}`);
+  }
   if (result.entry.samples) {
     console.log(`  samples: ${JSON.stringify(result.entry.samples)}`);
   }
