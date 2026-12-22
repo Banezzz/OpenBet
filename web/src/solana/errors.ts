@@ -1,6 +1,6 @@
 /**
  * Decodes Solana `ProgramError::Custom(code)` failures into localized
- * human-readable messages (`solana/SPEC.md` §6, codes 0..=45).
+ * human-readable messages (`solana/SPEC.md` §6, codes 0..=53).
  *
  * Accepts raw JSON-RPC `InstructionError: [idx, { Custom: code }]` payloads,
  * `sendTransaction` simulation logs containing `custom program error: 0x...`,
@@ -245,13 +245,26 @@ const OPTIMISTIC_ERROR_FALLBACKS: Readonly<
   OptimisticNotFinalized: "The optimistic proposal is not finalized yet.",
   OptimisticBondsUnclaimed:
     "All owed optimistic bond entitlements must be claimed before closing.",
+  UnsupportedMint:
+    "Unsupported collateral mint: OpenBet on Solana only accepts SOL (wSOL), USDC, and USDT.",
+  MarketPayoutsUnclaimed:
+    "All required payouts and claimed-stake tracking must be settled before closing the market.",
+  InvalidFillLimits:
+    "Invalid order fill limits: min_fill_amount must not exceed total_taker_stake or a non-zero max_fill_per_user.",
+  OrderCapacityExceeded:
+    "The fill exceeds the remaining order capacity or the per-filler maximum fill.",
+  BelowMinFill: "The fill amount is below the effective minimum fill.",
+  FillTooSmall: "The matched maker slice rounds down to zero.",
+  OrderAlreadyFilled:
+    "This order already has fills and cannot be cancelled, voided as unmatched, or filled further.",
+  OrderUnmatched: "This order has no fills yet.",
 };
 
 /**
  * Decodes a Solana RPC, simulation log, or wallet error into a localized
- * message. Known custom codes `0..=45` map to `dict.errors.solana.<Variant>`
+ * message. Known custom codes `0..=53` map to `dict.errors.solana.<Variant>`
  * when that locale provides a translation, with an English fallback for the
- * v1.1 optimistic codes `39..=45`; unknown failures fall back to the localized
+ * v1.1/v1.2 codes `39..=53`; unknown failures fall back to the localized
  * unknown-error templates.
  */
 export function decodeSolanaOpenBetError(

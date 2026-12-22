@@ -9,6 +9,82 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   BET_DISCRIMINATOR,
   BPF_UPGRADEABLE_LOADER_ID,
+  CLOSED_MARKET_DISCRIMINATOR,
+  CLOSED_MARKET_TOMBSTONE_LEN,
+  COMPUTE_BUDGET_PROGRAM_ID,
+  MARKET_KIND_CODES,
+  OBCLOSED_DISCRIMINATOR,
+  ORDER_ACCOUNT_FIXED_LEN,
+  ORDER_ACCOUNT_LEN,
+  ORDER_AUTH_SEED,
+  ORDER_DISCRIMINATOR,
+  ORDER_FILL_ACCOUNT_LEN,
+  ORDER_FILL_DISCRIMINATOR,
+  ORDER_FILL_SEED,
+  ORDER_SEED,
+  ORDER_STATUS_CODES,
+  ORDER_VAULT_SEED,
+  POOL_ACCOUNT_CLAIM_TAIL_OFFSET,
+  POOL_ACCOUNT_LEN,
+  POOL_ACCOUNT_V1_1_LEN,
+  POOL_DISCRIMINATOR,
+  POOL_POSITION_DISCRIMINATOR,
+  TOMBSTONE_ACCOUNT_LEN,
+  VOTE_TALLY_DISCRIMINATOR,
+  buildCancelOrderInstruction,
+  buildClaimOrderInstruction,
+  buildCloseBetInstruction,
+  buildCloseOrderFillInstruction,
+  buildCloseOrderInstruction,
+  buildClosePoolInstruction,
+  buildCreateOrderInstruction,
+  buildFillOrderInstruction,
+  buildResolveOrderInstruction,
+  buildSetComputeUnitLimitInstruction,
+  buildSetComputeUnitPriceInstruction,
+  buildTriggerTimeoutVoidOrderInstruction,
+  buildVoidUnmatchedOrderInstruction,
+  buildWithdrawUnmatchedOrderInstruction,
+  computeSolanaOrderFillerPayout,
+  computeSolanaOrderMakerPayout,
+  decodeClosedMarketTombstone,
+  decodeOrderAccount,
+  decodeOrderFillAccount,
+  deriveOrderAuthPda,
+  deriveOrderFillPda,
+  deriveOrderPda,
+  deriveOrderVaultPda,
+  encodeCancelOrderData,
+  encodeClaimOrderData,
+  encodeCloseBetData,
+  encodeCloseOrderData,
+  encodeCloseOrderFillData,
+  encodeClosePoolData,
+  encodeCreateOrderData,
+  encodeFillOrderData,
+  encodeOrderAccount,
+  encodeOrderFillAccount,
+  encodeResolveOrderData,
+  encodeTriggerTimeoutVoidOrderData,
+  encodeVoidUnmatchedOrderData,
+  encodeWithdrawUnmatchedOrderData,
+  fetchMarketTombstone,
+  fetchOrderAccount,
+  fetchOrderFillAccount,
+  formatSolanaOrderInviteMessage,
+  isTombstonedMarketData,
+  listBetAccounts,
+  listOrderAccounts,
+  listOrderFillAccountsForFiller,
+  listOrderFillAccountsForOrder,
+  listPoolAccounts,
+  listProgramMarkets,
+  orderInviteTicketMessage,
+  parseSolanaOrderInviteMessage,
+  parseSolanaOrderInviteTicket,
+  serializeSolanaOrderInviteTicket,
+  signSolanaOrderInviteTicket,
+  verifySolanaOrderInviteTicket,
   buildAcceptBetInstruction,
   buildAppendWitnessesInstruction,
   buildApproveMutualResolveBetInstruction,
@@ -166,8 +242,14 @@ import {
   type PythDiscoveryRpcClient,
   type ResolverSpec,
   type SolanaArbitrateVoteTicket,
+  type SolanaClosableChildAccount,
+  type SolanaOrderInviteTicket,
+  type SolanaProgramMarkets,
   type SolanaRpcAccountInfo,
+  type SolanaUserPositionsAndDuties,
   type SolanaWitnessVoteTicket,
+  type OrderAccountData,
+  type OrderFillAccountData,
   utf8ToBytes,
 } from "../solana/index";
 import {
@@ -180,13 +262,19 @@ import {
   verifySolanaProgram,
 } from "../config/solana";
 import {
+  buildSolanaMobileDeepLink,
   createLegacyWalletTransactionAdapter,
+  createWalletStandardProviderAdapter,
   detectSolanaWallets,
+  isWalletStandardWallet,
   signAndSendSolanaTransaction,
   signLegacyTransactionPacket,
   signSolanaMessage,
   SolanaWalletError,
+  subscribeSolanaWallets,
   type LegacyWalletTransactionAdapter,
+  type WalletStandardAccount,
+  type WalletStandardWallet,
 } from "../solana/wallet";
 
 const PROGRAM_ID = "Bet1111111111111111111111111111111111111111";
@@ -559,7 +647,8 @@ describe("solana account codecs", () => {
       resolver: sampleResolverSet(),
     };
     const encodedPool = encodePoolAccount(pool);
-    expect(decodePoolAccount(encodedPool)).toEqual(pool);
+    expect(encodedPool).toHaveLength(1023);
+    expect(decodePoolAccount(encodedPool)).toEqual({ ...pool, claimedEligibleStake: 0n });
 
     const position = {
       bump: 255,
@@ -913,9 +1002,9 @@ describe("Pyth PriceUpdateV2 decoding", () => {
 });
 
 describe("OpenBetInstruction encodings", () => {
-  it("assigns tags 0..=26 in declaration order", () => {
+  it("assigns tags 0..=38 in declaration order", () => {
     expect(Object.values(OPENBET_INSTRUCTION_CODES)).toEqual(
-      Array.from({ length: 27 }, (_, index) => index),
+      Array.from({ length: 39 }, (_, index) => index),
     );
   });
 
@@ -3307,8 +3396,8 @@ describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
 });
 
 describe("OpenBet custom error table", () => {
-  it("maps codes 0..=46 to their exact variant names", () => {
-    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(47);
+  it("maps codes 0..=53 to their exact variant names", () => {
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(54);
     expect(getOpenBetSolanaErrorName(0)).toBe("ZeroAddress");
     expect(getOpenBetSolanaErrorName(14)).toBe("CasStakeMismatch");
     expect(getOpenBetSolanaErrorName(19)).toBe("UnsupportedTokenProgram");
@@ -3323,11 +3412,28 @@ describe("OpenBet custom error table", () => {
     expect(getOpenBetSolanaErrorName(44)).toBe("OptimisticNotFinalized");
     expect(getOpenBetSolanaErrorName(45)).toBe("OptimisticBondsUnclaimed");
     expect(getOpenBetSolanaErrorName(46)).toBe("UnsupportedMint");
-    expect(getOpenBetSolanaErrorName(47)).toBeNull();
+    expect(getOpenBetSolanaErrorName(47)).toBe("MarketPayoutsUnclaimed");
+    expect(getOpenBetSolanaErrorName(48)).toBe("InvalidFillLimits");
+    expect(getOpenBetSolanaErrorName(49)).toBe("OrderCapacityExceeded");
+    expect(getOpenBetSolanaErrorName(50)).toBe("BelowMinFill");
+    expect(getOpenBetSolanaErrorName(51)).toBe("FillTooSmall");
+    expect(getOpenBetSolanaErrorName(52)).toBe("OrderAlreadyFilled");
+    expect(getOpenBetSolanaErrorName(53)).toBe("OrderUnmatched");
+    expect(getOpenBetSolanaErrorName(54)).toBeNull();
     expect(getOpenBetSolanaErrorName(-1)).toBeNull();
     expect(
       decodeSolanaOpenBetError({ InstructionError: [0, { Custom: 39 }] }, enDictionary),
     ).toContain("OptimisticBond");
+    for (const code of [46, 47, 48, 49, 50, 51, 52, 53]) {
+      const message = decodeSolanaOpenBetError(
+        { InstructionError: [0, { Custom: code }] },
+        enDictionary,
+      );
+      expect(message.trim().length, `code ${code}`).toBeGreaterThan(0);
+    }
+    expect(
+      decodeSolanaOpenBetError({ InstructionError: [0, { Custom: 53 }] }, enDictionary),
+    ).toContain("no fills");
   });
 
   it("does not mislabel foreign CPI custom errors as OpenBet errors", () => {
@@ -4637,7 +4743,7 @@ describe("SolanaRpcClient", () => {
       },
     });
     const result = await client.listUserPositionsAndDuties(PROGRAM_ID, TAKER);
-    expect(filterOffsets).toEqual([42, 11, 12, 51, 83, 39, 71, 39]);
+    expect(filterOffsets).toEqual([42, 11, 12, 51, 83, 39, 71, 39, 42, 43]);
     expect(calls.every((call) => call.method === "getProgramAccounts")).toBe(true);
     expect(result.rpcLimited).toBe(false);
     expect(result.poolPositions).toHaveLength(1);
@@ -4651,6 +4757,9 @@ describe("SolanaRpcClient", () => {
     expect(result.bets[0].account.maker).toBe(TAKER);
     expect(result.pools).toHaveLength(1);
     expect(result.pools[0].address).toBe(poolPda);
+    expect(result.orders).toEqual([]);
+    expect(result.orderFills).toEqual([]);
+    expect(result.immediatelyClosableAccounts).toEqual([]);
 
     const limited = mockRpc({
       getProgramAccounts: () => {
@@ -4661,7 +4770,448 @@ describe("SolanaRpcClient", () => {
     expect(limitedResult.rpcLimited).toBe(true);
     expect(limitedResult.poolPositions).toHaveLength(0);
     expect(limitedResult.bets).toHaveLength(0);
+    expect(limitedResult.orders).toHaveLength(0);
+    expect(limitedResult.orderFills).toHaveLength(0);
+    expect(limitedResult.immediatelyClosableAccounts).toHaveLength(0);
     expect(limited.calls).toHaveLength(1);
+  });
+
+  it("discovers tombstoned-parent child PDAs as immediately closable for rent reclamation", async () => {
+    const tombBet = deriveBetPda(PROGRAM_ID, MAKER, 12n);
+    const tombPool = derivePoolPda(PROGRAM_ID, MAKER, 8n);
+    const tombOrder = deriveOrderPda(PROGRAM_ID, MAKER, 11n).address;
+    const positionPda = derivePositionPda(PROGRAM_ID, tombPool, TAKER);
+    const voteTallyPda = deriveTallyPda(PROGRAM_ID, tombBet, 1);
+    const optimisticTallyPda = deriveOptimisticTallyPda(PROGRAM_ID, tombBet, 1, false);
+    const fillPda = deriveOrderFillPda(PROGRAM_ID, tombOrder, TAKER).address;
+    const tombstoneBytes = (kind: number): Uint8Array => {
+      const bytes = new Uint8Array(CLOSED_MARKET_TOMBSTONE_LEN);
+      bytes.set(CLOSED_MARKET_DISCRIMINATOR, 0);
+      bytes[8] = kind;
+      return bytes;
+    };
+    const tombstoneByParent = new Map<string, Uint8Array>([
+      [tombBet, tombstoneBytes(MARKET_KIND_CODES.Core)],
+      [tombPool, tombstoneBytes(MARKET_KIND_CODES.Pool)],
+      [tombOrder, tombstoneBytes(MARKET_KIND_CODES.Order)],
+    ]);
+    const positionData = encodePoolPositionAccount({
+      bump: 254,
+      claimed: false,
+      pool: tombPool,
+      bettor: TAKER,
+      totalStake: 100n,
+      outcomeStakes: Array.from({ length: 32 }, (_, i) => (i === 0 ? 100n : 0n)),
+    });
+    const tallyData = encodeVoteTallyAccount({
+      bump: 254,
+      marketKind: "Core",
+      outcome: 1,
+      payer: TAKER,
+      market: tombBet,
+      seenMask: 1,
+    });
+    const optimisticTallyData = encodeOptimisticTallyAccount({
+      bump: 252,
+      marketKind: "Core",
+      rulingOutcome: 1,
+      refundBothBonds: false,
+      payer: TAKER,
+      market: tombBet,
+      seenMask: 1,
+    });
+    const fillData = encodeOrderFillAccount({
+      bump: 255,
+      claimed: false,
+      order: tombOrder,
+      filler: TAKER,
+      takerStake: 100n,
+      matchedMakerStake: 40n,
+    });
+    const entry = (pubkey: string, data: Uint8Array) => ({
+      pubkey,
+      account: {
+        data: b64(data),
+        executable: false,
+        lamports: 1,
+        owner: PROGRAM_ID,
+        rentEpoch: 0,
+      },
+    });
+    const { client, calls } = mockRpc({
+      getProgramAccounts: (params) => {
+        const config = params[1] as {
+          filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+        };
+        const disc = config.filters[0].memcmp.bytes;
+        const second = config.filters[1];
+        if (second === undefined) return [];
+        const offset = second.memcmp.offset;
+        if (disc === encodeBase58(POOL_POSITION_DISCRIMINATOR) && offset === 42) {
+          return [entry(positionPda, positionData)];
+        }
+        if (disc === encodeBase58(VOTE_TALLY_DISCRIMINATOR) && offset === 11) {
+          return [entry(voteTallyPda, tallyData)];
+        }
+        if (disc === encodeBase58(OPTIMISTIC_TALLY_DISCRIMINATOR) && offset === 12) {
+          return [entry(optimisticTallyPda, optimisticTallyData)];
+        }
+        if (disc === encodeBase58(ORDER_FILL_DISCRIMINATOR) && offset === 42) {
+          return [entry(fillPda, fillData)];
+        }
+        return [];
+      },
+      getMultipleAccounts: (params) => {
+        const addresses = params[0] as string[];
+        return {
+          context: { slot: 1 },
+          value: addresses.map((address) => {
+            const data = tombstoneByParent.get(address);
+            if (data === undefined) return null;
+            return {
+              data: b64(data),
+              executable: false,
+              lamports: 1,
+              owner: PROGRAM_ID,
+              rentEpoch: 0,
+            };
+          }),
+        };
+      },
+    });
+
+    const result = await client.listUserPositionsAndDuties(PROGRAM_ID, TAKER);
+    expect(result.rpcLimited).toBe(false);
+    expect(result.pools).toEqual([]);
+    expect(result.bets).toEqual([]);
+    expect(result.orders).toEqual([]);
+
+    expect(result.poolPositions).toHaveLength(1);
+    expect(result.poolPositions[0]).toMatchObject({
+      address: positionPda,
+      parentTombstoned: true,
+      immediatelyClosable: true,
+      rentReclaimable: true,
+      parentTombstone: { tombstoned: true, marketKind: 2, kindName: "pool" },
+    });
+    expect(result.voteTallies).toHaveLength(1);
+    expect(result.voteTallies[0]).toMatchObject({
+      address: voteTallyPda,
+      parentTombstoned: true,
+      immediatelyClosable: true,
+      parentTombstone: { tombstoned: true, marketKind: 1, kindName: "core" },
+    });
+    expect(result.optimisticTallies).toHaveLength(1);
+    expect(result.optimisticTallies[0]).toMatchObject({
+      address: optimisticTallyPda,
+      parentTombstoned: true,
+      immediatelyClosable: true,
+      parentTombstone: { tombstoned: true, marketKind: 1, kindName: "core" },
+    });
+    expect(result.orderFills).toHaveLength(1);
+    expect(result.orderFills[0]).toMatchObject({
+      address: fillPda,
+      parentTombstoned: true,
+      immediatelyClosable: true,
+      parentTombstone: { tombstoned: true, marketKind: 3, kindName: "order" },
+    });
+    expect(result.immediatelyClosableAccounts).toHaveLength(4);
+    expect(
+      result.immediatelyClosableAccounts.map((item: SolanaClosableChildAccount) => item.kind).sort(),
+    ).toEqual(["optimistic_tally", "order_fill", "pool_position", "vote_tally"]);
+    expect(result.immediatelyClosableAccounts.map((item) => item.parent)).toEqual([
+      tombPool,
+      tombBet,
+      tombBet,
+      tombOrder,
+    ]);
+    expect(calls.some((call) => call.method === "getMultipleAccounts")).toBe(true);
+  });
+
+  it("fetches orders/fills, tolerates 9-byte tombstones and lists program markets", async () => {
+    const orderPda = deriveOrderPda(PROGRAM_ID, MAKER, 21n).address;
+    const fillPda = deriveOrderFillPda(PROGRAM_ID, orderPda, TAKER).address;
+    const orderData = encodeOrderAccount({
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      finalOutcome: "Void",
+      makerClaimed: false,
+      unmatchedWithdrawn: false,
+      fillerCount: 1,
+      orderSeed: 21n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      maker: MAKER,
+      mint: MINT,
+      vault: deriveOrderVaultPda(PROGRAM_ID, orderPda).address,
+      gateSigner: SYS_PROGRAM_ID,
+      totalMakerStake: 300n,
+      totalTakerStake: 700n,
+      filledTakerStake: 100n,
+      matchedMakerStake: 42n,
+      claimedFillerStake: 0n,
+      minFillAmount: 50n,
+      maxFillPerUser: 250n,
+      fillCloseTime: 1_760_001_000n,
+      expiry: 1_760_005_000n,
+      resolveDeadline: 1_760_010_000n,
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    });
+    const fillData = encodeOrderFillAccount({
+      bump: 255,
+      claimed: false,
+      order: orderPda,
+      filler: TAKER,
+      takerStake: 100n,
+      matchedMakerStake: 42n,
+    });
+    const tombstoneBytes = (kind: number): Uint8Array => {
+      const bytes = new Uint8Array(CLOSED_MARKET_TOMBSTONE_LEN);
+      bytes.set(CLOSED_MARKET_DISCRIMINATOR, 0);
+      bytes[8] = kind;
+      return bytes;
+    };
+    const poolLegacy = encodePoolAccount({
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Resolved",
+      numOutcomes: 2,
+      activeOutcomesCount: 2,
+      finalOutcome: 1,
+      poolSeed: 33n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      creator: TAKER,
+      mint: MINT,
+      vault: derivePoolVaultPda(PROGRAM_ID, derivePoolPda(PROGRAM_ID, TAKER, 33n)),
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: 1_760_001_000n,
+      expiry: 1_760_002_000n,
+      resolveDeadline: 1_760_003_000n,
+      maxStakePerUser: 0n,
+      totalPool: 500n,
+      outcomePools: Array.from({ length: 32 }, (_, i) => (i === 0 ? 500n : 0n)),
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    });
+    const poolV12 = encodePoolAccount({
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Resolved",
+      numOutcomes: 2,
+      activeOutcomesCount: 2,
+      finalOutcome: 1,
+      poolSeed: 34n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      creator: TAKER,
+      mint: MINT,
+      vault: derivePoolVaultPda(PROGRAM_ID, derivePoolPda(PROGRAM_ID, TAKER, 34n)),
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: 1_760_001_000n,
+      expiry: 1_760_002_000n,
+      resolveDeadline: 1_760_003_000n,
+      maxStakePerUser: 0n,
+      totalPool: 500n,
+      outcomePools: Array.from({ length: 32 }, (_, i) => (i === 0 ? 500n : 0n)),
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+      claimedEligibleStake: 500n,
+    });
+    const legacyPoolPda = derivePoolPda(PROGRAM_ID, TAKER, 33n);
+    const v12PoolPda = derivePoolPda(PROGRAM_ID, TAKER, 34n);
+    const legacy1015 = poolLegacy.subarray(0, POOL_ACCOUNT_V1_1_LEN);
+    const tombstonePda = deriveBetPda(PROGRAM_ID, MAKER, 44n);
+    const entry = (pubkey: string, data: Uint8Array) => ({
+      pubkey,
+      account: {
+        data: b64(data),
+        executable: false,
+        lamports: 1,
+        owner: PROGRAM_ID,
+        rentEpoch: 0,
+      },
+    });
+
+    const { client, calls } = mockRpc({
+      getAccountInfo: (params) => {
+        const address = params[0] as string;
+        const data =
+          address === orderPda
+            ? orderData
+            : address === fillPda
+              ? fillData
+              : address === tombstonePda
+                ? tombstoneBytes(MARKET_KIND_CODES.Order)
+                : null;
+        if (data === null) return { context: { slot: 1 }, value: null };
+        return {
+          context: { slot: 1 },
+          value: {
+            data: b64(data),
+            executable: false,
+            lamports: 1,
+            owner: PROGRAM_ID,
+            rentEpoch: 0,
+          },
+        };
+      },
+      getProgramAccounts: (params) => {
+        const config = params[1] as {
+          filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+        };
+        const disc = config.filters[0].memcmp.bytes;
+        if (disc === encodeBase58(CLOSED_MARKET_DISCRIMINATOR)) {
+          return [entry(tombstonePda, tombstoneBytes(MARKET_KIND_CODES.Core))];
+        }
+        if (disc === encodeBase58(ORDER_DISCRIMINATOR)) {
+          if (config.filters.length === 1) return [entry(orderPda, orderData)];
+          return [entry(orderPda, orderData)];
+        }
+        if (disc === encodeBase58(ORDER_FILL_DISCRIMINATOR)) {
+          return [entry(fillPda, fillData)];
+        }
+        if (disc === encodeBase58(POOL_DISCRIMINATOR)) {
+          return [
+            entry(legacyPoolPda, legacy1015),
+            entry(v12PoolPda, poolV12),
+            // A broken RPC that ignores the memcmp filter must not crash listing.
+            entry(tombstonePda, tombstoneBytes(MARKET_KIND_CODES.Pool)),
+          ];
+        }
+        if (disc === encodeBase58(BET_DISCRIMINATOR)) {
+          return [entry(tombstonePda, tombstoneBytes(MARKET_KIND_CODES.Core))];
+        }
+        return [];
+      },
+    });
+
+    const order = await client.fetchOrderAccount(orderPda, PROGRAM_ID);
+    expect(order).toMatchObject({
+      orderSeed: 21n,
+      maker: MAKER,
+      totalMakerStake: 300n,
+      filledTakerStake: 100n,
+      matchedMakerStake: 42n,
+    });
+    expect(await client.fetchOrderAccount(tombstonePda, PROGRAM_ID)).toBeNull();
+    expect(await client.getOrderAccount(orderPda)).toMatchObject({ orderSeed: 21n });
+    expect(await fetchOrderAccount(client, orderPda, PROGRAM_ID)).toMatchObject({
+      orderSeed: 21n,
+    });
+    expect(await client.fetchOrderFillAccount(fillPda, PROGRAM_ID)).toEqual({
+      bump: 255,
+      claimed: false,
+      order: orderPda,
+      filler: TAKER,
+      takerStake: 100n,
+      matchedMakerStake: 42n,
+    });
+    expect(await fetchOrderFillAccount(client, fillPda, PROGRAM_ID)).toMatchObject({
+      filler: TAKER,
+    });
+    expect(await client.fetchMarketTombstone(tombstonePda)).toEqual({
+      tombstoned: true,
+      marketKind: 3,
+      kindName: "order",
+    });
+    expect(await client.fetchMarketTombstone(orderPda)).toBeNull();
+    expect(await fetchMarketTombstone(client, tombstonePda)).toMatchObject({
+      kindName: "order",
+    });
+    expect(await client.getBetAccount(tombstonePda)).toBeNull();
+    expect(await client.fetchBetAccount(tombstonePda, PROGRAM_ID)).toBeNull();
+
+    const fillsForFiller = await client.listOrderFillAccountsForFiller(PROGRAM_ID, TAKER);
+    expect(fillsForFiller).toHaveLength(1);
+    expect(fillsForFiller[0].address).toBe(fillPda);
+    expect(await listOrderFillAccountsForFiller(client, PROGRAM_ID, TAKER)).toHaveLength(1);
+    const fillsForOrder = await client.listOrderFillAccountsForOrder(PROGRAM_ID, orderPda);
+    expect(fillsForOrder).toHaveLength(1);
+    expect(await listOrderFillAccountsForOrder(client, PROGRAM_ID, orderPda)).toHaveLength(1);
+    const fillerConfig = calls.find(
+      (call) =>
+        call.method === "getProgramAccounts" &&
+        (call.params[1] as { filters: Array<{ memcmp: { bytes: string } }> }).filters[0]
+          .memcmp.bytes === encodeBase58(ORDER_FILL_DISCRIMINATOR),
+    )?.params[1] as {
+      filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+      dataSlice: { length: number };
+    };
+    expect(fillerConfig.filters[1].memcmp).toEqual({
+      offset: 42,
+      bytes: encodeBase58(pubkeyToBytes(TAKER)),
+    });
+    expect(fillerConfig.dataSlice.length).toBe(ORDER_FILL_ACCOUNT_LEN);
+    expect(
+      calls
+        .filter(
+          (call) =>
+            call.method === "getProgramAccounts" &&
+            (call.params[1] as { filters: Array<{ memcmp: { bytes: string } }> }).filters[0]
+              .memcmp.bytes === encodeBase58(ORDER_FILL_DISCRIMINATOR),
+        )
+        .some(
+          (call) =>
+            (
+              call.params[1] as {
+                filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+              }
+            ).filters[1].memcmp.offset === 10,
+        ),
+    ).toBe(true);
+
+    const orderAccounts = await client.listOrderAccounts(PROGRAM_ID);
+    expect(orderAccounts).toHaveLength(1);
+    expect(orderAccounts[0].account.orderSeed).toBe(21n);
+    expect(await listOrderAccounts(client, PROGRAM_ID)).toHaveLength(1);
+    expect(await client.listBetAccounts(PROGRAM_ID)).toEqual([]);
+    const pools = await client.listPoolAccounts(PROGRAM_ID);
+    expect(pools.map((entry) => entry.address)).toEqual([legacyPoolPda, v12PoolPda]);
+    expect(pools[0].account.claimedEligibleStake).toBe(0n);
+    expect(pools[1].account.claimedEligibleStake).toBe(500n);
+    expect(await listPoolAccounts(client, PROGRAM_ID)).toHaveLength(2);
+    expect(await listBetAccounts(client, PROGRAM_ID)).toEqual([]);
+
+    const markets = await client.listProgramMarkets(PROGRAM_ID);
+    expect(markets.bets).toEqual([]);
+    expect(markets.pools.map((entry) => entry.address)).toEqual([legacyPoolPda, v12PoolPda]);
+    expect(markets.orders.map((entry) => entry.address)).toEqual([orderPda]);
+    expect(markets.tombstones).toEqual([
+      { address: tombstonePda, marketKind: 1, kindName: "core" },
+    ]);
+    expect(await listProgramMarkets(client, PROGRAM_ID)).toMatchObject({
+      tombstones: [{ address: tombstonePda, kindName: "core" }],
+    });
+  });
+
+  it("reads recent prioritization fees with bigint conversion and bounded addresses", async () => {
+    const { client, calls } = mockRpc({
+      getRecentPrioritizationFees: () => [
+        { slot: 123, prioritizationFee: 5000 },
+        { slot: "124", prioritizationFee: "42" },
+      ],
+    });
+    expect(await client.getRecentPrioritizationFees()).toEqual([
+      { slot: 123n, prioritizationFee: 5000n },
+      { slot: 124n, prioritizationFee: 42n },
+    ]);
+    expect(calls[0].method).toBe("getRecentPrioritizationFees");
+    expect(calls[0].params).toEqual([]);
+    const fees = await client.getRecentPrioritizationFees([TAKER]);
+    expect(fees[0]).toEqual({ slot: 123n, prioritizationFee: 5000n });
+    expect(calls[1].params).toEqual([[TAKER]]);
+    await expect(client.getRecentPrioritizationFees(["bad"])).rejects.toThrow(
+      /valid 32-byte Base58/,
+    );
+    await expect(
+      client.getRecentPrioritizationFees(Array.from({ length: 129 }, () => TAKER)),
+    ).rejects.toThrow(/128 addresses/);
   });
 });
 
@@ -4866,5 +5416,1110 @@ describe("Pyth price formatting bounds", () => {
     expect(formatPythPrice(0n, 2147483647)).toBe("0");
     expect(formatPythPrice(-1000n, 2147483647)).toBe("-1000e+2147483647");
     expect(formatPythPrice(1000n, 2)).toBe("100000");
+  });
+});
+
+describe("v1.2 tombstones, PoolAccount compatibility & Order codecs", () => {
+  it("decodes 9-byte OBCLOSED tombstones and rejects malformed buffers", () => {
+    expect(bytesToHex(CLOSED_MARKET_DISCRIMINATOR)).toBe("4f42434c4f534544");
+    expect(OBCLOSED_DISCRIMINATOR).toBe(CLOSED_MARKET_DISCRIMINATOR);
+    expect(CLOSED_MARKET_TOMBSTONE_LEN).toBe(9);
+    expect(TOMBSTONE_ACCOUNT_LEN).toBe(9);
+
+    for (const [kindName, marketKind] of [
+      ["core", 1],
+      ["pool", 2],
+      ["order", 3],
+    ] as const) {
+      const bytes = new Uint8Array(CLOSED_MARKET_TOMBSTONE_LEN);
+      bytes.set(CLOSED_MARKET_DISCRIMINATOR, 0);
+      bytes[8] = marketKind;
+      expect(decodeClosedMarketTombstone(bytes)).toEqual({ marketKind, kindName });
+      expect(isTombstonedMarketData(bytes)).toBe(true);
+      expect(isTombstonedMarketData(bytes, marketKind)).toBe(true);
+      expect(isTombstonedMarketData(bytes, marketKind === 3 ? 1 : marketKind + 1)).toBe(false);
+    }
+
+    expect(decodeClosedMarketTombstone(new Uint8Array(8))).toBeNull();
+    expect(decodeClosedMarketTombstone(new Uint8Array(10))).toBeNull();
+    expect(decodeClosedMarketTombstone(new Uint8Array(9))).toBeNull();
+    const unknownKind = new Uint8Array(9);
+    unknownKind.set(CLOSED_MARKET_DISCRIMINATOR, 0);
+    unknownKind[8] = 4;
+    expect(decodeClosedMarketTombstone(unknownKind)).toBeNull();
+    expect(isTombstonedMarketData(unknownKind)).toBe(false);
+    expect(isTombstonedMarketData(CLOSED_MARKET_DISCRIMINATOR)).toBe(false);
+  });
+
+  it("supports legacy 1015-byte and v1.2 1023-byte PoolAccounts and writable ClaimPool pool", () => {
+    const poolPda = derivePoolPda(PROGRAM_ID, MAKER, 42n);
+    const base = {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Resolved" as const,
+      numOutcomes: 2,
+      activeOutcomesCount: 2,
+      finalOutcome: 1,
+      poolSeed: 42n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      creator: MAKER,
+      mint: MINT,
+      vault: derivePoolVaultPda(PROGRAM_ID, poolPda),
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: 1_760_001_000n,
+      expiry: 1_760_002_000n,
+      resolveDeadline: 1_760_003_000n,
+      maxStakePerUser: 0n,
+      totalPool: 500n,
+      outcomePools: Array.from({ length: 32 }, (_, i) => (i === 0 ? 500n : 0n)),
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    };
+    expect(POOL_ACCOUNT_V1_1_LEN).toBe(1015);
+    expect(POOL_ACCOUNT_LEN).toBe(1023);
+    expect(POOL_ACCOUNT_CLAIM_TAIL_OFFSET).toBe(1015);
+
+    const encoded = encodePoolAccount(base);
+    expect(encoded).toHaveLength(POOL_ACCOUNT_LEN);
+    const legacy1015 = encoded.slice(0, POOL_ACCOUNT_V1_1_LEN);
+    expect(decodePoolAccount(legacy1015)).toMatchObject({
+      ...base,
+      claimedEligibleStake: 0n,
+    });
+
+    const tail = 0x1122334455667788n;
+    const v12 = encodePoolAccount({ ...base, claimedEligibleStake: tail });
+    expect(v12).toHaveLength(1023);
+    expect(bytesToHex(v12.subarray(POOL_ACCOUNT_CLAIM_TAIL_OFFSET))).toBe("8877665544332211");
+    expect(decodePoolAccount(v12)).toMatchObject({ ...base, claimedEligibleStake: tail });
+    expect(decodePoolAccount(v12.subarray(0, POOL_ACCOUNT_V1_1_LEN)).claimedEligibleStake).toBe(
+      0n,
+    );
+
+    const recipient = deriveAssociatedTokenAddress(TAKER, MINT);
+    const claim = buildClaimPoolInstruction({
+      programId: PROGRAM_ID,
+      bettor: TAKER,
+      poolPda,
+      positionPda: derivePositionPda(PROGRAM_ID, poolPda, TAKER),
+      vaultAuthPda: derivePoolAuthPda(PROGRAM_ID, poolPda),
+      vaultPda: base.vault,
+      mint: MINT,
+      recipientTokenAccount: recipient,
+    });
+    expect(claim.keys[1]).toEqual({ pubkey: poolPda, isSigner: false, isWritable: true });
+    expect(claim.data).toEqual(new Uint8Array([17]));
+  });
+
+  it("round-trips OrderAccount/OrderFillAccount and computes zero-dust payouts", () => {
+    const orderPda = deriveOrderPda(PROGRAM_ID, MAKER, 5n).address;
+    const fillPda = deriveOrderFillPda(PROGRAM_ID, orderPda, TAKER).address;
+    expect(ORDER_SEED).toBe("order");
+    expect(ORDER_AUTH_SEED).toBe("order_auth");
+    expect(ORDER_VAULT_SEED).toBe("order_vault");
+    expect(ORDER_FILL_SEED).toBe("order_fill");
+    expect(ORDER_STATUS_CODES).toEqual({ Open: 1, Cancelled: 3, Resolved: 4 });
+    expect(ORDER_ACCOUNT_FIXED_LEN).toBe(283);
+    expect(ORDER_ACCOUNT_LEN).toBe(803);
+    expect(ORDER_FILL_ACCOUNT_LEN).toBe(90);
+    expect(MARKET_KIND_CODES).toEqual({ Core: 1, Pool: 2, Order: 3 });
+
+    const order: OrderAccountData = {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      finalOutcome: "Void",
+      makerClaimed: false,
+      unmatchedWithdrawn: false,
+      fillerCount: 1,
+      orderSeed: 5n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      maker: MAKER,
+      mint: MINT,
+      vault: deriveOrderVaultPda(PROGRAM_ID, orderPda).address,
+      gateSigner: SYS_PROGRAM_ID,
+      totalMakerStake: 1_000n,
+      totalTakerStake: 2_000n,
+      filledTakerStake: 600n,
+      matchedMakerStake: 400n,
+      claimedFillerStake: 100n,
+      minFillAmount: 50n,
+      maxFillPerUser: 500n,
+      fillCloseTime: 1_760_001_000n,
+      expiry: 1_760_002_000n,
+      resolveDeadline: 1_760_003_000n,
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    };
+    const encodedOrder = encodeOrderAccount(order);
+    expect(encodedOrder).toHaveLength(ORDER_ACCOUNT_LEN);
+    expect(encodedOrder.subarray(0, 8)).toEqual(ORDER_DISCRIMINATOR);
+    expect(encodedOrder[11]).toBe(1);
+    expect(decodeOrderAccount(encodedOrder)).toEqual(order);
+    expect(
+      decodeOrderAccount(
+        encodeOrderAccount({ ...order, status: "Cancelled", finalOutcome: "MakerWins" }),
+      ).status,
+    ).toBe("Cancelled");
+    expect(() =>
+      encodeOrderAccount({ ...order, status: "Locked" as never }),
+    ).toThrow(/Unknown OrderStatus/);
+
+    const fill: OrderFillAccountData = {
+      bump: 254,
+      claimed: false,
+      order: orderPda,
+      filler: TAKER,
+      takerStake: 250n,
+      matchedMakerStake: 100n,
+    };
+    const encodedFill = encodeOrderFillAccount(fill);
+    expect(encodedFill).toHaveLength(ORDER_FILL_ACCOUNT_LEN);
+    expect(encodedFill.subarray(0, 8)).toEqual(ORDER_FILL_DISCRIMINATOR);
+    expect(decodeOrderFillAccount(encodedFill)).toEqual(fill);
+    expect(() => decodeOrderFillAccount(encodedFill.subarray(0, 40))).toThrow(/Truncated/);
+    expect(() => decodeOrderFillAccount(encodedOrder)).toThrow(/discriminator/);
+
+    expect(computeSolanaOrderMakerPayout({ ...order, finalOutcome: "Void" })).toBe(1_000n);
+    expect(computeSolanaOrderMakerPayout({ ...order, finalOutcome: "MakerWins" })).toBe(1_600n);
+    expect(computeSolanaOrderMakerPayout({ ...order, finalOutcome: "TakerWins" })).toBe(600n);
+    expect(
+      computeSolanaOrderMakerPayout({
+        ...order,
+        finalOutcome: "Void",
+        unmatchedWithdrawn: true,
+      }),
+    ).toBe(400n);
+    expect(
+      computeSolanaOrderMakerPayout({
+        ...order,
+        finalOutcome: "MakerWins",
+        unmatchedWithdrawn: true,
+      }),
+    ).toBe(1_000n);
+    expect(
+      computeSolanaOrderMakerPayout({
+        ...order,
+        finalOutcome: "TakerWins",
+        unmatchedWithdrawn: true,
+      }),
+    ).toBe(0n);
+    expect(computeSolanaOrderFillerPayout({ ...order, finalOutcome: "Void" }, fill)).toBe(250n);
+    expect(computeSolanaOrderFillerPayout({ ...order, finalOutcome: "MakerWins" }, fill)).toBe(0n);
+    expect(computeSolanaOrderFillerPayout({ ...order, finalOutcome: "TakerWins" }, fill)).toBe(
+      350n,
+    );
+    expect(() =>
+      computeSolanaOrderMakerPayout({ ...order, matchedMakerStake: 1_001n }),
+    ).toThrow(/matchedMakerStake/);
+    expect(fillPda).toBe(deriveOrderFillPda(PROGRAM_ID, orderPda, TAKER).address);
+  });
+
+  it("encodes Tags 27..=38 payloads and builders with exact account metas", () => {
+    const orderPda = deriveOrderPda(PROGRAM_ID, MAKER, 9n).address;
+    const orderAuth = deriveOrderAuthPda(PROGRAM_ID, orderPda).address;
+    const orderVault = deriveOrderVaultPda(PROGRAM_ID, orderPda).address;
+    const orderFillPda = deriveOrderFillPda(PROGRAM_ID, orderPda, TAKER).address;
+    const poolPda = derivePoolPda(PROGRAM_ID, MAKER, 9n);
+    const poolAuth = derivePoolAuthPda(PROGRAM_ID, poolPda);
+    const poolVault = derivePoolVaultPda(PROGRAM_ID, poolPda);
+    const recipient = deriveAssociatedTokenAddress(TAKER, MINT);
+    const destination = MAKER;
+    const statePda = deriveOptimisticStatePda(PROGRAM_ID, orderPda);
+    const tallyPda = deriveTallyPda(PROGRAM_ID, orderPda, 1);
+    const witnessSetPda = deriveWitnessSetPda(PROGRAM_ID, MAKER, 1n);
+
+    expect(encodeCloseBetData()).toEqual(new Uint8Array([27]));
+    expect(encodeClosePoolData()).toEqual(new Uint8Array([28]));
+    const createOrderPayload = {
+      orderSeed: 9n,
+      gateSigner: SYS_PROGRAM_ID,
+      totalMakerStake: 300n,
+      totalTakerStake: 700n,
+      minFillAmount: 50n,
+      maxFillPerUser: 250n,
+      fillCloseTime: 100n,
+      expiry: 200n,
+      resolveDeadline: 300n,
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    };
+    const createOrderData = encodeCreateOrderData(createOrderPayload);
+    expect(createOrderData[0]).toBe(29);
+    expect(createOrderData).toEqual(
+      encodeOpenBetInstruction({ name: "CreateOrder", ...createOrderPayload }),
+    );
+    const fillOrderData = encodeFillOrderData({
+      amount: 100n,
+      expectedUserFillBefore: 0n,
+      gateDeadline: 1800000000n,
+      ed25519IxIndex: null,
+    });
+    expect(Array.from(fillOrderData)).toEqual(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "FillOrder",
+          amount: 100n,
+          expectedUserFillBefore: 0n,
+          gateDeadline: 1800000000n,
+          ed25519IxIndex: null,
+        }),
+      ),
+    );
+    expect(Array.from(encodeCancelOrderData())).toEqual([31]);
+    expect(Array.from(encodeVoidUnmatchedOrderData())).toEqual([32]);
+    expect(Array.from(encodeWithdrawUnmatchedOrderData())).toEqual([33]);
+    expect(Array.from(encodeResolveOrderData(2))).toEqual([34, 2]);
+    expect(Array.from(encodeResolveOrderData({ outcomeOrFlag: 1 }))).toEqual([34, 1]);
+    expect(Array.from(encodeTriggerTimeoutVoidOrderData())).toEqual([35]);
+    expect(Array.from(encodeClaimOrderData())).toEqual([36]);
+    expect(Array.from(encodeCloseOrderData())).toEqual([37]);
+    expect(Array.from(encodeCloseOrderFillData())).toEqual([38]);
+    expect(() => encodeResolveOrderData(256)).toThrow(/outcomeOrFlag/);
+
+    const closeBet = buildCloseBetInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      bet: orderPda,
+      vaultAuth: orderAuth,
+      vault: orderVault,
+      mint: MINT,
+      dustRecipient: recipient,
+      destination,
+      tokenProgram: SPL_TOKEN_PROGRAM_ID,
+      optimisticState: statePda,
+    });
+    expect(closeBet.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, false],
+      [orderPda, false, true],
+      [orderAuth, false, false],
+      [orderVault, false, true],
+      [MINT, false, false],
+      [recipient, false, true],
+      [destination, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+      [statePda, false, false],
+    ]);
+    expect(closeBet.data).toEqual(new Uint8Array([27]));
+    expect(() =>
+      buildCloseBetInstruction({
+        programId: PROGRAM_ID,
+        maker: MAKER,
+        bet: orderPda,
+        vaultAuth: orderAuth,
+        vault: orderVault,
+        mint: MINT,
+        dustRecipient: orderVault,
+        destination,
+      }),
+    ).toThrow(/dustRecipientTokenAccount/);
+    expect(() =>
+      buildCloseBetInstruction({
+        programId: PROGRAM_ID,
+        maker: MAKER,
+        bet: orderPda,
+        vaultAuth: orderAuth,
+        vault: orderVault,
+        mint: MINT,
+        dustRecipient: recipient,
+        destination: orderPda,
+      }),
+    ).toThrow(/destinationLamports/);
+
+    const closePool = buildClosePoolInstruction({
+      programId: PROGRAM_ID,
+      creator: MAKER,
+      pool: poolPda,
+      vaultAuth: poolAuth,
+      vault: poolVault,
+      mint: MINT,
+      dustRecipient: recipient,
+      destination,
+    });
+    expect(closePool.keys.slice(0, 2)).toEqual([
+      { pubkey: MAKER, isSigner: true, isWritable: false },
+      { pubkey: poolPda, isSigner: false, isWritable: true },
+    ]);
+    expect(closePool.data).toEqual(new Uint8Array([28]));
+
+    const createOrder = buildCreateOrderInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      orderPda,
+      vaultAuthPda: orderAuth,
+      vaultPda: orderVault,
+      mint: MINT,
+      makerTokenAccount: recipient,
+      witnessSet: witnessSetPda,
+      args: { ...createOrderPayload, resolver: sampleResolverSet() },
+    });
+    expect(createOrder.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, true],
+      [orderPda, false, true],
+      [orderAuth, false, false],
+      [orderVault, false, true],
+      [MINT, false, false],
+      [recipient, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+      [SYS_PROGRAM_ID, false, false],
+      [SYSVAR_RENT_ID, false, false],
+      [witnessSetPda, false, false],
+    ]);
+    expect(createOrder.data).toEqual(
+      encodeCreateOrderData({ ...createOrderPayload, resolver: sampleResolverSet() }),
+    );
+    expect(() =>
+      buildCreateOrderInstruction({
+        programId: PROGRAM_ID,
+        maker: MAKER,
+        orderPda,
+        vaultAuthPda: orderAuth,
+        vaultPda: orderVault,
+        mint: MINT,
+        makerTokenAccount: recipient,
+        args: { ...createOrderPayload, resolver: sampleResolverPyth() },
+      }),
+    ).toThrow(/pythPriceAccount/);
+    const createOrderPyth = buildCreateOrderInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      orderPda,
+      vaultAuthPda: orderAuth,
+      vaultPda: orderVault,
+      mint: MINT,
+      makerTokenAccount: recipient,
+      pythPriceUpdate: WITNESS_3,
+      args: { ...createOrderPayload, resolver: sampleResolverPyth() },
+    });
+    expect(createOrderPyth.keys[9]).toEqual({
+      pubkey: WITNESS_3,
+      isSigner: false,
+      isWritable: false,
+    });
+
+    const fillOrder = buildFillOrderInstruction({
+      programId: PROGRAM_ID,
+      filler: TAKER,
+      orderPda,
+      orderFillPda,
+      vaultPda: orderVault,
+      mint: MINT,
+      fillerTokenAccount: recipient,
+      args: {
+        amount: 100n,
+        expectedUserFillBefore: 0n,
+        gateDeadline: 1800000000n,
+        ed25519IxIndex: 2,
+      },
+    });
+    expect(fillOrder.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [TAKER, true, true],
+      [orderPda, false, true],
+      [orderFillPda, false, true],
+      [orderVault, false, true],
+      [MINT, false, false],
+      [recipient, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+      [SYS_PROGRAM_ID, false, false],
+      [SYSVAR_INSTRUCTIONS_ID, false, false],
+    ]);
+    expect(fillOrder.data).toEqual(
+      encodeFillOrderData({
+        amount: 100n,
+        expectedUserFillBefore: 0n,
+        gateDeadline: 1800000000n,
+        ed25519IxIndex: 2,
+      }),
+    );
+    const fillOrderDirect = buildFillOrderInstruction({
+      programId: PROGRAM_ID,
+      filler: TAKER,
+      order: orderPda,
+      orderFill: orderFillPda,
+      vault: orderVault,
+      mint: MINT,
+      fillerTokenAccount: recipient,
+      gateSigner: WITNESS_2,
+      amount: 100n,
+      expectedUserFillBefore: null,
+      gateDeadline: 0n,
+      ed25519IxIndex: null,
+    });
+    expect(fillOrderDirect.keys[8]).toEqual({
+      pubkey: WITNESS_2,
+      isSigner: true,
+      isWritable: false,
+    });
+
+    const cancelOrder = buildCancelOrderInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      orderPda,
+      vaultAuthPda: orderAuth,
+      vaultPda: orderVault,
+      mint: MINT,
+      recipientTokenAccount: recipient,
+    });
+    expect(cancelOrder.keys[1]).toEqual({ pubkey: orderPda, isSigner: false, isWritable: true });
+    expect(cancelOrder.data).toEqual(new Uint8Array([31]));
+    const withdrawOrder = buildWithdrawUnmatchedOrderInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      order: orderPda,
+      vaultAuth: orderAuth,
+      vault: orderVault,
+      mint: MINT,
+      recipientTokenAccount: recipient,
+    });
+    expect(withdrawOrder.keys.map((key) => key.pubkey)).toEqual([
+      MAKER,
+      orderPda,
+      orderAuth,
+      orderVault,
+      MINT,
+      recipient,
+      SPL_TOKEN_PROGRAM_ID,
+    ]);
+    expect(withdrawOrder.data).toEqual(new Uint8Array([33]));
+
+    expect(
+      buildVoidUnmatchedOrderInstruction({ programId: PROGRAM_ID, order: orderPda }).keys,
+    ).toEqual([{ pubkey: orderPda, isSigner: false, isWritable: true }]);
+    expect(
+      buildTriggerTimeoutVoidOrderInstruction({ programId: PROGRAM_ID, orderPda }).data,
+    ).toEqual(new Uint8Array([35]));
+    const resolveOrder = buildResolveOrderInstruction({
+      programId: PROGRAM_ID,
+      order: orderPda,
+      proof: tallyPda,
+      args: { outcomeOrFlag: 2 },
+    });
+    expect(resolveOrder.keys).toEqual([
+      { pubkey: orderPda, isSigner: false, isWritable: true },
+      { pubkey: tallyPda, isSigner: false, isWritable: false },
+    ]);
+    expect(resolveOrder.data).toEqual(new Uint8Array([34, 2]));
+
+    const claimMaker = buildClaimOrderInstruction({
+      programId: PROGRAM_ID,
+      claimant: MAKER,
+      order: orderPda,
+      vaultAuth: orderAuth,
+      vault: orderVault,
+      mint: MINT,
+      recipientTokenAccount: recipient,
+    });
+    expect(claimMaker.keys).toHaveLength(7);
+    const claimFiller = buildClaimOrderInstruction({
+      programId: PROGRAM_ID,
+      claimant: TAKER,
+      orderPda,
+      vaultAuthPda: orderAuth,
+      vaultPda: orderVault,
+      mint: MINT,
+      recipientTokenAccount: recipient,
+      orderFill: orderFillPda,
+    });
+    expect(claimFiller.keys[7]).toEqual({
+      pubkey: orderFillPda,
+      isSigner: false,
+      isWritable: true,
+    });
+    expect(claimFiller.data).toEqual(new Uint8Array([36]));
+    expect(() =>
+      buildClaimOrderInstruction({
+        programId: PROGRAM_ID,
+        claimant: MAKER,
+        orderPda,
+        vaultAuthPda: orderAuth,
+        vaultPda: orderVault,
+        mint: MINT,
+        recipientTokenAccount: orderVault,
+      }),
+    ).toThrow(/recipientTokenAccount must not equal vaultPda/);
+
+    const closeOrder = buildCloseOrderInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      order: orderPda,
+      vaultAuth: orderAuth,
+      vault: orderVault,
+      mint: MINT,
+      dustRecipient: recipient,
+      destination,
+      optimisticState: statePda,
+    });
+    expect(closeOrder.keys[8]).toEqual({
+      pubkey: statePda,
+      isSigner: false,
+      isWritable: false,
+    });
+    expect(closeOrder.data).toEqual(new Uint8Array([37]));
+    const closeFill = buildCloseOrderFillInstruction({
+      programId: PROGRAM_ID,
+      filler: TAKER,
+      order: orderPda,
+      orderFill: orderFillPda,
+      destination,
+    });
+    expect(closeFill.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [TAKER, true, false],
+      [orderPda, false, false],
+      [orderFillPda, false, true],
+      [destination, false, true],
+    ]);
+    expect(closeFill.data).toEqual(new Uint8Array([38]));
+  });
+
+  it("supports Order market_kind, order fill proofs and CloseOptimisticState caller routing", () => {
+    const orderPda = deriveOrderPda(PROGRAM_ID, MAKER, 15n).address;
+    const orderFillPda = deriveOrderFillPda(PROGRAM_ID, orderPda, TAKER).address;
+    const statePda = deriveOptimisticStatePda(PROGRAM_ID, orderPda);
+    const authPda = deriveOptimisticAuthPda(PROGRAM_ID, orderPda);
+    const vaultPda = deriveOptimisticVaultPda(PROGRAM_ID, orderPda);
+    const tallyPda = deriveOptimisticTallyPda(PROGRAM_ID, orderPda, 1, false);
+    const recipient = deriveAssociatedTokenAddress(TAKER, MINT);
+
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "RecordWitnessVotes",
+          marketKind: "Order",
+          outcome: 1,
+          ed25519IxIndex: null,
+        }),
+      ),
+    ).toEqual([6, 3, 1, 0]);
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "ProposeOptimisticOutcome",
+          marketKind: "Order",
+          outcome: 2,
+        }),
+      ),
+    ).toEqual([20, 3, 2]);
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({ name: "ChallengeOptimisticOutcome", marketKind: "Order" }),
+      ),
+    ).toEqual([21, 3]);
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "RecordArbitrateVotes",
+          marketKind: "Order",
+          rulingOutcome: 1,
+          refundBothBonds: false,
+          ed25519IxIndex: null,
+        }),
+      ),
+    ).toEqual([22, 3, 1, 0, 0]);
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "ArbitrateOptimisticOutcome",
+          marketKind: "Order",
+          rulingOutcome: 1,
+          refundBothBonds: false,
+        }),
+      ),
+    ).toEqual([23, 3, 1, 0]);
+    expect(
+      Array.from(encodeOpenBetInstruction({ name: "ClaimOptimisticBond", marketKind: "Order" })),
+    ).toEqual([24, 3]);
+    expect(
+      Array.from(encodeOpenBetInstruction({ name: "CloseOptimisticState", marketKind: "Order" })),
+    ).toEqual([25, 3]);
+    expect(
+      Array.from(
+        encodeOpenBetInstruction({
+          name: "CloseOptimisticTally",
+          marketKind: "Order",
+          rulingOutcome: 1,
+          refundBothBonds: false,
+        }),
+      ),
+    ).toEqual([26, 3, 1, 0]);
+
+    const recordWitness = buildRecordWitnessVotesInstruction({
+      programId: PROGRAM_ID,
+      payer: TAKER,
+      marketPda: orderPda,
+      tallyPda: deriveTallyPda(PROGRAM_ID, orderPda, 1),
+      directWitnessSigners: [WITNESS_2],
+      orderFillProofAccounts: [orderFillPda],
+      args: { marketKind: "Order", outcome: 1, ed25519IxIndex: null },
+    });
+    expect(recordWitness.keys.slice(-2)).toEqual([
+      { pubkey: WITNESS_2, isSigner: true, isWritable: false },
+      { pubkey: orderFillPda, isSigner: false, isWritable: false },
+    ]);
+    expect(Array.from(recordWitness.data)).toEqual([6, 3, 1, 0]);
+
+    const recordArbitrate = buildRecordArbitrateVotesInstruction({
+      programId: PROGRAM_ID,
+      payer: TAKER,
+      marketPda: orderPda,
+      optimisticStatePda: statePda,
+      optimisticTallyPda: tallyPda,
+      directArbiterSigners: [WITNESS_3],
+      orderFillProofs: [orderFillPda],
+      args: {
+        marketKind: "Order",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+        ed25519IxIndex: null,
+      },
+    });
+    expect(recordArbitrate.keys.slice(-2)).toEqual([
+      { pubkey: WITNESS_3, isSigner: true, isWritable: false },
+      { pubkey: orderFillPda, isSigner: false, isWritable: false },
+    ]);
+    expect(Array.from(recordArbitrate.data)).toEqual([22, 3, 1, 0, 0]);
+
+    const closeState = buildCloseOptimisticStateInstruction({
+      programId: PROGRAM_ID,
+      caller: TAKER,
+      proposer: MAKER,
+      marketPda: orderPda,
+      optimisticStatePda: statePda,
+      optimisticAuthPda: authPda,
+      optimisticVaultPda: vaultPda,
+      mint: MINT,
+      dustRecipientTokenAccount: recipient,
+      destination: MAKER,
+      args: { marketKind: "Order" },
+    });
+    expect(closeState.keys[0]).toEqual({ pubkey: TAKER, isSigner: true, isWritable: false });
+    expect(closeState.keys[7]).toEqual({ pubkey: MAKER, isSigner: false, isWritable: true });
+    expect(Array.from(closeState.data)).toEqual([25, 3]);
+    expect(() =>
+      buildCloseOptimisticStateInstruction({
+        programId: PROGRAM_ID,
+        caller: TAKER,
+        proposer: MAKER,
+        marketPda: orderPda,
+        optimisticStatePda: statePda,
+        optimisticAuthPda: authPda,
+        optimisticVaultPda: vaultPda,
+        mint: MINT,
+        dustRecipientTokenAccount: recipient,
+        destination: TAKER,
+        args: { marketKind: "Order" },
+      }),
+    ).toThrow(/destination must equal state.proposer/);
+    const proposerCall = buildCloseOptimisticStateInstruction({
+      programId: PROGRAM_ID,
+      caller: MAKER,
+      proposer: MAKER,
+      marketPda: orderPda,
+      optimisticStatePda: statePda,
+      optimisticAuthPda: authPda,
+      optimisticVaultPda: vaultPda,
+      mint: MINT,
+      dustRecipientTokenAccount: recipient,
+      destination: TAKER,
+      args: { marketKind: "Order" },
+    });
+    expect(proposerCall.keys[7]).toEqual({ pubkey: TAKER, isSigner: false, isWritable: true });
+  });
+
+  it("signs, serializes, parses and verifies OrderInvite tickets", () => {
+    const orderPda = deriveOrderPda(PROGRAM_ID, MAKER, 17n).address;
+    const signer = keypair(121);
+    const draft = {
+      ticketKind: "order-invite" as const,
+      programId: PROGRAM_ID,
+      order: orderPda,
+      createdSlot: "42",
+      filler: TAKER,
+      deadline: "1760001000",
+    };
+    const ticket: SolanaOrderInviteTicket = signSolanaOrderInviteTicket(signer.secretKey, draft);
+    expect(ticket.ticketKind).toBe("order-invite");
+    expect(ticket.signer).toBe(signer.pubkey);
+    expect(ticket.createdSlot).toBe("42");
+    expect(ticket.deadline).toBe("1760001000");
+    expect(orderInviteTicketMessage(ticket)).toBe(
+      formatSolanaOrderInviteMessage({
+        programId: PROGRAM_ID,
+        order: orderPda,
+        createdSlot: 42n,
+        filler: TAKER,
+        deadline: 1_760_001_000n,
+      }),
+    );
+    expect(verifySolanaOrderInviteTicket(ticket)).toBe(true);
+    const json = serializeSolanaOrderInviteTicket(ticket);
+    expect(parseSolanaOrderInviteTicket(json)).toEqual(ticket);
+    expect(verifySolanaOrderInviteTicket({ ...ticket, deadline: "1760001001" })).toBe(false);
+    expect(verifySolanaOrderInviteTicket({ ...ticket, filler: MAKER })).toBe(false);
+    expect(() => parseSolanaOrderInviteTicket("{not json")).toThrow(/Failed to parse/);
+    expect(() =>
+      parseSolanaOrderInviteTicket(JSON.stringify({ ...ticket, ticketKind: "pool-invite" })),
+    ).toThrow(/ticketKind/);
+    expect(() =>
+      parseSolanaOrderInviteTicket(JSON.stringify({ ...ticket, signature: "0x12" })),
+    ).toThrow(/64-byte Ed25519 signature/);
+    expect(() =>
+      signSolanaOrderInviteTicket(signer.secretKey, { ...draft, signer: MAKER }),
+    ).toThrow(/does not match/);
+    expect(() => formatSolanaOrderInviteMessage({ ...draft, order: "bad" } as never)).toThrow();
+  });
+});
+
+describe("ComputeBudget instruction builders", () => {
+  it("encodes SetComputeUnitLimit and SetComputeUnitPrice", () => {
+    expect(COMPUTE_BUDGET_PROGRAM_ID).toBe("ComputeBudget111111111111111111111111111111");
+    const limit = buildSetComputeUnitLimitInstruction(200_000);
+    expect(limit).toEqual({
+      programId: COMPUTE_BUDGET_PROGRAM_ID,
+      keys: [],
+      data: new Uint8Array([2, 0x40, 0x0d, 0x03, 0x00]),
+    });
+    const price = buildSetComputeUnitPriceInstruction(1_000_000n);
+    expect(price.programId).toBe(COMPUTE_BUDGET_PROGRAM_ID);
+    expect(price.keys).toEqual([]);
+    expect(price.data).toEqual(new Uint8Array([3, ...encodeU64LE(1_000_000n)]));
+    expect(() => buildSetComputeUnitLimitInstruction(-1)).toThrow(/u32/);
+    expect(() => buildSetComputeUnitLimitInstruction(2 ** 32)).toThrow(/u32/);
+    expect(() => buildSetComputeUnitLimitInstruction(1.5)).toThrow(/u32/);
+    expect(() => buildSetComputeUnitPriceInstruction(-1n)).toThrow(/u64/);
+    expect(() => buildSetComputeUnitPriceInstruction(1n << 64n)).toThrow(/u64/);
+  });
+});
+
+describe("Wallet Standard v1.0 discovery and mobile deep links", () => {
+  function standardWalletFixture(options: {
+    name?: string;
+    withSend?: boolean;
+    withSignTx?: boolean;
+    withSignMessage?: boolean;
+    address?: string;
+    omitAddress?: boolean;
+  } = {}) {
+    const signer = keypair(130);
+    const account: WalletStandardAccount = {
+      ...(options.omitAddress === true ? {} : { address: options.address ?? signer.pubkey }),
+      publicKey: pubkeyToBytes(signer.pubkey),
+      chains: ["solana:devnet"],
+      features: [],
+    };
+    const calls = {
+      connect: [] as unknown[],
+      disconnect: 0,
+      signMessage: [] as unknown[],
+      signTransaction: [] as unknown[],
+      signAndSend: [] as unknown[],
+    };
+    const features: Record<string, unknown> = {
+      "standard:connect": {
+        connect: async (input?: { silent?: boolean }) => {
+          calls.connect.push(input);
+          return { accounts: [account] };
+        },
+      },
+      "standard:disconnect": {
+        disconnect: async () => {
+          calls.disconnect += 1;
+        },
+      },
+    };
+    if (options.withSignMessage !== false) {
+      features["solana:signMessage"] = {
+        signMessage: async (input: { account: WalletStandardAccount; message: Uint8Array }) => {
+          calls.signMessage.push(input);
+          return [
+            {
+              signedMessage: input.message,
+              signature: signSolanaOffchainMessage(
+                signer.secretKey,
+                new TextDecoder().decode(input.message),
+              ),
+            },
+          ];
+        },
+      };
+    }
+    if (options.withSignTx !== false) {
+      features["solana:signTransaction"] = {
+        signTransaction: async (input: {
+          account: WalletStandardAccount;
+          transaction: Uint8Array;
+        }) => {
+          calls.signTransaction.push(input);
+          return [{ signedTransaction: input.transaction.slice() }];
+        },
+      };
+    }
+    if (options.withSend !== false) {
+      features["solana:signAndSendTransaction"] = {
+        signAndSendTransaction: async (input: {
+          account: WalletStandardAccount;
+          transaction: Uint8Array;
+          chain: string;
+        }) => {
+          calls.signAndSend.push(input);
+          return [{ signature: new Uint8Array(64).fill(5) }];
+        },
+      };
+    }
+    const wallet: WalletStandardWallet = {
+      version: "1.0.0",
+      name: options.name ?? "Standard Test Wallet",
+      icon: "data:image/svg+xml;base64,PHN2Zy8+",
+      chains: ["solana:devnet"],
+      accounts: [],
+      features,
+    };
+    return { wallet, signer, calls, account };
+  }
+
+  it("discovers wallets through wallet-standard:app-ready, register-wallet and navigator.wallets", () => {
+    const { wallet } = standardWalletFixture({ name: "App Ready Wallet" });
+    const win = new EventTarget() as unknown as Window;
+    win.addEventListener("wallet-standard:app-ready", (event: Event) => {
+      const api = (event as CustomEvent).detail as {
+        register: (...wallets: WalletStandardWallet[]) => void;
+      };
+      api.register(wallet);
+    });
+    const detected = detectSolanaWallets(win);
+    expect(detected).toHaveLength(1);
+    expect(detected[0]).toMatchObject({
+      id: "standard",
+      name: "App Ready Wallet",
+      isWalletStandard: true,
+      icon: wallet.icon,
+    });
+    expect(isWalletStandardWallet(wallet)).toBe(true);
+    expect(isWalletStandardWallet({ name: "Bad", features: {} })).toBe(false);
+
+    const late = standardWalletFixture({ name: "Late Wallet" });
+    const lateWin = new EventTarget() as unknown as Window;
+    const updates: string[][] = [];
+    const unsubscribe = subscribeSolanaWallets(
+      (wallets) => updates.push(wallets.map((entry) => entry.name)),
+      lateWin,
+    );
+    expect(updates).toEqual([[]]);
+    lateWin.dispatchEvent(
+      new CustomEvent("wallet-standard:register-wallet", {
+        detail: (api: { register: (...wallets: WalletStandardWallet[]) => void }) =>
+          api.register(late.wallet),
+      }),
+    );
+    expect(updates[updates.length - 1]).toEqual(["Late Wallet"]);
+    unsubscribe();
+
+    const navWin = Object.assign(new EventTarget(), {
+      navigator: { wallets: [wallet] },
+    }) as unknown as Window;
+    expect(detectSolanaWallets(navWin).map((entry) => entry.name)).toEqual(["App Ready Wallet"]);
+
+    const navGetterWin = Object.assign(new EventTarget(), {
+      navigator: { wallets: { get: () => [late.wallet] } },
+    }) as unknown as Window;
+    expect(detectSolanaWallets(navGetterWin).map((entry) => entry.name)).toEqual(["Late Wallet"]);
+  });
+
+  it("deduplicates legacy and Wallet Standard registrations by wallet name", () => {
+    const legacyConnect = async () => ({});
+    const legacyDisconnect = async () => {};
+    const legacyPhantom = {
+      connect: legacyConnect,
+      disconnect: legacyDisconnect,
+      isPhantom: true,
+    };
+    const { wallet: standardPhantom } = standardWalletFixture({ name: "Phantom" });
+    const win = Object.assign(new EventTarget(), {
+      phantom: { solana: legacyPhantom },
+    }) as unknown as Window;
+    win.addEventListener("wallet-standard:app-ready", (event: Event) => {
+      const api = (event as CustomEvent).detail as {
+        register: (...wallets: WalletStandardWallet[]) => void;
+      };
+      api.register(standardPhantom);
+    });
+    const deduped = detectSolanaWallets(win);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].id).toBe("phantom");
+    expect(deduped[0].name).toBe("Phantom");
+    expect(deduped[0].provider).toBe(legacyPhantom);
+    expect(deduped[0].isWalletStandard).toBeUndefined();
+
+    const standardOnlyWin = new EventTarget() as unknown as Window;
+    standardOnlyWin.addEventListener("wallet-standard:app-ready", (event: Event) => {
+      const api = (event as CustomEvent).detail as {
+        register: (...wallets: WalletStandardWallet[]) => void;
+      };
+      api.register(standardPhantom);
+    });
+    const standardOnly = detectSolanaWallets(standardOnlyWin);
+    expect(standardOnly).toHaveLength(1);
+    expect(standardOnly[0]).toMatchObject({ id: "phantom", isWalletStandard: true });
+  });
+
+  it("adapts connect, disconnect, signMessage, signTransaction and signAndSendTransaction", async () => {
+    const { wallet, signer, calls } = standardWalletFixture();
+    const adapter = createWalletStandardProviderAdapter(wallet);
+    expect(adapter.isWalletStandard).toBe(true);
+    expect(adapter.publicKey).toBeNull();
+    expect(adapter.isConnected).toBe(false);
+
+    const connected = await adapter.connect({ onlyIfTrusted: true });
+    expect(connected).toEqual({ publicKey: signer.pubkey });
+    expect(calls.connect).toEqual([{ silent: true }]);
+    expect(adapter.publicKey).toBe(signer.pubkey);
+    expect(adapter.isConnected).toBe(true);
+
+    const message = "OpenBetSolanaOrderInvite";
+    const signed = await signSolanaMessage(adapter, message);
+    expect(signed.publicKey).toBe(signer.pubkey);
+    expect(signed.signature).toHaveLength(64);
+    expect(verifySolanaOffchainSignature(signer.pubkey, message, signed.signatureBase58)).toBe(
+      true,
+    );
+    expect(calls.signMessage).toHaveLength(1);
+    expect((calls.signMessage[0] as { message: Uint8Array }).message).toEqual(
+      utf8ToBytes(message),
+    );
+
+    const packet = serializeLegacyTransactionPacket(new Uint8Array([1, 2, 3]), [
+      new Uint8Array(64),
+    ]);
+    const signedTx = (await adapter.signTransaction!(packet)) as { serialize(): Uint8Array };
+    expect(signedTx.serialize()).toEqual(packet);
+    expect(calls.signTransaction).toHaveLength(1);
+    expect(
+      (calls.signTransaction[0] as { account: WalletStandardAccount }).account.address,
+    ).toBe(signer.pubkey);
+
+    const signature = await signAndSendSolanaTransaction(adapter, packet);
+    expect(signature).toBe(encodeBase58(new Uint8Array(64).fill(5)));
+    expect(calls.signAndSend).toHaveLength(1);
+    expect((calls.signAndSend[0] as { chain: string }).chain).toBe("solana:devnet");
+    expect((calls.signAndSend[0] as { transaction: Uint8Array }).transaction).toEqual(packet);
+
+    await adapter.disconnect();
+    expect(calls.disconnect).toBe(1);
+    expect(adapter.publicKey).toBeNull();
+    expect(adapter.isConnected).toBe(false);
+  });
+
+  it("supports publicKey bytes fallback, signTransaction-only send fallback and feature gating", async () => {
+    const { signer } = standardWalletFixture();
+    const bytesAdapter = createWalletStandardProviderAdapter({
+      name: "Bytes Wallet",
+      accounts: [
+        {
+          publicKey: pubkeyToBytes(signer.pubkey),
+          chains: ["solana:mainnet"],
+          features: [],
+        },
+      ],
+      features: {
+        "standard:connect": {
+          connect: async () => ({
+            accounts: [
+              {
+                publicKey: pubkeyToBytes(signer.pubkey),
+                chains: ["solana:mainnet"],
+                features: [],
+              },
+            ],
+          }),
+        },
+        "solana:signMessage": { signMessage: async () => [] },
+      },
+    });
+    expect(bytesAdapter.publicKey).toBe(signer.pubkey);
+    expect(bytesAdapter.signTransaction).toBeUndefined();
+    expect(bytesAdapter.signAndSendTransaction).toBeUndefined();
+
+    const signedPacket = serializeLegacyTransactionPacket(new Uint8Array([7, 8, 9]), [
+      new Uint8Array(64).fill(9),
+    ]);
+    const fallbackAdapter = createWalletStandardProviderAdapter({
+      name: "Sign Only Wallet",
+      accounts: [
+        {
+          address: signer.pubkey,
+          publicKey: pubkeyToBytes(signer.pubkey),
+          chains: ["solana:devnet"],
+          features: [],
+        },
+      ],
+      features: {
+        "standard:connect": {
+          connect: async () => ({
+            accounts: [
+              {
+                address: signer.pubkey,
+                publicKey: pubkeyToBytes(signer.pubkey),
+                chains: ["solana:devnet"],
+                features: [],
+              },
+            ],
+          }),
+        },
+        "solana:signTransaction": {
+          signTransaction: async () => [{ signedTransaction: signedPacket }],
+        },
+      },
+    });
+    expect(fallbackAdapter.signTransaction).toBeTypeOf("function");
+    expect(fallbackAdapter.signAndSendTransaction).toBeTypeOf("function");
+    const unsignedFallbackPacket = serializeLegacyTransactionPacket(new Uint8Array([1, 2, 3]), [
+      new Uint8Array(64),
+    ]);
+    const fallbackSignature = await signAndSendSolanaTransaction(
+      fallbackAdapter,
+      unsignedFallbackPacket,
+    );
+    expect(fallbackSignature).toBe(encodeBase58(new Uint8Array(64).fill(9)));
+
+    expect(() =>
+      createWalletStandardProviderAdapter({ name: "No Connect", features: {} }),
+    ).toThrow(SolanaWalletError);
+  });
+
+  it("builds mobile browse deep links with strict http/https validation", () => {
+    const dapp = "https://app.example/market/1?x=1";
+    expect(buildSolanaMobileDeepLink("phantom", dapp)).toBe(
+      `https://phantom.app/ul/browse/${encodeURIComponent(dapp)}`,
+    );
+    expect(buildSolanaMobileDeepLink("solflare", dapp, "https://app.example")).toBe(
+      `https://solflare.com/ul/v1/browse/${encodeURIComponent(dapp)}?ref=${encodeURIComponent("https://app.example")}`,
+    );
+    expect(buildSolanaMobileDeepLink("phantom", "https://app.example")).toBe(
+      `https://phantom.app/ul/browse/${encodeURIComponent("https://app.example")}`,
+    );
+    expect(buildSolanaMobileDeepLink("phantom", "http://localhost:3000/a")).toContain(
+      encodeURIComponent("http://localhost:3000/a"),
+    );
+
+    for (const invalid of [
+      "",
+      "not-a-url",
+      "javascript:alert(1)",
+      "data:text/html,hi",
+      "ftp://app.example",
+      "file:///tmp/x",
+      "https://user:pass@app.example",
+    ]) {
+      expect(() => buildSolanaMobileDeepLink("phantom", invalid)).toThrow(SolanaWalletError);
+    }
+    expect(() =>
+      buildSolanaMobileDeepLink("phantom", "https://app.example", "javascript:alert(1)"),
+    ).toThrow(/http/);
+    expect(() =>
+      buildSolanaMobileDeepLink("backpack" as never, "https://app.example"),
+    ).toThrow(/Unsupported/);
   });
 });

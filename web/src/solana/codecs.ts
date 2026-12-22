@@ -1,8 +1,9 @@
 /**
  * Exact Borsh codecs for `solana/SPEC.md` §§2–6:
- *   - discriminator constants + account decoders/encoders
+ *   - discriminator constants + account decoders/encoders (including v1.2
+ *     order accounts, 1023-byte pools, and 9-byte `OBCLOSED` tombstones)
  *   - Pyth `PriceUpdateV2` Full-verification decoder + expiry/touch semantics
- *   - all 27 `OpenBetInstruction` encoders (tags 0..=26) + account-meta builders
+ *   - all 39 `OpenBetInstruction` encoders (tags 0..=38) + account-meta builders
  *   - canonical printable-UTF-8 off-chain signature envelopes + JSON tickets
  *   - tradeable Ed25519 signature sign/verify + custom error name table
  */
@@ -51,6 +52,10 @@ export const POOL_POSITION_DISCRIMINATOR = DISCRIMINATOR("OBPOS1v1");
 export const VOTE_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBTALYv1");
 export const OPTIMISTIC_STATE_DISCRIMINATOR = DISCRIMINATOR("OBOPTIv1");
 export const OPTIMISTIC_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBOTALv1");
+export const ORDER_DISCRIMINATOR = DISCRIMINATOR("OBORDRv1");
+export const ORDER_FILL_DISCRIMINATOR = DISCRIMINATOR("OBFILLv1");
+export const CLOSED_MARKET_DISCRIMINATOR = DISCRIMINATOR("OBCLOSED");
+export const OBCLOSED_DISCRIMINATOR = CLOSED_MARKET_DISCRIMINATOR;
 export const PRICE_UPDATE_V2_DISCRIMINATOR = new Uint8Array([34, 241, 35, 99, 157, 126, 244, 205]);
 
 export const PRICE_UPDATE_V2_MIN_LENGTH = 133;
@@ -60,11 +65,21 @@ export const RESOLVER_SPEC_MAX_LEN = 520;
 export const BET_ACCOUNT_FIXED_LEN = 265;
 export const POOL_ACCOUNT_FIXED_LEN = 495;
 export const BET_ACCOUNT_LEN = BET_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
-export const POOL_ACCOUNT_LEN = POOL_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+/** Serialized v1.1 `PoolAccount` length before the v1.2 claim tail. */
+export const POOL_ACCOUNT_V1_1_LEN = POOL_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+/** Offset of the trailing `claimed_eligible_stake: u64` in a v1.2 `PoolAccount`. */
+export const POOL_ACCOUNT_CLAIM_TAIL_OFFSET = POOL_ACCOUNT_V1_1_LEN;
+/** Maximum serialized v1.2 `PoolAccount` length. */
+export const POOL_ACCOUNT_LEN = POOL_ACCOUNT_V1_1_LEN + 8;
 export const POOL_POSITION_ACCOUNT_LEN = 338;
 export const VOTE_TALLY_ACCOUNT_LEN = 79;
 export const OPTIMISTIC_STATE_ACCOUNT_LEN = 139;
 export const OPTIMISTIC_TALLY_ACCOUNT_LEN = 80;
+export const ORDER_ACCOUNT_FIXED_LEN = 283;
+export const ORDER_ACCOUNT_LEN = ORDER_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+export const ORDER_FILL_ACCOUNT_LEN = 90;
+export const CLOSED_MARKET_TOMBSTONE_LEN = 9;
+export const TOMBSTONE_ACCOUNT_LEN = CLOSED_MARKET_TOMBSTONE_LEN;
 
 export const BET_STATUS_CODES = { Open: 1, Locked: 2, Cancelled: 3, Resolved: 4 } as const;
 export type BetStatus = keyof typeof BET_STATUS_CODES;
@@ -78,7 +93,10 @@ export type OptimisticStatus = keyof typeof OPTIMISTIC_STATUS_CODES;
 export const BET_OUTCOME_CODES = { Void: 0, MakerWins: 1, TakerWins: 2 } as const;
 export type BetOutcome = keyof typeof BET_OUTCOME_CODES;
 
-export const MARKET_KIND_CODES = { Core: 1, Pool: 2 } as const;
+export const ORDER_STATUS_CODES = { Open: 1, Cancelled: 3, Resolved: 4 } as const;
+export type OrderStatus = keyof typeof ORDER_STATUS_CODES;
+
+export const MARKET_KIND_CODES = { Core: 1, Pool: 2, Order: 3 } as const;
 export type MarketKind = keyof typeof MARKET_KIND_CODES;
 
 export const PRICE_MODE_CODES = {
@@ -147,6 +165,13 @@ export const OPENBET_SOLANA_ERROR_NAMES = [
   "OptimisticNotFinalized",
   "OptimisticBondsUnclaimed",
   "UnsupportedMint",
+  "MarketPayoutsUnclaimed",
+  "InvalidFillLimits",
+  "OrderCapacityExceeded",
+  "BelowMinFill",
+  "FillTooSmall",
+  "OrderAlreadyFilled",
+  "OrderUnmatched",
 ] as const;
 
 export type OpenBetSolanaErrorName = (typeof OPENBET_SOLANA_ERROR_NAMES)[number];
@@ -185,6 +210,18 @@ export const OPENBET_INSTRUCTION_CODES = {
   ClaimOptimisticBond: 24,
   CloseOptimisticState: 25,
   CloseOptimisticTally: 26,
+  CloseBet: 27,
+  ClosePool: 28,
+  CreateOrder: 29,
+  FillOrder: 30,
+  CancelOrder: 31,
+  VoidUnmatchedOrder: 32,
+  WithdrawUnmatchedOrder: 33,
+  ResolveOrder: 34,
+  TriggerTimeoutVoidOrder: 35,
+  ClaimOrder: 36,
+  CloseOrder: 37,
+  CloseOrderFill: 38,
 } as const;
 export type OpenBetInstructionName = keyof typeof OPENBET_INSTRUCTION_CODES;
 
@@ -822,6 +859,34 @@ function expectDiscriminator(bytes: Uint8Array, expected: Uint8Array, label: str
   }
 }
 
+export interface ClosedMarketTombstone {
+  readonly marketKind: number;
+  readonly kindName: "core" | "pool" | "order";
+}
+
+/**
+ * Decodes a 9-byte `*b"OBCLOSED"` tombstone written to closed main-market
+ * PDAs (`CloseBet` kind 1, `ClosePool` kind 2, `CloseOrder` kind 3).
+ */
+export function decodeClosedMarketTombstone(data: Uint8Array): ClosedMarketTombstone | null {
+  if (!(data instanceof Uint8Array) || data.length !== CLOSED_MARKET_TOMBSTONE_LEN) return null;
+  for (let i = 0; i < CLOSED_MARKET_DISCRIMINATOR.length; i += 1) {
+    if (data[i] !== CLOSED_MARKET_DISCRIMINATOR[i]) return null;
+  }
+  const marketKind = data[8];
+  if (marketKind === MARKET_KIND_CODES.Core) return { marketKind, kindName: "core" };
+  if (marketKind === MARKET_KIND_CODES.Pool) return { marketKind, kindName: "pool" };
+  if (marketKind === MARKET_KIND_CODES.Order) return { marketKind, kindName: "order" };
+  return null;
+}
+
+/** Returns `true` iff `data` is a 9-byte `OBCLOSED` tombstone (optionally of `expectedMarketKind`). */
+export function isTombstonedMarketData(data: Uint8Array, expectedMarketKind?: number): boolean {
+  const tombstone = decodeClosedMarketTombstone(data);
+  if (tombstone === null) return false;
+  return expectedMarketKind === undefined || tombstone.marketKind === expectedMarketKind;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Account codecs (SPEC §2)                                                   */
 /* -------------------------------------------------------------------------- */
@@ -989,6 +1054,8 @@ export interface PoolAccountData {
   readonly outcomePools: readonly bigint[];
   readonly termsHash: string;
   readonly resolver: ResolverSpec;
+  /** v1.2 trailing `claimed_eligible_stake` at `[1015..1023]` (`0n` for legacy pools). */
+  readonly claimedEligibleStake?: bigint;
 }
 
 export function encodePoolAccount(account: PoolAccountData): Uint8Array {
@@ -1021,10 +1088,22 @@ export function encodePoolAccount(account: PoolAccountData): Uint8Array {
     .u64(account.maxStakePerUser, "maxStakePerUser")
     .u64(account.totalPool, "totalPool");
   account.outcomePools.forEach((amount, index) => writer.u64(amount, `outcomePools[${index}]`));
-  return writer
+  const payload = writer
     .raw(requireHash32Bytes(account.termsHash, "termsHash"))
     .resolver(account.resolver)
     .toBytes();
+  if (payload.length > POOL_ACCOUNT_V1_1_LEN) {
+    throw new SolanaCodecError(
+      `PoolAccount payload is ${payload.length} bytes, exceeding POOL_ACCOUNT_V1_1_LEN (${POOL_ACCOUNT_V1_1_LEN})`,
+    );
+  }
+  const out = new Uint8Array(POOL_ACCOUNT_LEN);
+  out.set(payload, 0);
+  out.set(
+    encodeU64LE(requireU64(account.claimedEligibleStake ?? 0n, "PoolAccount.claimedEligibleStake")),
+    POOL_ACCOUNT_CLAIM_TAIL_OFFSET,
+  );
+  return out;
 }
 
 export function decodePoolAccount(data: Uint8Array): PoolAccountData {
@@ -1056,6 +1135,8 @@ export function decodePoolAccount(data: Uint8Array): PoolAccountData {
   }
   const termsHash = reader.hash32("PoolAccount.terms_hash");
   const resolver = reader.resolver();
+  const claimedEligibleStake =
+    data.length >= POOL_ACCOUNT_LEN ? readU64LE(data, POOL_ACCOUNT_CLAIM_TAIL_OFFSET) : 0n;
 
   const status = (Object.keys(POOL_STATUS_CODES) as PoolStatus[]).find(
     (key) => POOL_STATUS_CODES[key] === statusCode,
@@ -1085,6 +1166,7 @@ export function decodePoolAccount(data: Uint8Array): PoolAccountData {
     outcomePools,
     termsHash,
     resolver,
+    claimedEligibleStake,
   };
 }
 
@@ -1370,6 +1452,249 @@ export function decodeOptimisticTallyAccount(data: Uint8Array): OptimisticTallyA
 }
 
 /* -------------------------------------------------------------------------- */
+/* v1.2 OrderAccount & OrderFillAccount                                       */
+/* -------------------------------------------------------------------------- */
+
+export interface OrderAccountData {
+  readonly bump: number;
+  readonly authBump: number;
+  readonly vaultBump: number;
+  readonly status: OrderStatus;
+  readonly finalOutcome: BetOutcome;
+  readonly makerClaimed: boolean;
+  readonly unmatchedWithdrawn: boolean;
+  readonly fillerCount: number;
+  readonly orderSeed: bigint;
+  readonly createdSlot: bigint;
+  readonly createdAt: bigint;
+  readonly maker: string;
+  readonly mint: string;
+  readonly vault: string;
+  readonly gateSigner: string;
+  readonly totalMakerStake: bigint;
+  readonly totalTakerStake: bigint;
+  readonly filledTakerStake: bigint;
+  readonly matchedMakerStake: bigint;
+  readonly claimedFillerStake: bigint;
+  readonly minFillAmount: bigint;
+  readonly maxFillPerUser: bigint;
+  readonly fillCloseTime: bigint;
+  readonly expiry: bigint;
+  readonly resolveDeadline: bigint;
+  readonly termsHash: string;
+  readonly resolver: ResolverSpec;
+}
+
+export function encodeOrderAccount(account: OrderAccountData): Uint8Array {
+  const statusCode = ORDER_STATUS_CODES[account.status];
+  if (statusCode === undefined) {
+    throw new SolanaCodecError(`Unknown OrderStatus: ${String(account.status)}`);
+  }
+  const outcomeCode = BET_OUTCOME_CODES[account.finalOutcome];
+  if (outcomeCode === undefined) {
+    throw new SolanaCodecError(`Unknown OrderAccount finalOutcome: ${String(account.finalOutcome)}`);
+  }
+  const payload = new BorshWriter()
+    .raw(ORDER_DISCRIMINATOR)
+    .u8(account.bump)
+    .u8(account.authBump)
+    .u8(account.vaultBump)
+    .u8(statusCode)
+    .u8(outcomeCode)
+    .bool(account.makerClaimed)
+    .bool(account.unmatchedWithdrawn)
+    .u32(requireU32(account.fillerCount, "OrderAccount.fillerCount"))
+    .u64(account.orderSeed, "OrderAccount.orderSeed")
+    .u64(account.createdSlot, "OrderAccount.createdSlot")
+    .i64(account.createdAt, "OrderAccount.createdAt")
+    .pubkey(account.maker, "OrderAccount.maker")
+    .pubkey(account.mint, "OrderAccount.mint")
+    .pubkey(account.vault, "OrderAccount.vault")
+    .pubkey(account.gateSigner, "OrderAccount.gateSigner")
+    .u64(account.totalMakerStake, "OrderAccount.totalMakerStake")
+    .u64(account.totalTakerStake, "OrderAccount.totalTakerStake")
+    .u64(account.filledTakerStake, "OrderAccount.filledTakerStake")
+    .u64(account.matchedMakerStake, "OrderAccount.matchedMakerStake")
+    .u64(account.claimedFillerStake, "OrderAccount.claimedFillerStake")
+    .u64(account.minFillAmount, "OrderAccount.minFillAmount")
+    .u64(account.maxFillPerUser, "OrderAccount.maxFillPerUser")
+    .i64(account.fillCloseTime, "OrderAccount.fillCloseTime")
+    .i64(account.expiry, "OrderAccount.expiry")
+    .i64(account.resolveDeadline, "OrderAccount.resolveDeadline")
+    .raw(requireHash32Bytes(account.termsHash, "OrderAccount.termsHash"))
+    .resolver(account.resolver)
+    .toBytes();
+  if (payload.length > ORDER_ACCOUNT_LEN) {
+    throw new SolanaCodecError(
+      `OrderAccount payload is ${payload.length} bytes, exceeding ORDER_ACCOUNT_LEN (${ORDER_ACCOUNT_LEN})`,
+    );
+  }
+  const out = new Uint8Array(ORDER_ACCOUNT_LEN);
+  out.set(payload, 0);
+  return out;
+}
+
+export function decodeOrderAccount(data: Uint8Array): OrderAccountData {
+  expectDiscriminator(data, ORDER_DISCRIMINATOR, "OrderAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OrderAccount.discriminator");
+  const bump = reader.u8("OrderAccount.bump");
+  const authBump = reader.u8("OrderAccount.auth_bump");
+  const vaultBump = reader.u8("OrderAccount.vault_bump");
+  const statusCode = reader.u8("OrderAccount.status");
+  const outcomeCode = reader.u8("OrderAccount.final_outcome");
+  const makerClaimed = reader.bool("OrderAccount.maker_claimed");
+  const unmatchedWithdrawn = reader.bool("OrderAccount.unmatched_withdrawn");
+  const fillerCount = reader.u32("OrderAccount.filler_count");
+  const orderSeed = reader.u64("OrderAccount.order_seed");
+  const createdSlot = reader.u64("OrderAccount.created_slot");
+  const createdAt = reader.i64("OrderAccount.created_at");
+  const maker = reader.pubkey("OrderAccount.maker");
+  const mint = reader.pubkey("OrderAccount.mint");
+  const vault = reader.pubkey("OrderAccount.vault");
+  const gateSigner = reader.pubkey("OrderAccount.gate_signer");
+  const totalMakerStake = reader.u64("OrderAccount.total_maker_stake");
+  const totalTakerStake = reader.u64("OrderAccount.total_taker_stake");
+  const filledTakerStake = reader.u64("OrderAccount.filled_taker_stake");
+  const matchedMakerStake = reader.u64("OrderAccount.matched_maker_stake");
+  const claimedFillerStake = reader.u64("OrderAccount.claimed_filler_stake");
+  const minFillAmount = reader.u64("OrderAccount.min_fill_amount");
+  const maxFillPerUser = reader.u64("OrderAccount.max_fill_per_user");
+  const fillCloseTime = reader.i64("OrderAccount.fill_close_time");
+  const expiry = reader.i64("OrderAccount.expiry");
+  const resolveDeadline = reader.i64("OrderAccount.resolve_deadline");
+  const termsHash = reader.hash32("OrderAccount.terms_hash");
+  const resolver = reader.resolver();
+
+  const status = (Object.keys(ORDER_STATUS_CODES) as OrderStatus[]).find(
+    (key) => ORDER_STATUS_CODES[key] === statusCode,
+  );
+  if (status === undefined) throw new SolanaCodecError(`Unknown OrderStatus code: ${statusCode}`);
+  const finalOutcome = (Object.keys(BET_OUTCOME_CODES) as BetOutcome[]).find(
+    (key) => BET_OUTCOME_CODES[key] === outcomeCode,
+  );
+  if (finalOutcome === undefined) {
+    throw new SolanaCodecError(`Unknown OrderAccount finalOutcome code: ${outcomeCode}`);
+  }
+  return {
+    bump,
+    authBump,
+    vaultBump,
+    status,
+    finalOutcome,
+    makerClaimed,
+    unmatchedWithdrawn,
+    fillerCount,
+    orderSeed,
+    createdSlot,
+    createdAt,
+    maker,
+    mint,
+    vault,
+    gateSigner,
+    totalMakerStake,
+    totalTakerStake,
+    filledTakerStake,
+    matchedMakerStake,
+    claimedFillerStake,
+    minFillAmount,
+    maxFillPerUser,
+    fillCloseTime,
+    expiry,
+    resolveDeadline,
+    termsHash,
+    resolver,
+  };
+}
+
+export interface OrderFillAccountData {
+  readonly bump: number;
+  readonly claimed: boolean;
+  readonly order: string;
+  readonly filler: string;
+  readonly takerStake: bigint;
+  readonly matchedMakerStake: bigint;
+}
+
+export function encodeOrderFillAccount(account: OrderFillAccountData): Uint8Array {
+  const payload = new BorshWriter()
+    .raw(ORDER_FILL_DISCRIMINATOR)
+    .u8(account.bump)
+    .bool(account.claimed)
+    .pubkey(account.order, "OrderFillAccount.order")
+    .pubkey(account.filler, "OrderFillAccount.filler")
+    .u64(account.takerStake, "OrderFillAccount.takerStake")
+    .u64(account.matchedMakerStake, "OrderFillAccount.matchedMakerStake")
+    .toBytes();
+  if (payload.length !== ORDER_FILL_ACCOUNT_LEN) {
+    throw new SolanaCodecError(
+      `OrderFillAccount payload must be ${ORDER_FILL_ACCOUNT_LEN} bytes, got ${payload.length}`,
+    );
+  }
+  return payload;
+}
+
+export function decodeOrderFillAccount(data: Uint8Array): OrderFillAccountData {
+  expectDiscriminator(data, ORDER_FILL_DISCRIMINATOR, "OrderFillAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OrderFillAccount.discriminator");
+  const bump = reader.u8("OrderFillAccount.bump");
+  const claimed = reader.bool("OrderFillAccount.claimed");
+  const order = reader.pubkey("OrderFillAccount.order");
+  const filler = reader.pubkey("OrderFillAccount.filler");
+  const takerStake = reader.u64("OrderFillAccount.taker_stake");
+  const matchedMakerStake = reader.u64("OrderFillAccount.matched_maker_stake");
+  return { bump, claimed, order, filler, takerStake, matchedMakerStake };
+}
+
+/**
+ * Computes the maker's remaining payout on a resolved order (zero when no stake
+ * is owed), matching `processor::compute_order_maker_payout` and the zero-dust
+ * closure preconditions.
+ */
+export function computeSolanaOrderMakerPayout(order: OrderAccountData): bigint {
+  if (order.matchedMakerStake > order.totalMakerStake) {
+    throw new SolanaCodecError(
+      `OrderAccount.matchedMakerStake (${order.matchedMakerStake}) exceeds totalMakerStake (${order.totalMakerStake})`,
+    );
+  }
+  const unmatchedRemaining = order.unmatchedWithdrawn
+    ? 0n
+    : order.totalMakerStake - order.matchedMakerStake;
+  switch (order.finalOutcome) {
+    case "Void":
+      return unmatchedRemaining + order.matchedMakerStake;
+    case "MakerWins":
+      return unmatchedRemaining + order.matchedMakerStake + order.filledTakerStake;
+    case "TakerWins":
+      return unmatchedRemaining;
+    default:
+      throw new SolanaCodecError(
+        `Unknown OrderAccount finalOutcome: ${String(order.finalOutcome)}`,
+      );
+  }
+}
+
+/** Computes one filler's payout on a resolved order (`taker_stake` on VOID, `0` on MakerWins). */
+export function computeSolanaOrderFillerPayout(
+  order: OrderAccountData,
+  fill: OrderFillAccountData,
+): bigint {
+  switch (order.finalOutcome) {
+    case "Void":
+      return fill.takerStake;
+    case "MakerWins":
+      return 0n;
+    case "TakerWins":
+      return fill.takerStake + fill.matchedMakerStake;
+    default:
+      throw new SolanaCodecError(
+        `Unknown OrderAccount finalOutcome: ${String(order.finalOutcome)}`,
+      );
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Pyth PriceUpdateV2 (SPEC §4)                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -1576,7 +1901,38 @@ export type OpenBetInstruction =
       readonly marketKind: MarketKind;
       readonly rulingOutcome: number;
       readonly refundBothBonds: boolean;
-    };
+    }
+  | { readonly name: "CloseBet" }
+  | { readonly name: "ClosePool" }
+  | {
+      readonly name: "CreateOrder";
+      readonly orderSeed: bigint;
+      readonly gateSigner: string;
+      readonly totalMakerStake: bigint;
+      readonly totalTakerStake: bigint;
+      readonly minFillAmount: bigint;
+      readonly maxFillPerUser: bigint;
+      readonly fillCloseTime: bigint;
+      readonly expiry: bigint;
+      readonly resolveDeadline: bigint;
+      readonly termsHash: string;
+      readonly resolver: ResolverSpec;
+    }
+  | {
+      readonly name: "FillOrder";
+      readonly amount: bigint;
+      readonly expectedUserFillBefore: bigint | null;
+      readonly gateDeadline: bigint;
+      readonly ed25519IxIndex: number | null;
+    }
+  | { readonly name: "CancelOrder" }
+  | { readonly name: "VoidUnmatchedOrder" }
+  | { readonly name: "WithdrawUnmatchedOrder" }
+  | { readonly name: "ResolveOrder"; readonly outcomeOrFlag: number }
+  | { readonly name: "TriggerTimeoutVoidOrder" }
+  | { readonly name: "ClaimOrder" }
+  | { readonly name: "CloseOrder" }
+  | { readonly name: "CloseOrderFill" };
 
 /** Borsh-serializes any `OpenBetInstruction` variant (tag byte + payload). */
 export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8Array {
@@ -1770,6 +2126,62 @@ export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8
         .bool(instruction.refundBothBonds)
         .toBytes();
     }
+    case "CloseBet":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseBet).toBytes();
+    case "ClosePool":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.ClosePool).toBytes();
+    case "CreateOrder": {
+      if (instruction.resolver.kind === "OptimisticBond") {
+        validateOptimisticDeadlineFit(
+          instruction.resolver.config,
+          requireI64(instruction.expiry, "expiry"),
+          requireI64(instruction.resolveDeadline, "resolveDeadline"),
+          "CreateOrder",
+        );
+      }
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.CreateOrder)
+        .u64(instruction.orderSeed, "CreateOrder.orderSeed")
+        .pubkey(instruction.gateSigner, "CreateOrder.gateSigner")
+        .u64(instruction.totalMakerStake, "CreateOrder.totalMakerStake")
+        .u64(instruction.totalTakerStake, "CreateOrder.totalTakerStake")
+        .u64(instruction.minFillAmount, "CreateOrder.minFillAmount")
+        .u64(instruction.maxFillPerUser, "CreateOrder.maxFillPerUser")
+        .i64(instruction.fillCloseTime, "CreateOrder.fillCloseTime")
+        .i64(instruction.expiry, "CreateOrder.expiry")
+        .i64(instruction.resolveDeadline, "CreateOrder.resolveDeadline")
+        .raw(requireHash32Bytes(instruction.termsHash, "CreateOrder.termsHash"))
+        .resolver(instruction.resolver)
+        .toBytes();
+    }
+    case "FillOrder": {
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.FillOrder)
+        .u64(instruction.amount, "FillOrder.amount")
+        .optionU64(instruction.expectedUserFillBefore, "FillOrder.expectedUserFillBefore")
+        .i64(instruction.gateDeadline, "FillOrder.gateDeadline")
+        .optionU8(instruction.ed25519IxIndex, "FillOrder.ed25519IxIndex")
+        .toBytes();
+    }
+    case "CancelOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CancelOrder).toBytes();
+    case "VoidUnmatchedOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.VoidUnmatchedOrder).toBytes();
+    case "WithdrawUnmatchedOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.WithdrawUnmatchedOrder).toBytes();
+    case "ResolveOrder":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ResolveOrder)
+        .u8(requireOutcome(instruction.outcomeOrFlag, "ResolveOrder.outcomeOrFlag", 255))
+        .toBytes();
+    case "TriggerTimeoutVoidOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.TriggerTimeoutVoidOrder).toBytes();
+    case "ClaimOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.ClaimOrder).toBytes();
+    case "CloseOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseOrder).toBytes();
+    case "CloseOrderFill":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseOrderFill).toBytes();
     default: {
       const exhaustive: never = instruction;
       throw new SolanaCodecError(`Unknown OpenBetInstruction: ${JSON.stringify(exhaustive)}`);
@@ -1783,6 +2195,88 @@ function marketKindCode(marketKind: MarketKind): number {
     throw new SolanaCodecError(`Unknown marketKind: ${String(marketKind)}`);
   }
   return kindCode;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Named v1.2 instruction-data encoders (tags 27..=38)                        */
+/* -------------------------------------------------------------------------- */
+
+export function encodeCloseBetData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "CloseBet" });
+}
+
+export function encodeClosePoolData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "ClosePool" });
+}
+
+export interface CreateOrderDataInput {
+  readonly orderSeed: bigint;
+  readonly gateSigner: string;
+  readonly totalMakerStake: bigint;
+  readonly totalTakerStake: bigint;
+  readonly minFillAmount: bigint;
+  readonly maxFillPerUser: bigint;
+  readonly fillCloseTime: bigint;
+  readonly expiry: bigint;
+  readonly resolveDeadline: bigint;
+  readonly termsHash: string;
+  readonly resolver: ResolverSpec;
+}
+
+export function encodeCreateOrderData(input: CreateOrderDataInput): Uint8Array {
+  return encodeOpenBetInstruction({ name: "CreateOrder", ...input });
+}
+
+export interface FillOrderDataInput {
+  readonly amount: bigint;
+  readonly expectedUserFillBefore?: bigint | null;
+  readonly gateDeadline?: bigint;
+  readonly ed25519IxIndex?: number | null;
+}
+
+export function encodeFillOrderData(input: FillOrderDataInput): Uint8Array {
+  return encodeOpenBetInstruction({
+    name: "FillOrder",
+    amount: input.amount,
+    expectedUserFillBefore: input.expectedUserFillBefore ?? null,
+    gateDeadline: input.gateDeadline ?? 0n,
+    ed25519IxIndex: input.ed25519IxIndex ?? null,
+  });
+}
+
+export function encodeCancelOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "CancelOrder" });
+}
+
+export function encodeVoidUnmatchedOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "VoidUnmatchedOrder" });
+}
+
+export function encodeWithdrawUnmatchedOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "WithdrawUnmatchedOrder" });
+}
+
+export function encodeResolveOrderData(
+  outcomeOrFlag: number | { readonly outcomeOrFlag: number },
+): Uint8Array {
+  const value = typeof outcomeOrFlag === "number" ? outcomeOrFlag : outcomeOrFlag.outcomeOrFlag;
+  return encodeOpenBetInstruction({ name: "ResolveOrder", outcomeOrFlag: value });
+}
+
+export function encodeTriggerTimeoutVoidOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "TriggerTimeoutVoidOrder" });
+}
+
+export function encodeClaimOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "ClaimOrder" });
+}
+
+export function encodeCloseOrderData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "CloseOrder" });
+}
+
+export function encodeCloseOrderFillData(): Uint8Array {
+  return encodeOpenBetInstruction({ name: "CloseOrderFill" });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2000,6 +2494,8 @@ export function buildRecordWitnessVotesInstruction(params: {
   instructionsSysvar?: string;
   directWitnessSigners?: readonly string[];
   positionProofAccounts?: readonly string[];
+  orderFillProofAccounts?: readonly string[];
+  orderFillProofs?: readonly string[];
   args: { marketKind: MarketKind; outcome: number; ed25519IxIndex: number | null };
 }): SolanaInstruction {
   const keys = [
@@ -2019,6 +2515,9 @@ export function buildRecordWitnessVotesInstruction(params: {
     keys.push(solanaAccount(signer, { isSigner: true }));
   }
   for (const proof of params.positionProofAccounts ?? []) {
+    keys.push(solanaAccount(proof));
+  }
+  for (const proof of params.orderFillProofAccounts ?? params.orderFillProofs ?? []) {
     keys.push(solanaAccount(proof));
   }
   return {
@@ -2280,7 +2779,7 @@ export function buildClaimPoolInstruction(params: {
     programId: requirePubkey(params.programId, "programId"),
     keys: [
       solanaAccount(params.bettor, { isSigner: true }),
-      solanaAccount(params.poolPda),
+      solanaAccount(params.poolPda, { isWritable: true }),
       solanaAccount(params.positionPda, { isWritable: true }),
       solanaAccount(params.vaultAuthPda),
       solanaAccount(params.vaultPda, { isWritable: true }),
@@ -2406,6 +2905,8 @@ export function buildRecordArbitrateVotesInstruction(params: {
   instructionsSysvar?: string;
   directArbiterSigners?: readonly string[];
   positionProofAccounts?: readonly string[];
+  orderFillProofAccounts?: readonly string[];
+  orderFillProofs?: readonly string[];
   args: {
     marketKind: MarketKind;
     rulingOutcome: number;
@@ -2430,6 +2931,9 @@ export function buildRecordArbitrateVotesInstruction(params: {
     keys.push(solanaAccount(signer, { isSigner: true }));
   }
   for (const proof of params.positionProofAccounts ?? []) {
+    keys.push(solanaAccount(proof));
+  }
+  for (const proof of params.orderFillProofAccounts ?? params.orderFillProofs ?? []) {
     keys.push(solanaAccount(proof));
   }
   return {
@@ -2502,41 +3006,61 @@ export function buildClaimOptimisticBondInstruction(params: {
 
 export function buildCloseOptimisticStateInstruction(params: {
   programId: string;
-  proposer: string;
+  proposer?: string;
+  caller?: string;
   marketPda: string;
   optimisticStatePda: string;
   optimisticAuthPda: string;
   optimisticVaultPda: string;
   mint: string;
   dustRecipientTokenAccount: string;
-  destinationLamports: string;
+  destinationLamports?: string;
+  destination?: string;
   tokenProgram?: string;
   args: { marketKind: MarketKind };
 }): SolanaInstruction {
   const vault = requirePubkey(params.optimisticVaultPda, "optimisticVaultPda");
   const state = requirePubkey(params.optimisticStatePda, "optimisticStatePda");
+  const callerRaw = params.caller ?? params.proposer;
+  if (callerRaw === undefined) {
+    throw new SolanaCodecError("CloseOptimisticState requires caller (or proposer)");
+  }
+  const caller = requirePubkey(callerRaw, "caller");
+  const destinationRaw = params.destination ?? params.destinationLamports;
+  if (destinationRaw === undefined) {
+    throw new SolanaCodecError("CloseOptimisticState requires destination (or destinationLamports)");
+  }
   if (requirePubkey(params.dustRecipientTokenAccount, "dustRecipientTokenAccount") === vault) {
     throw new SolanaCodecError(
       "dustRecipientTokenAccount must not equal optimisticVaultPda (self-vault dust payout)",
     );
   }
-  const destination = requirePubkey(params.destinationLamports, "destinationLamports");
+  const destination = requirePubkey(destinationRaw, "destinationLamports");
   if (destination === vault || destination === state) {
     throw new SolanaCodecError(
-      "destinationLamports must not equal optimisticVaultPda or optimisticStatePda",
+      "destinationLamports (destination) must not equal optimisticVaultPda or optimisticStatePda",
+    );
+  }
+  if (
+    params.proposer !== undefined &&
+    caller !== requirePubkey(params.proposer, "proposer") &&
+    destination !== requirePubkey(params.proposer, "proposer")
+  ) {
+    throw new SolanaCodecError(
+      "When caller != state.proposer, destination must equal state.proposer",
     );
   }
   return {
     programId: requirePubkey(params.programId, "programId"),
     keys: [
-      solanaAccount(params.proposer, { isSigner: true }),
+      solanaAccount(caller, { isSigner: true }),
       solanaAccount(params.marketPda),
       solanaAccount(params.optimisticStatePda, { isWritable: true }),
       solanaAccount(params.optimisticAuthPda),
       solanaAccount(params.optimisticVaultPda, { isWritable: true }),
       solanaAccount(params.mint),
       solanaAccount(params.dustRecipientTokenAccount, { isWritable: true }),
-      solanaAccount(params.destinationLamports, { isWritable: true }),
+      solanaAccount(destination, { isWritable: true }),
       solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
     ],
     data: encodeOpenBetInstruction({
@@ -2582,6 +3106,555 @@ export function buildCloseOptimisticTallyInstruction(params: {
       rulingOutcome: params.args.rulingOutcome,
       refundBothBonds: params.args.refundBothBonds,
     }),
+  };
+}
+
+function requireParam<T>(value: T | undefined | null, label: string): T {
+  if (value === undefined || value === null) {
+    throw new SolanaCodecError(`${label} is required`);
+  }
+  return value;
+}
+
+function optionalOptimisticStateAccount(
+  explicit: string | null | undefined,
+  alias: string | null | undefined,
+): string | undefined {
+  const value = explicit ?? alias;
+  if (value === undefined || value === null || value === "") return undefined;
+  return value;
+}
+
+function validateCloseMarketAccounts(
+  vaultPda: string,
+  marketPda: string,
+  dustRecipient: string,
+  destination: string,
+): void {
+  const vault = requirePubkey(vaultPda, "vaultPda");
+  const market = requirePubkey(marketPda, "marketPda");
+  if (requirePubkey(dustRecipient, "dustRecipientTokenAccount") === vault) {
+    throw new SolanaCodecError(
+      "dustRecipientTokenAccount must not equal vaultPda (self-vault dust payout)",
+    );
+  }
+  const destinationKey = requirePubkey(destination, "destinationLamports");
+  if (destinationKey === vault || destinationKey === market) {
+    throw new SolanaCodecError(
+      "destinationLamports (destination) must not equal vaultPda or the market PDA",
+    );
+  }
+}
+
+export function buildCloseBetInstruction(params: {
+  programId: string;
+  maker: string;
+  betPda?: string;
+  bet?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  dustRecipientTokenAccount?: string;
+  dustRecipient?: string;
+  destinationLamports?: string;
+  destination?: string;
+  tokenProgram?: string;
+  optimisticStatePda?: string | null;
+  optimisticState?: string | null;
+}): SolanaInstruction {
+  const betPda = requirePubkey(requireParam(params.betPda ?? params.bet, "betPda"), "betPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  const dust = requirePubkey(
+    requireParam(
+      params.dustRecipientTokenAccount ?? params.dustRecipient,
+      "dustRecipientTokenAccount",
+    ),
+    "dustRecipientTokenAccount",
+  );
+  const destination = requirePubkey(
+    requireParam(params.destinationLamports ?? params.destination, "destinationLamports"),
+    "destinationLamports",
+  );
+  validateCloseMarketAccounts(vaultPda, betPda, dust, destination);
+  const keys = [
+    solanaAccount(requirePubkey(params.maker, "maker"), { isSigner: true }),
+    solanaAccount(betPda, { isWritable: true }),
+    solanaAccount(vaultAuthPda),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(dust, { isWritable: true }),
+    solanaAccount(destination, { isWritable: true }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+  ];
+  const optimisticState = optionalOptimisticStateAccount(
+    params.optimisticStatePda,
+    params.optimisticState,
+  );
+  if (optimisticState !== undefined) keys.push(solanaAccount(optimisticState));
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeCloseBetData(),
+  };
+}
+
+export function buildClosePoolInstruction(params: {
+  programId: string;
+  creator: string;
+  poolPda?: string;
+  pool?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  dustRecipientTokenAccount?: string;
+  dustRecipient?: string;
+  destinationLamports?: string;
+  destination?: string;
+  tokenProgram?: string;
+  optimisticStatePda?: string | null;
+  optimisticState?: string | null;
+}): SolanaInstruction {
+  const poolPda = requirePubkey(requireParam(params.poolPda ?? params.pool, "poolPda"), "poolPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  const dust = requirePubkey(
+    requireParam(
+      params.dustRecipientTokenAccount ?? params.dustRecipient,
+      "dustRecipientTokenAccount",
+    ),
+    "dustRecipientTokenAccount",
+  );
+  const destination = requirePubkey(
+    requireParam(params.destinationLamports ?? params.destination, "destinationLamports"),
+    "destinationLamports",
+  );
+  validateCloseMarketAccounts(vaultPda, poolPda, dust, destination);
+  const keys = [
+    solanaAccount(requirePubkey(params.creator, "creator"), { isSigner: true }),
+    solanaAccount(poolPda, { isWritable: true }),
+    solanaAccount(vaultAuthPda),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(dust, { isWritable: true }),
+    solanaAccount(destination, { isWritable: true }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+  ];
+  const optimisticState = optionalOptimisticStateAccount(
+    params.optimisticStatePda,
+    params.optimisticState,
+  );
+  if (optimisticState !== undefined) keys.push(solanaAccount(optimisticState));
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeClosePoolData(),
+  };
+}
+
+export interface BuildCreateOrderInstructionParams extends Partial<CreateOrderDataInput> {
+  programId: string;
+  maker: string;
+  orderPda?: string;
+  order?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  makerTokenAccount: string;
+  tokenProgram?: string;
+  systemProgram?: string;
+  rentSysvar?: string;
+  witnessSetAccount?: string;
+  witnessSet?: string;
+  pythPriceAccount?: string;
+  pythPriceUpdate?: string;
+  args?: CreateOrderDataInput;
+}
+
+function createOrderPayloadFromParams(
+  params: BuildCreateOrderInstructionParams,
+): CreateOrderDataInput {
+  if (params.args !== undefined) return params.args;
+  return {
+    orderSeed: requireParam(params.orderSeed, "orderSeed"),
+    gateSigner: requireParam(params.gateSigner, "gateSigner"),
+    totalMakerStake: requireParam(params.totalMakerStake, "totalMakerStake"),
+    totalTakerStake: requireParam(params.totalTakerStake, "totalTakerStake"),
+    minFillAmount: requireParam(params.minFillAmount, "minFillAmount"),
+    maxFillPerUser: requireParam(params.maxFillPerUser, "maxFillPerUser"),
+    fillCloseTime: requireParam(params.fillCloseTime, "fillCloseTime"),
+    expiry: requireParam(params.expiry, "expiry"),
+    resolveDeadline: requireParam(params.resolveDeadline, "resolveDeadline"),
+    termsHash: requireParam(params.termsHash, "termsHash"),
+    resolver: requireParam(params.resolver, "resolver"),
+  };
+}
+
+export function buildCreateOrderInstruction(
+  params: BuildCreateOrderInstructionParams,
+): SolanaInstruction {
+  const payload = createOrderPayloadFromParams(params);
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  const keys = [
+    solanaAccount(requirePubkey(params.maker, "maker"), { isSigner: true, isWritable: true }),
+    solanaAccount(orderPda, { isWritable: true }),
+    solanaAccount(vaultAuthPda),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(requirePubkey(params.makerTokenAccount, "makerTokenAccount"), { isWritable: true }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    solanaAccount(params.systemProgram ?? SYS_PROGRAM_ID),
+    solanaAccount(params.rentSysvar ?? SYSVAR_RENT_ID),
+  ];
+  const proof = resolverProofAccount(
+    payload.resolver,
+    params.witnessSetAccount ?? params.witnessSet,
+    params.pythPriceAccount ?? params.pythPriceUpdate,
+  );
+  if (proof !== undefined) keys.push(solanaAccount(proof));
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeCreateOrderData(payload),
+  };
+}
+
+export interface BuildFillOrderInstructionParams extends Partial<FillOrderDataInput> {
+  programId: string;
+  filler: string;
+  orderPda?: string;
+  order?: string;
+  orderFillPda?: string;
+  orderFill?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  fillerTokenAccount: string;
+  tokenProgram?: string;
+  systemProgram?: string;
+  instructionsSysvar?: string;
+  gateSigner?: string;
+  gateSignerAccount?: string;
+  args?: FillOrderDataInput;
+}
+
+function fillOrderPayloadFromParams(params: BuildFillOrderInstructionParams): FillOrderDataInput {
+  if (params.args !== undefined) return params.args;
+  return {
+    amount: requireParam(params.amount, "amount"),
+    expectedUserFillBefore: params.expectedUserFillBefore ?? null,
+    gateDeadline: params.gateDeadline ?? 0n,
+    ed25519IxIndex: params.ed25519IxIndex ?? null,
+  };
+}
+
+export function buildFillOrderInstruction(
+  params: BuildFillOrderInstructionParams,
+): SolanaInstruction {
+  const payload = fillOrderPayloadFromParams(params);
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const orderFillPda = requirePubkey(
+    requireParam(params.orderFillPda ?? params.orderFill, "orderFillPda"),
+    "orderFillPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  const keys = [
+    solanaAccount(requirePubkey(params.filler, "filler"), { isSigner: true, isWritable: true }),
+    solanaAccount(orderPda, { isWritable: true }),
+    solanaAccount(orderFillPda, { isWritable: true }),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(requirePubkey(params.fillerTokenAccount, "fillerTokenAccount"), {
+      isWritable: true,
+    }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    solanaAccount(params.systemProgram ?? SYS_PROGRAM_ID),
+  ];
+  const gateSigner = params.gateSignerAccount ?? params.gateSigner;
+  if (gateSigner !== undefined) {
+    keys.push(solanaAccount(gateSigner, { isSigner: true }));
+  } else if ((payload.ed25519IxIndex ?? null) !== null || params.instructionsSysvar !== undefined) {
+    keys.push(solanaAccount(params.instructionsSysvar ?? SYSVAR_INSTRUCTIONS_ID));
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeFillOrderData(payload),
+  };
+}
+
+export function buildCancelOrderInstruction(params: {
+  programId: string;
+  maker: string;
+  orderPda?: string;
+  order?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  recipientTokenAccount: string;
+  tokenProgram?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  requireRecipientNotVault(params.recipientTokenAccount, vaultPda);
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(requirePubkey(params.maker, "maker"), { isSigner: true }),
+      solanaAccount(orderPda, { isWritable: true }),
+      solanaAccount(vaultAuthPda),
+      solanaAccount(vaultPda, { isWritable: true }),
+      solanaAccount(requirePubkey(params.mint, "mint")),
+      solanaAccount(requirePubkey(params.recipientTokenAccount, "recipientTokenAccount"), {
+        isWritable: true,
+      }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeCancelOrderData(),
+  };
+}
+
+export function buildVoidUnmatchedOrderInstruction(params: {
+  programId: string;
+  orderPda?: string;
+  order?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [solanaAccount(orderPda, { isWritable: true })],
+    data: encodeVoidUnmatchedOrderData(),
+  };
+}
+
+export function buildWithdrawUnmatchedOrderInstruction(params: {
+  programId: string;
+  maker: string;
+  orderPda?: string;
+  order?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  recipientTokenAccount: string;
+  tokenProgram?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  requireRecipientNotVault(params.recipientTokenAccount, vaultPda);
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(requirePubkey(params.maker, "maker"), { isSigner: true }),
+      solanaAccount(orderPda, { isWritable: true }),
+      solanaAccount(vaultAuthPda),
+      solanaAccount(vaultPda, { isWritable: true }),
+      solanaAccount(requirePubkey(params.mint, "mint")),
+      solanaAccount(requirePubkey(params.recipientTokenAccount, "recipientTokenAccount"), {
+        isWritable: true,
+      }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeWithdrawUnmatchedOrderData(),
+  };
+}
+
+export function buildResolveOrderInstruction(params: {
+  programId: string;
+  orderPda?: string;
+  order?: string;
+  proofAccount?: string;
+  proof?: string;
+  args?: { readonly outcomeOrFlag: number };
+  outcomeOrFlag?: number;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const proof = requirePubkey(
+    requireParam(params.proofAccount ?? params.proof, "proofAccount"),
+    "proofAccount",
+  );
+  const outcomeOrFlag = requireParam(
+    params.args?.outcomeOrFlag ?? params.outcomeOrFlag,
+    "ResolveOrder.outcomeOrFlag",
+  );
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [solanaAccount(orderPda, { isWritable: true }), solanaAccount(proof)],
+    data: encodeResolveOrderData(outcomeOrFlag),
+  };
+}
+
+export function buildTriggerTimeoutVoidOrderInstruction(params: {
+  programId: string;
+  orderPda?: string;
+  order?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [solanaAccount(orderPda, { isWritable: true })],
+    data: encodeTriggerTimeoutVoidOrderData(),
+  };
+}
+
+export function buildClaimOrderInstruction(params: {
+  programId: string;
+  claimant: string;
+  orderPda?: string;
+  order?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  recipientTokenAccount: string;
+  tokenProgram?: string;
+  orderFillPda?: string;
+  orderFill?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  requireRecipientNotVault(params.recipientTokenAccount, vaultPda);
+  const keys = [
+    solanaAccount(requirePubkey(params.claimant, "claimant"), { isSigner: true }),
+    solanaAccount(orderPda, { isWritable: true }),
+    solanaAccount(vaultAuthPda),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(requirePubkey(params.recipientTokenAccount, "recipientTokenAccount"), {
+      isWritable: true,
+    }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+  ];
+  const orderFill = params.orderFillPda ?? params.orderFill;
+  if (orderFill !== undefined) {
+    keys.push(solanaAccount(orderFill, { isWritable: true }));
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeClaimOrderData(),
+  };
+}
+
+export function buildCloseOrderInstruction(params: {
+  programId: string;
+  maker: string;
+  orderPda?: string;
+  order?: string;
+  vaultAuthPda?: string;
+  vaultAuth?: string;
+  vaultPda?: string;
+  vault?: string;
+  mint: string;
+  dustRecipientTokenAccount?: string;
+  dustRecipient?: string;
+  destinationLamports?: string;
+  destination?: string;
+  tokenProgram?: string;
+  optimisticStatePda?: string | null;
+  optimisticState?: string | null;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const vaultAuthPda = requirePubkey(
+    requireParam(params.vaultAuthPda ?? params.vaultAuth, "vaultAuthPda"),
+    "vaultAuthPda",
+  );
+  const vaultPda = requirePubkey(requireParam(params.vaultPda ?? params.vault, "vaultPda"), "vaultPda");
+  const dust = requirePubkey(
+    requireParam(
+      params.dustRecipientTokenAccount ?? params.dustRecipient,
+      "dustRecipientTokenAccount",
+    ),
+    "dustRecipientTokenAccount",
+  );
+  const destination = requirePubkey(
+    requireParam(params.destinationLamports ?? params.destination, "destinationLamports"),
+    "destinationLamports",
+  );
+  validateCloseMarketAccounts(vaultPda, orderPda, dust, destination);
+  const keys = [
+    solanaAccount(requirePubkey(params.maker, "maker"), { isSigner: true }),
+    solanaAccount(orderPda, { isWritable: true }),
+    solanaAccount(vaultAuthPda),
+    solanaAccount(vaultPda, { isWritable: true }),
+    solanaAccount(requirePubkey(params.mint, "mint")),
+    solanaAccount(dust, { isWritable: true }),
+    solanaAccount(destination, { isWritable: true }),
+    solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+  ];
+  const optimisticState = optionalOptimisticStateAccount(
+    params.optimisticStatePda,
+    params.optimisticState,
+  );
+  if (optimisticState !== undefined) keys.push(solanaAccount(optimisticState));
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeCloseOrderData(),
+  };
+}
+
+export function buildCloseOrderFillInstruction(params: {
+  programId: string;
+  filler: string;
+  orderPda?: string;
+  order?: string;
+  orderFillPda?: string;
+  orderFill?: string;
+  destinationLamports?: string;
+  destination?: string;
+}): SolanaInstruction {
+  const orderPda = requirePubkey(requireParam(params.orderPda ?? params.order, "orderPda"), "orderPda");
+  const orderFillPda = requirePubkey(
+    requireParam(params.orderFillPda ?? params.orderFill, "orderFillPda"),
+    "orderFillPda",
+  );
+  const destination = requirePubkey(
+    requireParam(params.destinationLamports ?? params.destination, "destinationLamports"),
+    "destinationLamports",
+  );
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(requirePubkey(params.filler, "filler"), { isSigner: true }),
+      solanaAccount(orderPda),
+      solanaAccount(orderFillPda, { isWritable: true }),
+      solanaAccount(destination, { isWritable: true }),
+    ],
+    data: encodeCloseOrderFillData(),
   };
 }
 
@@ -2705,17 +3778,73 @@ export function parseSolanaPoolInviteMessage(message: string): SolanaPoolInviteM
   };
 }
 
+export interface SolanaOrderInviteMessage {
+  readonly programId: string;
+  readonly order: string;
+  readonly createdSlot: bigint;
+  readonly filler: string;
+  readonly deadline: bigint;
+}
+
+/** Formats the exact 6-line v1.2 `OrderInvite` envelope for gated orders. */
+export function formatSolanaOrderInviteMessage(message: SolanaOrderInviteMessage): string {
+  const programId = requireNonDefaultPubkey(message.programId, "OrderInvite.program");
+  const order = requireNonDefaultPubkey(message.order, "OrderInvite.order");
+  const createdSlot = requireU64(message.createdSlot, "OrderInvite.created_slot");
+  const filler = requireNonDefaultPubkey(message.filler, "OrderInvite.filler");
+  const deadline = requireI64(message.deadline, "OrderInvite.deadline");
+  return assertPrintableEnvelope(
+    [
+      "OpenBetSolanaOrderInvite",
+      `program: ${programId}`,
+      `order: ${order}`,
+      `created_slot: ${createdSlot.toString()}`,
+      `filler: ${filler}`,
+      `deadline: ${deadline.toString()}`,
+    ].join("\n"),
+    "OrderInvite message",
+  );
+}
+
+export function parseSolanaOrderInviteMessage(message: string): SolanaOrderInviteMessage {
+  const lines = message.split("\n");
+  if (lines.length !== 6 || lines[0] !== "OpenBetSolanaOrderInvite") {
+    throw new SolanaCodecError("Not a canonical OrderInvite message");
+  }
+  const field = (index: number, prefix: string): string => {
+    if (!lines[index].startsWith(prefix)) {
+      throw new SolanaCodecError(`OrderInvite message line ${index + 1} must start with "${prefix}"`);
+    }
+    return lines[index].slice(prefix.length);
+  };
+  return {
+    programId: requireNonDefaultPubkey(field(1, "program: "), "OrderInvite.program"),
+    order: requireNonDefaultPubkey(field(2, "order: "), "OrderInvite.order"),
+    createdSlot: requireU64(
+      parseDecimal(field(3, "created_slot: "), "OrderInvite.created_slot", false),
+      "OrderInvite.created_slot",
+    ),
+    filler: requireNonDefaultPubkey(field(4, "filler: "), "OrderInvite.filler"),
+    deadline: requireI64(
+      parseDecimal(field(5, "deadline: "), "OrderInvite.deadline", true),
+      "OrderInvite.deadline",
+    ),
+  };
+}
+
 export interface SolanaWitnessVoteMessage {
   readonly programId: string;
-  readonly kind: "core" | "pool";
+  readonly kind: "core" | "pool" | "order";
   readonly marketPda: string;
   readonly createdSlot: bigint;
   readonly outcome: number;
 }
 
 export function formatSolanaWitnessVoteMessage(message: SolanaWitnessVoteMessage): string {
-  if (message.kind !== "core" && message.kind !== "pool") {
-    throw new SolanaCodecError(`WitnessVote.kind must be "core" or "pool", got: ${String(message.kind)}`);
+  if (message.kind !== "core" && message.kind !== "pool" && message.kind !== "order") {
+    throw new SolanaCodecError(
+      `WitnessVote.kind must be "core", "pool" or "order", got: ${String(message.kind)}`,
+    );
   }
   const programId = requireNonDefaultPubkey(message.programId, "WitnessVote.program");
   const marketPda = requireNonDefaultPubkey(message.marketPda, "WitnessVote.market");
@@ -2746,8 +3875,8 @@ export function parseSolanaWitnessVoteMessage(message: string): SolanaWitnessVot
     return lines[index].slice(prefix.length);
   };
   const kind = field(2, "kind: ");
-  if (kind !== "core" && kind !== "pool") {
-    throw new SolanaCodecError(`WitnessVote.kind must be "core" or "pool", got: ${kind}`);
+  if (kind !== "core" && kind !== "pool" && kind !== "order") {
+    throw new SolanaCodecError(`WitnessVote.kind must be "core", "pool" or "order", got: ${kind}`);
   }
   return {
     programId: requireNonDefaultPubkey(field(1, "program: "), "WitnessVote.program"),
@@ -2758,8 +3887,8 @@ export function parseSolanaWitnessVoteMessage(message: string): SolanaWitnessVot
   };
 }
 
-export type SolanaArbitrateKind = "core" | "pool";
-export type SolanaArbitrateKindInput = SolanaArbitrateKind | MarketKind | 1 | 2;
+export type SolanaArbitrateKind = "core" | "pool" | "order";
+export type SolanaArbitrateKindInput = SolanaArbitrateKind | MarketKind | 1 | 2 | 3;
 
 export interface SolanaArbitrateVoteMessage {
   readonly programId: string;
@@ -2783,8 +3912,9 @@ export interface ParsedSolanaArbitrateVoteMessage {
 function normalizeArbitrateKind(value: SolanaArbitrateKindInput | undefined): SolanaArbitrateKind {
   if (value === "core" || value === "Core" || value === 1) return "core";
   if (value === "pool" || value === "Pool" || value === 2) return "pool";
+  if (value === "order" || value === "Order" || value === 3) return "order";
   throw new SolanaCodecError(
-    `ArbitrateVote.marketKind must be "core"/"pool", "Core"/"Pool", 1 or 2, got: ${String(value)}`,
+    `ArbitrateVote.marketKind must be "core"/"pool"/"order", "Core"/"Pool"/"Order", 1, 2 or 3, got: ${String(value)}`,
   );
 }
 
@@ -2824,8 +3954,10 @@ export function parseSolanaArbitrateVoteMessage(message: string): ParsedSolanaAr
     return lines[index].slice(prefix.length);
   };
   const kindField = field(2, "kind: ");
-  if (kindField !== "core" && kindField !== "pool") {
-    throw new SolanaCodecError(`ArbitrateVote.kind must be "core" or "pool", got: ${kindField}`);
+  if (kindField !== "core" && kindField !== "pool" && kindField !== "order") {
+    throw new SolanaCodecError(
+      `ArbitrateVote.kind must be "core", "pool" or "order", got: ${kindField}`,
+    );
   }
   const refundField = field(6, "refund_both_bonds: ");
   if (refundField !== "0" && refundField !== "1") {
@@ -2904,7 +4036,7 @@ export function verifySolanaOffchainSignature(
 
 export interface SolanaWitnessVoteTicket {
   readonly ticketKind: "witness-vote";
-  readonly kind: "core" | "pool";
+  readonly kind: "core" | "pool" | "order";
   readonly programId: string;
   readonly market: string;
   readonly createdSlot: string;
@@ -2970,8 +4102,8 @@ export function serializeSolanaWitnessVoteTicket(ticket: SolanaWitnessVoteTicket
   if (ticket.ticketKind !== "witness-vote") {
     throw new SolanaCodecError(`WitnessVoteTicket.ticketKind must be "witness-vote"`);
   }
-  if (ticket.kind !== "core" && ticket.kind !== "pool") {
-    throw new SolanaCodecError(`WitnessVoteTicket.kind must be "core" or "pool"`);
+  if (ticket.kind !== "core" && ticket.kind !== "pool" && ticket.kind !== "order") {
+    throw new SolanaCodecError(`WitnessVoteTicket.kind must be "core", "pool" or "order"`);
   }
   return JSON.stringify({
     ticketKind: "witness-vote",
@@ -2993,8 +4125,10 @@ export function parseSolanaWitnessVoteTicket(json: string): SolanaWitnessVoteTic
     );
   }
   const kind = raw.kind;
-  if (kind !== "core" && kind !== "pool") {
-    throw new SolanaCodecError(`WitnessVoteTicket.kind must be "core" or "pool", got: ${String(kind)}`);
+  if (kind !== "core" && kind !== "pool" && kind !== "order") {
+    throw new SolanaCodecError(
+      `WitnessVoteTicket.kind must be "core", "pool" or "order", got: ${String(kind)}`,
+    );
   }
   return {
     ticketKind: "witness-vote",
@@ -3132,6 +4266,145 @@ export function verifySolanaPoolInviteTicket(ticket: SolanaPoolInviteTicket): bo
     return verifySolanaOffchainSignature(
       ticket.signer,
       poolInviteTicketMessage(ticket),
+      ticket.signature,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface SolanaOrderInviteTicket {
+  readonly ticketKind: "order-invite";
+  readonly programId: string;
+  readonly order: string;
+  readonly createdSlot: string;
+  readonly filler: string;
+  readonly deadline: string;
+  readonly signer: string;
+  readonly signature: string;
+}
+
+export type SolanaOrderInviteTicketDraft = Omit<
+  SolanaOrderInviteTicket,
+  "ticketKind" | "signature" | "signer"
+> & {
+  readonly ticketKind?: "order-invite";
+  readonly signer?: string;
+  readonly signature?: string;
+};
+
+/** Signs the canonical `OrderInvite` envelope and returns a complete JSON-serialisable ticket. */
+export function signSolanaOrderInviteTicket(
+  secretKey: Uint8Array,
+  ticket: SolanaOrderInviteTicketDraft,
+): SolanaOrderInviteTicket;
+export function signSolanaOrderInviteTicket(
+  ticket: SolanaOrderInviteTicketDraft,
+  secretKey: Uint8Array,
+): SolanaOrderInviteTicket;
+export function signSolanaOrderInviteTicket(
+  first: Uint8Array | SolanaOrderInviteTicketDraft,
+  second: SolanaOrderInviteTicketDraft | Uint8Array,
+): SolanaOrderInviteTicket {
+  const secretKey = first instanceof Uint8Array ? first : second;
+  const ticket = first instanceof Uint8Array ? second : first;
+  if (!(secretKey instanceof Uint8Array) || secretKey.length !== 32) {
+    throw new SolanaCodecError("Ed25519 secret keys must be 32-byte seeds");
+  }
+  if (ticket instanceof Uint8Array || typeof ticket !== "object" || ticket === null) {
+    throw new SolanaCodecError("OrderInviteTicket draft must be an object");
+  }
+  if (ticket.ticketKind !== undefined && ticket.ticketKind !== "order-invite") {
+    throw new SolanaCodecError(`OrderInviteTicket.ticketKind must be "order-invite"`);
+  }
+  const signer = bytesToPubkey(ed25519.getPublicKey(secretKey));
+  if (ticket.signer !== undefined) {
+    const declared = requireNonDefaultPubkey(ticket.signer, "OrderInviteTicket.signer");
+    if (declared !== signer) {
+      throw new SolanaCodecError("OrderInviteTicket.signer does not match the signing secret key");
+    }
+  }
+  const programId = requireNonDefaultPubkey(ticket.programId, "programId");
+  const order = requireNonDefaultPubkey(ticket.order, "order");
+  const createdSlot = requireU64(
+    BigInt(requireDecimalString(ticket.createdSlot, "createdSlot")),
+    "createdSlot",
+  );
+  const filler = requireNonDefaultPubkey(ticket.filler, "filler");
+  const deadline = requireDecimalString(ticket.deadline, "deadline");
+  const message = formatSolanaOrderInviteMessage({
+    programId,
+    order,
+    createdSlot,
+    filler,
+    deadline: BigInt(deadline),
+  });
+  const signature = encodeBase58(signSolanaOffchainMessage(secretKey, message));
+  return {
+    ticketKind: "order-invite",
+    programId,
+    order,
+    createdSlot: createdSlot.toString(),
+    filler,
+    deadline,
+    signer,
+    signature,
+  };
+}
+
+export function serializeSolanaOrderInviteTicket(ticket: SolanaOrderInviteTicket): string {
+  if (ticket.ticketKind !== "order-invite") {
+    throw new SolanaCodecError(`OrderInviteTicket.ticketKind must be "order-invite"`);
+  }
+  return JSON.stringify({
+    ticketKind: "order-invite",
+    programId: requireNonDefaultPubkey(ticket.programId, "programId"),
+    order: requireNonDefaultPubkey(ticket.order, "order"),
+    createdSlot: requireU64(
+      BigInt(requireDecimalString(ticket.createdSlot, "createdSlot")),
+      "createdSlot",
+    ).toString(),
+    filler: requireNonDefaultPubkey(ticket.filler, "filler"),
+    deadline: requireDecimalString(ticket.deadline, "deadline"),
+    signer: requireNonDefaultPubkey(ticket.signer, "signer"),
+    signature: requireSignatureString(ticket.signature, "signature"),
+  });
+}
+
+export function parseSolanaOrderInviteTicket(json: string): SolanaOrderInviteTicket {
+  const raw = parseTicketJson(json, "OrderInviteTicket");
+  if (raw.ticketKind !== "order-invite") {
+    throw new SolanaCodecError(
+      `OrderInviteTicket.ticketKind must be "order-invite", got: ${String(raw.ticketKind)}`,
+    );
+  }
+  return {
+    ticketKind: "order-invite",
+    programId: requireNonDefaultPubkey(raw.programId as string, "programId"),
+    order: requireNonDefaultPubkey(raw.order as string, "order"),
+    createdSlot: requireDecimalString(raw.createdSlot, "createdSlot"),
+    filler: requireNonDefaultPubkey(raw.filler as string, "filler"),
+    deadline: requireDecimalString(raw.deadline, "deadline"),
+    signer: requireNonDefaultPubkey(raw.signer as string, "signer"),
+    signature: requireSignatureString(raw.signature, "signature"),
+  };
+}
+
+export function orderInviteTicketMessage(ticket: SolanaOrderInviteTicket): string {
+  return formatSolanaOrderInviteMessage({
+    programId: ticket.programId,
+    order: ticket.order,
+    createdSlot: BigInt(ticket.createdSlot),
+    filler: ticket.filler,
+    deadline: BigInt(ticket.deadline),
+  });
+}
+
+export function verifySolanaOrderInviteTicket(ticket: SolanaOrderInviteTicket): boolean {
+  try {
+    return verifySolanaOffchainSignature(
+      ticket.signer,
+      orderInviteTicketMessage(ticket),
       ticket.signature,
     );
   } catch {

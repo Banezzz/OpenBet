@@ -7,10 +7,20 @@
  */
 
 import { ED25519_PROGRAM_ID, parseSolanaPubkey, pubkeyToBytes } from "./base58";
-import { concatBytes, encodeU16LE, isPrintableAscii, utf8ToBytes } from "./bytes";
+import {
+  concatBytes,
+  encodeU16LE,
+  encodeU32LE,
+  encodeU64LE,
+  isPrintableAscii,
+  utf8ToBytes,
+} from "./bytes";
 
 /** Maximum serialized transaction packet size accepted by the Solana runtime. */
 export const PACKET_DATA_SIZE = 1232;
+
+/** Solana `ComputeBudget` program id for priority-fee instructions. */
+export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
 
 /** Solana signs legacy transactions with Ed25519; the precompile takes no accounts. */
 export const ED25519_SIGNATURE_LENGTH = 64;
@@ -68,6 +78,32 @@ function requirePubkey(value: string | null | undefined, label: string): string 
     throw new SolanaCodecError(`${label} is not a valid 32-byte Base58 public key: ${String(value)}`);
   }
   return parsed;
+}
+
+/** ComputeBudget `SetComputeUnitLimit` (tag `2`, u32 units). */
+export function buildSetComputeUnitLimitInstruction(units: number): SolanaInstruction {
+  if (!Number.isInteger(units) || units < 0 || units > 0xffffffff) {
+    throw new SolanaCodecError(`Compute unit limit must be a u32, got: ${String(units)}`);
+  }
+  return {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    keys: [],
+    data: concatBytes([new Uint8Array([2]), encodeU32LE(units)]),
+  };
+}
+
+/** ComputeBudget `SetComputeUnitPrice` (tag `3`, u64 micro-lamports per CU). */
+export function buildSetComputeUnitPriceInstruction(microLamports: bigint): SolanaInstruction {
+  if (typeof microLamports !== "bigint" || microLamports < 0n || microLamports > (1n << 64n) - 1n) {
+    throw new SolanaCodecError(
+      `Compute unit price must be an unsigned u64 micro-lamport value, got: ${String(microLamports)}`,
+    );
+  }
+  return {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    keys: [],
+    data: concatBytes([new Uint8Array([3]), encodeU64LE(microLamports)]),
+  };
 }
 
 /**

@@ -21,6 +21,11 @@ import { concatBytes, encodeU64LE, utf8ToBytes } from "./bytes";
 export const MAX_SEEDS = 16;
 export const MAX_SEED_LENGTH = 32;
 
+export const ORDER_SEED = "order";
+export const ORDER_AUTH_SEED = "order_auth";
+export const ORDER_VAULT_SEED = "order_vault";
+export const ORDER_FILL_SEED = "order_fill";
+
 const PDA_MARKER = utf8ToBytes("ProgramDerivedAddress");
 
 export class SolanaPdaError extends Error {
@@ -34,6 +39,8 @@ export interface ProgramAddressResult {
   readonly address: string;
   readonly bump: number;
 }
+
+export type DerivedPda = ProgramAddressResult;
 
 /**
  * Mirrors `solana_program::pubkey::bytes_are_curve_point`: a 32-byte value is
@@ -242,6 +249,50 @@ export function deriveOptimisticTallyPda(
     [utf8ToBytes("opt_tally"), pubkeyToBytes(marketPda), suffix],
     programId,
   ).address;
+}
+
+/** `["order", maker, &order_seed_le_u64]` -> `OrderAccount`. */
+export function deriveOrderPda(
+  programId: string,
+  maker: string,
+  orderSeed: bigint,
+): DerivedPda {
+  return findProgramAddressSync(
+    [utf8ToBytes(ORDER_SEED), pubkeyToBytes(maker), seedU64(orderSeed)],
+    programId,
+  );
+}
+
+/** `["order_auth", order_pda]` -> `OrderVault` authority PDA. */
+export function deriveOrderAuthPda(programId: string, orderPda: string): DerivedPda {
+  return findProgramAddressSync(
+    [utf8ToBytes(ORDER_AUTH_SEED), pubkeyToBytes(orderPda)],
+    programId,
+  );
+}
+
+/** `["order_vault", order_pda]` -> `OrderVault` SPL Token account. */
+export function deriveOrderVaultPda(programId: string, orderPda: string): DerivedPda {
+  return findProgramAddressSync(
+    [utf8ToBytes(ORDER_VAULT_SEED), pubkeyToBytes(orderPda)],
+    programId,
+  );
+}
+
+/** `["order_fill", order_pda, filler]` -> `OrderFillAccount`. */
+export function deriveOrderFillPda(
+  programId: string,
+  orderPda: string,
+  filler: string,
+): DerivedPda {
+  return findProgramAddressSync(
+    [
+      utf8ToBytes(ORDER_FILL_SEED),
+      pubkeyToBytes(orderPda),
+      pubkeyToBytes(filler),
+    ],
+    programId,
+  );
 }
 
 /** Classic SPL Associated Token Account: `[owner, token_program, mint]`. */
