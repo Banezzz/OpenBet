@@ -113,6 +113,24 @@ export interface ErrorMessages {
   /** Placeholders: {signer} */
   InvalidArbiterSignature: string;
 
+  /* v1.2 OpenBetOrder and OpenBetNativeRouter errors */
+  InvalidFillLimits: string;
+  FillingClosed: string;
+  FillingNotClosed: string;
+  OrderCapacityExceeded: string;
+  BelowMinFill: string;
+  FillTooSmall: string;
+  OrderAlreadyFilled: string;
+  OrderNotUnmatched: string;
+  OrderNotPartiallyFilled: string;
+  OrderUnmatched: string;
+  InvalidMarketStatus: string;
+  RouterMismatch: string;
+  InvalidPermitAmount: string;
+  InvalidMsgValue: string;
+  DirectEthTransferForbidden: string;
+  EthTransferFailed: string;
+
   /** Placeholders: {spender}, {allowance}, {needed} */
   ERC20InsufficientAllowance: string;
   /** Placeholders: {sender}, {balance}, {needed} */
@@ -188,6 +206,13 @@ export interface SolanaErrorMessages {
   OptimisticNotFinalized: string;
   OptimisticBondsUnclaimed: string;
   UnsupportedMint: string;
+  MarketPayoutsUnclaimed: string;
+  InvalidFillLimits: string;
+  OrderCapacityExceeded: string;
+  BelowMinFill: string;
+  FillTooSmall: string;
+  OrderAlreadyFilled: string;
+  OrderUnmatched: string;
 }
 
 export interface SolanaMessages {
@@ -579,6 +604,7 @@ export interface TranslationDictionary {
     home: string;
     core: string;
     pool: string;
+    orderDesk: string;
     createBet: string;
     createPool: string;
     joinByLink: string;
@@ -1041,6 +1067,127 @@ export interface TranslationDictionary {
     dilutionImpactLabel: string;
     projectedNetProfitLabel: string;
     noCounterLiquidityWarning: string;
+  };
+  order: {
+    title: string;
+    subtitle: string;
+    createTitle: string;
+    createDescription: string;
+    detailTitle: string;
+    orderIdLabel: string;
+    makerLabel: string;
+    tokenLabel: string;
+    resolverLabel: string;
+    gateSignerLabel: string;
+    gateSignerHint: string;
+    totalMakerStake: string;
+    totalTakerStake: string;
+    minFillAmount: string;
+    maxFillPerUser: string;
+    fillCloseTime: string;
+    expiryLabel: string;
+    resolveDeadlineLabel: string;
+    filledProgress: string;
+    filledTakerStake: string;
+    matchedMakerStake: string;
+    unmatchedMakerStake: string;
+    impliedOdds: string;
+    fillAmountLabel: string;
+    fillAction: string;
+    fillSuccess: string;
+    cancelAction: string;
+    cancelSuccess: string;
+    voidUnmatchedAction: string;
+    voidUnmatchedSuccess: string;
+    withdrawUnmatchedAction: string;
+    withdrawUnmatchedSuccess: string;
+    claimAction: string;
+    claimSuccess: string;
+    resolveTitle: string;
+    resolveAction: string;
+    resolveSuccess: string;
+    timeoutVoidAction: string;
+    timeoutVoidSuccess: string;
+    inviteTitle: string;
+    inviteDescription: string;
+    inviteFillerLabel: string;
+    inviteDeadlineLabel: string;
+    inviteSignAction: string;
+    inviteSignatureLabel: string;
+    inviteTicketLabel: string;
+    inviteImportAction: string;
+    inviteInvalid: string;
+    inviteRequiredNotice: string;
+    zeroDustNote: string;
+    status: {
+      NONE: string;
+      OPEN: string;
+      CANCELLED: string;
+      RESOLVED: string;
+    };
+  };
+  nativeRouter: {
+    title: string;
+    description: string;
+    ethDepositLabel: string;
+    ethDepositHint: string;
+    ethUnwrapLabel: string;
+    ethUnwrapHint: string;
+    permitDepositLabel: string;
+    permitDepositHint: string;
+    permitFallbackNote: string;
+    smartWalletFallbackNote: string;
+    invalidPermitAmountNote: string;
+    directEthForbiddenNote: string;
+    oneTxBadge: string;
+  };
+  rentReclaim: {
+    title: string;
+    description: string;
+    closeBet: string;
+    closePool: string;
+    closeOrder: string;
+    closeOrderFill: string;
+    closeOptimisticState: string;
+    tombstonedBadge: string;
+    estimatedSolRecoverable: string;
+    action: string;
+    success: string;
+  };
+  liveSync: {
+    label: string;
+    live: string;
+    reconnecting: string;
+    polling: string;
+    pollingFallback: string;
+    disabled: string;
+  };
+  challengeAlert: {
+    optimisticTitle: string;
+    /** Placeholder: {remaining} */
+    optimisticDescription: string;
+    touchTitle: string;
+    /** Placeholder: {remaining} */
+    touchDescription: string;
+    urgentBadge: string;
+    action: string;
+    expired: string;
+  };
+  socialShare: {
+    title: string;
+    copyPreviewLink: string;
+    copied: string;
+    ogCardPreview: string;
+    privacyNote: string;
+  };
+  mobileWallets: {
+    title: string;
+    hint: string;
+    openInMetaMask: string;
+    openInCoinbaseWallet: string;
+    openInRainbow: string;
+    openInPhantom: string;
+    openInSolflare: string;
   };
   errors: ErrorMessages;
 }
