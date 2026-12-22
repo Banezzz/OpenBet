@@ -249,11 +249,47 @@ export function parseBroadcastDeployment(broadcast, { chainId: expectedChainId }
   };
 }
 
+function normalizeOptionalStartBlock(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`Invalid startBlock: ${String(raw)}`);
+    }
+    return raw;
+  }
+  if (typeof raw === "bigint") {
+    if (raw < 0n || raw > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Invalid startBlock: ${String(raw)}`);
+    }
+    return Number(raw);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(trimmed)) {
+      throw new Error(`Invalid startBlock: ${raw}`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed < 0n || parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Invalid startBlock: ${raw}`);
+    }
+    return Number(parsed);
+  }
+  throw new Error(`Invalid startBlock: ${String(raw)}`);
+}
+
 /**
  * Build the canonical deployments/<chainId>.json entry.
  */
-export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPriceFeed, updatedAt } = {}) {
+export function buildDeploymentEntry({
+  chainId,
+  contracts,
+  mockTokens,
+  mockPriceFeed,
+  startBlock,
+  updatedAt,
+} = {}) {
   const normalizedChainId = normalizeChainId(chainId);
+  const normalizedStartBlock = normalizeOptionalStartBlock(startBlock);
   if (!isPlainObject(contracts)) {
     throw new Error("Deployment entry requires a contracts object");
   }
@@ -292,6 +328,9 @@ export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPrice
   }
   if (Object.keys(samples).length > 0) {
     entry.samples = samples;
+  }
+  if (normalizedStartBlock !== null) {
+    entry.startBlock = normalizedStartBlock;
   }
 
   entry.updatedAt = typeof updatedAt === "string" && updatedAt.length > 0 ? updatedAt : new Date().toISOString();
@@ -586,9 +625,13 @@ function reclaimStaleLock(lockPath, staleStat, staleMetadata) {
     const recheckStat = lstatIfExists(lockPath);
     if (recheckStat && recheckStat.ino === staleStat.ino) {
       const recheckMetadata = readLockMetadata(lockPath);
+      const otherAliveOwner =
+        recheckMetadata !== null &&
+        recheckMetadata.pid !== process.pid &&
+        !isProcessMissing(recheckMetadata.pid);
       const sameToken =
         (recheckMetadata?.token ?? null) === (staleMetadata?.token ?? null);
-      if (sameToken) {
+      if (sameToken && !otherAliveOwner) {
         try {
           fs.rmSync(lockPath, { force: true });
         } catch (removeError) {
@@ -688,9 +731,11 @@ export function acquireSyncLock(lockPath, label) {
     const metadataCreatedAt = metadata?.createdAt ?? stat.mtimeMs;
     const age = Date.now() - Math.min(metadataCreatedAt, stat.mtimeMs);
     const stale = age > SYNC_LOCK_STALE_MS;
+    const otherAliveOwner =
+      metadata !== null && metadata.pid !== process.pid && !isProcessMissing(metadata.pid);
     const deadOwner =
       metadata !== null && metadata.pid !== process.pid && isProcessMissing(metadata.pid);
-    if (stale || deadOwner) {
+    if (!otherAliveOwner && (stale || deadOwner)) {
       const reclaimed = reclaimStaleLock(lockPath, stat, metadata);
       if (!reclaimed) {
         if (Date.now() >= deadline) {
@@ -794,6 +839,7 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
           }
         : undefined,
       mockPriceFeed: samples?.ethUsdFeed,
+      startBlock: parsedFile.startBlock,
       updatedAt: typeof parsedFile.updatedAt === "string" ? parsedFile.updatedAt : undefined,
     });
     reconciled[String(fileChainId)] = {
@@ -1005,6 +1051,7 @@ export function syncDeployment(options = {}) {
     contracts: parsed.contracts,
     mockTokens: parsed.mockTokens,
     mockPriceFeed: parsed.mockPriceFeed,
+    startBlock: options.startBlock,
     updatedAt,
   });
   const canonicalContent = stringifySortedJson(entry);
@@ -1058,6 +1105,7 @@ function usage() {
     "  --deployments-dir <dir>        Override deployments output directory",
     "  --registry <path>              Override web/src/config/deployments.json path",
     "  --repo-root <dir>              Override repository root (defaults to this repo)",
+    "  --start-block <blockNumber>    Optional deployment block height for Companion log indexing",
     "  -h, --help                     Show this help",
   ].join("\n");
 }
@@ -1071,6 +1119,7 @@ function parseCliArgs(argv) {
     "--deployments-dir": "deploymentsDir",
     "--registry": "registryPath",
     "--repo-root": "repoRoot",
+    "--start-block": "startBlock",
   };
 
   for (let i = 0; i < argv.length; i += 1) {

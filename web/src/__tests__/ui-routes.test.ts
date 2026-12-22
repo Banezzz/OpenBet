@@ -393,6 +393,12 @@ vi.mock("../components/hooks", () => ({
   usePoolData: () => mockState.poolData,
   useTokenInfo: () => mockState.tokenInfo,
   useChainlinkFeed: () => mockState.chainlinkFeed,
+  useContractSupportedEvmTokens: () => ({
+    weth: null,
+    usdc: null,
+    usdt: null,
+    isLocalMocks: false,
+  }),
 }));
 
 vi.mock("../components/Providers", async () => {

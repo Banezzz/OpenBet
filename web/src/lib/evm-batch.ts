@@ -885,6 +885,21 @@ export interface WaitForEvmBatchConfirmationParams extends RequestSourceLike {
   } | null;
   pollIntervalMs?: number;
   maxAttempts?: number;
+  callTimeoutMs?: number;
+}
+
+export class EvmBatchPendingTimeoutError extends Error {
+  readonly batchId: string;
+
+  constructor(batchId: string, lastError?: unknown) {
+    const suffix =
+      lastError instanceof Error && lastError.message
+        ? `: ${lastError.message}`
+        : "";
+    super(`Timed out waiting for EIP-5792 batch confirmation${suffix}`);
+    this.name = "EvmBatchPendingTimeoutError";
+    this.batchId = batchId;
+  }
 }
 
 export interface EvmBatchConfirmationResult {
@@ -984,7 +999,9 @@ export async function waitForEvmBatchConfirmation(
   const pollIntervalMs =
     params.pollIntervalMs !== undefined ? Math.max(0, Math.trunc(params.pollIntervalMs)) : 400;
   const maxAttempts =
-    params.maxAttempts !== undefined ? Math.max(1, Math.trunc(params.maxAttempts)) : 75;
+    params.maxAttempts !== undefined ? Math.max(1, Math.trunc(params.maxAttempts)) : 300;
+  const callTimeoutMs =
+    params.callTimeoutMs !== undefined ? Math.max(50, Math.trunc(params.callTimeoutMs)) : 8_000;
   const delay = (ms: number) =>
     new Promise<void>((resolve) => {
       if (ms <= 0 || typeof setTimeout !== "function") {
@@ -993,14 +1010,28 @@ export async function waitForEvmBatchConfirmation(
       }
       setTimeout(resolve, ms);
     });
+  const callWithTimeout = <T>(promise: Promise<T>): Promise<T> => {
+    if (typeof setTimeout !== "function") return promise;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`wallet_getCallsStatus RPC timed out after ${callTimeoutMs}ms`));
+      }, callTimeoutMs);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
+  };
 
   let lastError: unknown = null;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const response = await request({
-        method: "wallet_getCallsStatus",
-        params: [batchId],
-      });
+      const response = await callWithTimeout(
+        request({
+          method: "wallet_getCallsStatus",
+          params: [batchId],
+        }),
+      );
       if (isRecord(response)) {
         const rawReceipts = Array.isArray(response.receipts) ? response.receipts : [];
         for (const item of rawReceipts) {
@@ -1030,9 +1061,11 @@ export async function waitForEvmBatchConfirmation(
               transactionHash &&
               typeof params.publicClient?.getTransactionReceipt === "function"
             ) {
-              const fullReceipt = await params.publicClient.getTransactionReceipt({
-                hash: transactionHash,
-              });
+              const fullReceipt = await callWithTimeout(
+                params.publicClient.getTransactionReceipt({
+                  hash: transactionHash,
+                }),
+              );
               if (fullReceipt.status === "reverted") {
                 throw new Error("EIP-5792 batch sub-call reverted");
               }
@@ -1075,12 +1108,7 @@ export async function waitForEvmBatchConfirmation(
     }
   }
 
-  if (lastError instanceof Error) {
-    throw new Error(
-      `Timed out waiting for EIP-5792 batch confirmation: ${lastError.message}`,
-    );
-  }
-  throw new Error("Timed out waiting for EIP-5792 batch confirmation");
+  throw new EvmBatchPendingTimeoutError(batchId, lastError);
 }
 
 export interface CanUnwrapWethClaimParams {
@@ -1088,6 +1116,7 @@ export interface CanUnwrapWethClaimParams {
   tokenAddress: string | null | undefined;
   connectedAddress: string | null | undefined;
   recipientAddress: string | null | undefined;
+  weth9Address?: string | null | undefined;
   resolvedDeployment?: ResolvedDeployment;
 }
 
@@ -1101,7 +1130,9 @@ export function canUnwrapWethClaim(params: CanUnwrapWethClaimParams): boolean {
   if (!Number.isInteger(params.chainId) || params.chainId <= 0) return false;
   const token = parseNonZeroAddress(params.tokenAddress, "tokenAddress");
   if (!token) return false;
-  const weth9 = getCanonicalWeth9Address(params.chainId, params.resolvedDeployment);
+  const weth9 =
+    parseNonZeroAddress(params.weth9Address, "weth9Address") ??
+    getCanonicalWeth9Address(params.chainId, params.resolvedDeployment);
   if (!weth9 || weth9.toLowerCase() !== token.toLowerCase()) return false;
 
   const connected = parseNonZeroAddress(params.connectedAddress, "connectedAddress");

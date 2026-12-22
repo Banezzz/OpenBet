@@ -3398,4 +3398,409 @@ describe("keeper", () => {
     expect(stakedArbRes.status).toBe(403);
     expect(stakedArbRes.body.error).toBe("staked_member_forbidden");
   });
+
+  it("covers Round 2 regressions: live-RPC Solana staked witness PDA, cluster mismatch, fail-closed getProposal, secondary optimistic resolver, startBlock, deadline-gated actions, active bond positions, and Hermes expiry anchor", async () => {
+    // 1. Live-RPC unindexed Solana Pool staked-witness check (derivePositionPda) & cluster mismatch rejection.
+    const solProgram = makeSolanaKey(201).pubkey;
+    const solMint = makeSolanaKey(202).pubkey;
+    const solCreator = makeSolanaKey(203);
+    const stakedWitness = makeSolanaKey(204);
+    const cleanWitness = makeSolanaKey(205);
+    const poolPda = wire.derivePoolPda(solProgram, solCreator.pubkey, 77n);
+    const stakedPosPda = wire.derivePositionPda(solProgram, poolPda, stakedWitness.pubkey);
+
+    const solPoolBytes = encodePoolAccountForTest({
+      creator: solCreator.pubkey,
+      mint: solMint,
+      poolSeed: 77n,
+      createdSlot: 333n,
+      resolver: {
+        kind: "SocialMultisigInline",
+        config: {
+          threshold: 1,
+          allowEarlyResolve: true,
+          forbidStakedWitness: true,
+          witnesses: [stakedWitness.pubkey, cleanWitness.pubkey],
+        },
+      },
+    });
+    const stakedPosBytes = encodePoolPositionForTest({
+      pool: poolPda,
+      bettor: stakedWitness.pubkey,
+      totalStake: 500n,
+      outcomeStakes: [500n, 0n],
+    });
+    const solMock = createSolanaMock({
+      programId: solProgram,
+      accounts: [
+        solanaAccountEntry(poolPda, solPoolBytes),
+        solanaAccountEntry(stakedPosPda, stakedPosBytes),
+      ],
+    });
+    const { companion: solComp, baseUrl: solBaseUrl } = await startCompanion({
+      fetch: solMock.fetchImpl,
+      solanaRpc: { devnet: "http://mock-solana.local/rpc" },
+      solanaProgram: { devnet: solProgram },
+      nowSec: 1500,
+    });
+    expect(solComp).toBeDefined();
+
+    // Unindexed live-RPC check rejects staked witness via derivePositionPda (403, not 500 ReferenceError).
+    const stakedVoteMsg = wire.formatSolanaWitnessVoteMessage({
+      programId: solProgram,
+      kind: "pool",
+      marketPda: poolPda,
+      createdSlot: 333n,
+      outcome: 1,
+    });
+    const stakedVoteSig = solanaSignature(stakedWitness, stakedVoteMsg);
+    const stakedVoteRes = await jsonRequest(`${solBaseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-witness-vote",
+        programId: solProgram,
+        kind: "pool",
+        marketPda: poolPda,
+        createdSlot: "333",
+        outcome: 1,
+        signer: stakedWitness.pubkey,
+        signature: stakedVoteSig,
+      }),
+    });
+    expect(stakedVoteRes.status).toBe(403);
+    expect(stakedVoteRes.body.error).toBe("staked_member_forbidden");
+
+    // Passing a mismatched/unconfigured cluster ("localnet") cannot bypass RPC membership checks.
+    const bypassAttempt = await jsonRequest(`${solBaseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-witness-vote",
+        cluster: "localnet",
+        programId: solProgram,
+        kind: "pool",
+        marketPda: poolPda,
+        createdSlot: "333",
+        outcome: 1,
+        signer: stakedWitness.pubkey,
+        signature: stakedVoteSig,
+      }),
+    });
+    expect(bypassAttempt.status).toBe(400);
+    expect(bypassAttempt.body.error).toBe("cluster_mismatch");
+
+    // Clean unstaked witness passes live-RPC check.
+    const cleanVoteMsg = wire.formatSolanaWitnessVoteMessage({
+      programId: solProgram,
+      kind: "pool",
+      marketPda: poolPda,
+      createdSlot: 333n,
+      outcome: 1,
+    });
+    const cleanVoteSig = solanaSignature(cleanWitness, cleanVoteMsg);
+    const cleanVoteRes = await jsonRequest(`${solBaseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-witness-vote",
+        cluster: "devnet",
+        programId: solProgram,
+        kind: "pool",
+        marketPda: poolPda,
+        createdSlot: "333",
+        outcome: 1,
+        signer: cleanWitness.pubkey,
+        signature: cleanVoteSig,
+      }),
+    });
+    expect(cleanVoteRes.status).toBe(200);
+
+    // 2. Solana optimistic active bond positions + participant filter + expired ResolveBet suppression.
+    const solBetPda = makeSolanaKey(206).pubkey;
+    const solProposer = makeSolanaKey(207).pubkey;
+    const solChallenger = makeSolanaKey(208).pubkey;
+    const solOptStatePda = wire.deriveOptimisticStatePda(solProgram, solBetPda);
+    solMock.state.accounts.push(
+      solanaAccountEntry(
+        solBetPda,
+        encodeBetAccountForTest({
+          maker: solCreator.pubkey,
+          taker: cleanWitness.pubkey,
+          mint: solMint,
+          status: "Locked",
+          expiry: 1400n,
+          resolveDeadline: 2000n,
+          resolver: {
+            kind: "OptimisticBond",
+            config: {
+              bondAmount: 777n,
+              challengeWindow: 300n,
+              settlementBuffer: 300n,
+              allowEarlyPropose: true,
+              forbidStakedArbiter: false,
+              arbiterThreshold: 1,
+              arbiters: { kind: "Inline", witnesses: [cleanWitness.pubkey] },
+            },
+          },
+        }),
+      ),
+      solanaAccountEntry(
+        solOptStatePda,
+        encodeOptimisticStateForTest({
+          marketKind: "Core",
+          status: "Challenged",
+          market: solBetPda,
+          proposer: solProposer,
+          challenger: solChallenger,
+          bondAmount: 777n,
+          proposedAt: 1300n,
+          challengeDeadline: 1600n,
+        }),
+      ),
+    );
+    await solComp.syncSolanaOnce("devnet");
+    const solProposerPort = await jsonRequest(
+      `${solBaseUrl}/v1/portfolio?family=solana&account=${solProposer}`,
+    );
+    expect(
+      solProposerPort.body.activePositions.some(
+        (p: any) => p.role === "proposer" && p.bondAmount === "777",
+      ),
+    ).toBe(true);
+    const solParticipantMarkets = await jsonRequest(
+      `${solBaseUrl}/v1/markets?family=solana&participant=${solChallenger}`,
+    );
+    expect(solParticipantMarkets.body.markets.some((m: any) => m.address === solBetPda)).toBe(true);
+
+    // 3. EVM secondary OptimisticBondResolver, startBlock, fail-closed getProposal RPC error,
+    //    active bond positions, and expired resolve suppression.
+    const secondaryOptimistic = "0x8888888888888888888888888888888888888888";
+    const proposerOnly = privateKeyToAccount(`0x${"71".repeat(32)}`);
+    const challengerTwo = privateKeyToAccount(`0x${"72".repeat(32)}`);
+    let failGetProposal = false;
+    const logFromBlocks: string[] = [];
+
+    const activeChallengedBet = makeBet({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      taker: OTHER_ACCOUNT.address,
+      status: 2, // LOCKED
+      resolver: secondaryOptimistic,
+      resolveDeadline: 3000n,
+      resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address], bondAmount: 900n }),
+    });
+    const expiredFinalizedBet = makeBet({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      taker: OTHER_ACCOUNT.address,
+      status: 2, // LOCKED but past resolveDeadline=1400 (< nowSec=1500)
+      resolver: OPTIMISTIC,
+      resolveDeadline: 1400n,
+      resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address], bondAmount: 400n }),
+    });
+
+    const evmBaseMock = createEvmMock({
+      nextBetId: 3n,
+      nextPoolId: 2n,
+      bets: { "1": activeChallengedBet, "2": expiredFinalizedBet },
+      pools: { "1": makePool() },
+      proposals: {
+        [`${CORE.toLowerCase()}:1`]: makeProposal({
+          status: 2, // CHALLENGED
+          proposer: proposerOnly.address,
+          challenger: challengerTwo.address,
+          bondAmount: 900n,
+          challengeDeadline: 1800n,
+          resolveDeadline: 3000n,
+        }),
+        [`${CORE.toLowerCase()}:2`]: makeProposal({
+          status: 3, // ARBITRATED, but market is past resolveDeadline=1400
+          proposer: proposerOnly.address,
+          challenger: challengerTwo.address,
+          proposedOutcome: 1,
+          finalOutcome: 1,
+          bondAmount: 400n,
+          challengeDeadline: 1200n,
+          resolveDeadline: 1400n,
+        }),
+      },
+    });
+    const getProposalTargets: string[] = [];
+    const wrappedEvmFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_blockNumber") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0x200" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (req.method === "eth_getLogs") {
+        logFromBlocks.push(String(req.params?.[0]?.fromBlock ?? ""));
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (req.method === "eth_call") {
+        const to = String(req.params?.[0]?.to ?? "").toLowerCase();
+        const data = String(req.params?.[0]?.data ?? "");
+        // getProposal(address,uint256) selector: 0xc8fc56e8 or decode check
+        try {
+          const dec = decodeFunctionData({ abi: OPTIMISTIC_BOND_RESOLVER_ABI, data: data as any });
+          if (dec.functionName === "getProposal") {
+            getProposalTargets.push(to);
+            if (failGetProposal) {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  error: { code: -32005, message: "rate limit exceeded" },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+          }
+        } catch {
+          // Not a getProposal call.
+        }
+      }
+      return evmBaseMock.fetchImpl(url, init);
+    };
+
+    const { companion: evmComp, baseUrl: evmBaseUrl } = await startCompanion({
+      fetch: wrappedEvmFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: {
+        31337: {
+          ...evmDeploymentRegistry()[31337],
+          startBlock: 450,
+        },
+      },
+      evmLogChunkSize: 100,
+      nowSec: 1500,
+    });
+    await evmComp.syncEvmOnce(31337);
+
+    // startBlock=450 (0x1c2) honored on initial sync rather than scanning from 0x0.
+    expect(BigInt(logFromBlocks[0])).toBe(450n);
+    // Secondary custom OptimisticBondResolver queried at its own address, not manifest default.
+    expect(getProposalTargets).toContain(secondaryOptimistic.toLowerCase());
+
+    // Active CHALLENGED bond shows in activePositions for non-bettor proposer.
+    const proposerPort = await jsonRequest(
+      `${evmBaseUrl}/v1/portfolio?family=evm&account=${proposerOnly.address}`,
+    );
+    expect(
+      proposerPort.body.activePositions.some(
+        (p: any) => p.marketId === "1" && p.role === "proposer" && p.bondAmount === "900",
+      ),
+    ).toBe(true);
+
+    // Expired market #2 (resolveDeadline=1400 < nowSec=1500) lists triggerTimeoutVoid, NOT optimistic resolve.
+    const market2Actions = proposerPort.body.pendingActions.filter((a: any) => a.marketId === "2");
+    expect(market2Actions.some((a: any) => a.action === "resolve")).toBe(false);
+    expect(market2Actions.some((a: any) => a.action === "triggerTimeoutVoid")).toBe(true);
+
+    // Transient RPC failure on getProposal aborts syncEvmOnce before wiping proposal_json.
+    failGetProposal = true;
+    await expect(evmComp.syncEvmOnce(31337)).rejects.toThrow(/rate limit/i);
+    failGetProposal = false;
+    const afterFailedProposal = await jsonRequest(
+      `${evmBaseUrl}/v1/portfolio?family=evm&account=${proposerOnly.address}`,
+    );
+    expect(
+      afterFailedProposal.body.activePositions.some(
+        (p: any) => p.marketId === "1" && p.role === "proposer" && p.bondAmount === "900",
+      ),
+    ).toBe(true);
+
+    // 4. Keeper Hermes expiry-anchor check rejects stale/non-crossing updates and accepts crossing anchors.
+    const feedIdHex = `0x${"42".repeat(32)}`;
+    const pythBetPda = makeSolanaKey(210).pubkey;
+    const pythSolMock = createSolanaMock({
+      programId: solProgram,
+      clockTimestamp: 2050n,
+      accounts: [
+        solanaAccountEntry(
+          pythBetPda,
+          encodeBetAccountForTest({
+            maker: solCreator.pubkey,
+            taker: cleanWitness.pubkey,
+            mint: solMint,
+            status: "Locked",
+            expiry: 2000n,
+            resolveDeadline: 5000n,
+            resolver: {
+              kind: "PythPrice",
+              config: {
+                feedId: feedIdHex,
+                targetPrice: 100_000_00000n,
+                maxConf: 500_00000n,
+                expectedExpo: -8,
+                maxStaleness: 60n,
+                touchChallengeWindow: 0n,
+                mode: "ExpiryGte",
+              },
+            },
+          }),
+        ),
+      ],
+      oracleAccounts: [],
+    });
+
+    let hermesPublishTime = 2500; // stale (> 2000 + 60)
+    let hermesPrevPublishTime = 1995;
+    const keeperFetch = async (url: string, init?: RequestInit) => {
+      if (url.startsWith("http://hermes.mock")) {
+        expect(url).toContain("/v2/updates/price/2000?");
+        return new Response(
+          JSON.stringify({
+            binary: { encoding: "base64", data: ["AAAA"] },
+            parsed: [
+              {
+                id: "42".repeat(32),
+                price: {
+                  price: "10500000000",
+                  conf: "100000",
+                  expo: -8,
+                  publish_time: hermesPublishTime,
+                },
+                metadata: { prev_publish_time: hermesPrevPublishTime },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return pythSolMock.fetchImpl(url, init);
+    };
+
+    const staleReport = await runKeeperCycle({
+      dryRun: true,
+      fetchImpl: keeperFetch,
+      solana: [
+        {
+          cluster: "devnet",
+          rpcUrl: "http://mock-solana.local/rpc",
+          programId: solProgram,
+          hermesUrl: "http://hermes.mock",
+        },
+      ],
+    });
+    expect(staleReport.solana[0].decisions[0].reason).toBe("no_onchain_price_update");
+
+    hermesPublishTime = 2010; // inside [2000, 2060] with prev=1995 < 2000
+    const validReport = await runKeeperCycle({
+      dryRun: true,
+      fetchImpl: keeperFetch,
+      solana: [
+        {
+          cluster: "devnet",
+          rpcUrl: "http://mock-solana.local/rpc",
+          programId: solProgram,
+          hermesUrl: "http://hermes.mock",
+        },
+      ],
+    });
+    expect(validReport.solana[0].decisions[0].reason).toBe("hermes_update_available_needs_post");
+  });
 });

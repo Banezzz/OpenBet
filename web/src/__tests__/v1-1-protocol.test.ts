@@ -38,6 +38,7 @@ import {
 } from "../config/tokens";
 import {
   CANONICAL_WETH9_ADDRESSES,
+  EvmBatchPendingTimeoutError,
   MAX_UINT128,
   MAX_TERMS_BYTES,
   MAX_ENTRIES,
@@ -1480,6 +1481,51 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
         undefined,
         onChain,
       ),
+    ).toBe(false);
+  });
+
+  it("enforces per-call timeout on hung wallet_getCallsStatus and honors dynamic weth9Address in canUnwrapWethClaim", async () => {
+    let attempts = 0;
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xhung-batch",
+        pollIntervalMs: 5,
+        maxAttempts: 2,
+        callTimeoutMs: 50,
+        request: () => {
+          attempts += 1;
+          return new Promise(() => {
+            // Simulates a hung wallet RPC that never settles.
+          });
+        },
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      return (
+        err instanceof EvmBatchPendingTimeoutError &&
+        err.batchId === "0xhung-batch" &&
+        /Timed out waiting for EIP-5792 batch confirmation/i.test(err.message)
+      );
+    });
+    expect(attempts).toBe(2);
+
+    const customWeth = W5;
+    expect(
+      canUnwrapWethClaim({
+        chainId: 31337,
+        tokenAddress: customWeth,
+        connectedAddress: W1,
+        recipientAddress: W1,
+        weth9Address: customWeth,
+      }),
+    ).toBe(true);
+    expect(
+      canUnwrapWethClaim({
+        chainId: 31337,
+        tokenAddress: W4,
+        connectedAddress: W1,
+        recipientAddress: W1,
+        weth9Address: customWeth,
+      }),
     ).toBe(false);
   });
 });

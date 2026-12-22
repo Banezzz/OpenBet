@@ -765,7 +765,7 @@ async function evaluateEvmMarketResolver({
   }
 
   if (decoded.kind === RESOLVER_KIND.OPTIMISTIC) {
-    const optimisticAddress = contracts.optimisticBondResolver ?? resolver;
+    const optimisticAddress = resolver;
     let proposal;
     try {
       proposal = await client.readContract({
@@ -1275,20 +1275,86 @@ function pythUpdatesCoverWindow(updates, observationStart, expiry) {
   return covered >= expiry;
 }
 
-async function queryHermesAvailable(fetchImpl, hermesUrl, feedId) {
+async function queryHermesAvailable(fetchImpl, hermesUrl, feedId, options = {}) {
   if (!hermesUrl) return false;
   const base = hermesUrl === true ? "https://hermes.pyth.network" : String(hermesUrl);
-  const url = `${base.replace(/\/$/, "")}/v2/updates/price/latest?ids[]=${String(feedId).replace(/^0x/, "")}`;
+  const cleanId = String(feedId).replace(/^0x/i, "").toLowerCase();
+  const hasExpiry = options.expiry !== undefined && options.expiry !== null;
+  const expiry = hasExpiry ? BigInt(options.expiry) : null;
+  const maxStaleness =
+    options.maxStaleness !== undefined && options.maxStaleness !== null
+      ? BigInt(options.maxStaleness)
+      : null;
+  const maxConf =
+    options.maxConf !== undefined && options.maxConf !== null ? BigInt(options.maxConf) : null;
+  const expectedExpo =
+    options.expectedExpo !== undefined && options.expectedExpo !== null
+      ? Number(options.expectedExpo)
+      : null;
+  const url = hasExpiry
+    ? `${base.replace(/\/$/, "")}/v2/updates/price/${expiry.toString()}?ids[]=${cleanId}&encoding=base64&parsed=true`
+    : `${base.replace(/\/$/, "")}/v2/updates/price/latest?ids[]=${cleanId}`;
   try {
     const response = await fetchImpl(url, { method: "GET", headers: { Accept: "application/json" } });
     if (!response.ok) return false;
     const payload = await response.json();
-    if (Array.isArray(payload)) return payload.length > 0;
-    if (isPlainObject(payload)) {
-      if (Array.isArray(payload.parsedUpdates) && payload.parsedUpdates.length > 0) return true;
-      if (Array.isArray(payload.parsed) && payload.parsed.length > 0) return true;
-      if (payload.binary && Array.isArray(payload.binary.data) && payload.binary.data.length > 0) return true;
-      if (Array.isArray(payload.data) && payload.data.length > 0) return true;
+    if (!hasExpiry) {
+      if (Array.isArray(payload)) return payload.length > 0;
+      if (isPlainObject(payload)) {
+        if (Array.isArray(payload.parsedUpdates) && payload.parsedUpdates.length > 0) return true;
+        if (Array.isArray(payload.parsed) && payload.parsed.length > 0) return true;
+        if (payload.binary && Array.isArray(payload.binary.data) && payload.binary.data.length > 0) return true;
+        if (Array.isArray(payload.data) && payload.data.length > 0) return true;
+      }
+      return false;
+    }
+
+    const parsedEntries = Array.isArray(payload)
+      ? payload
+      : isPlainObject(payload)
+        ? Array.isArray(payload.parsed)
+          ? payload.parsed
+          : Array.isArray(payload.parsedUpdates)
+            ? payload.parsedUpdates
+            : null
+        : null;
+    if (
+      isPlainObject(payload) &&
+      payload.binary !== undefined &&
+      (!Array.isArray(payload.binary?.data) || payload.binary.data.length === 0)
+    ) {
+      return false;
+    }
+    if (!parsedEntries || parsedEntries.length === 0) return false;
+
+    for (const item of parsedEntries) {
+      if (!isPlainObject(item)) continue;
+      if (typeof item.id === "string" && item.id.replace(/^0x/i, "").toLowerCase() !== cleanId) {
+        continue;
+      }
+      const priceObj = isPlainObject(item.price) ? item.price : item;
+      const rawPub = priceObj.publish_time ?? priceObj.publishTime;
+      if (rawPub === undefined || rawPub === null) continue;
+      const publishTime = BigInt(rawPub);
+      if (publishTime < expiry) continue;
+      if (maxStaleness !== null && publishTime > expiry + maxStaleness) continue;
+      if (priceObj.price !== undefined && BigInt(priceObj.price) <= 0n) continue;
+      if (expectedExpo !== null && priceObj.expo !== undefined && Number(priceObj.expo) !== expectedExpo) {
+        continue;
+      }
+      if (maxConf !== null && priceObj.conf !== undefined && BigInt(priceObj.conf) > maxConf) {
+        continue;
+      }
+      const rawPrev =
+        item.metadata?.prev_publish_time ??
+        item.metadata?.prevPublishTime ??
+        priceObj.prev_publish_time ??
+        priceObj.prevPublishTime;
+      if (rawPrev !== undefined && rawPrev !== null) {
+        const prevPublishTime = BigInt(rawPrev);
+        if (prevPublishTime <= 0n || prevPublishTime >= expiry) continue;
+      }
+      return true;
     }
     return false;
   } catch {
@@ -1467,7 +1533,12 @@ async function evaluatePythMarket({
       }),
     );
   if (!anchor) {
-    const hermesAvailable = await queryHermesAvailable(fetchImpl, clusterCfg.hermesUrl, cfg.feedId);
+    const hermesAvailable = await queryHermesAvailable(fetchImpl, clusterCfg.hermesUrl, cfg.feedId, {
+      expiry,
+      maxStaleness,
+      maxConf: BigInt(cfg.maxConf),
+      expectedExpo: Number(cfg.expectedExpo),
+    });
     return {
       kind: "decision",
       decision: {

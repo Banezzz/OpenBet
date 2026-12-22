@@ -288,12 +288,16 @@ export function SolanaOptimisticStudio({
   const { rpc, submitInstructions, solanaWallet, activeCluster } = solana;
   const { clockNow, refreshClock } = useSolanaClockSafe(cluster);
   const targetCluster = cluster;
-  const clusterRpc =
-    typeof solana.getRpcForCluster === "function"
-      ? solana.getRpcForCluster(targetCluster)
-      : targetCluster === activeCluster
-        ? rpc
-        : new SolanaRpcClient({ url: getSolanaRpcUrl(targetCluster) });
+  const getRpcForClusterFn = solana.getRpcForCluster;
+  const clusterRpc = useMemo(
+    () =>
+      typeof getRpcForClusterFn === "function"
+        ? getRpcForClusterFn(targetCluster)
+        : targetCluster === activeCluster
+          ? rpc
+          : new SolanaRpcClient({ url: getSolanaRpcUrl(targetCluster) }),
+    [getRpcForClusterFn, targetCluster, activeCluster, rpc],
+  );
 
   const connectedRaw =
     typeof solanaWallet?.publicKey === "string" ? solanaWallet.publicKey : null;
@@ -697,7 +701,7 @@ export function SolanaOptimisticStudio({
 
   useEffect(() => {
     if (!config.forbidStakedArbiter || arbiterList.length === 0) {
-      setStakedArbiters(new Set<string>());
+      setStakedArbiters((prev) => (prev.size === 0 ? prev : new Set<string>()));
       return;
     }
     let cancelled = false;
@@ -744,7 +748,21 @@ export function SolanaOptimisticStudio({
           }),
         );
       }
-      if (!cancelled) setStakedArbiters(next);
+      if (!cancelled) {
+        setStakedArbiters((prev) => {
+          if (prev.size === next.size) {
+            let identical = true;
+            for (const key of next) {
+              if (!prev.has(key)) {
+                identical = false;
+                break;
+              }
+            }
+            if (identical) return prev;
+          }
+          return next;
+        });
+      }
     };
     void run();
     return () => {

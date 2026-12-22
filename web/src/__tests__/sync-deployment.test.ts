@@ -943,4 +943,54 @@ describe("sync-deployment", () => {
     expect("optimisticBondResolver" in entry.contracts).toBe(false);
     expect(entry.samples).toBeUndefined();
   });
+
+  it("supports optional startBlock and preserves it across canonical manifest reconciliation", () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+
+    const baseRes = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      startBlock: "0x100",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    expect(baseRes.entry.startBlock).toBe(256);
+
+    const opRes = syncDeployment({
+      repoRoot,
+      chainId: 10,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-03-02T00:00:00.000Z",
+    });
+    expect(opRes.entry.startBlock).toBeUndefined();
+    expect(opRes.registry["8453"].startBlock).toBe(256);
+  });
+
+  it("never steals an aged lockfile held by another live local process", async () => {
+    const liveOtherPid = process.ppid > 1 && process.ppid !== process.pid ? process.ppid : null;
+    if (liveOtherPid === null) return;
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    const lockPath = path.join(deploymentsDir, ".sync-deployment.lock");
+    const staleTime = new Date(Date.now() - 60_000);
+    const liveLock = `${JSON.stringify({
+      pid: liveOtherPid,
+      token: "live-owner-token",
+      createdAt: staleTime.getTime(),
+    })}\n`;
+    fs.writeFileSync(lockPath, liveLock, "utf8");
+    fs.utimesSync(lockPath, staleTime, staleTime);
+
+    const run = await runSyncCli(
+      ["--repo-root", repoRoot, "--chain", "8453", "--script", "DeployOpenBet.s.sol"],
+      repoRoot,
+    );
+    expect(run.code).not.toBe(0);
+    expect(run.stderr).toMatch(/timed out/i);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(liveLock);
+  }, 15_000);
 });

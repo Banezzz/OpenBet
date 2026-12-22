@@ -8,6 +8,7 @@ import { useAccount, usePublicClient } from "wagmi";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
+import { decodeOptimisticConfig } from "../lib/codecs";
 import { buildMarketQuery } from "../lib/links";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { parseAddressField, shortenAddress } from "./guards";
@@ -228,6 +229,7 @@ interface CoreBetRecord {
   readonly maker: string;
   readonly taker: string;
   readonly resolver: string;
+  readonly resolverData: `0x${string}`;
   readonly makerStake: bigint;
   readonly takerStake: bigint;
   readonly status: number;
@@ -239,6 +241,7 @@ interface CoreBetRecord {
 interface PoolRecord {
   readonly creator: string;
   readonly resolver: string;
+  readonly resolverData: `0x${string}`;
   readonly bettingCloseTime: bigint;
   readonly resolveDeadline: bigint;
   readonly numOutcomes: number;
@@ -291,16 +294,33 @@ async function readProposalRecord(
   }
 }
 
+function isOptimisticMarketResolver(
+  resolver: string,
+  resolverData: `0x${string}`,
+  configuredOptimistic: Address | null,
+): boolean {
+  if (configuredOptimistic && resolver.toLowerCase() === configuredOptimistic.toLowerCase()) {
+    return true;
+  }
+  try {
+    const decoded = decodeOptimisticConfig(resolverData);
+    return decoded.arbiters.length > 0 && decoded.bondAmount > 0n;
+  } catch {
+    return false;
+  }
+}
+
 function collectOptimisticDuties(params: {
   proposal: ProposalRecord | null;
   kind: PortfolioKind;
   contract: Address;
   marketId: bigint;
   marketUnresolved: boolean;
+  canResolveMarket: boolean;
   resolveDeadline: bigint;
   accountLower: string | null;
   nowSeconds: bigint;
-  optimisticResolver: Address | null;
+  activePositions: EvmPortfolioItem[];
   pendingActions: EvmPortfolioItem[];
   claimablePayouts: EvmPortfolioItem[];
 }): void {
@@ -310,16 +330,17 @@ function collectOptimisticDuties(params: {
     contract,
     marketId,
     marketUnresolved,
+    canResolveMarket,
     resolveDeadline,
     accountLower,
     nowSeconds,
-    optimisticResolver,
+    activePositions,
     pendingActions,
     claimablePayouts,
   } = params;
-  if (!proposal || proposal.status === 0 || !optimisticResolver) return;
+  if (!proposal || proposal.status === 0) return;
 
-  if (marketUnresolved) {
+  if (marketUnresolved && canResolveMarket && nowSeconds <= resolveDeadline) {
     if (proposal.status === 3) {
       pendingActions.push({
         key: `action:${kind}:${marketId}:optimistic-resolve:arbitrated`,
@@ -403,6 +424,35 @@ function collectOptimisticDuties(params: {
       amount: claimable.toString(),
       reason: "optimistic_bond",
     });
+  } else if (proposal.bondAmount > 0n) {
+    if (
+      isProposer &&
+      (proposal.status === 1 || proposal.status === 2) &&
+      !proposal.proposerClaimed
+    ) {
+      activePositions.push({
+        key: `position:${kind}:${marketId}:bondProposer`,
+        kind,
+        contract,
+        marketId: marketId.toString(),
+        status: PROPOSAL_STATUS_NAMES[proposal.status],
+        action: "proposeOutcome",
+        amount: proposal.bondAmount.toString(),
+        reason: "optimistic_bond",
+      });
+    }
+    if (isChallenger && proposal.status === 2 && !proposal.challengerClaimed) {
+      activePositions.push({
+        key: `position:${kind}:${marketId}:bondChallenger`,
+        kind,
+        contract,
+        marketId: marketId.toString(),
+        status: PROPOSAL_STATUS_NAMES[proposal.status],
+        action: "challengeOutcome",
+        amount: proposal.bondAmount.toString(),
+        reason: "optimistic_bond",
+      });
+    }
   }
 }
 
@@ -517,6 +567,9 @@ async function loadDirectRpcPortfolio(params: {
           maker: String(raw.maker),
           taker: String(raw.taker),
           resolver: String(raw.resolver),
+          resolverData: (typeof raw.resolverData === "string" && raw.resolverData.startsWith("0x")
+            ? raw.resolverData
+            : "0x") as `0x${string}`,
           makerStake: readBigInt(raw.makerStake),
           takerStake: readBigInt(raw.takerStake),
           status: Number(raw.status),
@@ -543,6 +596,9 @@ async function loadDirectRpcPortfolio(params: {
         const pool: PoolRecord = {
           creator: String(raw.creator),
           resolver: String(raw.resolver),
+          resolverData: (typeof raw.resolverData === "string" && raw.resolverData.startsWith("0x")
+            ? raw.resolverData
+            : "0x") as `0x${string}`,
           bettingCloseTime: readBigInt(raw.bettingCloseTime),
           resolveDeadline: readBigInt(raw.resolveDeadline),
           numOutcomes: Number(raw.numOutcomes),
@@ -651,21 +707,23 @@ async function loadDirectRpcPortfolio(params: {
       }
     }
 
+    const coreResolverAddr = parseAddressField(bet.resolver);
     if (
-      optimisticResolver &&
-      bet.resolver.toLowerCase() === optimisticResolver.toLowerCase()
+      coreResolverAddr &&
+      isOptimisticMarketResolver(bet.resolver, bet.resolverData, optimisticResolver)
     ) {
-      const proposal = await readProposalRecord(publicClient, optimisticResolver, contracts.core, id);
+      const proposal = await readProposalRecord(publicClient, coreResolverAddr, contracts.core, id);
       collectOptimisticDuties({
         proposal,
         kind: "core",
         contract: contracts.core,
         marketId: id,
         marketUnresolved,
+        canResolveMarket: true,
         resolveDeadline: bet.resolveDeadline,
         accountLower,
         nowSeconds,
-        optimisticResolver,
+        activePositions,
         pendingActions,
         claimablePayouts,
       });
@@ -772,21 +830,23 @@ async function loadDirectRpcPortfolio(params: {
       }
     }
 
+    const poolResolverAddr = parseAddressField(pool.resolver);
     if (
-      optimisticResolver &&
-      pool.resolver.toLowerCase() === optimisticResolver.toLowerCase()
+      poolResolverAddr &&
+      isOptimisticMarketResolver(pool.resolver, pool.resolverData, optimisticResolver)
     ) {
-      const proposal = await readProposalRecord(publicClient, optimisticResolver, contracts.pool, id);
+      const proposal = await readProposalRecord(publicClient, poolResolverAddr, contracts.pool, id);
       collectOptimisticDuties({
         proposal,
         kind: "pool",
         contract: contracts.pool,
         marketId: id,
         marketUnresolved,
+        canResolveMarket: nowSeconds >= pool.bettingCloseTime && pool.activeOutcomesCount >= 2,
         resolveDeadline: pool.resolveDeadline,
         accountLower,
         nowSeconds,
-        optimisticResolver,
+        activePositions,
         pendingActions,
         claimablePayouts,
       });

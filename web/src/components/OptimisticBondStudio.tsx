@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useReducer, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { encodeFunctionData, zeroAddress, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
@@ -27,12 +27,13 @@ import {
   verifyOptimisticArbitrateSignature,
   waitForEvmBatchConfirmation,
   type Eip1193RequestFn,
+  EvmBatchPendingTimeoutError,
   type OptimisticArbitrateTicket,
   type OptimisticConfig,
   type PlannedEvmCall,
 } from "../lib";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
-import { useTokenInfo } from "./hooks";
+import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
 import { useRuntimeEndpoints } from "./runtime-settings";
 import {
   createClaimRecipientState,
@@ -387,7 +388,14 @@ export function OptimisticBondStudio({
     resolverAddress,
     chainId,
   );
-  const weth9Address = getCanonicalWeth9Address(chainId, resolvedDeployment);
+  const supportedTokens = useContractSupportedEvmTokens(
+    chainId,
+    coreAddress,
+    resolvedDeployment,
+  );
+  const weth9Address =
+    supportedTokens.weth ?? getCanonicalWeth9Address(chainId, resolvedDeployment);
+  const pendingBatchByActionRef = useRef<Record<string, string>>({});
   const weth9TokenForPropose = Boolean(
     weth9Address && tokenAddress.toLowerCase() === weth9Address.toLowerCase(),
   );
@@ -462,6 +470,7 @@ export function OptimisticBondStudio({
       tokenAddress: bondTokenAddress,
       connectedAddress: connected,
       recipientAddress: claimRecipientAddress,
+      weth9Address,
       resolvedDeployment,
     }) &&
     unwrapAmount > 0n;
@@ -623,33 +632,54 @@ export function OptimisticBondStudio({
     await onUpdated();
   };
 
-  const executeBundle = async (calls: readonly PlannedEvmCall[]) => {
+  const executeBundle = async (calls: readonly PlannedEvmCall[], actionKey = "default") => {
     if (!connected || !walletClient || !publicClient) {
       throw new Error(dict.wallet.connect);
     }
-    const result = await executeEvmBatchOrSequential({
-      chainId,
-      calls,
-      request: walletRequest,
-      address: connected,
-      paymasterUrl: evmPaymasterUrl,
-      sendSequentialCall: async (call) => {
-        const hash = await walletClient.sendTransaction({
-          account: connected,
-          to: call.to,
-          data: call.data,
-          ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+    const existingBatchId = pendingBatchByActionRef.current[actionKey];
+    let activeBatchId: string | null = existingBatchId ?? null;
+    try {
+      if (existingBatchId) {
+        await waitForEvmBatchConfirmation({
+          request: walletRequest,
+          batchId: existingBatchId,
+          publicClient,
         });
-        await waitForSuccessfulReceipt(publicClient, hash);
-        return hash;
-      },
-    });
-    if (result.mode === "eip5792") {
-      await waitForEvmBatchConfirmation({
-        request: walletRequest,
-        batchId: result.batchId,
-        publicClient,
-      });
+      } else {
+        const result = await executeEvmBatchOrSequential({
+          chainId,
+          calls,
+          request: walletRequest,
+          address: connected,
+          paymasterUrl: evmPaymasterUrl,
+          sendSequentialCall: async (call) => {
+            const hash = await walletClient.sendTransaction({
+              account: connected,
+              to: call.to,
+              data: call.data,
+              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+            });
+            await waitForSuccessfulReceipt(publicClient, hash);
+            return hash;
+          },
+        });
+        if (result.mode === "eip5792") {
+          activeBatchId = result.batchId;
+          await waitForEvmBatchConfirmation({
+            request: walletRequest,
+            batchId: result.batchId,
+            publicClient,
+          });
+        }
+      }
+      delete pendingBatchByActionRef.current[actionKey];
+    } catch (error) {
+      if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
+        pendingBatchByActionRef.current[actionKey] = activeBatchId;
+      } else {
+        delete pendingBatchByActionRef.current[actionKey];
+      }
+      throw error;
     }
   };
 
@@ -944,7 +974,7 @@ export function OptimisticBondStudio({
         ...funding,
         { to: resolverAddress, data: actionData },
       ];
-      await executeBundle(calls);
+      await executeBundle(calls, `propose:${coreAddress}:${marketId.toString()}`);
       await refreshStudio();
     } catch (error) {
       setActionError(decodeOpenBetError(error, kind, dict));
@@ -983,7 +1013,7 @@ export function OptimisticBondStudio({
         ...funding,
         { to: resolverAddress, data: actionData },
       ];
-      await executeBundle(calls);
+      await executeBundle(calls, `challenge:${coreAddress}:${marketId.toString()}`);
       await refreshStudio();
     } catch (error) {
       setActionError(decodeOpenBetError(error, kind, dict));

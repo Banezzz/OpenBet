@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -347,17 +348,29 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
     [activeCluster, solanaOverrides],
   );
 
+  const rpcCacheRef = useRef<
+    Map<SolanaCluster, { url: string; client: SolanaRpcClient }>
+  >(new Map());
+
+  const getOrCreateClusterRpc = useCallback((cluster: SolanaCluster): SolanaRpcClient => {
+    const url = getSolanaRpcUrl(cluster);
+    const cached = rpcCacheRef.current.get(cluster);
+    if (cached && cached.url === url) return cached.client;
+    const client = new SolanaRpcClient({ url });
+    rpcCacheRef.current.set(cluster, { url, client });
+    return client;
+  }, []);
+
   const rpc = useMemo(
-    () => new SolanaRpcClient({ url: getSolanaRpcUrl(activeCluster) }),
-    [activeCluster],
+    () => getOrCreateClusterRpc(activeCluster),
+    [activeCluster, getOrCreateClusterRpc],
   );
 
   const getRpcForCluster = useCallback(
     (cluster?: SolanaCluster): SolanaRpcClient => {
-      if (cluster === undefined || cluster === activeCluster) return rpc;
-      return new SolanaRpcClient({ url: getSolanaRpcUrl(cluster) });
+      return getOrCreateClusterRpc(cluster ?? activeCluster);
     },
-    [activeCluster, rpc],
+    [activeCluster, getOrCreateClusterRpc],
   );
 
   const inspectProgram = useCallback(
@@ -379,7 +392,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         },
       }));
       try {
-        const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(cluster) });
+        const clusterRpc = getOrCreateClusterRpc(cluster);
         const report = await clusterRpc.inspectProgramImmutability(canonical);
         const status: SolanaProgramImmutabilityStatus = {
           ...report,
@@ -398,7 +411,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         return status;
       }
     },
-    [],
+    [getOrCreateClusterRpc],
   );
 
   useEffect(() => {
@@ -423,7 +436,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     setClockState({ cluster: activeCluster, now: null, lastPolled: null });
-    const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(activeCluster) });
+    const clusterRpc = getOrCreateClusterRpc(activeCluster);
 
     const refresh = async () => {
       try {

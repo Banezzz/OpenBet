@@ -71,6 +71,7 @@ import {
   decodePoolPositionAccount,
   decodeVoteTallyAccount,
   decodeWitnessSetAccount,
+  derivePositionPda,
   formatSolanaArbitrateVoteMessage,
   formatSolanaMutualResolveMessage,
   formatSolanaPoolInviteMessage,
@@ -311,6 +312,57 @@ function normalizeKeyedMap(input, aliases = []) {
   return result;
 }
 
+function parseOptionalBlockHeight(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw === "bigint") return raw >= 0n ? raw.toString() : null;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? String(raw) : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(trimmed)) return null;
+    try {
+      const parsed = BigInt(trimmed);
+      return parsed >= 0n ? parsed.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function inferStartBlockFromBroadcast(repoRoot, chainId, poolAddress) {
+  if (!repoRoot) return null;
+  const scripts = ["DeployOpenBet.s.sol", "DeployLocalDev.s.sol"];
+  for (const scriptName of scripts) {
+    const candidate = path.join(repoRoot, "broadcast", scriptName, String(chainId), "run-latest.json");
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      const broadcast = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (!Array.isArray(broadcast?.receipts)) continue;
+      const targetPool = typeof poolAddress === "string" ? poolAddress.toLowerCase() : null;
+      let minBlock = null;
+      for (const receipt of broadcast.receipts) {
+        const blockStr = parseOptionalBlockHeight(receipt?.blockNumber);
+        if (blockStr === null) continue;
+        const blockVal = BigInt(blockStr);
+        if (
+          targetPool &&
+          typeof receipt?.contractAddress === "string" &&
+          receipt.contractAddress.toLowerCase() === targetPool
+        ) {
+          return blockVal.toString();
+        }
+        if (minBlock === null || blockVal < minBlock) minBlock = blockVal;
+      }
+      if (minBlock !== null) return minBlock.toString();
+    } catch {
+      // Ignore unreadable broadcast artifacts; fall back to explicit startBlock or live state.
+    }
+  }
+  return null;
+}
+
 function normalizeEvmContractEntry(entry) {
   if (!isPlainObject(entry)) return null;
   const source = isPlainObject(entry.contracts) ? entry.contracts : entry;
@@ -328,7 +380,10 @@ function normalizeEvmContractEntry(entry) {
     if (normalized) contracts[key] = normalized;
   }
   if (Object.keys(contracts).length === 0) return null;
-  return { contracts };
+  const startBlock = parseOptionalBlockHeight(
+    entry.startBlock ?? entry.deployBlock ?? entry.blockNumber ?? source.startBlock,
+  );
+  return { contracts, startBlock };
 }
 
 export function normalizeEvmDeployments(input) {
@@ -339,7 +394,11 @@ export function normalizeEvmDeployments(input) {
     if (!normalized) return;
     const id = Number(chainId);
     if (!Number.isSafeInteger(id) || id <= 0) return;
-    result[String(id)] = { chainId: id, contracts: normalized.contracts };
+    result[String(id)] = {
+      chainId: id,
+      contracts: normalized.contracts,
+      ...(normalized.startBlock !== null ? { startBlock: normalized.startBlock } : {}),
+    };
   };
 
   if (Array.isArray(input)) {
@@ -393,7 +452,16 @@ function loadEvmDeploymentPaths(inputPaths, repoRoot) {
       resolved = fs.existsSync(cwdCandidate) ? cwdCandidate : rootCandidate;
     }
     const parsed = JSON.parse(fs.readFileSync(resolved, "utf8"));
-    merged = { ...merged, ...normalizeEvmDeployments(parsed) };
+    const normalized = normalizeEvmDeployments(parsed);
+    for (const [chainKey, entry] of Object.entries(normalized)) {
+      if (entry.startBlock === undefined) {
+        const inferred = inferStartBlockFromBroadcast(repoRoot, chainKey, entry.contracts?.pool);
+        if (inferred !== null) {
+          entry.startBlock = inferred;
+        }
+      }
+    }
+    merged = { ...merged, ...normalized };
   }
   return merged;
 }
@@ -837,6 +905,16 @@ export function createCompanionServer(options = {}) {
       }
     } else {
       evmDeployments = { ...evmDeployments, ...normalizeEvmDeployments(input) };
+    }
+  }
+  const evmStartBlocks = normalizeKeyedMap(options.evmStartBlock ?? options.evmStartBlocks);
+  for (const [chainKey, rawStart] of Object.entries(evmStartBlocks)) {
+    const parsedStart = parseOptionalBlockHeight(rawStart);
+    if (parsedStart === null) {
+      throw new Error(`Invalid EVM startBlock for chain ${chainKey}: ${String(rawStart)}`);
+    }
+    if (evmDeployments[chainKey]) {
+      evmDeployments[chainKey] = { ...evmDeployments[chainKey], startBlock: parsedStart };
     }
   }
 
@@ -1618,17 +1696,40 @@ export function createCompanionServer(options = {}) {
   /* ---------------------------------------------------------------------- */
 
   function findSolanaClusterForProgram(programId, preferredCluster) {
-    if (preferredCluster && solanaPrograms[preferredCluster] !== undefined) {
-      if (solanaPrograms[preferredCluster] === programId) return preferredCluster;
-      if (typeof preferredCluster === "string" && !solanaPrograms[preferredCluster]) return preferredCluster;
-    }
+    const configuredClustersForProgram = Object.entries(solanaPrograms)
+      .filter(([, configuredProgram]) => configuredProgram === programId)
+      .map(([cluster]) => cluster);
+
     if (preferredCluster && typeof preferredCluster === "string") {
-      if (!solanaPrograms[preferredCluster] || solanaPrograms[preferredCluster] === programId) {
-        return preferredCluster;
+      const configuredOnPreferred = solanaPrograms[preferredCluster];
+      if (configuredOnPreferred && configuredOnPreferred !== programId) {
+        throw new CompanionHttpError(
+          400,
+          "cluster_mismatch",
+          `programId does not match configured program for Solana cluster ${preferredCluster}`,
+        );
       }
+      if (
+        configuredClustersForProgram.length > 0 &&
+        !configuredClustersForProgram.includes(preferredCluster)
+      ) {
+        throw new CompanionHttpError(
+          400,
+          "cluster_mismatch",
+          `ticket cluster ${preferredCluster} does not match configured cluster for programId`,
+        );
+      }
+      return preferredCluster;
     }
-    for (const [cluster, configuredProgram] of Object.entries(solanaPrograms)) {
-      if (configuredProgram === programId) return cluster;
+
+    if (configuredClustersForProgram.length > 0) {
+      const withRpc = configuredClustersForProgram.find((c) => Boolean(solanaRpcs[c]));
+      return withRpc ?? configuredClustersForProgram[0];
+    }
+
+    const rpcClusters = Object.keys(solanaRpcs);
+    if (Object.keys(solanaPrograms).length === 0 && rpcClusters.length === 1) {
+      return rpcClusters[0];
     }
     return null;
   }
@@ -1708,8 +1809,18 @@ export function createCompanionServer(options = {}) {
       bettor,
     } = context;
 
+    // Validate cluster/program consistency up front before indexed or live-RPC checks.
+    const resolvedCluster = findSolanaClusterForProgram(programId, preferredCluster);
+
     const indexed = indexedSolanaMarket(programId, marketAddress, preferredCluster);
     if (indexed) {
+      if (preferredCluster && indexed.cluster && preferredCluster !== indexed.cluster) {
+        throw new CompanionHttpError(
+          400,
+          "cluster_mismatch",
+          `ticket cluster ${preferredCluster} does not match indexed market cluster ${indexed.cluster}`,
+        );
+      }
       if (ticketKind === "solana-mutual-resolve") {
         if (indexed.kind !== "core") {
           throw new CompanionHttpError(400, "invalid_ticket", "mutual resolve ticket must target a BetAccount");
@@ -1790,9 +1901,24 @@ export function createCompanionServer(options = {}) {
       }
     }
 
-    const cluster = findSolanaClusterForProgram(programId, preferredCluster);
-    const client = cluster ? getSolanaClient(cluster) : null;
-    if (!client) return; // Not indexed and no RPC configured: signature-only acceptance.
+    const client = resolvedCluster ? getSolanaClient(resolvedCluster) : null;
+    if (!client) {
+      if (Object.keys(solanaRpcs).length > 0) {
+        if (preferredCluster && !solanaRpcs[preferredCluster]) {
+          throw new CompanionHttpError(
+            400,
+            "cluster_mismatch",
+            `no Solana RPC is configured for requested cluster ${preferredCluster}`,
+          );
+        }
+        throw new CompanionHttpError(
+          403,
+          "unauthorized_signer",
+          "ticket programId is not configured on this companion server",
+        );
+      }
+      return; // Not indexed and no Solana RPC configured: signature-only acceptance.
+    }
 
     const info = await fetchSolanaAccountSafe(client, marketAddress);
     if (!info || info.owner !== programId) {
@@ -2292,6 +2418,9 @@ export function createCompanionServer(options = {}) {
     ) {
       throw new CompanionHttpError(400, "invalid_ticket", "marketKey does not match signed Solana ticket target");
     }
+    if (parsedExplicit.cluster) {
+      findSolanaClusterForProgram(parsedExplicit.programId, parsedExplicit.cluster);
+    }
   }
 
   function mapInnerTicketKindAlias(innerKind, outerKind) {
@@ -2407,6 +2536,24 @@ export function createCompanionServer(options = {}) {
           throw new CompanionHttpError(400, "invalid_ticket", "marketKey must be a non-empty string (<=256 chars)");
         }
         validateExplicitMarketKey(explicitMarketKey, verified.marketKeyDefault);
+        if (
+          !EVM_TICKET_KINDS.has(ticket.ticketKind) &&
+          typeof ticket.cluster === "string" &&
+          ticket.cluster.length > 0
+        ) {
+          const parsedExplicit = parseCanonicalTicketMarketKey(explicitMarketKey);
+          if (
+            parsedExplicit.family === "solana" &&
+            parsedExplicit.cluster &&
+            parsedExplicit.cluster !== ticket.cluster
+          ) {
+            throw new CompanionHttpError(
+              400,
+              "cluster_mismatch",
+              "ticket.cluster does not match canonical marketKey cluster",
+            );
+          }
+        }
         marketKey = explicitMarketKey;
       }
       const keyAliases = [
@@ -2696,7 +2843,11 @@ export function createCompanionServer(options = {}) {
           ? prevCursor > EVM_REORG_LOOKBACK_BLOCKS
             ? prevCursor - EVM_REORG_LOOKBACK_BLOCKS
             : 0n
-          : BigInt(deployment?.startBlock ?? 0);
+          : deployment?.startBlock !== undefined
+            ? BigInt(deployment.startBlock)
+            : nextPoolId <= 1n
+              ? latestBlock
+              : 0n;
       for (let fromBlock = startBlock; fromBlock <= latestBlock; fromBlock += maxLogChunk) {
         const toBlock =
           fromBlock + maxLogChunk - 1n < latestBlock ? fromBlock + maxLogChunk - 1n : latestBlock;
@@ -2742,6 +2893,56 @@ export function createCompanionServer(options = {}) {
     const positions = [];
     const nowMs = resolveNowMs();
 
+    const isExplicitContractRevert = (error) => {
+      const code = error?.code ?? error?.rpcError?.code ?? null;
+      const msg = String(error?.message ?? "");
+      if (
+        /timeout|timed out|fetch|network|econn|enotfound|429|502|503|504|rate limit|returned 0x\b|empty/i.test(
+          msg,
+        )
+      ) {
+        return false;
+      }
+      if (code === 3) return true;
+      const errData = error?.data ?? error?.rpcError?.data;
+      if (typeof errData === "string" && errData.startsWith("0x")) return true;
+      return /execution reverted|vm exception|revert/i.test(msg);
+    };
+
+    const readOptimisticProposal = async (marketResolver, targetContract, id) => {
+      const isKnownOptimistic = Boolean(optimisticAddress && marketResolver === optimisticAddress);
+      try {
+        const rawProposal = await client.readContract({
+          address: marketResolver,
+          abi: OPTIMISTIC_BOND_RESOLVER_ABI,
+          functionName: "getProposal",
+          args: [targetContract, id],
+        });
+        return {
+          marketKind: Number(rawProposal.marketKind),
+          status: Number(rawProposal.status),
+          proposedOutcome: Number(rawProposal.proposedOutcome),
+          finalOutcome: Number(rawProposal.finalOutcome),
+          refundBothBonds: Boolean(rawProposal.refundBothBonds),
+          proposerClaimed: Boolean(rawProposal.proposerClaimed),
+          challengerClaimed: Boolean(rawProposal.challengerClaimed),
+          token: rawProposal.token,
+          proposer: rawProposal.proposer,
+          challenger: rawProposal.challenger,
+          bondAmount: BigInt(rawProposal.bondAmount).toString(),
+          observationStart: BigInt(rawProposal.observationStart).toString(),
+          proposedAt: BigInt(rawProposal.proposedAt).toString(),
+          challengeDeadline: BigInt(rawProposal.challengeDeadline).toString(),
+          resolveDeadline: BigInt(rawProposal.resolveDeadline).toString(),
+        };
+      } catch (error) {
+        if (!isKnownOptimistic && isExplicitContractRevert(error)) {
+          return null;
+        }
+        throw error;
+      }
+    };
+
     for (let id = 1n; id < nextBetId; id += 1n) {
       const marketId = id.toString();
       const bet = await client.readContract({
@@ -2764,34 +2965,8 @@ export function createCompanionServer(options = {}) {
         decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
         (optimisticAddress && resolver === optimisticAddress)
       ) {
-        try {
-          const rawProposal = await client.readContract({
-            address: optimisticAddress ?? resolver,
-            abi: OPTIMISTIC_BOND_RESOLVER_ABI,
-            functionName: "getProposal",
-            args: [coreAddress, id],
-          });
-          proposal = {
-            marketKind: Number(rawProposal.marketKind),
-            status: Number(rawProposal.status),
-            proposedOutcome: Number(rawProposal.proposedOutcome),
-            finalOutcome: Number(rawProposal.finalOutcome),
-            refundBothBonds: Boolean(rawProposal.refundBothBonds),
-            proposerClaimed: Boolean(rawProposal.proposerClaimed),
-            challengerClaimed: Boolean(rawProposal.challengerClaimed),
-            token: rawProposal.token,
-            proposer: rawProposal.proposer,
-            challenger: rawProposal.challenger,
-            bondAmount: BigInt(rawProposal.bondAmount).toString(),
-            observationStart: BigInt(rawProposal.observationStart).toString(),
-            proposedAt: BigInt(rawProposal.proposedAt).toString(),
-            challengeDeadline: BigInt(rawProposal.challengeDeadline).toString(),
-            resolveDeadline: BigInt(rawProposal.resolveDeadline).toString(),
-          };
-          proposalStatus = proposal.status;
-        } catch {
-          proposal = null;
-        }
+        proposal = await readOptimisticProposal(resolver, coreAddress, id);
+        if (proposal) proposalStatus = proposal.status;
       }
       markets.push({
         chainId,
@@ -2872,34 +3047,8 @@ export function createCompanionServer(options = {}) {
         decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
         (optimisticAddress && resolver === optimisticAddress)
       ) {
-        try {
-          const rawProposal = await client.readContract({
-            address: optimisticAddress ?? resolver,
-            abi: OPTIMISTIC_BOND_RESOLVER_ABI,
-            functionName: "getProposal",
-            args: [poolAddress, id],
-          });
-          proposal = {
-            marketKind: Number(rawProposal.marketKind),
-            status: Number(rawProposal.status),
-            proposedOutcome: Number(rawProposal.proposedOutcome),
-            finalOutcome: Number(rawProposal.finalOutcome),
-            refundBothBonds: Boolean(rawProposal.refundBothBonds),
-            proposerClaimed: Boolean(rawProposal.proposerClaimed),
-            challengerClaimed: Boolean(rawProposal.challengerClaimed),
-            token: rawProposal.token,
-            proposer: rawProposal.proposer,
-            challenger: rawProposal.challenger,
-            bondAmount: BigInt(rawProposal.bondAmount).toString(),
-            observationStart: BigInt(rawProposal.observationStart).toString(),
-            proposedAt: BigInt(rawProposal.proposedAt).toString(),
-            challengeDeadline: BigInt(rawProposal.challengeDeadline).toString(),
-            resolveDeadline: BigInt(rawProposal.resolveDeadline).toString(),
-          };
-          proposalStatus = proposal.status;
-        } catch {
-          proposal = null;
-        }
+        proposal = await readOptimisticProposal(resolver, poolAddress, id);
+        if (proposal) proposalStatus = proposal.status;
       }
 
       const numOutcomes = Number(pool.numOutcomes);
@@ -3487,8 +3636,15 @@ export function createCompanionServer(options = {}) {
   /* Portfolio / markets snapshot                                           */
   /* ---------------------------------------------------------------------- */
 
-  function evmProposalActionable(proposal, nowSec) {
-    if (!proposal) return false;
+  function evmProposalActionable(proposal, resolveDeadline, nowSec) {
+    if (!proposal) return { actionable: false };
+    if (
+      resolveDeadline !== undefined &&
+      resolveDeadline !== null &&
+      BigInt(nowSec) > BigInt(resolveDeadline)
+    ) {
+      return { actionable: false };
+    }
     const status = Number(proposal.status);
     if (status === 3) return { actionable: true, outcome: Number(proposal.finalOutcome), reason: "arbitrated" };
     if (status === 1 && BigInt(nowSec) > BigInt(proposal.challengeDeadline)) {
@@ -3638,7 +3794,12 @@ export function createCompanionServer(options = {}) {
       }
 
       if (unresolved && involved) {
-        const optimistic = evmProposalActionable(proposal, nowSec);
+        const canResolvePool =
+          row.kind !== "pool" ||
+          (now >= BigInt(row.betting_close_time ?? "0") && Number(row.active_outcomes_count ?? 0) >= 2);
+        const optimistic = canResolvePool
+          ? evmProposalActionable(proposal, row.resolve_deadline, nowSec)
+          : { actionable: false };
         if (optimistic.actionable) {
           pendingActions.push({
             family: "evm",
@@ -3777,6 +3938,33 @@ export function createCompanionServer(options = {}) {
           };
           claimablePayouts.push(bondEntry);
           pendingActions.push(bondEntry);
+        } else if (
+          proposerAddr &&
+          proposerAddr !== ZERO_EVM_ADDRESS &&
+          (Number(proposal.status) === 1 || Number(proposal.status) === 2) &&
+          !Boolean(proposal.proposerClaimed) &&
+          entitlements.proposer === 0n &&
+          BigInt(proposal.bondAmount ?? "0") > 0n &&
+          (!normalizedAccount || proposerAddr === normalizedAccount)
+        ) {
+          activePositions.push({
+            family: "evm",
+            chainId: Number(row.chain_id),
+            kind: row.kind,
+            contract: row.contract_address,
+            marketId: row.market_id,
+            marketKey,
+            account: proposerAddr,
+            role: "proposer",
+            status,
+            statusName: row.status_name,
+            proposalStatus: Number(proposal.status),
+            proposalStatusName: PROPOSAL_STATUS_NAMES[Number(proposal.status)] ?? "UNKNOWN",
+            totalStake: String(proposal.bondAmount ?? "0"),
+            bondAmount: String(proposal.bondAmount ?? "0"),
+            outcomeStakes: null,
+            claimed: false,
+          });
         }
         if (
           challengerAddr &&
@@ -3800,6 +3988,33 @@ export function createCompanionServer(options = {}) {
           };
           claimablePayouts.push(bondEntry);
           pendingActions.push(bondEntry);
+        } else if (
+          challengerAddr &&
+          challengerAddr !== ZERO_EVM_ADDRESS &&
+          Number(proposal.status) === 2 &&
+          !Boolean(proposal.challengerClaimed) &&
+          entitlements.challenger === 0n &&
+          BigInt(proposal.bondAmount ?? "0") > 0n &&
+          (!normalizedAccount || challengerAddr === normalizedAccount)
+        ) {
+          activePositions.push({
+            family: "evm",
+            chainId: Number(row.chain_id),
+            kind: row.kind,
+            contract: row.contract_address,
+            marketId: row.market_id,
+            marketKey,
+            account: challengerAddr,
+            role: "challenger",
+            status,
+            statusName: row.status_name,
+            proposalStatus: Number(proposal.status),
+            proposalStatusName: PROPOSAL_STATUS_NAMES[Number(proposal.status)] ?? "UNKNOWN",
+            totalStake: String(proposal.bondAmount ?? "0"),
+            bondAmount: String(proposal.bondAmount ?? "0"),
+            outcomeStakes: null,
+            claimed: false,
+          });
         }
       }
     }
@@ -4136,6 +4351,7 @@ export function createCompanionServer(options = {}) {
           }
           if (
             state &&
+            now <= BigInt(bet.resolve_deadline) &&
             ((state.status === "Proposed" && now > BigInt(state.challenge_deadline)) ||
               state.status === "Arbitrated")
           ) {
@@ -4247,6 +4463,9 @@ export function createCompanionServer(options = {}) {
           }
           if (
             state &&
+            now >= closeTime &&
+            Number(pool.active_outcomes_count) >= 2 &&
+            now <= resolveDeadline &&
             ((state.status === "Proposed" && now > BigInt(state.challenge_deadline)) ||
               state.status === "Arbitrated")
           ) {
@@ -4453,6 +4672,30 @@ export function createCompanionServer(options = {}) {
         };
         claimablePayouts.push(bondItem);
         pendingActions.push(bondItem);
+      } else if (
+        (state.status === "Proposed" || state.status === "Challenged") &&
+        proposerEntitlement === 0n &&
+        !Boolean(state.proposer_claimed) &&
+        bond > 0n &&
+        (!account || state.proposer === account)
+      ) {
+        activePositions.push({
+          family: "solana",
+          cluster: state.cluster,
+          programId: state.program_id,
+          kind,
+          address: state.address,
+          marketId: state.market,
+          marketKey,
+          account: state.proposer,
+          role: "proposer",
+          status: market.status,
+          proposalStatus: state.status,
+          totalStake: state.bond_amount,
+          bondAmount: state.bond_amount,
+          claimed: false,
+          lamports: state.lamports,
+        });
       }
       if (
         state.challenger !== SYSTEM_PROGRAM_ID &&
@@ -4475,6 +4718,31 @@ export function createCompanionServer(options = {}) {
         };
         claimablePayouts.push(bondItem);
         pendingActions.push(bondItem);
+      } else if (
+        state.status === "Challenged" &&
+        state.challenger !== SYSTEM_PROGRAM_ID &&
+        challengerEntitlement === 0n &&
+        !Boolean(state.challenger_claimed) &&
+        bond > 0n &&
+        (!account || state.challenger === account)
+      ) {
+        activePositions.push({
+          family: "solana",
+          cluster: state.cluster,
+          programId: state.program_id,
+          kind,
+          address: state.address,
+          marketId: state.market,
+          marketKey,
+          account: state.challenger,
+          role: "challenger",
+          status: market.status,
+          proposalStatus: state.status,
+          totalStake: state.bond_amount,
+          bondAmount: state.bond_amount,
+          claimed: false,
+          lamports: state.lamports,
+        });
       }
 
       const terminal =
@@ -4625,6 +4893,17 @@ export function createCompanionServer(options = {}) {
                 .map((r) => `${r.cluster}:${r.program_id}:${r.pool}`),
             )
           : null;
+      const solanaOptimisticParticipants =
+        participantRaw && !participantEvm
+          ? new Set(
+              db
+                .prepare(
+                  "SELECT cluster, program_id, market FROM solana_optimistic_states WHERE proposer = ? OR (challenger != ? AND challenger = ?)",
+                )
+                .all(participantRaw, SYSTEM_PROGRAM_ID, participantRaw)
+                .map((r) => `${r.cluster}:${r.program_id}:${r.market}`),
+            )
+          : null;
 
       let combinedMarkets = [...evmData.markets, ...solanaData.markets];
       if (statusFilter) {
@@ -4656,6 +4935,9 @@ export function createCompanionServer(options = {}) {
           if (m.maker === participantRaw) return true;
           if (m.taker && m.taker !== SYSTEM_PROGRAM_ID && m.taker === participantRaw) return true;
           if (m.creator === participantRaw) return true;
+          if (solanaOptimisticParticipants?.has(`${m.cluster}:${m.programId}:${m.address}`)) {
+            return true;
+          }
           return Boolean(solanaBettors?.has(`${m.cluster}:${m.programId}:${m.address}`));
         });
       }
@@ -4923,6 +5205,7 @@ function usage() {
     "  --db <path|:memory:>                SQLite database path (default: :memory:)",
     "  --evm-rpc <chainId=url>             Configure an EVM RPC (repeatable)",
     "  --evm-deployment <path>             Deployment manifest/registry JSON path (repeatable)",
+    "  --evm-start-block <chainId=block>   Initial log scan block height for an EVM chain (repeatable)",
     "  --solana-rpc <cluster=url>          Configure a Solana RPC (repeatable)",
     "  --solana-program <cluster=programId> Configure an OpenBet Solana program id (repeatable)",
     "  --poll-ms <ms>                      Indexer poll interval (default: 15000; 0 disables)",
@@ -4958,6 +5241,7 @@ export function parseCompanionCliArgs(argv) {
     maxTicketsPerMarket: envMaxTickets !== undefined ? Number(envMaxTickets) : undefined,
     evmRpc: {},
     evmDeployment: [],
+    evmStartBlock: {},
     solanaRpc: {},
     solanaProgram: {},
   };
@@ -4986,7 +5270,12 @@ export function parseCompanionCliArgs(argv) {
       i += 1;
       continue;
     }
-    if (arg === "--evm-rpc" || arg === "--solana-rpc" || arg === "--solana-program") {
+    if (
+      arg === "--evm-rpc" ||
+      arg === "--evm-start-block" ||
+      arg === "--solana-rpc" ||
+      arg === "--solana-program"
+    ) {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       const eq = value.indexOf("=");
@@ -4995,9 +5284,11 @@ export function parseCompanionCliArgs(argv) {
       const target =
         arg === "--evm-rpc"
           ? options.evmRpc
-          : arg === "--solana-rpc"
-            ? options.solanaRpc
-            : options.solanaProgram;
+          : arg === "--evm-start-block"
+            ? options.evmStartBlock
+            : arg === "--solana-rpc"
+              ? options.solanaRpc
+              : options.solanaProgram;
       target[key] = value.slice(eq + 1);
       i += 1;
       continue;

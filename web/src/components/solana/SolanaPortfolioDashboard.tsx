@@ -686,8 +686,13 @@ async function loadDirectRpcSolanaPortfolio(params: {
       const marketUnresolved = bet ? bet.status === "Locked" : pool ? pool.status === "Open" : false;
       const resolveDeadline = bet ? bet.resolveDeadline : pool ? pool.resolveDeadline : 0n;
 
+      const canResolvePool =
+        !pool || (nowSeconds >= pool.bettingCloseTime && pool.activeOutcomesCount >= 2);
+
       if (
         marketUnresolved &&
+        canResolvePool &&
+        nowSeconds <= resolveDeadline &&
         (state.status === "Arbitrated" ||
           (state.status === "Proposed" && nowSeconds > state.challengeDeadline))
       ) {
@@ -740,6 +745,25 @@ async function loadDirectRpcSolanaPortfolio(params: {
           accountType: "",
           lamports: "",
         });
+      } else if (
+        walletPublicKey === state.proposer &&
+        (state.status === "Proposed" || state.status === "Challenged") &&
+        entitlements.proposer === 0n &&
+        !state.proposerClaimed &&
+        state.bondAmount > 0n
+      ) {
+        pushUnique(activePositions, {
+          key: `position:${kind}:${program}:${state.market}:bondProposer`,
+          kind,
+          program,
+          market: state.market,
+          account: walletPublicKey,
+          status: state.status,
+          action: "ProposeOptimisticOutcome",
+          amount: state.bondAmount.toString(),
+          accountType: "optimistic_bond",
+          lamports: "",
+        });
       }
       if (
         state.challenger !== SYSTEM_PROGRAM_ID &&
@@ -769,6 +793,26 @@ async function loadDirectRpcSolanaPortfolio(params: {
           action: "ClaimOptimisticBond",
           amount: entitlements.challenger.toString(),
           accountType: "",
+          lamports: "",
+        });
+      } else if (
+        state.challenger !== SYSTEM_PROGRAM_ID &&
+        walletPublicKey === state.challenger &&
+        state.status === "Challenged" &&
+        entitlements.challenger === 0n &&
+        !state.challengerClaimed &&
+        state.bondAmount > 0n
+      ) {
+        pushUnique(activePositions, {
+          key: `position:${kind}:${program}:${state.market}:bondChallenger`,
+          kind,
+          program,
+          market: state.market,
+          account: walletPublicKey,
+          status: state.status,
+          action: "ChallengeOptimisticOutcome",
+          amount: state.bondAmount.toString(),
+          accountType: "optimistic_bond",
           lamports: "",
         });
       }

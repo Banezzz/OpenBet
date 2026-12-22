@@ -32,6 +32,7 @@ import {
   marketStorageKey,
   planEvmFundingCalls,
   publishTicketToRelay,
+  EvmBatchPendingTimeoutError,
   verifyOnChainCompatibleTypedSignature,
   verifyTermsPayload,
   waitForEvmBatchConfirmation,
@@ -54,6 +55,7 @@ import {
 } from "./Providers";
 import {
   useChainlinkFeed,
+  useContractSupportedEvmTokens,
   useCoreBet,
   useCoreClaimed,
   useTokenInfo,
@@ -246,6 +248,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     market.contract,
     market.chainId,
   );
+  const supportedTokens = useContractSupportedEvmTokens(
+    market.chainId,
+    supportedChain ? market.contract : null,
+    marketDeployment,
+  );
 
   const [cachedPayload, setCachedPayload] = useState<string | null>(null);
   const [userPayload, setUserPayload] = useState("");
@@ -289,8 +296,10 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     deadline: bigint;
   } | null>(null);
   const mutualDeadlineInit = useRef(false);
+  const acceptPendingBatchRef = useRef<string | null>(null);
 
   useEffect(() => {
+    acceptPendingBatchRef.current = null;
     setCachedPayload(null);
     setUserPayload("");
     setCustomResolverAck(false);
@@ -647,7 +656,8 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     }
   }
 
-  const weth9Address = getCanonicalWeth9Address(market.chainId, marketDeployment);
+  const weth9Address =
+    supportedTokens.weth ?? getCanonicalWeth9Address(market.chainId, marketDeployment);
   const betTokenIsWeth9 = Boolean(
     weth9Address && bet.token.toLowerCase() === weth9Address.toLowerCase(),
   );
@@ -657,6 +667,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     tokenAddress: bet.token,
     connectedAddress: connected,
     recipientAddress: claimRecipientAddress,
+    weth9Address,
     resolvedDeployment: marketDeployment,
   });
   const unwrapClaimAmount =
@@ -723,72 +734,88 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!unverifiedFeedConfirmed || !chainlinkMetadataReady) return;
     if (!tokenReady || tokenInfo.isLoading) return;
     setPendingAction("accept");
+    let activeBatchId = acceptPendingBatchRef.current;
     try {
-      const acceptData = encodeFunctionData({
-        abi: OpenBetCoreABI,
-        functionName: "acceptBet",
-        args: [market.id],
-      });
       const request = walletClient
         ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
         : undefined;
-      const fundingPlan = planEvmFundingCalls({
-        requiredStake: bet.takerStake,
-        currentAllowance: tokenInfo.allowance ?? 0n,
-        spender: market.contract,
-        useNativeEth: useNativeWrap,
-        currentWethBalance: tokenInfo.balance ?? 0n,
-        tokenAddress: bet.token,
-        weth9Address: weth9Address ?? undefined,
-        chainId: market.chainId,
-        resolvedDeployment: marketDeployment,
-      });
-      const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
-        to: call.to,
-        data: call.data,
-        ...(call.value !== undefined ? { value: call.value } : {}),
-      }));
-      const result = await executeEvmBatchOrSequential({
-        chainId: market.chainId,
-        calls: [...fundingCalls, { to: market.contract, data: acceptData }],
-        request,
-        address: connected,
-        paymasterUrl: evmPaymasterUrl,
-        sendSequentialCall: async (call) => {
-          if (
-            call.to.toLowerCase() === market.contract.toLowerCase() &&
-            call.data === acceptData
-          ) {
-            const hash = await walletClient.writeContract({
+      if (activeBatchId) {
+        await waitForEvmBatchConfirmation({
+          request,
+          batchId: activeBatchId,
+          publicClient,
+        });
+        acceptPendingBatchRef.current = null;
+      } else {
+        const acceptData = encodeFunctionData({
+          abi: OpenBetCoreABI,
+          functionName: "acceptBet",
+          args: [market.id],
+        });
+        const fundingPlan = planEvmFundingCalls({
+          requiredStake: bet.takerStake,
+          currentAllowance: tokenInfo.allowance ?? 0n,
+          spender: market.contract,
+          useNativeEth: useNativeWrap,
+          currentWethBalance: tokenInfo.balance ?? 0n,
+          tokenAddress: bet.token,
+          weth9Address: weth9Address ?? undefined,
+          chainId: market.chainId,
+          resolvedDeployment: marketDeployment,
+        });
+        const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
+          to: call.to,
+          data: call.data,
+          ...(call.value !== undefined ? { value: call.value } : {}),
+        }));
+        const result = await executeEvmBatchOrSequential({
+          chainId: market.chainId,
+          calls: [...fundingCalls, { to: market.contract, data: acceptData }],
+          request,
+          address: connected,
+          paymasterUrl: evmPaymasterUrl,
+          sendSequentialCall: async (call) => {
+            if (
+              call.to.toLowerCase() === market.contract.toLowerCase() &&
+              call.data === acceptData
+            ) {
+              const hash = await walletClient.writeContract({
+                account: connected,
+                address: market.contract,
+                abi: OpenBetCoreABI,
+                functionName: "acceptBet",
+                args: [market.id],
+              });
+              await waitForSuccessfulReceipt(publicClient, hash);
+              return hash;
+            }
+            const hash = await walletClient.sendTransaction({
               account: connected,
-              address: market.contract,
-              abi: OpenBetCoreABI,
-              functionName: "acceptBet",
-              args: [market.id],
+              to: call.to,
+              data: call.data,
+              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
             });
             await waitForSuccessfulReceipt(publicClient, hash);
             return hash;
-          }
-          const hash = await walletClient.sendTransaction({
-            account: connected,
-            to: call.to,
-            data: call.data,
-            ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
-          });
-          await waitForSuccessfulReceipt(publicClient, hash);
-          return hash;
-        },
-      });
-      if (result.mode === "eip5792") {
-        await waitForEvmBatchConfirmation({
-          request,
-          batchId: result.batchId,
-          publicClient,
+          },
         });
+        if (result.mode === "eip5792") {
+          activeBatchId = result.batchId;
+          await waitForEvmBatchConfirmation({
+            request,
+            batchId: result.batchId,
+            publicClient,
+          });
+        }
       }
       await refreshAfterTx();
       setActionSuccess(dict.core.accept.success);
     } catch (error) {
+      if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
+        acceptPendingBatchRef.current = activeBatchId;
+      } else {
+        acceptPendingBatchRef.current = null;
+      }
       setActionError(decodeOpenBetError(error, "core", dict));
     } finally {
       setPendingAction(null);
