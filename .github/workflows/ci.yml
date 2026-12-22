@@ -93,13 +93,14 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
+            ~/.cache/solana/
             solana/target/
-          key: solana-${{ runner.os }}-${{ hashFiles('solana/Cargo.lock') }}
+          key: solana-v3.1.14-${{ runner.os }}-${{ hashFiles('solana/Cargo.lock') }}
 
-      - name: Install Solana CLI v2.1.14 (Agave)
+      - name: Install Solana CLI v3.1.14 (Agave)
         run: |
           curl -fsSL -o /tmp/solana-release.tar.bz2 \
-            "https://github.com/anza-xyz/agave/releases/download/v2.1.14/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+            "https://github.com/anza-xyz/agave/releases/download/v3.1.14/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
           mkdir -p /tmp/solana-release
           tar -xjf /tmp/solana-release.tar.bz2 --strip-components=1 -C /tmp/solana-release
           echo "/tmp/solana-release/bin" >> "$GITHUB_PATH"
@@ -115,8 +116,9 @@ jobs:
 
       - name: Build SBF program (no default features)
         run: |
-          cargo build-sbf --manifest-path programs/openbet-solana/Cargo.toml --no-default-features
+          cargo build-sbf --manifest-path programs/openbet-solana/Cargo.toml --no-default-features -- --locked
           test -s target/deploy/openbet_solana.so
+          ls -la target/deploy/openbet_solana.so
 
       - name: Run tests (test-oracle feature)
         run: cargo test --locked --all-targets --features test-oracle
