@@ -7,7 +7,7 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
-import { getSupportedEvmTokens, isSupportedEvmToken } from "../config/tokens";
+import { isSupportedEvmToken } from "../config/tokens";
 import { formatTemplate } from "../i18n";
 import {
   buildMarketQuery,
@@ -30,7 +30,7 @@ import {
 import { decodeOpenBetError } from "../lib/errors";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
-import { useTokenInfo } from "./hooks";
+import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
 import {
   createInitialResolverFormState,
   parseAddressField,
@@ -179,9 +179,13 @@ export function PoolDesk() {
   );
   const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
-  const supportedTokens = getSupportedEvmTokens(activeChainId, resolvedDeployment);
+  const supportedTokens = useContractSupportedEvmTokens(
+    activeChainId,
+    poolAddress,
+    resolvedDeployment,
+  );
   const tokenSupported = tokenAddress
-    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment)
+    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment, supportedTokens)
     : true;
 
   const maxStakePerUser =

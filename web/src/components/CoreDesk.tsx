@@ -7,7 +7,7 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { getSupportedChain } from "../config/chains";
-import { getSupportedEvmTokens, isSupportedEvmToken } from "../config/tokens";
+import { isSupportedEvmToken } from "../config/tokens";
 import {
   buildMarketQuery,
   computeCoreImpliedOdds,
@@ -22,6 +22,7 @@ import {
   executeEvmBatchOrSequential,
   getCanonicalWeth9Address,
   planEvmFundingCalls,
+  waitForEvmBatchConfirmation,
   type Eip1193RequestFn,
   type PlannedEvmCall,
 } from "../lib/evm-batch";
@@ -39,7 +40,7 @@ import {
   useDeploymentOverride,
   useI18n,
 } from "./Providers";
-import { useTokenInfo } from "./hooks";
+import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
 import {
   createInitialResolverFormState,
   parseAddressField,
@@ -74,52 +75,6 @@ interface CreatedBet {
   termsHash: string;
   cid: string;
   betId: bigint;
-}
-
-async function pollEvmBatchStatus(
-  request: Eip1193RequestFn | undefined,
-  batchId: string | null,
-): Promise<void> {
-  if (!request || !batchId) return;
-  const delay = (ms: number) =>
-    new Promise<void>((resolve) => {
-      if (typeof setTimeout === "function") setTimeout(resolve, ms);
-      else resolve();
-    });
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    try {
-      const status = await request({ method: "wallet_getCallsStatus", params: [batchId] });
-      if (status && typeof status === "object") {
-        const record = status as Record<string, unknown>;
-        const rawStatus = record.status;
-        const statusText =
-          typeof rawStatus === "string"
-            ? rawStatus.toLowerCase()
-            : typeof rawStatus === "number"
-              ? String(rawStatus)
-              : "";
-        if (
-          statusText === "confirmed" ||
-          statusText === "success" ||
-          statusText === "200" ||
-          statusText === "completed"
-        ) {
-          return;
-        }
-        if (
-          statusText === "failed" ||
-          statusText === "reverted" ||
-          statusText === "500" ||
-          statusText === "400"
-        ) {
-          throw new Error("Batch failed");
-        }
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message === "Batch failed") throw error;
-    }
-    await delay(400);
-  }
 }
 
 export function CoreDesk() {
@@ -237,10 +192,15 @@ export function CoreDesk() {
   );
   const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
-  const weth9Address = getCanonicalWeth9Address(activeChainId, resolvedDeployment);
-  const supportedTokens = getSupportedEvmTokens(activeChainId, resolvedDeployment);
+  const supportedTokens = useContractSupportedEvmTokens(
+    activeChainId,
+    coreAddress,
+    resolvedDeployment,
+  );
+  const weth9Address =
+    supportedTokens.weth ?? getCanonicalWeth9Address(activeChainId, resolvedDeployment);
   const tokenSupported = tokenAddress
-    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment)
+    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment, supportedTokens)
     : true;
   const tokenIsWeth9 = Boolean(
     tokenAddress && weth9Address && tokenAddress.toLowerCase() === weth9Address.toLowerCase(),
@@ -511,22 +471,29 @@ export function CoreDesk() {
         const matching =
           logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
         if (matching) betId = matching.args.betId;
-      }
-      if (betId === null) {
-        if (result.mode === "eip5792") {
-          await pollEvmBatchStatus(request, result.batchId);
-        }
-        const rawNextId = await publicClient.readContract({
-          address: coreAddress,
-          abi: OpenBetCoreABI,
-          functionName: "nextBetId",
+      } else if (result.mode === "eip5792") {
+        const confirmed = await waitForEvmBatchConfirmation({
+          request,
+          batchId: result.batchId,
+          publicClient,
         });
-        const nextId = BigInt(rawNextId);
-        if (nextId > 0n) betId = nextId - 1n;
+        for (const receipt of confirmed.receipts) {
+          const logs = parseEventLogs({
+            abi: OpenBetCoreABI,
+            eventName: "BetCreated",
+            logs: receipt.logs as TransactionReceipt["logs"],
+          });
+          const matching = logs.find(
+            (log) => log.address.toLowerCase() === coreAddress.toLowerCase(),
+          );
+          if (matching) {
+            betId = matching.args.betId;
+            break;
+          }
+        }
       }
       if (betId === null) {
-        setError(dict.common.notFound);
-        return;
+        throw new Error("BetCreated event not found in confirmed transaction receipts");
       }
       const ref: MarketRef = {
         chainId: activeChainId,

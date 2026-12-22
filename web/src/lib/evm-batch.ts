@@ -854,6 +854,235 @@ export async function executeEvmBatchOrSequential(
   throw new Error("No wallet request or sequential transaction sender is available");
 }
 
+export interface EvmBatchReceiptLog {
+  address: Address;
+  data: Hex;
+  topics: [Hex, ...Hex[]] | [];
+}
+
+export interface EvmBatchReceipt {
+  transactionHash?: Hex;
+  blockHash?: Hex;
+  blockNumber?: Hex | bigint;
+  status?: string | number;
+  logs: EvmBatchReceiptLog[];
+}
+
+export interface WaitForEvmBatchConfirmationParams extends RequestSourceLike {
+  batchId: string | null | undefined;
+  publicClient?: {
+    getTransactionReceipt?: (args: { hash: Hex }) => Promise<{
+      transactionHash: Hex;
+      blockHash: Hex;
+      blockNumber: bigint;
+      status: "success" | "reverted";
+      logs: Array<{
+        address: Address;
+        data: Hex;
+        topics: [Hex, ...Hex[]] | [];
+      }>;
+    }>;
+  } | null;
+  pollIntervalMs?: number;
+  maxAttempts?: number;
+}
+
+export interface EvmBatchConfirmationResult {
+  status: string | number;
+  receipts: EvmBatchReceipt[];
+}
+
+function classifyCallsStatus(rawStatus: unknown): "confirmed" | "failed" | "pending" {
+  if (typeof rawStatus === "number" && Number.isFinite(rawStatus)) {
+    if (rawStatus >= 200 && rawStatus < 300) return "confirmed";
+    if (rawStatus >= 400) return "failed";
+    return "pending";
+  }
+  if (typeof rawStatus === "string") {
+    const normalized = rawStatus.trim().toLowerCase();
+    if (
+      normalized === "confirmed" ||
+      normalized === "success" ||
+      normalized === "completed" ||
+      normalized === "200"
+    ) {
+      return "confirmed";
+    }
+    if (
+      normalized === "failed" ||
+      normalized === "reverted" ||
+      normalized === "failure" ||
+      normalized === "cancelled" ||
+      normalized === "canceled" ||
+      normalized === "rejected" ||
+      /^[456]\d\d$/.test(normalized)
+    ) {
+      return "failed";
+    }
+    return "pending";
+  }
+  return "pending";
+}
+
+function isFailedSubReceiptStatus(rawStatus: unknown): boolean {
+  if (rawStatus === 0 || rawStatus === false) return true;
+  if (typeof rawStatus === "string") {
+    const normalized = rawStatus.trim().toLowerCase();
+    if (
+      normalized === "0" ||
+      normalized === "0x0" ||
+      normalized === "0x00" ||
+      normalized === "reverted" ||
+      normalized === "failed" ||
+      normalized === "failure"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeReceiptLogs(rawLogs: unknown): EvmBatchReceiptLog[] {
+  if (!Array.isArray(rawLogs)) return [];
+  const logs: EvmBatchReceiptLog[] = [];
+  for (const entry of rawLogs) {
+    if (!isRecord(entry)) continue;
+    const address =
+      typeof entry.address === "string" && isAddress(entry.address)
+        ? getAddress(entry.address)
+        : null;
+    if (!address) continue;
+    const data =
+      typeof entry.data === "string" && /^0x[0-9a-fA-F]*$/.test(entry.data)
+        ? (entry.data as Hex)
+        : ("0x" as Hex);
+    const rawTopics = Array.isArray(entry.topics) ? entry.topics : [];
+    const topics = rawTopics.filter(
+      (topic): topic is Hex => typeof topic === "string" && /^0x[0-9a-fA-F]+$/.test(topic),
+    ) as [Hex, ...Hex[]] | [];
+    logs.push({ address, data, topics });
+  }
+  return logs;
+}
+
+/**
+ * Polls EIP-5792 `wallet_getCallsStatus` until the batch reaches a terminal
+ * confirmed state (`200` / `"CONFIRMED"`) or fails closed on sub-receipt revert,
+ * terminal failure status (`>= 400` / `"FAILED"`), or timeout.
+ */
+export async function waitForEvmBatchConfirmation(
+  params: WaitForEvmBatchConfirmationParams,
+): Promise<EvmBatchConfirmationResult> {
+  const request = resolveRequestCaller(params);
+  if (!request) {
+    throw new Error("EIP-1193 request function is required to confirm EIP-5792 batch");
+  }
+  const batchId = typeof params.batchId === "string" ? params.batchId.trim() : "";
+  if (!batchId) {
+    throw new Error("EIP-5792 batchId is required to confirm batch");
+  }
+  const pollIntervalMs =
+    params.pollIntervalMs !== undefined ? Math.max(0, Math.trunc(params.pollIntervalMs)) : 400;
+  const maxAttempts =
+    params.maxAttempts !== undefined ? Math.max(1, Math.trunc(params.maxAttempts)) : 75;
+  const delay = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (ms <= 0 || typeof setTimeout !== "function") {
+        resolve();
+        return;
+      }
+      setTimeout(resolve, ms);
+    });
+
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const response = await request({
+        method: "wallet_getCallsStatus",
+        params: [batchId],
+      });
+      if (isRecord(response)) {
+        const rawReceipts = Array.isArray(response.receipts) ? response.receipts : [];
+        for (const item of rawReceipts) {
+          if (isRecord(item) && isFailedSubReceiptStatus(item.status)) {
+            throw new Error("EIP-5792 batch sub-call reverted");
+          }
+        }
+        const classification = classifyCallsStatus(response.status);
+        if (classification === "failed") {
+          throw new Error(`EIP-5792 batch failed with status ${String(response.status)}`);
+        }
+        if (classification === "confirmed") {
+          const receipts: EvmBatchReceipt[] = [];
+          for (const item of rawReceipts) {
+            if (!isRecord(item)) continue;
+            const rawHash =
+              typeof item.transactionHash === "string"
+                ? item.transactionHash
+                : typeof item.hash === "string"
+                  ? item.hash
+                  : null;
+            const transactionHash =
+              rawHash && /^0x[0-9a-fA-F]{64}$/.test(rawHash) ? (rawHash as Hex) : undefined;
+            let logs = normalizeReceiptLogs(item.logs);
+            if (
+              logs.length === 0 &&
+              transactionHash &&
+              typeof params.publicClient?.getTransactionReceipt === "function"
+            ) {
+              const fullReceipt = await params.publicClient.getTransactionReceipt({
+                hash: transactionHash,
+              });
+              if (fullReceipt.status === "reverted") {
+                throw new Error("EIP-5792 batch sub-call reverted");
+              }
+              logs = normalizeReceiptLogs(fullReceipt.logs);
+            }
+            receipts.push({
+              ...(transactionHash ? { transactionHash } : {}),
+              ...(typeof item.blockHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(item.blockHash)
+                ? { blockHash: item.blockHash as Hex }
+                : {}),
+              ...(typeof item.blockNumber === "string" || typeof item.blockNumber === "bigint"
+                ? { blockNumber: item.blockNumber as Hex | bigint }
+                : {}),
+              ...(typeof item.status === "string" || typeof item.status === "number"
+                ? { status: item.status }
+                : {}),
+              logs,
+            });
+          }
+          return {
+            status:
+              typeof response.status === "string" || typeof response.status === "number"
+                ? response.status
+                : 200,
+            receipts,
+          };
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message.startsWith("EIP-5792 batch ") || isMethodUnsupportedError(error))
+      ) {
+        throw error;
+      }
+      lastError = error;
+    }
+    if (attempt + 1 < maxAttempts) {
+      await delay(pollIntervalMs);
+    }
+  }
+
+  if (lastError instanceof Error) {
+    throw new Error(
+      `Timed out waiting for EIP-5792 batch confirmation: ${lastError.message}`,
+    );
+  }
+  throw new Error("Timed out waiting for EIP-5792 batch confirmation");
+}
+
 export interface CanUnwrapWethClaimParams {
   chainId: number;
   tokenAddress: string | null | undefined;

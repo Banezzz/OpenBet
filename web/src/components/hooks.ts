@@ -8,8 +8,50 @@ import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { IERC20MetadataABI } from "../abi/IERC20Metadata";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import type { ResolvedDeployment } from "../config/deployments";
+import {
+  getSupportedEvmTokens,
+  readOnChainSupportedEvmTokens,
+  type OnChainEvmCollateralTokens,
+  type SupportedEvmCollateralSet,
+} from "../config/tokens";
 import { sanitizeDisplayText } from "../lib/links";
 import type { ChainlinkRoundData } from "../lib/math";
+
+export function useContractSupportedEvmTokens(
+  chainId: number,
+  contract: Address | null,
+  resolvedDeployment?: ResolvedDeployment,
+): SupportedEvmCollateralSet {
+  const publicClient = usePublicClient({ chainId });
+  const [onChain, setOnChain] = useState<{
+    key: string;
+    tokens: OnChainEvmCollateralTokens;
+  } | null>(null);
+  const targetKey = contract ? `${chainId}:${contract.toLowerCase()}` : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!publicClient || !contract || !targetKey) {
+      setOnChain(null);
+      return;
+    }
+    void readOnChainSupportedEvmTokens(publicClient, contract).then((tokens) => {
+      if (cancelled) return;
+      if (tokens) {
+        setOnChain({ key: targetKey, tokens });
+      } else {
+        setOnChain((previous) => (previous?.key === targetKey ? null : previous));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [publicClient, contract, targetKey]);
+
+  const activeOnChain = onChain && onChain.key === targetKey ? onChain.tokens : null;
+  return getSupportedEvmTokens(chainId, resolvedDeployment, activeOnChain);
+}
 
 export interface TokenInfoState {
   token: Address | null;

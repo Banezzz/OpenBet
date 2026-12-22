@@ -30,6 +30,7 @@ import {
   getSupportedSolanaMints,
   isSupportedEvmToken,
   isSupportedSolanaMint,
+  readOnChainSupportedEvmTokens,
   SOLANA_USDC_DEVNET_MINT,
   SOLANA_USDC_MAINNET_MINT,
   SOLANA_USDT_DEVNET_MINT,
@@ -75,6 +76,7 @@ import {
   serializeOptimisticArbitrateTicket,
   simulatePariMutuelSlippage,
   verifyOptimisticArbitrateSignature,
+  waitForEvmBatchConfirmation,
   type OptimisticArbitrateTicket,
   type OptimisticConfig,
 } from "../lib";
@@ -1206,6 +1208,86 @@ describe("EVM WETH9 registry, funding planner, EIP-5792 batching and paymaster",
       }),
     ).toBe(false);
   });
+
+  it("confirms EIP-5792 batches across pending->confirmed receipts and fails closed on sub-receipt revert or timeout", async () => {
+    const txHash = `0x${"ab".repeat(32)}` as Hex;
+    const logTopic = `0x${"cd".repeat(32)}` as Hex;
+    let pollCount = 0;
+    const confirmed = await waitForEvmBatchConfirmation({
+      batchId: "0xbatch-confirm",
+      pollIntervalMs: 0,
+      maxAttempts: 5,
+      request: async ({ method, params }) => {
+        expect(method).toBe("wallet_getCallsStatus");
+        expect(params).toEqual(["0xbatch-confirm"]);
+        pollCount += 1;
+        if (pollCount < 3) {
+          return { status: 100, receipts: [] };
+        }
+        return {
+          status: 200,
+          receipts: [
+            {
+              transactionHash: txHash,
+              status: "0x1",
+              logs: [],
+            },
+          ],
+        };
+      },
+      publicClient: {
+        getTransactionReceipt: async ({ hash }) => {
+          expect(hash).toBe(txHash);
+          return {
+            transactionHash: txHash,
+            blockHash: `0x${"ef".repeat(32)}` as Hex,
+            blockNumber: 12n,
+            status: "success",
+            logs: [
+              {
+                address: CORE,
+                data: "0x01",
+                topics: [logTopic],
+              },
+            ],
+          };
+        },
+      },
+    });
+    expect(pollCount).toBe(3);
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.receipts).toHaveLength(1);
+    expect(confirmed.receipts[0].logs[0].address).toBe(CORE);
+    expect(confirmed.receipts[0].logs[0].topics).toEqual([logTopic]);
+
+    // Fails closed if any sub-receipt reports status 0x0 even under top-level 200.
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xbatch-revert",
+        pollIntervalMs: 0,
+        maxAttempts: 3,
+        request: async () => ({
+          status: 200,
+          receipts: [{ transactionHash: txHash, status: "0x0", logs: [] }],
+        }),
+      }),
+    ).rejects.toThrow(/sub-call reverted/);
+
+    // Fails closed on timeout when batch remains pending (status 100).
+    let timeoutPolls = 0;
+    await expect(
+      waitForEvmBatchConfirmation({
+        batchId: "0xbatch-pending",
+        pollIntervalMs: 0,
+        maxAttempts: 4,
+        request: async () => {
+          timeoutPolls += 1;
+          return { status: 100, receipts: [] };
+        },
+      }),
+    ).rejects.toThrow(/Timed out waiting for EIP-5792 batch confirmation/);
+    expect(timeoutPolls).toBe(4);
+  });
 });
 
 describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
@@ -1361,5 +1443,43 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
     expect(isSupportedSolanaMint("devnet", SOLANA_USDC_DEVNET_MINT)).toBe(true);
     expect(isSupportedSolanaMint("devnet", SOLANA_USDT_DEVNET_MINT)).toBe(true);
     expect(isSupportedSolanaMint("devnet", "11111111111111111111111111111111")).toBe(false);
+  });
+
+  it("reads dynamic on-chain {WETH, USDC, USDT} overrides from deployed contracts", async () => {
+    const customWeth = W1;
+    const customUsdc = W2;
+    const customUsdt = W3;
+    const onChain = await readOnChainSupportedEvmTokens(
+      {
+        readContract: async ({ functionName }) => {
+          if (functionName === "WETH") return customWeth;
+          if (functionName === "USDC") return customUsdc;
+          if (functionName === "USDT") return customUsdt;
+          throw new Error(`unexpected ${functionName}`);
+        },
+      },
+      CORE,
+    );
+    expect(onChain).toEqual({
+      weth: customWeth,
+      usdc: customUsdc,
+      usdt: customUsdt,
+    });
+    const dynamicSet = getSupportedEvmTokens(84532, undefined, onChain);
+    expect(dynamicSet).toEqual({
+      weth: customWeth,
+      usdc: customUsdc,
+      usdt: customUsdt,
+      isLocalMocks: false,
+    });
+    expect(isSupportedEvmToken(84532, customUsdt, undefined, onChain)).toBe(true);
+    expect(
+      isSupportedEvmToken(
+        84532,
+        "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+        undefined,
+        onChain,
+      ),
+    ).toBe(false);
   });
 });

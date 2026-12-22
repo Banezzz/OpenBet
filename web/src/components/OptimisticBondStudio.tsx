@@ -25,6 +25,7 @@ import {
   publishTicketToRelay,
   serializeOptimisticArbitrateTicket,
   verifyOptimisticArbitrateSignature,
+  waitForEvmBatchConfirmation,
   type Eip1193RequestFn,
   type OptimisticArbitrateTicket,
   type OptimisticConfig,
@@ -297,57 +298,6 @@ function computeClaimableBond(
   }
 
   return 0n;
-}
-
-function waitForBatchStatus(
-  request: Eip1193RequestFn | undefined,
-  batchId: string,
-): Promise<void> {
-  if (!request || !batchId) return Promise.resolve();
-  const delay = (ms: number) =>
-    new Promise<void>((resolve) => {
-      if (typeof setTimeout === "function") setTimeout(resolve, ms);
-      else resolve();
-    });
-  return (async () => {
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      try {
-        const status = await request({
-          method: "wallet_getCallsStatus",
-          params: [batchId],
-        });
-        if (status && typeof status === "object") {
-          const record = status as Record<string, unknown>;
-          const rawStatus = record.status;
-          const statusText =
-            typeof rawStatus === "string"
-              ? rawStatus.toLowerCase()
-              : typeof rawStatus === "number"
-                ? String(rawStatus)
-                : "";
-          if (
-            statusText === "confirmed" ||
-            statusText === "success" ||
-            statusText === "200" ||
-            statusText === "completed"
-          ) {
-            return;
-          }
-          if (
-            statusText === "failed" ||
-            statusText === "reverted" ||
-            statusText === "500" ||
-            statusText === "400"
-          ) {
-            throw new Error("Batch failed");
-          }
-        }
-      } catch (error) {
-        if (error instanceof Error && error.message === "Batch failed") throw error;
-      }
-      await delay(400);
-    }
-  })();
 }
 
 export function OptimisticBondStudio({
@@ -694,8 +644,12 @@ export function OptimisticBondStudio({
         return hash;
       },
     });
-    if (result.mode === "eip5792" && result.batchId) {
-      await waitForBatchStatus(walletRequest, result.batchId);
+    if (result.mode === "eip5792") {
+      await waitForEvmBatchConfirmation({
+        request: walletRequest,
+        batchId: result.batchId,
+        publicClient,
+      });
     }
   };
 
@@ -827,6 +781,30 @@ export function OptimisticBondStudio({
     );
     if (!authorized) {
       throw new Error(formatTemplate(dict.errors.NotAnArbiter, { signer: ticket.signer }));
+    }
+    if (optimisticConfig.forbidStakedArbiter) {
+      if (stakedArbiterSet.has(ticket.signer.toLowerCase())) {
+        throw new Error(formatTemplate(dict.errors.StakedArbiterForbidden, { signer: ticket.signer }));
+      }
+      if (typeof publicClient.readContract === "function") {
+        try {
+          const staked = Boolean(
+            await publicClient.readContract({
+              address: coreAddress,
+              abi: OpenBetCoreABI,
+              functionName: "hasStake",
+              args: [marketId, ticket.signer],
+            }),
+          );
+          if (staked) {
+            throw new Error(formatTemplate(dict.errors.StakedArbiterForbidden, { signer: ticket.signer }));
+          }
+        } catch (stakeError) {
+          if (stakeError instanceof Error && stakeError.message.includes(ticket.signer)) {
+            throw stakeError;
+          }
+        }
+      }
     }
     if (!parseSignatureHex(ticket.signature)) throw new Error("invalid-sig");
     const verification = await verifyOptimisticArbitrateSignature({

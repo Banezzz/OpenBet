@@ -12,6 +12,36 @@ export interface SupportedEvmCollateralSet {
   readonly isLocalMocks: boolean;
 }
 
+export interface OnChainEvmCollateralTokens {
+  readonly weth?: string | null;
+  readonly usdc?: string | null;
+  readonly usdt?: string | null;
+}
+
+const COLLATERAL_ALLOWLIST_ABI = [
+  {
+    type: "function",
+    name: "WETH",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "USDC",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+  {
+    type: "function",
+    name: "USDT",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+] as const;
+
 export interface SupportedSolanaCollateralSet {
   readonly sol: string;
   readonly usdc: string;
@@ -54,10 +84,64 @@ function parseNonZeroAddress(value: string | null | undefined): Address | null {
   }
 }
 
+export async function readOnChainSupportedEvmTokens(
+  publicClient: {
+    readContract: (args: {
+      address: Address;
+      abi: typeof COLLATERAL_ALLOWLIST_ABI;
+      functionName: "WETH" | "USDC" | "USDT";
+    }) => Promise<unknown>;
+  } | null | undefined,
+  contractAddress: string | null | undefined,
+): Promise<OnChainEvmCollateralTokens | null> {
+  const contract = parseNonZeroAddress(contractAddress);
+  if (!publicClient || !contract) return null;
+  try {
+    const [rawWeth, rawUsdc, rawUsdt] = await Promise.all([
+      publicClient.readContract({
+        address: contract,
+        abi: COLLATERAL_ALLOWLIST_ABI,
+        functionName: "WETH",
+      }),
+      publicClient.readContract({
+        address: contract,
+        abi: COLLATERAL_ALLOWLIST_ABI,
+        functionName: "USDC",
+      }),
+      publicClient.readContract({
+        address: contract,
+        abi: COLLATERAL_ALLOWLIST_ABI,
+        functionName: "USDT",
+      }),
+    ]);
+    return {
+      weth: typeof rawWeth === "string" ? parseNonZeroAddress(rawWeth) : null,
+      usdc: typeof rawUsdc === "string" ? parseNonZeroAddress(rawUsdc) : null,
+      usdt: typeof rawUsdt === "string" ? parseNonZeroAddress(rawUsdt) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function getSupportedEvmTokens(
   chainId: number,
   resolvedDeployment?: ResolvedDeployment,
+  onChainTokens?: OnChainEvmCollateralTokens | null,
 ): SupportedEvmCollateralSet {
+  if (onChainTokens) {
+    const weth = parseNonZeroAddress(onChainTokens.weth);
+    const usdc = parseNonZeroAddress(onChainTokens.usdc);
+    const usdt = parseNonZeroAddress(onChainTokens.usdt);
+    if (weth || usdc || usdt) {
+      return {
+        weth,
+        usdc,
+        usdt,
+        isLocalMocks: chainId === 31337,
+      };
+    }
+  }
   if (chainId === 31337) {
     return {
       weth: getCanonicalWeth9Address(chainId, resolvedDeployment),
@@ -83,10 +167,11 @@ export function isSupportedEvmToken(
   chainId: number,
   token: string | null | undefined,
   resolvedDeployment?: ResolvedDeployment,
+  onChainTokens?: OnChainEvmCollateralTokens | null,
 ): boolean {
   const normalized = parseNonZeroAddress(token);
   if (!normalized) return false;
-  const set = getSupportedEvmTokens(chainId, resolvedDeployment);
+  const set = getSupportedEvmTokens(chainId, resolvedDeployment, onChainTokens);
   if (chainId === 31337 && !set.weth && !set.usdc && !set.usdt) {
     return true;
   }

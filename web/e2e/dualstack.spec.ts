@@ -315,7 +315,7 @@ async function openDualStackContext(
   });
 
   let batchSeq = 0;
-  const batchStatuses = new Map<string, { status: number; receipts: unknown[] }>();
+  const batchStatuses = new Map<string, { status: number; receipts: unknown[]; polls: number }>();
 
   await context.exposeFunction(
     "__e2eEvmRequest",
@@ -351,34 +351,65 @@ async function openDualStackContext(
           calls?: Array<{ to: Address; data?: Hex; value?: Hex }>;
         };
         const calls = Array.isArray(bundle.calls) ? bundle.calls : [];
+        const snapRes = await fetch(options.anvilRpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "evm_snapshot", params: [] }),
+        });
+        const snapJson = (await snapRes.json()) as { result?: string };
+        const snapshotId = snapJson.result;
         const receipts: unknown[] = [];
-        for (const call of calls) {
-          const hash = await walletClient.sendTransaction({
-            account: evmAccount,
-            to: call.to,
-            data: call.data ?? "0x",
-            ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
-          });
-          const receipt = await publicClient.waitForTransactionReceipt({ hash });
-          if (receipt.status !== "success") {
-            throw new Error(`EIP-5792 sub-call reverted: ${hash}`);
+        try {
+          for (const call of calls) {
+            const hash = await walletClient.sendTransaction({
+              account: evmAccount,
+              to: call.to,
+              data: call.data ?? "0x",
+              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+            });
+            const receipt = await publicClient.waitForTransactionReceipt({ hash });
+            if (receipt.status !== "success") {
+              throw new Error(`EIP-5792 sub-call reverted: ${hash}`);
+            }
+            receipts.push({
+              transactionHash: receipt.transactionHash,
+              blockHash: receipt.blockHash,
+              blockNumber: `0x${receipt.blockNumber.toString(16)}`,
+              status: "0x1",
+              logs: receipt.logs,
+            });
           }
-          receipts.push({
-            transactionHash: receipt.transactionHash,
-            blockHash: receipt.blockHash,
-            blockNumber: `0x${receipt.blockNumber.toString(16)}`,
-            status: "0x1",
-            logs: receipt.logs,
-          });
+        } catch (error) {
+          if (snapshotId) {
+            await fetch(options.anvilRpcUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "evm_revert",
+                params: [snapshotId],
+              }),
+            }).catch(() => {});
+          }
+          throw error;
         }
         batchSeq += 1;
         const batchId = `0x${batchSeq.toString(16).padStart(64, "0")}`;
-        batchStatuses.set(batchId, { status: 200, receipts });
+        batchStatuses.set(batchId, { status: 200, receipts, polls: 0 });
         return { id: batchId };
       }
       if (method === "wallet_getCallsStatus") {
         const id = String(params[0] ?? "");
-        return batchStatuses.get(id) ?? { status: 200, receipts: [] };
+        const entry = batchStatuses.get(id);
+        if (!entry) {
+          return { status: 400, receipts: [] };
+        }
+        entry.polls += 1;
+        if (entry.polls === 1) {
+          return { status: 100, receipts: [] };
+        }
+        return { status: entry.status, receipts: entry.receipts };
       }
       if (method === "eth_sendTransaction") {
         const tx = (params[0] ?? {}) as {
@@ -641,6 +672,37 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
         airdropAndConfirm(solanaRpcUrl, SOL_ARBITER.pubkey, 25_000_000_000n),
       ]);
 
+      const backupDir = path.join(tmpDir, "workspace-backups");
+      fs.mkdirSync(backupDir, { recursive: true });
+      const snapshotPath = (targetPath: string, name: string) => {
+        const existed = fs.existsSync(targetPath);
+        const backupPath = path.join(backupDir, name);
+        if (existed) {
+          fs.cpSync(targetPath, backupPath, { recursive: true });
+        }
+        return () => {
+          fs.rmSync(targetPath, { recursive: true, force: true });
+          if (existed) {
+            fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+            fs.cpSync(backupPath, targetPath, { recursive: true });
+          }
+        };
+      };
+      const deploymentsDirExisted = fs.existsSync(path.join(REPO_ROOT, "deployments"));
+      const broadcastRootExisted = fs.existsSync(path.join(REPO_ROOT, "broadcast"));
+      const broadcastScriptDir = path.join(REPO_ROOT, "broadcast/DeployLocalDev.s.sol");
+      const broadcastScriptExisted = fs.existsSync(broadcastScriptDir);
+      const restoreSnapshots = [
+        snapshotPath(path.join(REPO_ROOT, "deployments/31337.json"), "deployments-31337.json"),
+        snapshotPath(
+          path.join(REPO_ROOT, "deployments/solana-localnet.json"),
+          "deployments-solana-localnet.json",
+        ),
+        snapshotPath(path.join(broadcastScriptDir, "31337"), "broadcast-31337"),
+        snapshotPath(path.join(WEB_ROOT, ".next"), "web-next"),
+        snapshotPath(path.join(WEB_ROOT, "out"), "web-out"),
+      ];
+
       let evmManifest: {
         contracts: E2eHarness["evmContracts"];
         samples: E2eHarness["evmMocks"];
@@ -748,15 +810,30 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
           solanaProgramId: solManifest.programId,
         };
       } finally {
-        // Immediately restore tracked deployment registries and purge build/deploy artifacts
-        // so the git working tree stays 100% clean even while browser tests execute.
+        // Restore tracked deployment registries and any pre-existing developer artifacts
+        // without deleting broadcast/build outputs from other chains or prior runs.
         fs.writeFileSync(evmRegistryPath, origEvmRegistry);
         fs.writeFileSync(solRegistryPath, origSolRegistry);
-        fs.rmSync(path.join(REPO_ROOT, "deployments/31337.json"), { force: true });
-        fs.rmSync(path.join(REPO_ROOT, "deployments/solana-localnet.json"), { force: true });
-        fs.rmSync(path.join(REPO_ROOT, "broadcast"), { recursive: true, force: true });
-        fs.rmSync(path.join(WEB_ROOT, ".next"), { recursive: true, force: true });
-        fs.rmSync(path.join(WEB_ROOT, "out"), { recursive: true, force: true });
+        for (const restore of restoreSnapshots) {
+          restore();
+        }
+        if (!broadcastScriptExisted && fs.existsSync(broadcastScriptDir)) {
+          if (fs.readdirSync(broadcastScriptDir).length === 0) {
+            fs.rmdirSync(broadcastScriptDir);
+          }
+        }
+        const broadcastRoot = path.join(REPO_ROOT, "broadcast");
+        if (!broadcastRootExisted && fs.existsSync(broadcastRoot)) {
+          if (fs.readdirSync(broadcastRoot).length === 0) {
+            fs.rmdirSync(broadcastRoot);
+          }
+        }
+        const deploymentsRoot = path.join(REPO_ROOT, "deployments");
+        if (!deploymentsDirExisted && fs.existsSync(deploymentsRoot)) {
+          if (fs.readdirSync(deploymentsRoot).length === 0) {
+            fs.rmdirSync(deploymentsRoot);
+          }
+        }
       }
     } catch (error) {
       if (staticServer) staticServer.close();
@@ -977,6 +1054,18 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       await expect(maker.page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
       await expect(maker.page.getByText("Indexer", { exact: true })).toBeVisible();
       await expect(maker.page.getByText("POOL #1")).toBeVisible();
+
+      // 9. Verify 5-language switching (EN -> 简体中文 -> EN) and theme toggle (Dark -> Light).
+      await maker.page.getByRole("banner").getByRole("button", { name: "Dark" }).click();
+      await expect(maker.page.locator("html")).toHaveClass(/dark/);
+      await maker.page.getByRole("banner").getByRole("button", { name: "Light" }).click();
+      await expect(maker.page.locator("html")).not.toHaveClass(/dark/);
+
+      const localeSelect = maker.page.getByRole("banner").locator("select").first();
+      await localeSelect.selectOption("zh-CN");
+      await expect(maker.page.getByRole("heading", { name: "资产组合" })).toBeVisible();
+      await localeSelect.selectOption("en");
+      await expect(maker.page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
     } finally {
       await maker.context.close();
       await taker.context.close();
@@ -1048,6 +1137,45 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       await fieldControl(solMaker.page, "Terms title").fill(solTermsTitle);
       await fieldControl(solMaker.page, "Outcome 1").fill("Solana Up");
       await fieldControl(solMaker.page, "Outcome 2").fill("Solana Down");
+
+      // Verify Pyth Pull Oracle Hermes v2 preview & discovery controls render cleanly before switching to OptimisticBond.
+      await solMaker.page.route("**/v2/updates/price/latest**", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            binary: {
+              encoding: "base64",
+              data: ["UE5BVQEAAAA="],
+            },
+            parsed: [
+              {
+                id: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
+                price: {
+                  price: "18525000000",
+                  conf: "12000000",
+                  expo: -8,
+                  publish_time: nowSec - 5,
+                },
+                ema_price: {
+                  price: "18510000000",
+                  conf: "11000000",
+                  expo: -8,
+                  publish_time: nowSec - 5,
+                },
+                metadata: {
+                  prev_publish_time: nowSec - 6,
+                },
+              },
+            ],
+          }),
+        }),
+      );
+      await solMaker.page.getByRole("button", { name: /Pyth/i }).click();
+      await solMaker.page.getByRole("button", { name: "SOL / USD", exact: true }).click();
+      await solMaker.page.getByRole("button", { name: "Check Hermes", exact: true }).click();
+      await expect(solMaker.page.getByText(/185\.25/)).toBeVisible();
+      await solMaker.page.unroute("**/v2/updates/price/latest**");
 
       await solMaker.page.getByRole("button", { name: /Optimistic Bond Resolver/i }).click();
       await fieldControl(solMaker.page, "Bond amount").fill("0.1");

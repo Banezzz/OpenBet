@@ -34,6 +34,7 @@ import {
   publishTicketToRelay,
   verifyOnChainCompatibleTypedSignature,
   verifyTermsPayload,
+  waitForEvmBatchConfirmation,
   type Eip1193RequestFn,
   type MultisigConfig,
   type ParsedMarketQuery,
@@ -159,52 +160,6 @@ function parseMutualResolveRelayTicket(raw: string): MutualResolveRelayTicket | 
     return { chainId, core, betId, outcome, deadline, signer, signature };
   } catch {
     return null;
-  }
-}
-
-async function pollEvmBatchStatus(
-  request: Eip1193RequestFn | undefined,
-  batchId: string | null,
-): Promise<void> {
-  if (!request || !batchId) return;
-  const delay = (ms: number) =>
-    new Promise<void>((resolve) => {
-      if (typeof setTimeout === "function") setTimeout(resolve, ms);
-      else resolve();
-    });
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    try {
-      const status = await request({ method: "wallet_getCallsStatus", params: [batchId] });
-      if (status && typeof status === "object") {
-        const record = status as Record<string, unknown>;
-        const rawStatus = record.status;
-        const statusText =
-          typeof rawStatus === "string"
-            ? rawStatus.toLowerCase()
-            : typeof rawStatus === "number"
-              ? String(rawStatus)
-              : "";
-        if (
-          statusText === "confirmed" ||
-          statusText === "success" ||
-          statusText === "200" ||
-          statusText === "completed"
-        ) {
-          return;
-        }
-        if (
-          statusText === "failed" ||
-          statusText === "reverted" ||
-          statusText === "500" ||
-          statusText === "400"
-        ) {
-          throw new Error("Batch failed");
-        }
-      }
-    } catch (error) {
-      if (error instanceof Error && error.message === "Batch failed") throw error;
-    }
-    await delay(400);
   }
 }
 
@@ -825,7 +780,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         },
       });
       if (result.mode === "eip5792") {
-        await pollEvmBatchStatus(request, result.batchId);
+        await waitForEvmBatchConfirmation({
+          request,
+          batchId: result.batchId,
+          publicClient,
+        });
       }
       await refreshAfterTx();
       setActionSuccess(dict.core.accept.success);
