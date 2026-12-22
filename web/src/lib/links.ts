@@ -12,6 +12,9 @@ import type { TranslationDictionary } from "../i18n/types";
 import { formatTemplate } from "../i18n/index";
 import { formatTokenAmount } from "./math";
 import type { ChainlinkConfig } from "./codecs";
+import { isSolanaCluster, type SolanaCluster } from "../config/solana";
+import { isBase58Signature, parseSolanaPubkey } from "../solana/base58";
+import type { PythConfig } from "../solana/codecs";
 
 export type MarketKind = "core" | "pool";
 
@@ -473,6 +476,269 @@ export function deriveChainlinkOutcomeLabels(
   }
   const target = formatTokenAmount(config.targetPrice, decimals);
   const symbol = sanitizeDisplayText(feedSymbol.trim());
+  const templates = dict.resolvers.chainlinkPrice.outcomeLabels[modeKey];
+  return {
+    outcome1: formatTemplate(templates.outcome1, { symbol, target }),
+    outcome2: formatTemplate(templates.outcome2, { symbol, target }),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Solana market deep links                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface SolanaMarketRef {
+  family: "solana";
+  cluster: SolanaCluster;
+  kind: MarketKind;
+  program: string;
+  market: string;
+}
+
+export interface SolanaMarketQueryParams {
+  cluster: SolanaCluster;
+  kind: MarketKind;
+  program: string;
+  market: string;
+  payload?: string;
+  inviteBettor?: string;
+  inviteDeadline?: bigint | string | number;
+  inviteSig?: string;
+}
+
+export interface ParsedSolanaMarketQuery extends SolanaMarketRef {
+  payload?: string;
+  inviteBettor?: string;
+  /** Deadline as an exact uint64 integer. */
+  inviteDeadline?: bigint;
+  /** 64-byte hex (`0x` + 128 hex chars) or Base58 Ed25519 signature. */
+  inviteSig?: string;
+}
+
+const MAX_UINT64 = (1n << 64n) - 1n;
+const SOLANA_INVITE_SIG_HEX = /^0x[0-9a-fA-F]{128}$/;
+
+function parseSolanaUint64(value: bigint | string | number): bigint | null {
+  try {
+    let parsed: bigint;
+    if (typeof value === "bigint") {
+      parsed = value;
+    } else if (typeof value === "number") {
+      if (!Number.isSafeInteger(value)) return null;
+      parsed = BigInt(value);
+    } else if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      parsed = BigInt(trimmed);
+    } else {
+      return null;
+    }
+    return parsed >= 0n && parsed <= MAX_UINT64 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSolanaMarketPubkey(value: string | null | undefined): string | null {
+  // Base58 is case-sensitive: preserve the exact canonical encoding and never
+  // lowercase program or market addresses.
+  return parseSolanaPubkey(value);
+}
+
+function isValidSolanaInviteSig(value: string): boolean {
+  const trimmed = value.trim();
+  return SOLANA_INVITE_SIG_HEX.test(trimmed) || isBase58Signature(trimmed);
+}
+
+/**
+ * Stable storage/cache key for a Solana market. Base58 is case-sensitive, so
+ * both the program and market pubkeys are preserved verbatim.
+ */
+export function solanaMarketStorageKey(ref: SolanaMarketRef): string {
+  return `${ref.cluster}:${ref.kind}:${ref.program}:${ref.market}`;
+}
+
+/**
+ * Builds the canonical Solana market deep-link query string:
+ * `family=solana&cluster=...&kind=...&program=...&market=...` plus optional
+ * terms payload and PoolInvite parameters.
+ */
+export function buildSolanaMarketQuery(params: SolanaMarketQueryParams): string {
+  if (!isSolanaCluster(params.cluster)) {
+    throw new RangeError("cluster must be 'mainnet-beta', 'devnet', or 'localnet'");
+  }
+  if (params.kind !== "core" && params.kind !== "pool") {
+    throw new RangeError("kind must be 'core' or 'pool'");
+  }
+  const program = parseSolanaMarketPubkey(params.program);
+  if (!program) throw new RangeError("program must be a valid non-default Base58 pubkey");
+  const market = parseSolanaMarketPubkey(params.market);
+  if (!market) throw new RangeError("market must be a valid non-default Base58 pubkey");
+
+  const search = new URLSearchParams();
+  search.set("family", "solana");
+  search.set("cluster", params.cluster);
+  search.set("kind", params.kind);
+  search.set("program", program);
+  search.set("market", market);
+
+  if (params.payload !== undefined) {
+    if (!isBase64UrlPayload(params.payload)) {
+      throw new RangeError("payload must be URL-safe base64");
+    }
+    search.set("payload", params.payload);
+  }
+  if (params.inviteBettor !== undefined) {
+    const bettor = parseSolanaMarketPubkey(params.inviteBettor);
+    if (!bettor) throw new RangeError("inviteBettor must be a valid non-default Base58 pubkey");
+    search.set("inviteBettor", bettor);
+  }
+  if (params.inviteDeadline !== undefined) {
+    const deadline = parseSolanaUint64(params.inviteDeadline);
+    if (deadline === null) throw new RangeError("inviteDeadline must be a uint64");
+    search.set("inviteDeadline", deadline.toString());
+  }
+  if (params.inviteSig !== undefined) {
+    const trimmed = params.inviteSig.trim();
+    if (!isValidSolanaInviteSig(trimmed)) {
+      throw new RangeError("inviteSig must be a 64-byte hex or Base58 Ed25519 signature");
+    }
+    search.set("inviteSig", trimmed);
+  }
+
+  return search.toString();
+}
+
+const EVM_ONLY_QUERY_KEYS = ["chain", "contract", "id"] as const;
+
+/**
+ * Parses a Solana market deep-link query. Returns null when family, cluster,
+ * program, market, or any optional field is missing or malformed so untrusted
+ * links fail closed. Exact Base58 case is always preserved.
+ */
+export function parseSolanaMarketQuery(
+  input: URLSearchParams | string,
+): ParsedSolanaMarketQuery | null {
+  let search: URLSearchParams;
+  if (typeof input === "string") {
+    search = new URLSearchParams(input.startsWith("?") ? input.slice(1) : input);
+  } else if (input instanceof URLSearchParams) {
+    search = input;
+  } else {
+    return null;
+  }
+
+  if (search.get("family") !== "solana") return null;
+  if (EVM_ONLY_QUERY_KEYS.some((key) => search.has(key))) return null;
+
+  const clusterRaw = search.get("cluster");
+  const kindRaw = search.get("kind");
+  const programRaw = search.get("program");
+  const marketRaw = search.get("market");
+  if (!clusterRaw || !kindRaw || !programRaw || !marketRaw) return null;
+  if (!isSolanaCluster(clusterRaw)) return null;
+
+  const kind: MarketKind | null = kindRaw === "core" ? "core" : kindRaw === "pool" ? "pool" : null;
+  if (!kind) return null;
+
+  const program = parseSolanaMarketPubkey(programRaw);
+  if (!program) return null;
+  const market = parseSolanaMarketPubkey(marketRaw);
+  if (!market) return null;
+
+  const parsed: ParsedSolanaMarketQuery = {
+    family: "solana",
+    cluster: clusterRaw,
+    kind,
+    program,
+    market,
+  };
+
+  const payload = search.get("payload");
+  if (payload !== null && payload !== "") {
+    if (!isBase64UrlPayload(payload)) return null;
+    parsed.payload = payload;
+  }
+
+  const inviteBettor = search.get("inviteBettor");
+  if (inviteBettor !== null && inviteBettor !== "") {
+    const bettor = parseSolanaMarketPubkey(inviteBettor);
+    if (!bettor) return null;
+    parsed.inviteBettor = bettor;
+  }
+
+  const inviteDeadline = search.get("inviteDeadline");
+  if (inviteDeadline !== null && inviteDeadline !== "") {
+    if (!/^\d+$/.test(inviteDeadline.trim())) return null;
+    const deadline = parseSolanaUint64(inviteDeadline);
+    if (deadline === null) return null;
+    parsed.inviteDeadline = deadline;
+  }
+
+  const inviteSig = search.get("inviteSig");
+  if (inviteSig !== null && inviteSig !== "") {
+    if (!isValidSolanaInviteSig(inviteSig)) return null;
+    parsed.inviteSig = inviteSig.trim();
+  }
+
+  return parsed;
+}
+
+const PYTH_MODE_KEYS = {
+  ExpiryGte: "EXPIRY_GTE",
+  ExpiryLte: "EXPIRY_LTE",
+  TouchGte: "TOUCH_GTE",
+  TouchLte: "TOUCH_LTE",
+} as const;
+
+const MAX_PYTH_FORMAT_EXPONENT = 38;
+
+/**
+ * Formats a Pyth integer price scaled by `10^expo` using pure bigint decimal
+ * arithmetic (zero floating point).
+ */
+export function formatPythPrice(targetPrice: bigint, expectedExpo: number): string {
+  if (!Number.isInteger(expectedExpo)) {
+    throw new RangeError(`Pyth expectedExpo must be an integer, got: ${String(expectedExpo)}`);
+  }
+  if (Math.abs(expectedExpo) > MAX_PYTH_FORMAT_EXPONENT) {
+    // Bounding the bigint exponent keeps extreme/untrusted on-chain exponents
+    // O(1) instead of allocating multi-megabyte powers of ten or throwing.
+    if (targetPrice === 0n) return "0";
+    return `${targetPrice.toString()}e${expectedExpo > 0 ? "+" : ""}${expectedExpo.toString()}`;
+  }
+  const negative = targetPrice < 0n;
+  const absolute = negative ? -targetPrice : targetPrice;
+  let formatted: string;
+  if (expectedExpo >= 0) {
+    formatted = (absolute * 10n ** BigInt(expectedExpo)).toString();
+  } else {
+    const decimals = -expectedExpo;
+    const scale = 10n ** BigInt(decimals);
+    const whole = absolute / scale;
+    const fraction = (absolute % scale).toString().padStart(decimals, "0").replace(/0+$/, "");
+    formatted = fraction.length > 0 ? `${whole.toString()}.${fraction}` : whole.toString();
+  }
+  return negative && formatted !== "0" ? `-${formatted}` : formatted;
+}
+
+/**
+ * Derives non-spoofable outcome 1 / outcome 2 labels from the on-chain
+ * `PythConfig`, so free-text terms outcomes can never invert GTE/LTE price
+ * direction. Callers should pass a shortened `feed_id` prefix as `feedLabel`
+ * for unverified feeds.
+ */
+export function derivePythOutcomeLabels(
+  config: PythConfig,
+  feedLabel: string,
+  dict: TranslationDictionary,
+): ChainlinkOutcomeLabels {
+  const modeKey = PYTH_MODE_KEYS[config.mode];
+  if (!modeKey) {
+    throw new RangeError(`Unsupported Pyth mode: ${String(config.mode)}`);
+  }
+  const target = formatPythPrice(config.targetPrice, config.expectedExpo);
+  const symbol = sanitizeDisplayText(feedLabel.trim());
   const templates = dict.resolvers.chainlinkPrice.outcomeLabels[modeKey];
   return {
     outcome1: formatTemplate(templates.outcome1, { symbol, target }),

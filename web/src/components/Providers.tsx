@@ -42,6 +42,10 @@ import {
   type TranslationDictionary,
 } from "../i18n";
 import { parseAddressField } from "./guards";
+import { SolanaProvider } from "./solana/SolanaProvider";
+
+export { useSolana } from "./solana/SolanaProvider";
+export type { ChainFamily } from "./solana/SolanaProvider";
 
 const transports = Object.fromEntries(
   SUPPORTED_CHAINS.map((chain) => [chain.id, http(getChainRpcUrl(chain.id))]),
@@ -751,7 +755,9 @@ export function Providers({ children }: { children: ReactNode }) {
         <DeploymentOverrideProvider>
           <I18nProvider>
             <ThemeProvider>
-              <ChainTimestampProvider>{children}</ChainTimestampProvider>
+              <SolanaProvider>
+                <ChainTimestampProvider>{children}</ChainTimestampProvider>
+              </SolanaProvider>
             </ThemeProvider>
           </I18nProvider>
         </DeploymentOverrideProvider>

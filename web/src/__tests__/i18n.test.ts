@@ -19,6 +19,8 @@ import { ja } from "../i18n/ja";
 import { ko } from "../i18n/ko";
 import { zhCN } from "../i18n/zh-CN";
 import { zhTW } from "../i18n/zh-TW";
+import { OPENBET_SOLANA_ERROR_NAMES, decodeSolanaOpenBetError } from "../solana/index";
+import { decodeSolanaOpenBetError as decodeSolanaErrorDirect } from "../solana/errors";
 
 function collectLeaves(value: unknown, prefix = ""): Map<string, string> {
   const leaves = new Map<string, string>();
@@ -110,6 +112,57 @@ describe("i18n dictionaries", () => {
         expect(errors[name].trim().length).toBeGreaterThan(0);
       }
     }
+  });
+
+  it("localizes every OpenBetSolanaError variant across all five languages", () => {
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(39);
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      for (const name of OPENBET_SOLANA_ERROR_NAMES) {
+        const message = dict.errors.solana[name];
+        expect(typeof message, `${locale} missing Solana error translation for ${name}`).toBe("string");
+        expect(message.trim().length, `${locale}:solana.${name} must not be empty`).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe("decodeSolanaOpenBetError", () => {
+  const dict = en;
+
+  it("decodes JSON-RPC InstructionError Custom payloads", () => {
+    const error = {
+      data: { err: { InstructionError: [0, { Custom: 29 }] } },
+    };
+    expect(decodeSolanaOpenBetError(error, dict)).toBe(dict.errors.solana.InsufficientSignatures);
+  });
+
+  it("decodes custom program error hex logs", () => {
+    const message = "Transaction simulation failed: Error processing Instruction 1: custom program error: 0x1d";
+    expect(decodeSolanaErrorDirect(new Error(message), dict)).toBe(
+      dict.errors.solana.InsufficientSignatures,
+    );
+    expect(decodeSolanaOpenBetError(message, dict)).toBe(
+      dict.errors.solana.InsufficientSignatures,
+    );
+  });
+
+  it("decodes InstructionError payloads inside SolanaTransactionError messages", () => {
+    const error = new Error(
+      'Solana transaction abc failed: {"InstructionError":[0,{"Custom":14}]}',
+    );
+    expect(decodeSolanaOpenBetError(error, dict)).toBe(dict.errors.solana.CasStakeMismatch);
+  });
+
+  it("decodes nested cause chains and falls back for unknown errors", () => {
+    const nested = new Error("outer", {
+      cause: new Error("Program failed: custom program error: 0x23"),
+    });
+    expect(decodeSolanaOpenBetError(nested, dict)).toBe(dict.errors.solana.InvalidPythAccount);
+
+    expect(decodeSolanaOpenBetError(new Error("boom"), dict)).toBe(
+      formatTemplate(dict.errors.UnknownErrorWithDetail, { message: "boom" }),
+    );
+    expect(decodeSolanaOpenBetError(null, dict)).toBe(dict.errors.UnknownError);
   });
 });
 

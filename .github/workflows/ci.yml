@@ -70,3 +70,58 @@ jobs:
           npm run build
           rm -rf .next out
           NEXT_PUBLIC_BASE_PATH=/OpenBet npm run build
+
+  solana:
+    name: Solana Program Format, Lint, SBF Build & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: solana
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo & Solana build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cache/solana/
+            solana/target/
+          key: solana-v3.1.14-${{ runner.os }}-${{ hashFiles('solana/Cargo.lock') }}
+
+      - name: Install Solana CLI v3.1.14 (Agave)
+        run: |
+          curl -fsSL -o /tmp/solana-release.tar.bz2 \
+            "https://github.com/anza-xyz/agave/releases/download/v3.1.14/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          mkdir -p /tmp/solana-release
+          tar -xjf /tmp/solana-release.tar.bz2 --strip-components=1 -C /tmp/solana-release
+          echo "/tmp/solana-release/bin" >> "$GITHUB_PATH"
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Clippy (test-oracle feature)
+        run: cargo clippy --locked --all-targets --features test-oracle -- -D warnings
+
+      - name: Build SBF program (no default features)
+        run: |
+          cargo build-sbf --manifest-path programs/openbet-solana/Cargo.toml --no-default-features -- --locked
+          test -s target/deploy/openbet_solana.so
+          ls -la target/deploy/openbet_solana.so
+
+      - name: Run tests (test-oracle feature)
+        run: cargo test --locked --all-targets --features test-oracle
+
+      - name: Run tests (default features)
+        run: cargo test --locked --all-targets

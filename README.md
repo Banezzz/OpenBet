@@ -1,12 +1,15 @@
 # OpenBet v1
 
-OpenBet v1 is an adminless, non-upgradeable, zero-external-protocol-dependency prediction and peer-to-peer wagering settlement protocol. It uses a **dual-core escrow + shared pluggable resolvers** architecture:
+OpenBet v1 is an adminless, non-upgradeable, zero-external-protocol-dependency prediction and peer-to-peer wagering settlement protocol. It ships as a **Dual-Stack** system with one shared protocol model on two execution environments:
 
-- **`OpenBetCore`**: 1v1 fixed-odds escrow supporting asymmetric stakes, designated-taker or open-link bets, off-chain mutual resolution, timeout void, and pull-payment claims.
-- **`OpenBetPool`**: multi-party pari-mutuel pool supporting 2 to 32 mutually exclusive outcomes, optional per-user stake caps, optional EIP-712 invite-gated entry, single-sided void, automatic empty-winner void downgrade, timeout void, and pull-payment claims.
-- **Shared resolvers (`IResolver`)**: stateless verification contracts. v1 ships `SocialMultisigResolver` (M-of-N off-chain multisig) and `ChainlinkPriceResolver` (European expiry anchoring and American touch claims).
+- **EVM (`src/`, Foundry)**: Solidity contracts with a **dual-core escrow + shared pluggable resolvers** architecture.
+  - **`OpenBetCore`**: 1v1 fixed-odds escrow supporting asymmetric stakes, designated-taker or open-link bets, off-chain mutual resolution, timeout void, and pull-payment claims.
+  - **`OpenBetPool`**: multi-party pari-mutuel pool supporting 2 to 32 mutually exclusive outcomes, optional per-user stake caps, optional EIP-712 invite-gated entry, single-sided void, automatic empty-winner void downgrade, timeout void, and pull-payment claims.
+  - **Shared resolvers (`IResolver`)**: stateless verification contracts. v1 ships `SocialMultisigResolver` (M-of-N off-chain multisig) and `ChainlinkPriceResolver` (European expiry anchoring and American touch claims).
+- **Native Solana (`solana/`, `openbet-solana`)**: a Rust program preserving the same adminless 1v1 Core and multi-outcome Pool state machines on Solana. It enforces a **Classic SPL** Token boundary (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`), supports **Ed25519 M-of-N** resolution with inline witnesses and frozen `WitnessSet`/`VoteTally` accounts, and resolves price markets against Pyth `PriceUpdateV2` accounts. The full on-chain specification lives in [`solana/SPEC.md`](./solana/SPEC.md).
+- **Minimalist Monochrome Web App (`web/`)**: a 5-language static-export Next.js application with an `[ EVM | SOLANA ]` chain-family switcher, EIP-712 and Ed25519 off-chain studios, and a Solana market explorer.
 
-Both cores can share the same resolver instances; every resolver is stateless and all resolution parameters are supplied per market via `resolverData` and per claim via `proof`.
+Both EVM cores can share the same resolver instances; every resolver is stateless and all resolution parameters are supplied per market via `resolverData` and per claim via `proof`.
 
 ## Repository Layout
 
@@ -31,6 +34,30 @@ test/mocks/
 ├── MockFeeOnTransferERC20.sol
 ├── MockResolver.sol
 └── MockSequencerUptimeFeed.sol
+solana/
+├── Cargo.toml
+├── Cargo.lock
+├── SPEC.md
+├── golden-vectors.json
+├── programs/openbet-solana/
+│   ├── Cargo.toml
+│   └── src/
+│       ├── ed25519.rs
+│       ├── error.rs
+│       ├── instruction.rs
+│       ├── lib.rs
+│       ├── pda.rs
+│       ├── processor.rs
+│       ├── pyth.rs
+│       ├── state.rs
+│       └── token_utils.rs
+└── scripts/deploy-solana.sh
+web/
+├── src/components/          # Header, Providers, MarketExplorer, solana/SolanaProvider, solana/SolanaMarketExplorer
+├── src/solana/              # Pure-TypeScript Base58, PDA, Borsh, Ed25519, JSON-RPC, injected wallets
+├── src/config/solana.ts     # Cluster-aware Solana deployment resolution
+├── src/config/solana-deployments.json
+└── scripts/sync-solana-deployment.mjs
 ```
 
 ## Contracts
@@ -95,6 +122,17 @@ Stateless Chainlink resolver with a minimal local `AggregatorV3Interface`. The c
   - `isTouchClaim == true`: may be submitted after `observationStart` (early settlement allowed); round must be valid and `updatedAt` in `[ctx.observationStart, ctx.expiry]` (`RoundOutsideWindow`); if the touch condition is met returns `1`, else `TouchConditionNotMet`. `TOUCH_GTE` touches when `answer >= targetPrice`; `TOUCH_LTE` touches when `answer <= targetPrice`.
   - `isTouchClaim == false` (no-touch claim): requires `block.timestamp >= ctx.expiry` (`ExpiryNotReached`) and `block.timestamp >= uint256(ctx.expiry) + uint256(touchChallengeWindow)` (`TouchChallengeWindowActive`), then returns `2`. The challenge window prevents a "no" side from front-running a real touch proof at expiry.
 
+## Native Solana Program (`solana/`)
+
+`solana/programs/openbet-solana` (`openbet-solana`) is a native Rust program that mirrors the EVM protocol invariants without admin keys, pause switches, protocol fees, or emergency withdrawals. See [`solana/SPEC.md`](./solana/SPEC.md) for PDA seeds, Borsh account layouts, instruction tags, and error codes.
+
+- **Adminless & immutable**: mainnet deployments must be finalized (`ProgramData.upgrade_authority_address == None`). The web app inspects the live `BPFLoaderUpgradeable` `ProgramData` account and flags any active upgrade authority.
+- **Classic SPL Token boundary**: all mints, source accounts, PDA vaults, and claim recipients must be owned by the **Classic SPL** Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`); Token-2022 accounts are rejected. Every deposit uses `TransferChecked` with an exact vault balance-delta check, and every payout is pull-based (`CancelBet`, `ClaimBet`, `ClaimPool`) to any initialized Classic SPL token account of the market mint.
+- **1v1 Core + Pool PDAs**: `BetAccount` (`OBBET1v1`), `PoolAccount` (`OBPOOLv1`), `PoolPositionAccount` (`OBPOS1v1`), and per-market vaults are derived deterministically from seeds; fixed-width headers allow efficient `getProgramAccounts` explorer slices.
+- **Ed25519 M-of-N resolution**: inline witness lists (1 to 16) and reusable frozen `WitnessSet` accounts (1 to 32) fit within Solana's `1232`-byte packet limit. Multi-transaction and smart-wallet voting uses `VoteTally` accounts with `seen_mask` deduplication, combining direct transaction signers with `Ed25519SigVerify` precompile proofs. Off-chain `MutualResolve`, `PoolInvite`, and `WitnessVote` messages are canonical printable UTF-8 envelopes bound to the program id, market PDA, and creation slot.
+- **Pyth `PriceUpdateV2` resolution**: `PythPriceResolver` validates the trusted Pyth receiver program, the `PriceUpdateV2` discriminator, feed id, expected exponent, confidence, staleness, and `publish_time` for `ExpiryGte`, `ExpiryLte`, `TouchGte`, and `TouchLte` modes.
+- **Rust ↔ TypeScript parity**: `solana/golden-vectors.json` pins discriminators, PDAs, account encodings, and canonical messages for the pure-TypeScript SDK in `web/src/solana/` (no `@solana/web3.js` dependency).
+
 ## EIP-712 Typed Data Schemas
 
 All signing contracts inherit OpenZeppelin `EIP712`, binding `chainId` and `verifyingContract` (the contract's own address). Each exposes `DOMAIN_SEPARATOR()`, the `*_TYPEHASH` constant, and a `hash...(...)` helper returning the ready-to-sign EIP-712 digest.
@@ -140,6 +178,27 @@ forge build --sizes
 forge test -vvv
 ```
 
+The Solana program uses Rust `stable` with `rustfmt` and `clippy`, plus the Agave v2.1.14 SBF toolchain:
+
+```bash
+cd solana
+
+# Format check
+cargo fmt --all -- --check
+
+# Lint both default and test-oracle feature sets
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --features test-oracle -- -D warnings
+
+# Build the deployable SBF artifact (test-oracle MUST stay disabled)
+cargo build-sbf --manifest-path programs/openbet-solana/Cargo.toml --no-default-features
+test -s target/deploy/openbet_solana.so
+
+# Run host tests under both feature sets
+cargo test --locked --all-targets --features test-oracle
+cargo test --locked --all-targets
+```
+
 When working in an offline environment, pass `--offline` to Foundry commands and optionally redirect build artifacts outside the repository:
 
 ```bash
@@ -149,16 +208,22 @@ forge test --offline -vvv --out "$TMPDIR/ob-out" --cache-path "$TMPDIR/ob-cache"
 
 ## Deployment & Web Frontend (`web/`)
 
-See [DEPLOYMENT.md](./DEPLOYMENT.md) for the complete end-to-end contract deployment and frontend integration runbook (Local Anvil full-stack setup, L2 mainnet/testnet deployment with official Chainlink Sequencer Uptime Feeds, receipt-verified manifest sync, and static export hosting).
+See [DEPLOYMENT.md](./DEPLOYMENT.md) for the complete end-to-end deployment and frontend integration runbook covering **both stacks**: the EVM Foundry deployment flow (Local Anvil full-stack setup, L2 mainnet/testnet deployment with official Chainlink Sequencer Uptime Feeds, receipt-verified manifest sync, and static export hosting) and the Solana deployment flow (local `solana-test-validator`, cluster-isolated deploy keys, finalized mainnet programs, receipt-verified manifest sync, and the dual-stack frontend configuration hierarchy).
 
-- **Foundry Deployment Scripts**:
+- **Foundry Deployment Scripts (EVM)**:
   - `script/DeployOpenBet.s.sol`: Deploys `OpenBetCore`, `OpenBetPool`, `SocialMultisigResolver`, and `ChainlinkPriceResolver` with chain-aware L2 Sequencer Uptime Feed resolution and live preflight checks.
   - `script/DeployLocalDev.s.sol`: One-command local Anvil playground deploying the 4 OpenBet contracts plus mintable 6-decimal `mUSDC`, 18-decimal `mWETH`, and a programmable `ETH / USD` `AggregatorV3Interface` price feed.
   - `web/scripts/sync-deployment.mjs`: Extracts confirmed (`status == 0x1`) contract addresses from Foundry `broadcast/` receipts into `deployments/<chainId>.json` and merges them non-destructively into `web/src/config/deployments.json`.
-- **Minimalist Monochrome Web Application (`web/`)**:
-  - Built with Next.js (`output: "export"` static SPA), TypeScript, `wagmi` / `viem`, and Tailwind CSS.
+- **Solana Deployment Scripts (Native Solana)**:
+  - `solana/scripts/deploy-solana.sh`: Builds with `cargo build-sbf --manifest-path solana/programs/openbet-solana/Cargo.toml --no-default-features`, deploys with cluster-isolated keypairs, verifies the on-chain program account, and writes a confirmed receipt.
+  - `web/scripts/sync-solana-deployment.mjs`: Validates receipts, refuses unfinalized `mainnet-beta` programs, writes `deployments/solana-<cluster>.json`, and merges the cluster entry into `web/src/config/solana-deployments.json`.
+- **Minimalist Monochrome 5-Language `[ EVM | SOLANA ]` Web Application (`web/`)**:
+  - Built with Next.js (`output: "export"` static SPA), TypeScript, `wagmi` / `viem`, and Tailwind CSS, with a dependency-free pure-TypeScript Solana SDK in `web/src/solana/`.
   - Supports **Light / Dark / System** monochrome themes and instant **5-language switching** (`简体中文`, `繁體中文`, `English`, `日本語`, `한국어`).
-  - Covers 1v1 `OpenBetCore` and multi-outcome `OpenBetPool` creation, EIP-712 off-chain studios (`MutualResolve`, `PoolInvite`, core-agnostic `WitnessVote` with ERC-6492 unwrapping and anti-DoS staked-witness filtering), `uint80` `bigint` Chainlink round search, non-spoofable Chainlink outcome labels, and pull-payment `claim`.
+  - Header features an `[ EVM | SOLANA ]` chain-family switcher with family-preserving navigation, EVM chain/timestamp/wallet controls, Solana cluster selector, Solana Clock badge, injected Solana wallet menu (Phantom, Solflare, Backpack, generic), and live program override/missing/upgradeable banners.
+  - Settings modal keeps EVM contract overrides and `LocalDevERC20` / `LocalDevAggregatorV3` faucets alongside validated Base58 Solana program overrides and live `programImmutability` inspection.
+  - `web/src/components/solana/SolanaMarketExplorer.tsx` lists recent Core and Pool markets by `getProgramAccounts` header slice (sorted by slot/creation time), opens markets by Base58 PDA, and surfaces RPC failures with an explicit retry state.
+  - EVM flows cover 1v1 `OpenBetCore` and multi-outcome `OpenBetPool` creation, EIP-712 off-chain studios (`MutualResolve`, `PoolInvite`, core-agnostic `WitnessVote` with ERC-6492 unwrapping and anti-DoS staked-witness filtering), `uint80` `bigint` Chainlink round search, non-spoofable Chainlink outcome labels, and pull-payment `claim`.
 
 ```bash
 cd web

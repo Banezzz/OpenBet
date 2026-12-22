@@ -18,3 +18,9 @@ web/next-env.d.ts
 !web/.env.example
 .DS_Store
 *.log
+
+# Solana build artifacts, test ledgers, sync locks & deploy keypairs
+solana/target/
+solana/test-ledger/
+**/.sync-solana-deployment.lock
+**/*-keypair.json
