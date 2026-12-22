@@ -6,10 +6,12 @@ import type { Address, PublicClient } from "viem";
 import { useAccount, usePublicClient } from "wagmi";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { decodeOptimisticConfig } from "../lib/codecs";
 import { buildMarketQuery } from "../lib/links";
+import { computeOrderFillerPayout, computeOrderMakerPayout } from "../lib/math";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { parseAddressField, shortenAddress } from "./guards";
 import {
@@ -17,6 +19,7 @@ import {
   useRuntimeEndpoints,
   type TrackedEvmMarketRef,
 } from "./runtime-settings";
+import { LiveSyncBadge, useCompanionLiveSync } from "./shared";
 import {
   Card,
   InlineAlert,
@@ -27,7 +30,7 @@ import {
 } from "./ui";
 
 type PortfolioSource = "indexer" | "direct-rpc";
-type PortfolioKind = "core" | "pool";
+type PortfolioKind = "core" | "pool" | "order";
 
 interface EvmPortfolioItem {
   readonly key: string;
@@ -59,6 +62,7 @@ const SCAN_WINDOW_SIZE = 25n;
 const ZERO_ADDRESS_LOWER = "0x0000000000000000000000000000000000000000";
 const CORE_STATUS_NAMES = ["NONE", "OPEN", "LOCKED", "CANCELLED", "RESOLVED"] as const;
 const POOL_STATUS_NAMES = ["NONE", "OPEN", "RESOLVED"] as const;
+const ORDER_STATUS_NAMES = ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const;
 const PROPOSAL_STATUS_NAMES = ["NONE", "PROPOSED", "CHALLENGED", "ARBITRATED"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -99,7 +103,7 @@ function normalizeCompanionItem(
   if (rawChainId !== undefined && rawChainId !== null && Number(rawChainId) !== chainId) {
     return null;
   }
-  const kind = raw.kind === "core" || raw.kind === "pool" ? raw.kind : null;
+  const kind = raw.kind === "core" || raw.kind === "pool" || raw.kind === "order" ? raw.kind : null;
   if (!kind) return null;
   const contract = typeof raw.contract === "string" ? parseAddressField(raw.contract) : null;
   if (!contract) return null;
@@ -249,6 +253,25 @@ interface PoolRecord {
   readonly finalOutcome: number;
   readonly status: number;
   readonly totalPool: bigint;
+}
+
+interface OrderRecord {
+  readonly maker: string;
+  readonly token: string;
+  readonly resolver: string;
+  readonly resolverData: `0x${string}`;
+  readonly totalMakerStake: bigint;
+  readonly totalTakerStake: bigint;
+  readonly filledTakerStake: bigint;
+  readonly matchedMakerStake: bigint;
+  readonly minFillAmount: bigint;
+  readonly maxFillPerUser: bigint;
+  readonly fillCloseTime: bigint;
+  readonly expiry: bigint;
+  readonly resolveDeadline: bigint;
+  readonly status: number;
+  readonly finalOutcome: number;
+  readonly unmatchedWithdrawn: boolean;
 }
 
 interface ProposalRecord {
@@ -494,6 +517,7 @@ async function readPoolPayout(params: {
 interface EvmPortfolioContracts {
   readonly core: Address;
   readonly pool: Address;
+  readonly order?: Address;
   readonly optimisticBondResolver?: Address;
 }
 
@@ -544,6 +568,20 @@ async function loadDirectRpcPortfolio(params: {
   } catch {
     nextPoolId = 0n;
   }
+  let nextOrderId = 0n;
+  if (contracts.order) {
+    try {
+      nextOrderId = readBigInt(
+        await publicClient.readContract({
+          address: contracts.order,
+          abi: OpenBetOrderABI,
+          functionName: "nextOrderId",
+        }),
+      );
+    } catch {
+      nextOrderId = 0n;
+    }
+  }
 
   const coreIds = mergeIds(
     latestIds(nextBetId),
@@ -553,6 +591,12 @@ async function loadDirectRpcPortfolio(params: {
     latestIds(nextPoolId),
     trackedIdsForKind(tracked, chainId, "pool", contracts.pool),
   );
+  const orderIds = contracts.order
+    ? mergeIds(
+        latestIds(nextOrderId),
+        trackedIdsForKind(tracked, chainId, "order", contracts.order),
+      )
+    : [];
 
   const loadCoreBets = await Promise.all(
     coreIds.map(async (id) => {
@@ -613,6 +657,45 @@ async function loadDirectRpcPortfolio(params: {
       }
     }),
   );
+
+  const orderContract = contracts.order;
+  const loadOrders = orderContract
+    ? await Promise.all(
+        orderIds.map(async (id) => {
+          try {
+            const raw = await publicClient.readContract({
+              address: orderContract,
+              abi: OpenBetOrderABI,
+              functionName: "getOrder",
+              args: [id],
+            });
+            const order: OrderRecord = {
+              maker: String(raw.maker),
+              token: String(raw.token),
+              resolver: String(raw.resolver),
+              resolverData: (typeof raw.resolverData === "string" && raw.resolverData.startsWith("0x")
+                ? raw.resolverData
+                : "0x") as `0x${string}`,
+              totalMakerStake: readBigInt(raw.totalMakerStake),
+              totalTakerStake: readBigInt(raw.totalTakerStake),
+              filledTakerStake: readBigInt(raw.filledTakerStake),
+              matchedMakerStake: readBigInt(raw.matchedMakerStake),
+              minFillAmount: readBigInt(raw.minFillAmount),
+              maxFillPerUser: readBigInt(raw.maxFillPerUser),
+              fillCloseTime: readBigInt(raw.fillCloseTime),
+              expiry: readBigInt(raw.expiry),
+              resolveDeadline: readBigInt(raw.resolveDeadline),
+              status: Number(raw.status),
+              finalOutcome: Number(raw.finalOutcome),
+              unmatchedWithdrawn: Boolean(raw.unmatchedWithdrawn),
+            };
+            return { id, order };
+          } catch {
+            return null;
+          }
+        }),
+      )
+    : [];
 
   for (const entry of loadCoreBets) {
     if (!entry) continue;
@@ -853,6 +936,174 @@ async function loadDirectRpcPortfolio(params: {
     }
   }
 
+  for (const entry of loadOrders) {
+    if (!entry) continue;
+    const { id, order } = entry;
+    if (order.status === 0) continue;
+    const statusName = ORDER_STATUS_NAMES[order.status] ?? "UNKNOWN";
+    const isOpen = order.status === 1;
+    const isResolved = order.status === 3;
+    const makerLower = order.maker.toLowerCase();
+    const isMaker = accountLower !== null && accountLower === makerLower;
+    let userFill = 0n;
+    let userMatchedMaker = 0n;
+    let userClaimed = false;
+    if (account && contracts.order) {
+      try {
+        const [fillRaw, matchedRaw, claimedRaw] = await Promise.all([
+          publicClient.readContract({
+            address: contracts.order,
+            abi: OpenBetOrderABI,
+            functionName: "userFill",
+            args: [id, account],
+          }),
+          publicClient.readContract({
+            address: contracts.order,
+            abi: OpenBetOrderABI,
+            functionName: "userMatchedMaker",
+            args: [id, account],
+          }),
+          publicClient.readContract({
+            address: contracts.order,
+            abi: OpenBetOrderABI,
+            functionName: "claimed",
+            args: [id, account],
+          }),
+        ]);
+        userFill = readBigInt(fillRaw);
+        userMatchedMaker = readBigInt(matchedRaw);
+        userClaimed = Boolean(claimedRaw);
+      } catch {
+        userFill = 0n;
+        userMatchedMaker = 0n;
+        userClaimed = false;
+      }
+    }
+
+    if (account && contracts.order && isOpen && (isMaker || userFill > 0n)) {
+      activePositions.push({
+        key: `position:order:${id.toString()}`,
+        kind: "order",
+        contract: contracts.order,
+        marketId: id.toString(),
+        status: statusName,
+        action: "",
+        amount: isMaker ? order.totalMakerStake.toString() : userFill.toString(),
+        reason: "",
+      });
+    }
+
+    if (contracts.order && isOpen) {
+      if (nowSeconds > order.resolveDeadline) {
+        pendingActions.push({
+          key: `action:order:${id.toString()}:timeoutVoid`,
+          kind: "order",
+          contract: contracts.order,
+          marketId: id.toString(),
+          status: statusName,
+          action: "triggerTimeoutVoid",
+          amount: "",
+          reason: "resolve_deadline_passed",
+        });
+      } else if (nowSeconds >= order.fillCloseTime && order.filledTakerStake === 0n) {
+        pendingActions.push({
+          key: `action:order:${id.toString()}:voidUnmatched`,
+          kind: "order",
+          contract: contracts.order,
+          marketId: id.toString(),
+          status: statusName,
+          action: "voidUnmatchedOrder",
+          amount: "",
+          reason: "unmatched_order",
+        });
+      }
+      const unmatchedMakerStake = order.totalMakerStake - order.matchedMakerStake;
+      if (
+        account &&
+        isMaker &&
+        order.filledTakerStake > 0n &&
+        !order.unmatchedWithdrawn &&
+        unmatchedMakerStake > 0n &&
+        (nowSeconds >= order.fillCloseTime || order.filledTakerStake === order.totalTakerStake)
+      ) {
+        pendingActions.push({
+          key: `action:order:${id.toString()}:withdrawUnmatched`,
+          kind: "order",
+          contract: contracts.order,
+          marketId: id.toString(),
+          status: statusName,
+          action: "withdrawUnmatched",
+          amount: unmatchedMakerStake.toString(),
+          reason: "",
+        });
+      }
+    }
+
+    if (account && contracts.order && isResolved && !userClaimed) {
+      let payout = 0n;
+      try {
+        if (isMaker) {
+          payout = computeOrderMakerPayout({
+            totalMakerStake: order.totalMakerStake,
+            matchedMakerStake: order.matchedMakerStake,
+            filledTakerStake: order.filledTakerStake,
+            finalOutcome: order.finalOutcome,
+            unmatchedWithdrawn: order.unmatchedWithdrawn,
+          }).totalPayout;
+        } else {
+          payout = computeOrderFillerPayout({
+            userFill,
+            userMatchedMaker,
+            finalOutcome: order.finalOutcome,
+          });
+        }
+      } catch {
+        payout = 0n;
+      }
+      if (payout > 0n) {
+        claimablePayouts.push({
+          key: `payout:order:${id.toString()}`,
+          kind: "order",
+          contract: contracts.order,
+          marketId: id.toString(),
+          status: statusName,
+          action: "claim",
+          amount: payout.toString(),
+          reason: "",
+        });
+      }
+    }
+
+    const orderResolverAddr = parseAddressField(order.resolver);
+    if (
+      contracts.order &&
+      orderResolverAddr &&
+      isOptimisticMarketResolver(order.resolver, order.resolverData, optimisticResolver)
+    ) {
+      const proposal = await readProposalRecord(
+        publicClient,
+        orderResolverAddr,
+        contracts.order,
+        id,
+      );
+      collectOptimisticDuties({
+        proposal,
+        kind: "order",
+        contract: contracts.order,
+        marketId: id,
+        marketUnresolved: isOpen,
+        canResolveMarket:
+          nowSeconds >= order.fillCloseTime && order.filledTakerStake > 0n,
+        resolveDeadline: order.resolveDeadline,
+        accountLower,
+        nowSeconds,
+        activePositions,
+        pendingActions,
+        claimablePayouts,
+      });
+    }
+  }
+
   return {
     activePositions,
     pendingActions,
@@ -880,8 +1131,16 @@ export function PortfolioDashboard() {
   const contracts = resolvedDeployment?.contracts ?? null;
   const coreAddress = contracts?.core ?? null;
   const poolAddress = contracts?.pool ?? null;
+  const orderAddress = contracts?.order ?? null;
   const optimisticAddress = contracts?.optimisticBondResolver ?? null;
   const clockReady = chainNow !== null;
+
+  const { syncStatus } = useCompanionLiveSync({
+    companionUrl,
+    family: "evm",
+    chainId: activeChainId,
+    onUpdate: () => setRefreshKey((value) => value + 1),
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -914,6 +1173,7 @@ export function PortfolioDashboard() {
             contracts: {
               core: coreAddress,
               pool: poolAddress,
+              ...(orderAddress ? { order: orderAddress } : {}),
               ...(optimisticAddress ? { optimisticBondResolver: optimisticAddress } : {}),
             },
             account: address ?? null,
@@ -950,6 +1210,7 @@ export function PortfolioDashboard() {
     companionUrl,
     coreAddress,
     poolAddress,
+    orderAddress,
     optimisticAddress,
     publicClient,
     refreshKey,
@@ -977,10 +1238,12 @@ export function PortfolioDashboard() {
     const upper = raw.toUpperCase();
     const coreStatuses = dict.core.status as Record<string, string>;
     const poolStatuses = dict.pool.status as Record<string, string>;
+    const orderStatuses = dict.order.status as Record<string, string>;
     const proposalStatuses = dict.resolvers.optimisticBond.status as Record<string, string>;
     if (proposalStatuses[upper]) return proposalStatuses[upper];
     if (item.kind === "core" && coreStatuses[upper]) return coreStatuses[upper];
     if (item.kind === "pool" && poolStatuses[upper]) return poolStatuses[upper];
+    if (item.kind === "order" && orderStatuses[upper]) return orderStatuses[upper];
     return raw;
   };
 
@@ -994,13 +1257,28 @@ export function PortfolioDashboard() {
     ) {
       return item.kind === "core"
         ? dict.core.timeoutVoid.action
-        : dict.pool.timeoutVoid.action;
+        : item.kind === "pool"
+          ? dict.pool.timeoutVoid.action
+          : dict.order.timeoutVoidAction;
     }
     if (action === "voidUnmatchedPool" || action === "VoidUnmatchedPool") {
       return dict.pool.voidUnmatched.action;
     }
+    if (action === "voidUnmatchedOrder" || action === "VoidUnmatchedOrder") {
+      return dict.order.voidUnmatchedAction;
+    }
+    if (action === "withdrawUnmatched") {
+      return dict.order.withdrawUnmatchedAction;
+    }
+    if (action === "cancelOrder") {
+      return dict.order.cancelAction;
+    }
     if (action === "resolve" || action === "ResolveBet" || action === "ResolvePool") {
-      return item.kind === "core" ? dict.core.resolve.action : dict.pool.resolve.action;
+      return item.kind === "core"
+        ? dict.core.resolve.action
+        : item.kind === "pool"
+          ? dict.pool.resolve.action
+          : dict.order.resolveAction;
     }
     if (action === "acceptBet" || action === "AcceptBet") {
       return dict.core.accept.action;
@@ -1012,7 +1290,11 @@ export function PortfolioDashboard() {
       action === "ClaimBet" ||
       action === "ClaimPool"
     ) {
-      return item.kind === "core" ? dict.core.claim.action : dict.pool.claim.action;
+      return item.kind === "core"
+        ? dict.core.claim.action
+        : item.kind === "pool"
+          ? dict.pool.claim.action
+          : dict.order.claimAction;
     }
     return action;
   };
@@ -1036,7 +1318,7 @@ export function PortfolioDashboard() {
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono-tabular text-sm font-semibold">
-                      {`${item.kind === "core" ? "CORE" : "POOL"} #${item.marketId}`}
+                      {`${item.kind === "core" ? "CORE" : item.kind === "pool" ? "POOL" : "ORDER"} #${item.marketId}`}
                     </span>
                     {status ? <StatusPill>{status}</StatusPill> : null}
                     {action ? <span className="text-xs">{action}</span> : null}
@@ -1067,6 +1349,7 @@ export function PortfolioDashboard() {
           <p className="mt-1 text-sm text-[var(--muted)]">{dict.portfolio.subtitle}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <LiveSyncBadge status={syncStatus} />
           <StatusPill>
             {source === "indexer"
               ? dict.portfolio.sourceIndexer

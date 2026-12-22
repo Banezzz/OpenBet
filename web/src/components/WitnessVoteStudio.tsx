@@ -6,6 +6,7 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 import type { Address } from "viem";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
 import { formatTemplate } from "../i18n";
@@ -43,9 +44,9 @@ import {
 } from "./ui";
 
 export interface WitnessVoteStudioProps {
-  kind: "core" | "pool";
+  kind: "core" | "pool" | "order";
   chainId: number;
-  /** OpenBetCore for 1v1 bets, OpenBetPool for pools. */
+  /** OpenBetCore for 1v1 bets, OpenBetPool for pools, OpenBetOrder for orders. */
   coreAddress: Address;
   resolverAddress: Address;
   marketId: bigint;
@@ -224,12 +225,19 @@ export function WitnessVoteStudio({
                     functionName: "hasStake",
                     args: [marketId, signer],
                   })
-                : await publicClient.readContract({
-                    address: coreAddress,
-                    abi: OpenBetPoolABI,
-                    functionName: "hasStake",
-                    args: [marketId, signer],
-                  });
+                : kind === "pool"
+                  ? await publicClient.readContract({
+                      address: coreAddress,
+                      abi: OpenBetPoolABI,
+                      functionName: "hasStake",
+                      args: [marketId, signer],
+                    })
+                  : await publicClient.readContract({
+                      address: coreAddress,
+                      abi: OpenBetOrderABI,
+                      functionName: "hasStake",
+                      args: [marketId, signer],
+                    });
             next[signer.toLowerCase()] = Boolean(staked);
           } catch {
             // Fail closed: an RPC failure must never let a staked witness slip
@@ -581,13 +589,21 @@ export function WitnessVoteStudio({
               functionName: "resolve",
               args: [marketId, encodedProof],
             })
-          : await walletClient.writeContract({
-              account: address,
-              address: coreAddress,
-              abi: OpenBetPoolABI,
-              functionName: "resolve",
-              args: [marketId, encodedProof],
-            });
+          : kind === "pool"
+            ? await walletClient.writeContract({
+                account: address,
+                address: coreAddress,
+                abi: OpenBetPoolABI,
+                functionName: "resolve",
+                args: [marketId, encodedProof],
+              })
+            : await walletClient.writeContract({
+                account: address,
+                address: coreAddress,
+                abi: OpenBetOrderABI,
+                functionName: "resolve",
+                args: [marketId, encodedProof],
+              });
       await waitForSuccessfulReceipt(publicClient, hash);
       await refreshChainTimestamp();
       setTxSuccess(true);
@@ -878,7 +894,7 @@ export function WitnessVoteStudio({
           {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
           {txSuccess ? (
             <InlineAlert tone="plain">
-              {kind === "core" ? dict.core.resolve.success : dict.pool.resolve.success}
+              {kind === "core" ? dict.core.resolve.success : kind === "pool" ? dict.pool.resolve.success : dict.order.resolveSuccess}
             </InlineAlert>
           ) : null}
         </div>

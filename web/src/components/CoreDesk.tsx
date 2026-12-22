@@ -10,6 +10,8 @@ import { getSupportedChain } from "../config/chains";
 import { isSupportedEvmToken } from "../config/tokens";
 import {
   buildMarketQuery,
+  buildNativeRouterEthDepositCall,
+  buildNativeRouterPermitDepositCall,
   computeCoreImpliedOdds,
   encodeTermsPayload,
   formatTokenAmount,
@@ -57,6 +59,13 @@ import {
   type ResolverResolution,
 } from "./guards";
 import { waitForSuccessfulReceipt } from "./tx";
+import { ShareLinkCard } from "./shared";
+import {
+  checkNativeRouterBinding,
+  getPermitDeadline,
+  sendPlannedCall,
+  signEip2612Permit,
+} from "./shared/native-router";
 import { ResolverConfigForm } from "./ResolverConfigForm";
 import {
   buildShareUrl,
@@ -522,91 +531,170 @@ export function CoreDesk() {
           preNextBetId = 1n;
         }
 
-        const fundingPlan = planEvmFundingCalls({
-          requiredStake: makerStake,
-          currentAllowance: tokenInfo.allowance ?? 0n,
-          spender: coreAddress,
-          useNativeEth: useNativeWrap,
-          currentWethBalance: tokenInfo.balance ?? 0n,
-          tokenAddress,
-          weth9Address: weth9Address ?? undefined,
-          chainId: activeChainId,
-          resolvedDeployment,
-        });
-        const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
-          to: call.to,
-          data: call.data,
-          ...(call.value !== undefined ? { value: call.value } : {}),
-        }));
-        const receiptBox: { receipt: TransactionReceipt | null } = { receipt: null };
-        const result = await executeEvmBatchOrSequential({
-          chainId: activeChainId,
-          calls: [...fundingCalls, { to: coreAddress, data: createBetData }],
-          request,
-          address: connected,
-          paymasterUrl: evmPaymasterUrl,
-          sendSequentialCall: async (call) => {
-            if (
-              call.to.toLowerCase() === coreAddress.toLowerCase() &&
-              call.data === createBetData
-            ) {
-              const hash = await walletClient.writeContract({
-                account: connected,
-                address: coreAddress,
-                abi: OpenBetCoreABI,
-                functionName: "createBet",
-                args: [createBetParams],
-              });
-              receiptBox.receipt = await waitForSuccessfulReceipt(publicClient, hash);
-              return hash;
-            }
-            const hash = await walletClient.sendTransaction({
-              account: connected,
-              to: call.to,
-              data: call.data,
-              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
-            });
-            await waitForSuccessfulReceipt(publicClient, hash);
-            return hash;
-          },
-        });
-        batchMode = result.mode;
-        paymasterUsed = result.paymasterUsed;
-
-        // Publish to Companion only AFTER wallet acceptance and only when autoPublishTerms is enabled.
-        if (companionUrl && autoPublishTerms) {
-          void publishTermsToCompanion({
-            companionUrl,
-            payload: activeTerms.payload,
-            termsHash: activeTerms.termsHash,
-          }).catch(() => {
-            // Companion publishing is best-effort; the deep link remains authoritative.
+        const nativeRouterAddress = resolvedDeployment.contracts?.nativeRouter ?? null;
+        const routerBound = nativeRouterAddress
+          ? await checkNativeRouterBinding({
+              publicClient,
+              routerAddress: nativeRouterAddress,
+              weth9Address,
+              targetKind: "core",
+              targetAddress: coreAddress,
+            })
+          : false;
+        let routerReceipt: TransactionReceipt | null = null;
+        let routerUsed = false;
+        if (useNativeWrap && nativeRouterAddress && routerBound) {
+          const call = buildNativeRouterEthDepositCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "createBetWithEth",
+            params: createBetParams,
           });
+          routerReceipt = await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routerUsed = true;
+        } else if (
+          !useNativeWrap &&
+          nativeRouterAddress &&
+          routerBound &&
+          tokenInfo.allowance !== null &&
+          tokenInfo.allowance < makerStake
+        ) {
+          const permit = await signEip2612Permit({
+            publicClient,
+            walletClient,
+            chainId: activeChainId,
+            tokenAddress,
+            owner: connected,
+            spender: nativeRouterAddress,
+            value: makerStake,
+            deadline: getPermitDeadline(chainNow),
+          });
+          if (permit) {
+            const call = buildNativeRouterPermitDepositCall({
+              routerAddress: nativeRouterAddress,
+              entrypoint: "createBetWithPermit",
+              params: createBetParams,
+              permit,
+            });
+            routerReceipt = await sendPlannedCall({
+              walletClient,
+              publicClient,
+              account: connected,
+              call,
+            });
+            routerUsed = true;
+          }
         }
 
-        if (receiptBox.receipt) {
+        if (routerUsed && routerReceipt) {
+          if (companionUrl && autoPublishTerms) {
+            void publishTermsToCompanion({
+              companionUrl,
+              payload: activeTerms.payload,
+              termsHash: activeTerms.termsHash,
+            }).catch(() => {
+              // Companion publishing is best-effort; the deep link remains authoritative.
+            });
+          }
           const logs = parseEventLogs({
             abi: OpenBetCoreABI,
             eventName: "BetCreated",
-            logs: receiptBox.receipt.logs,
+            logs: routerReceipt.logs,
           });
           const matching =
             logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
           if (matching) betId = matching.args.betId;
-        } else if (result.mode === "eip5792" && result.batchId) {
-          activeBatchId = result.batchId;
-          const confirmed = await waitForEvmBatchConfirmation({
-            request,
-            batchId: result.batchId,
-            publicClient,
-            requireReceipts: true,
+        } else {
+          const fundingPlan = planEvmFundingCalls({
+            requiredStake: makerStake,
+            currentAllowance: tokenInfo.allowance ?? 0n,
+            spender: coreAddress,
+            useNativeEth: useNativeWrap,
+            currentWethBalance: tokenInfo.balance ?? 0n,
+            tokenAddress,
+            weth9Address: weth9Address ?? undefined,
+            chainId: activeChainId,
+            resolvedDeployment,
           });
-          betId = await extractBetIdFromReceipts(confirmed.receipts, preNextBetId);
-          if (betId === null) {
-            throw new EvmBatchPendingTimeoutError(
-              result.batchId,
-              new Error("BetCreated event not yet available in confirmed batch receipts"),
-            );
+          const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
+            to: call.to,
+            data: call.data,
+            ...(call.value !== undefined ? { value: call.value } : {}),
+          }));
+          const receiptBox: { receipt: TransactionReceipt | null } = { receipt: null };
+          const result = await executeEvmBatchOrSequential({
+            chainId: activeChainId,
+            calls: [...fundingCalls, { to: coreAddress, data: createBetData }],
+            request,
+            address: connected,
+            paymasterUrl: evmPaymasterUrl,
+            sendSequentialCall: async (call) => {
+              if (
+                call.to.toLowerCase() === coreAddress.toLowerCase() &&
+                call.data === createBetData
+              ) {
+                const hash = await walletClient.writeContract({
+                  account: connected,
+                  address: coreAddress,
+                  abi: OpenBetCoreABI,
+                  functionName: "createBet",
+                  args: [createBetParams],
+                });
+                receiptBox.receipt = await waitForSuccessfulReceipt(publicClient, hash);
+                return hash;
+              }
+              const hash = await walletClient.sendTransaction({
+                account: connected,
+                to: call.to,
+                data: call.data,
+                ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+              });
+              await waitForSuccessfulReceipt(publicClient, hash);
+              return hash;
+            },
+          });
+          batchMode = result.mode;
+          paymasterUsed = result.paymasterUsed;
+
+          // Publish to Companion only AFTER wallet acceptance and only when autoPublishTerms is enabled.
+          if (companionUrl && autoPublishTerms) {
+            void publishTermsToCompanion({
+              companionUrl,
+              payload: activeTerms.payload,
+              termsHash: activeTerms.termsHash,
+            }).catch(() => {
+              // Companion publishing is best-effort; the deep link remains authoritative.
+            });
+          }
+
+          if (receiptBox.receipt) {
+            const logs = parseEventLogs({
+              abi: OpenBetCoreABI,
+              eventName: "BetCreated",
+              logs: receiptBox.receipt.logs,
+            });
+            const matching =
+              logs.find((log) => log.address.toLowerCase() === coreAddress.toLowerCase()) ?? logs[0];
+            if (matching) betId = matching.args.betId;
+          } else if (result.mode === "eip5792" && result.batchId) {
+            activeBatchId = result.batchId;
+            const confirmed = await waitForEvmBatchConfirmation({
+              request,
+              batchId: result.batchId,
+              publicClient,
+              requireReceipts: true,
+            });
+            betId = await extractBetIdFromReceipts(confirmed.receipts, preNextBetId);
+            if (betId === null) {
+              throw new EvmBatchPendingTimeoutError(
+                result.batchId,
+                new Error("BetCreated event not yet available in confirmed batch receipts"),
+              );
+            }
           }
         }
       }
@@ -1079,21 +1167,13 @@ export function CoreDesk() {
                 ) : null}
               </div>
             ) : null}
-            <div className="space-y-1">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.nav.joinByLink}
-              </p>
-              <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                {shareUrl}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <CopyButton value={shareUrl} label={dict.common.copy} className={PRIMARY_BUTTON_CLASS} />
-                <CopyButton
-                  value={created.payload}
-                  label={dict.terms.copyPayload}
-                  className={SECONDARY_BUTTON_CLASS}
-                />
-              </div>
+            <ShareLinkCard query={created.query} companionUrl={companionUrl} syncStatus="disabled" />
+            <div className="flex flex-wrap gap-2">
+              <CopyButton
+                value={created.payload}
+                label={dict.terms.copyPayload}
+                className={SECONDARY_BUTTON_CLASS}
+              />
             </div>
           </div>
         </Card>

@@ -17,7 +17,11 @@ import {
 import { formatTemplate } from "../i18n";
 import {
   buildEvmTicketMarketKey,
+  buildMarketQuery,
   buildMutualResolveTypedData,
+  buildNativeRouterEthDepositCall,
+  buildNativeRouterEthUnwrapCall,
+  buildNativeRouterPermitDepositCall,
   canUnwrapWethClaim,
   decodeChainlinkConfig,
   decodeMultisigConfig,
@@ -30,6 +34,7 @@ import {
   hashMutualResolveTypedData,
   inspectAndUnwrapSignature,
   marketStorageKey,
+  PRICE_MODE,
   planEvmFundingCalls,
   publishTicketToRelay,
   EvmBatchPendingTimeoutError,
@@ -74,6 +79,20 @@ import {
   timestampToDateTimeLocal,
 } from "./guards";
 import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import {
+  ChallengeCountdownBanner,
+  ShareLinkCard,
+  TermsVerificationCard,
+  buildEvmLiveMarketKey,
+  useCompanionLiveSync,
+} from "./shared";
+import {
+  checkNativeRouterBinding,
+  getPermitDeadline,
+  sendPlannedCall,
+  signEip2612Permit,
+  useNativeRouterBinding,
+} from "./shared/native-router";
 import { ChainlinkProofStudio } from "./ChainlinkProofStudio";
 import { OptimisticBondStudio } from "./OptimisticBondStudio";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
@@ -296,6 +315,35 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     outcome: number;
     deadline: bigint;
   } | null>(null);
+  const [unwrapNativeEth, setUnwrapNativeEth] = useState(false);
+  const weth9Address =
+    supportedTokens.weth ?? getCanonicalWeth9Address(market.chainId, marketDeployment);
+  const nativeRouterAddress = marketDeployment.contracts?.nativeRouter ?? null;
+  const nativeRouterVerified = useNativeRouterBinding({
+    publicClient,
+    routerAddress: nativeRouterAddress,
+    weth9Address,
+    targetKind: "core",
+    targetAddress: market.contract,
+  });
+  const { syncStatus } = useCompanionLiveSync({
+    companionUrl,
+    marketKey: buildEvmLiveMarketKey({
+      chainId: market.chainId,
+      kind: "core",
+      contract: market.contract,
+      id: market.id,
+    }),
+    termsHash: bet?.termsHash,
+    family: "evm",
+    chainId: market.chainId,
+    onUpdate: () => {
+      refreshBet();
+      refreshClaimed();
+      tokenInfo.refresh();
+      void refreshChainTimestamp();
+    },
+  });
   const mutualDeadlineInit = useRef(false);
   const acceptPendingBatchRef = useRef<{
     batchId: string;
@@ -439,14 +487,6 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     userPayload,
   });
 
-  const termsStatusLabel =
-    termsVerification.status === "verified"
-      ? dict.terms.verificationStates.verified
-      : termsVerification.status === "mismatch"
-        ? dict.terms.verificationStates.mismatch
-        : termsVerification.status === "uncommitted"
-          ? dict.terms.verificationStates.uncommitted
-          : dict.terms.verificationStates.missingPayload;
   const termsStatusDescription =
     termsVerification.status === "verified"
       ? dict.terms.verificationDescriptions.verified
@@ -671,8 +711,6 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     }
   }
 
-  const weth9Address =
-    supportedTokens.weth ?? getCanonicalWeth9Address(market.chainId, marketDeployment);
   const betTokenIsWeth9 = Boolean(
     weth9Address && bet.token.toLowerCase() === weth9Address.toLowerCase(),
   );
@@ -723,14 +761,41 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (writeBlocked) return;
     setPendingAction("cancel");
     try {
-      const hash = await walletClient.writeContract({
-        account: connected,
-        address: market.contract,
-        abi: OpenBetCoreABI,
-        functionName: "cancelBet",
-        args: [market.id, cancelRecipientAddress],
-      });
-      await waitForSuccessfulReceipt(publicClient, hash);
+      let routed = false;
+      if (unwrapNativeEth && betTokenIsWeth9 && nativeRouterAddress) {
+        const routerBound = await checkNativeRouterBinding({
+          publicClient,
+          routerAddress: nativeRouterAddress,
+          weth9Address,
+          targetKind: "core",
+          targetAddress: market.contract,
+        });
+        if (routerBound) {
+          const call = buildNativeRouterEthUnwrapCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "cancelBetWithEth",
+            betId: market.id,
+            recipient: cancelRecipientAddress,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        }
+      }
+      if (!routed) {
+        const hash = await walletClient.writeContract({
+          account: connected,
+          address: market.contract,
+          abi: OpenBetCoreABI,
+          functionName: "cancelBet",
+          args: [market.id, cancelRecipientAddress],
+        });
+        await waitForSuccessfulReceipt(publicClient, hash);
+      }
       await refreshAfterTx();
       setActionSuccess(dict.core.cancel.success);
     } catch (error) {
@@ -773,61 +838,120 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           requireReceipts: true,
         });
       } else {
-        const fundingPlan = planEvmFundingCalls({
-          requiredStake: bet.takerStake,
-          currentAllowance: tokenInfo.allowance ?? 0n,
-          spender: market.contract,
-          useNativeEth: useNativeWrap,
-          currentWethBalance: tokenInfo.balance ?? 0n,
-          tokenAddress: bet.token,
-          weth9Address: weth9Address ?? undefined,
-          chainId: market.chainId,
-          resolvedDeployment: marketDeployment,
-        });
-        const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
-          to: call.to,
-          data: call.data,
-          ...(call.value !== undefined ? { value: call.value } : {}),
-        }));
-        const result = await executeEvmBatchOrSequential({
-          chainId: market.chainId,
-          calls: [...fundingCalls, { to: market.contract, data: acceptData }],
-          request,
-          address: connected,
-          paymasterUrl: evmPaymasterUrl,
-          sendSequentialCall: async (call) => {
-            if (
-              call.to.toLowerCase() === market.contract.toLowerCase() &&
-              call.data === acceptData
-            ) {
-              const hash = await walletClient.writeContract({
+        const routerBound = nativeRouterAddress
+          ? await checkNativeRouterBinding({
+              publicClient,
+              routerAddress: nativeRouterAddress,
+              weth9Address,
+              targetKind: "core",
+              targetAddress: market.contract,
+            })
+          : false;
+        let routed = false;
+        if (useNativeWrap && nativeRouterAddress && routerBound) {
+          const call = buildNativeRouterEthDepositCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "acceptBetWithEth",
+            betId: market.id,
+            value: bet.takerStake,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        } else if (
+          !useNativeWrap &&
+          nativeRouterAddress &&
+          routerBound &&
+          tokenInfo.allowance !== null &&
+          tokenInfo.allowance < bet.takerStake
+        ) {
+          const permit = await signEip2612Permit({
+            publicClient,
+            walletClient,
+            chainId: market.chainId,
+            tokenAddress: bet.token,
+            owner: connected,
+            spender: nativeRouterAddress,
+            value: bet.takerStake,
+            deadline: getPermitDeadline(chainNow),
+          });
+          if (permit) {
+            const call = buildNativeRouterPermitDepositCall({
+              routerAddress: nativeRouterAddress,
+              entrypoint: "acceptBetWithPermit",
+              betId: market.id,
+              permit,
+            });
+            await sendPlannedCall({
+              walletClient,
+              publicClient,
+              account: connected,
+              call,
+            });
+            routed = true;
+          }
+        }
+        if (!routed) {
+          const fundingPlan = planEvmFundingCalls({
+            requiredStake: bet.takerStake,
+            currentAllowance: tokenInfo.allowance ?? 0n,
+            spender: market.contract,
+            useNativeEth: useNativeWrap,
+            currentWethBalance: tokenInfo.balance ?? 0n,
+            tokenAddress: bet.token,
+            weth9Address: weth9Address ?? undefined,
+            chainId: market.chainId,
+            resolvedDeployment: marketDeployment,
+          });
+          const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
+            to: call.to,
+            data: call.data,
+            ...(call.value !== undefined ? { value: call.value } : {}),
+          }));
+          const result = await executeEvmBatchOrSequential({
+            chainId: market.chainId,
+            calls: [...fundingCalls, { to: market.contract, data: acceptData }],
+            request,
+            address: connected,
+            paymasterUrl: evmPaymasterUrl,
+            sendSequentialCall: async (call) => {
+              if (
+                call.to.toLowerCase() === market.contract.toLowerCase() &&
+                call.data === acceptData
+              ) {
+                const hash = await walletClient.writeContract({
+                  account: connected,
+                  address: market.contract,
+                  abi: OpenBetCoreABI,
+                  functionName: "acceptBet",
+                  args: [market.id],
+                });
+                await waitForSuccessfulReceipt(publicClient, hash);
+                return hash;
+              }
+              const hash = await walletClient.sendTransaction({
                 account: connected,
-                address: market.contract,
-                abi: OpenBetCoreABI,
-                functionName: "acceptBet",
-                args: [market.id],
+                to: call.to,
+                data: call.data,
+                ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
               });
               await waitForSuccessfulReceipt(publicClient, hash);
               return hash;
-            }
-            const hash = await walletClient.sendTransaction({
-              account: connected,
-              to: call.to,
-              data: call.data,
-              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
-            });
-            await waitForSuccessfulReceipt(publicClient, hash);
-            return hash;
-          },
-        });
-        if (result.mode === "eip5792") {
-          activeBatchId = result.batchId;
-          await waitForEvmBatchConfirmation({
-            request,
-            batchId: result.batchId,
-            publicClient,
-            requireReceipts: true,
+            },
           });
+          if (result.mode === "eip5792") {
+            activeBatchId = result.batchId;
+            await waitForEvmBatchConfirmation({
+              request,
+              batchId: result.batchId,
+              publicClient,
+              requireReceipts: true,
+            });
+          }
         }
       }
       acceptPendingBatchRef.current = null;
@@ -1130,14 +1254,41 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (writeBlocked) return;
     setPendingAction("claim");
     try {
-      const hash = await walletClient.writeContract({
-        account: connected,
-        address: market.contract,
-        abi: OpenBetCoreABI,
-        functionName: "claim",
-        args: [market.id, claimRecipientAddress],
-      });
-      await waitForSuccessfulReceipt(publicClient, hash);
+      let routed = false;
+      if (unwrapNativeEth && betTokenIsWeth9 && nativeRouterAddress) {
+        const routerBound = await checkNativeRouterBinding({
+          publicClient,
+          routerAddress: nativeRouterAddress,
+          weth9Address,
+          targetKind: "core",
+          targetAddress: market.contract,
+        });
+        if (routerBound) {
+          const call = buildNativeRouterEthUnwrapCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "claimBetWithEth",
+            betId: market.id,
+            recipient: claimRecipientAddress,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        }
+      }
+      if (!routed) {
+        const hash = await walletClient.writeContract({
+          account: connected,
+          address: market.contract,
+          abi: OpenBetCoreABI,
+          functionName: "claim",
+          args: [market.id, claimRecipientAddress],
+        });
+        await waitForSuccessfulReceipt(publicClient, hash);
+      }
       await refreshAfterTx();
       setActionSuccess(dict.core.claim.success);
     } catch (error) {
@@ -1211,6 +1362,38 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     dict.core.outcomeLabels.MAKER_WINS,
     dict.core.outcomeLabels.TAKER_WINS,
   ];
+
+  let canonicalQuery = "";
+  try {
+    canonicalQuery = buildMarketQuery({
+      chainId: market.chainId,
+      kind: market.kind,
+      contract: market.contract,
+      id: market.id,
+      ...(effectivePayload ? { payload: effectivePayload } : {}),
+      ...(market.cid ? { cid: market.cid } : {}),
+    });
+  } catch {
+    try {
+      canonicalQuery = buildMarketQuery({
+        chainId: market.chainId,
+        kind: market.kind,
+        contract: market.contract,
+        id: market.id,
+      });
+    } catch {
+      canonicalQuery = "";
+    }
+  }
+
+  const touchWindowActive = Boolean(
+    chainlinkConfig &&
+      (chainlinkConfig.mode === PRICE_MODE.TOUCH_GTE ||
+        chainlinkConfig.mode === PRICE_MODE.TOUCH_LTE) &&
+      chainNow !== null &&
+      chainNow >= bet.expiry &&
+      chainNow < bet.expiry + chainlinkConfig.touchChallengeWindow,
+  );
 
   return (
     <div className="space-y-6">
@@ -1324,106 +1507,41 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         </Card>
       ) : null}
 
-      <Card
-        title={dict.terms.title}
-        badge={
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusPill>{termsStatusLabel}</StatusPill>
-            {termsVerification.status === "verified" && termsRecoverySource === "cache" ? (
-              <StatusPill>{dict.v11.termsRecoveredFromCache}</StatusPill>
-            ) : termsVerification.status === "verified" &&
-              termsRecoverySource === "companion" ? (
-              <StatusPill>{dict.v11.termsRecoveredFromCompanion}</StatusPill>
-            ) : termsVerification.status === "verified" &&
-              termsRecoverySource === "ipfs" ? (
-              <StatusPill>{dict.v11.termsRecoveredFromIpfs}</StatusPill>
-            ) : null}
-          </div>
-        }
-      >
-        <div className="space-y-3">
-          <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
-          {showPayloadInput ? (
-            <Field label={dict.terms.payloadLabel}>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={userPayload}
-                  onChange={(event) => setUserPayload(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-                {userPayload.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setUserPayload("")}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0`}
-                  >
-                    {dict.terms.clearPayload}
-                  </button>
-                ) : null}
-              </div>
-            </Field>
-          ) : null}
-          {termsVerification.envelope &&
-          (termsVerification.status === "verified" || termsVerification.status === "uncommitted") ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
-              <p className="text-sm font-semibold">{termsVerification.envelope.title}</p>
-              {termsVerification.envelope.description ? (
-                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
-                  {termsVerification.envelope.description}
-                </p>
-              ) : null}
-              {classification !== "chainlink-price" &&
-              termsVerification.envelope.outcomes &&
-              termsVerification.envelope.outcomes.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {termsVerification.envelope.outcomes.map((outcome, index) => (
-                    <span
-                      key={index}
-                      className="border border-[var(--border)] px-2 py-0.5 text-xs"
-                    >
-                      {outcome}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          <dl>
-            <DataRow label={dict.terms.hashLabel}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span>{bet.termsHash}</span>
-                <CopyButton
-                  value={bet.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-            </DataRow>
-          </dl>
-          {termsVerification.status === "verified" && companionUrl && effectivePayload ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handlePublishTerms()}
-                disabled={termsPublishing}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {termsPublishing ? <Spinner /> : null}
-                {dict.v11.publishTermsAction}
-              </button>
-              {termsPublishMessage ? (
-                <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
-              ) : null}
-              {termsPublishError ? (
-                <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      </Card>
+      {touchWindowActive && chainlinkConfig && chainNow !== null ? (
+        <ChallengeCountdownBanner
+          variant="touch"
+          now={chainNow}
+          expiry={bet.expiry}
+          touchChallengeWindow={chainlinkConfig.touchChallengeWindow}
+          actionHref="#resolve"
+        />
+      ) : null}
+
+      <ShareLinkCard
+        query={canonicalQuery}
+        companionUrl={companionUrl}
+        syncStatus={syncStatus}
+      />
+
+      <TermsVerificationCard
+        termsHash={bet.termsHash}
+        status={termsVerification.status}
+        envelope={termsVerification.envelope}
+        description={termsStatusDescription}
+        recoverySource={termsRecoverySource}
+        cid={market.cid ?? null}
+        hideOutcomes={classification === "chainlink-price"}
+        showManualInput={showPayloadInput}
+        manualPayload={userPayload}
+        onManualPayloadChange={setUserPayload}
+        onClearManualPayload={() => setUserPayload("")}
+        companionUrl={companionUrl}
+        canPublish={termsVerification.status === "verified" && Boolean(effectivePayload)}
+        publishing={termsPublishing}
+        publishMessage={termsPublishMessage}
+        publishError={termsPublishError}
+        onPublish={handlePublishTerms}
+      />
 
       <Card title={dict.core.detailTitle}>
         <dl>
@@ -1579,6 +1697,17 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                     className={`${INPUT_CLASS} font-mono-tabular`}
                   />
                 </Field>
+                {betTokenIsWeth9 && nativeRouterAddress ? (
+                  <label className="flex items-start gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={unwrapNativeEth}
+                      onChange={(event) => setUnwrapNativeEth(event.target.checked)}
+                      className="mt-0.5 accent-[var(--accent)]"
+                    />
+                    <span>{dict.nativeRouter.ethUnwrapLabel}</span>
+                  </label>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void handleCancel()}
@@ -1605,15 +1734,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                   <InlineAlert tone="plain">{dict.errors.AcceptDeadlinePassed}</InlineAlert>
                 ) : null}
                 {betTokenIsWeth9 ? (
-                  <label className="flex items-start gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={useNativeEth}
-                      onChange={(event) => setUseNativeEth(event.target.checked)}
-                      className="mt-0.5 accent-[var(--accent)]"
-                    />
-                    <span>{dict.v11.useNativeEthLabel}</span>
-                  </label>
+                  <div className="space-y-1">
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={useNativeEth}
+                        onChange={(event) => setUseNativeEth(event.target.checked)}
+                        className="mt-0.5 accent-[var(--accent)]"
+                      />
+                      <span>{dict.v11.useNativeEthLabel}</span>
+                    </label>
+                    {nativeRouterVerified ? (
+                      <StatusPill>{dict.nativeRouter.oneTxBadge}</StatusPill>
+                    ) : null}
+                  </div>
                 ) : null}
                 {!useNativeWrap &&
                 connected &&
@@ -1928,6 +2062,17 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                 className={`${INPUT_CLASS} font-mono-tabular`}
               />
             </Field>
+            {betTokenIsWeth9 && nativeRouterAddress ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={unwrapNativeEth}
+                  onChange={(event) => setUnwrapNativeEth(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.nativeRouter.ethUnwrapLabel}</span>
+              </label>
+            ) : null}
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
             ) : null}

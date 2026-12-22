@@ -6,6 +6,7 @@ import { encodeFunctionData, zeroAddress, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { getSupportedChain } from "../config/chains";
@@ -13,6 +14,9 @@ import { formatTemplate } from "../i18n";
 import {
   buildArbitrateDisputeTypedData,
   buildEvmTicketMarketKey,
+  buildNativeRouterEthDepositCall,
+  buildNativeRouterEthUnwrapCall,
+  buildNativeRouterPermitDepositCall,
   canUnwrapWethClaim,
   decodeOpenBetError,
   executeEvmBatchOrSequential,
@@ -43,6 +47,14 @@ import {
   reduceRecipientState,
 } from "./guards";
 import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { ChallengeCountdownBanner } from "./shared/ChallengeCountdownBanner";
+import {
+  checkNativeRouterBinding,
+  getPermitDeadline,
+  sendPlannedCall,
+  signEip2612Permit,
+  useNativeRouterBinding,
+} from "./shared/native-router";
 import {
   Card,
   CopyButton,
@@ -68,7 +80,7 @@ const WETH9_WITHDRAW_ABI = [
 ] as const;
 
 export interface OptimisticBondStudioProps {
-  kind: "core" | "pool";
+  kind: "core" | "pool" | "order";
   chainId: number;
   coreAddress: Address;
   resolverAddress: Address;
@@ -84,6 +96,8 @@ export interface OptimisticBondStudioProps {
   resolveDeadline: bigint;
   chainNow: bigint | null;
   optimisticConfig: OptimisticConfig;
+  /** False when an order is still unmatched and cannot accept proposals. */
+  marketReadyForProposal?: boolean;
   writeDisabled?: boolean;
   onUpdated: () => void | Promise<void>;
 }
@@ -318,6 +332,7 @@ export function OptimisticBondStudio({
   resolveDeadline,
   chainNow,
   optimisticConfig,
+  marketReadyForProposal = true,
   writeDisabled = false,
   onUpdated,
 }: OptimisticBondStudioProps) {
@@ -369,6 +384,7 @@ export function OptimisticBondStudio({
   const [relayError, setRelayError] = useState<string | null>(null);
   const [relayMessage, setRelayMessage] = useState<string | null>(null);
   const [lastClaimPayout, setLastClaimPayout] = useState<bigint | null>(null);
+  const [unwrapNativeEth, setUnwrapNativeEth] = useState(false);
   const [claimRecipientState, dispatchClaimRecipient] = useReducer(
     reduceRecipientState,
     connected,
@@ -395,6 +411,17 @@ export function OptimisticBondStudio({
   );
   const weth9Address =
     supportedTokens.weth ?? getCanonicalWeth9Address(chainId, resolvedDeployment);
+  const nativeRouterAddress = resolvedDeployment.contracts?.nativeRouter ?? null;
+  const nativeRouterVerified = useNativeRouterBinding({
+    publicClient,
+    routerAddress: nativeRouterAddress,
+    weth9Address,
+    targetKind: "optimistic",
+    targetAddress: resolverAddress,
+  });
+  const marketKind = kind === "core" ? 1 : kind === "pool" ? 2 : 3;
+  const stakeAbi =
+    kind === "core" ? OpenBetCoreABI : kind === "pool" ? OpenBetPoolABI : OpenBetOrderABI;
   const pendingBatchByActionRef = useRef<Record<string, string>>({});
   const weth9TokenForPropose = Boolean(
     weth9Address && tokenAddress.toLowerCase() === weth9Address.toLowerCase(),
@@ -541,7 +568,7 @@ export function OptimisticBondStudio({
           try {
             const staked = await readContract({
               address: coreAddress,
-              abi: kind === "core" ? OpenBetCoreABI : OpenBetPoolABI,
+              abi: stakeAbi,
               functionName: "hasStake",
               args: [marketId, signer],
             });
@@ -827,7 +854,7 @@ export function OptimisticBondStudio({
           const staked = Boolean(
             await publicClient.readContract({
               address: coreAddress,
-              abi: OpenBetCoreABI,
+              abi: stakeAbi,
               functionName: "hasStake",
               args: [marketId, ticket.signer],
             }),
@@ -970,17 +997,84 @@ export function OptimisticBondStudio({
     }
     setPendingAction("propose");
     try {
-      const funding = buildFundingCalls(optimisticConfig.bondAmount);
       const actionData = encodeFunctionData({
         abi: OptimisticBondResolverABI,
         functionName: "proposeOutcome",
-        args: [coreAddress, kind === "core" ? 1 : 2, marketId, proposedOutcome],
+        args: [coreAddress, marketKind, marketId, proposedOutcome],
       });
-      const calls: PlannedEvmCall[] = [
-        ...funding,
-        { to: resolverAddress, data: actionData },
-      ];
-      await executeBundle(calls, `propose:${coreAddress}:${marketId.toString()}`);
+      const routerBound = await checkNativeRouterBinding({
+        publicClient,
+        routerAddress: nativeRouterAddress,
+        weth9Address,
+        targetKind: "optimistic",
+        targetAddress: resolverAddress,
+      });
+      let routed = false;
+      if (
+        useNativeEth &&
+        weth9TokenForPropose &&
+        nativeRouterAddress &&
+        routerBound
+      ) {
+        const call = buildNativeRouterEthDepositCall({
+          routerAddress: nativeRouterAddress,
+          entrypoint: "proposeOutcomeWithEth",
+          core: coreAddress,
+          marketKind,
+          marketId,
+          proposedOutcome,
+          bondAmount: optimisticConfig.bondAmount,
+        });
+        await sendPlannedCall({
+          walletClient,
+          publicClient,
+          account: connected,
+          call,
+        });
+        routed = true;
+      } else if (
+        !useNativeEth &&
+        nativeRouterAddress &&
+        routerBound &&
+        (tokenInfo.allowance ?? 0n) < optimisticConfig.bondAmount
+      ) {
+        const permit = await signEip2612Permit({
+          publicClient,
+          walletClient,
+          chainId,
+          tokenAddress,
+          owner: connected,
+          spender: nativeRouterAddress,
+          value: optimisticConfig.bondAmount,
+          deadline: getPermitDeadline(chainNow),
+        });
+        if (permit) {
+          const call = buildNativeRouterPermitDepositCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "proposeOutcomeWithPermit",
+            core: coreAddress,
+            marketKind,
+            marketId,
+            proposedOutcome,
+            permit,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        }
+      }
+      if (!routed) {
+        const funding = buildFundingCalls(optimisticConfig.bondAmount);
+        const calls: PlannedEvmCall[] = [
+          ...funding,
+          { to: resolverAddress, data: actionData },
+        ];
+        await executeBundle(calls, `propose:${coreAddress}:${marketId.toString()}`);
+      }
       await refreshStudio();
     } catch (error) {
       setActionError(decodeOpenBetError(error, kind, dict));
@@ -1009,17 +1103,75 @@ export function OptimisticBondStudio({
     }
     setPendingAction("challenge");
     try {
-      const funding = buildFundingCalls(proposal.bondAmount);
       const actionData = encodeFunctionData({
         abi: OptimisticBondResolverABI,
         functionName: "challengeOutcome",
         args: [coreAddress, marketId],
       });
-      const calls: PlannedEvmCall[] = [
-        ...funding,
-        { to: resolverAddress, data: actionData },
-      ];
-      await executeBundle(calls, `challenge:${coreAddress}:${marketId.toString()}`);
+      const routerBound = await checkNativeRouterBinding({
+        publicClient,
+        routerAddress: nativeRouterAddress,
+        weth9Address,
+        targetKind: "optimistic",
+        targetAddress: resolverAddress,
+      });
+      let routed = false;
+      if (useNativeEth && weth9TokenForBond && nativeRouterAddress && routerBound) {
+        const call = buildNativeRouterEthDepositCall({
+          routerAddress: nativeRouterAddress,
+          entrypoint: "challengeWithEth",
+          core: coreAddress,
+          marketId,
+          value: proposal.bondAmount,
+        });
+        await sendPlannedCall({
+          walletClient,
+          publicClient,
+          account: connected,
+          call,
+        });
+        routed = true;
+      } else if (
+        !useNativeEth &&
+        nativeRouterAddress &&
+        routerBound &&
+        (tokenInfo.allowance ?? 0n) < proposal.bondAmount
+      ) {
+        const permit = await signEip2612Permit({
+          publicClient,
+          walletClient,
+          chainId,
+          tokenAddress: bondTokenAddress,
+          owner: connected,
+          spender: nativeRouterAddress,
+          value: proposal.bondAmount,
+          deadline: getPermitDeadline(chainNow),
+        });
+        if (permit) {
+          const call = buildNativeRouterPermitDepositCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "challengeWithPermit",
+            core: coreAddress,
+            marketId,
+            permit,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        }
+      }
+      if (!routed) {
+        const funding = buildFundingCalls(proposal.bondAmount);
+        const calls: PlannedEvmCall[] = [
+          ...funding,
+          { to: resolverAddress, data: actionData },
+        ];
+        await executeBundle(calls, `challenge:${coreAddress}:${marketId.toString()}`);
+      }
       await refreshStudio();
     } catch (error) {
       setActionError(decodeOpenBetError(error, kind, dict));
@@ -1096,17 +1248,29 @@ export function OptimisticBondStudio({
               functionName: "resolve",
               args: [marketId, "0x"],
             })
-          : await walletClient.writeContract({
-              account: connected,
-              address: coreAddress,
-              abi: OpenBetPoolABI,
-              functionName: "resolve",
-              args: [marketId, "0x"],
-            });
+          : kind === "pool"
+            ? await walletClient.writeContract({
+                account: connected,
+                address: coreAddress,
+                abi: OpenBetPoolABI,
+                functionName: "resolve",
+                args: [marketId, "0x"],
+              })
+            : await walletClient.writeContract({
+                account: connected,
+                address: coreAddress,
+                abi: OpenBetOrderABI,
+                functionName: "resolve",
+                args: [marketId, "0x"],
+              });
       await waitForSuccessfulReceipt(publicClient, hash);
       await refreshStudio();
       setActionSuccess(
-        kind === "core" ? dict.core.resolve.success : dict.pool.resolve.success,
+        kind === "core"
+          ? dict.core.resolve.success
+          : kind === "pool"
+            ? dict.pool.resolve.success
+            : dict.order.resolveSuccess,
       );
     } catch (error) {
       setActionError(decodeOpenBetError(error, kind, dict));
@@ -1131,14 +1295,42 @@ export function OptimisticBondStudio({
     const payoutPreview = claimableBond;
     setPendingAction("claim-bond");
     try {
-      const hash = await walletClient.writeContract({
-        account: connected,
-        address: resolverAddress,
-        abi: OptimisticBondResolverABI,
-        functionName: "claimBond",
-        args: [coreAddress, marketId, claimRecipientAddress],
-      });
-      await waitForSuccessfulReceipt(publicClient, hash);
+      let routed = false;
+      if (unwrapNativeEth && weth9TokenForBond && nativeRouterAddress) {
+        const routerBound = await checkNativeRouterBinding({
+          publicClient,
+          routerAddress: nativeRouterAddress,
+          weth9Address,
+          targetKind: "optimistic",
+          targetAddress: resolverAddress,
+        });
+        if (routerBound) {
+          const call = buildNativeRouterEthUnwrapCall({
+            routerAddress: nativeRouterAddress,
+            entrypoint: "claimOptimisticBondWithEth",
+            core: coreAddress,
+            marketId,
+            recipient: claimRecipientAddress,
+          });
+          await sendPlannedCall({
+            walletClient,
+            publicClient,
+            account: connected,
+            call,
+          });
+          routed = true;
+        }
+      }
+      if (!routed) {
+        const hash = await walletClient.writeContract({
+          account: connected,
+          address: resolverAddress,
+          abi: OptimisticBondResolverABI,
+          functionName: "claimBond",
+          args: [coreAddress, marketId, claimRecipientAddress],
+        });
+        await waitForSuccessfulReceipt(publicClient, hash);
+      }
       setLastClaimPayout(payoutPreview);
       await refreshStudio();
     } catch (error) {
@@ -1183,6 +1375,7 @@ export function OptimisticBondStudio({
     pendingAction === null &&
     (optimisticConfig.allowEarlyPropose || chainNow >= expiry) &&
     chainNow >= observationStart &&
+    marketReadyForProposal &&
     chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer <=
       resolveDeadline;
 
@@ -1265,7 +1458,14 @@ export function OptimisticBondStudio({
     <Card
       title={dict.resolvers.optimisticBond.title}
       description={dict.resolvers.optimisticBond.description}
-      badge={<StatusPill>{statusLabel}</StatusPill>}
+      badge={
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusPill>{statusLabel}</StatusPill>
+          {nativeRouterVerified ? (
+            <StatusPill>{dict.nativeRouter.oneTxBadge}</StatusPill>
+          ) : null}
+        </div>
+      }
     >
       <div className="space-y-5">
         {isConnected && walletChainMismatch ? (
@@ -1294,6 +1494,19 @@ export function OptimisticBondStudio({
               </button>
             </div>
           </InlineAlert>
+        ) : null}
+
+        {rawStatus === 1 && proposal && chainNow !== null ? (
+          <ChallengeCountdownBanner
+            variant="optimistic"
+            now={chainNow}
+            proposalStatus={proposal.status}
+            proposedOutcome={proposal.proposedOutcome}
+            proposedOutcomeLabel={outcomeLabel(proposal.proposedOutcome)}
+            proposer={proposal.proposer}
+            challengeDeadline={proposal.challengeDeadline}
+            actionHref="#resolve"
+          />
         ) : null}
 
         {actionError ? <InlineAlert tone="plain">{actionError}</InlineAlert> : null}
@@ -1364,8 +1577,11 @@ export function OptimisticBondStudio({
             chainNow < expiry ? (
               <InlineAlert tone="plain">{dict.errors.EarlyProposeNotAllowed}</InlineAlert>
             ) : null}
-            {kind === "pool" && chainNow !== null && chainNow < observationStart ? (
+            {kind !== "core" && chainNow !== null && chainNow < observationStart ? (
               <InlineAlert tone="plain">{dict.errors.BettingNotClosed}</InlineAlert>
+            ) : null}
+            {kind === "order" && !marketReadyForProposal ? (
+              <InlineAlert tone="plain">{dict.errors.OrderUnmatched}</InlineAlert>
             ) : null}
             {chainNow !== null &&
             chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer >
@@ -1657,7 +1873,7 @@ export function OptimisticBondStudio({
               className={PRIMARY_BUTTON_CLASS}
             >
               {pendingAction === "finalize" ? <Spinner /> : null}
-              {kind === "core" ? dict.core.resolve.action : dict.pool.resolve.action}
+              {kind === "core" ? dict.core.resolve.action : kind === "pool" ? dict.pool.resolve.action : dict.order.resolveAction}
             </button>
           </div>
         ) : null}
@@ -1676,14 +1892,14 @@ export function OptimisticBondStudio({
             </div>
             <Field
               label={
-                kind === "core"
-                  ? dict.core.claim.recipientLabel
-                  : dict.pool.claim.recipientLabel
+                kind === "pool"
+                  ? dict.pool.claim.recipientLabel
+                  : dict.core.claim.recipientLabel
               }
               hint={
-                kind === "core"
-                  ? dict.core.claim.recipientHint
-                  : dict.pool.claim.recipientHint
+                kind === "pool"
+                  ? dict.pool.claim.recipientHint
+                  : dict.core.claim.recipientHint
               }
               error={claimRecipientError}
             >
@@ -1698,6 +1914,17 @@ export function OptimisticBondStudio({
                 className={`${INPUT_CLASS} font-mono-tabular`}
               />
             </Field>
+            {weth9TokenForBond && nativeRouterAddress ? (
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={unwrapNativeEth}
+                  onChange={(event) => setUnwrapNativeEth(event.target.checked)}
+                  className="mt-0.5 accent-[var(--accent)]"
+                />
+                <span>{dict.nativeRouter.ethUnwrapLabel}</span>
+              </label>
+            ) : null}
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
             ) : null}

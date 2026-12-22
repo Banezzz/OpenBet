@@ -29,7 +29,7 @@ export interface RuntimeEndpointOverrides {
 
 export interface TrackedEvmMarketRef {
   readonly chainId: number;
-  readonly kind: "core" | "pool";
+  readonly kind: "core" | "pool" | "order";
   readonly contract: Address;
   readonly id: string;
 }
@@ -237,7 +237,14 @@ export function readTrackedLocalEvmMarkets(chainId?: number): TrackedEvmMarketRe
       const cid = Number(record.chainId);
       if (!Number.isSafeInteger(cid) || cid <= 0) continue;
       if (chainId !== undefined && cid !== chainId) continue;
-      const kind = record.kind === "core" ? "core" : record.kind === "pool" ? "pool" : null;
+      const kind =
+        record.kind === "core"
+          ? "core"
+          : record.kind === "pool"
+            ? "pool"
+            : record.kind === "order"
+              ? "order"
+              : null;
       if (!kind) continue;
       if (typeof record.contract !== "string" || !isAddress(record.contract)) continue;
       const contract = getAddress(record.contract);
@@ -257,12 +264,12 @@ export function readTrackedLocalEvmMarkets(chainId?: number): TrackedEvmMarketRe
 
 export function trackLocalEvmMarket(ref: {
   chainId: number;
-  kind: "core" | "pool";
+  kind: "core" | "pool" | "order";
   contract: string;
   id: bigint | string | number;
 }): void {
   if (!Number.isSafeInteger(ref.chainId) || ref.chainId <= 0) return;
-  if (ref.kind !== "core" && ref.kind !== "pool") return;
+  if (ref.kind !== "core" && ref.kind !== "pool" && ref.kind !== "order") return;
   if (typeof ref.contract !== "string" || !isAddress(ref.contract)) return;
   const contract = getAddress(ref.contract);
   if (contract === zeroAddress) return;

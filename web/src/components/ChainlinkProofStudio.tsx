@@ -12,6 +12,7 @@ import {
 
 import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
 import { formatTemplate } from "../i18n";
@@ -46,7 +47,7 @@ import {
 const MODE_KEYS = ["EXPIRY_GTE", "EXPIRY_LTE", "TOUCH_GTE", "TOUCH_LTE"] as const;
 
 export interface ChainlinkProofStudioProps {
-  kind: "core" | "pool";
+  kind: "core" | "pool" | "order";
   chainId: number;
   coreAddress: Address;
   marketId: bigint;
@@ -404,13 +405,21 @@ export function ChainlinkProofStudio({
               functionName: "resolve",
               args: [marketId, encodedProof],
             })
-          : await walletClient.writeContract({
-              account: address,
-              address: coreAddress,
-              abi: OpenBetPoolABI,
-              functionName: "resolve",
-              args: [marketId, encodedProof],
-            });
+          : kind === "pool"
+            ? await walletClient.writeContract({
+                account: address,
+                address: coreAddress,
+                abi: OpenBetPoolABI,
+                functionName: "resolve",
+                args: [marketId, encodedProof],
+              })
+            : await walletClient.writeContract({
+                account: address,
+                address: coreAddress,
+                abi: OpenBetOrderABI,
+                functionName: "resolve",
+                args: [marketId, encodedProof],
+              });
       await waitForSuccessfulReceipt(publicClient, hash);
       await refreshChainTimestamp();
       setTxSuccess(true);
@@ -582,7 +591,7 @@ export function ChainlinkProofStudio({
         {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
         {txSuccess ? (
           <InlineAlert tone="plain">
-            {kind === "core" ? dict.core.resolve.success : dict.pool.resolve.success}
+            {kind === "core" ? dict.core.resolve.success : kind === "pool" ? dict.pool.resolve.success : dict.order.resolveSuccess}
           </InlineAlert>
         ) : null}
       </div>
