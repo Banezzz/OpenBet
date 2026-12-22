@@ -1,12 +1,15 @@
 import {
   decodeAbiParameters,
+  encodeAbiParameters,
   encodeFunctionData,
   getAddress,
   hashTypedData,
   isAddress,
   isHex,
+  keccak256,
   recoverAddress,
   size,
+  toBytes,
   zeroAddress,
   type Address,
   type Hex,
@@ -14,6 +17,8 @@ import {
 } from "viem";
 
 import { IERC1271ABI } from "../abi/IERC1271";
+import { IERC20MetadataABI } from "../abi/IERC20Metadata";
+import { IERC20PermitMinimalABI } from "../abi/IERC20PermitMinimal";
 import {
   isByteHex,
   validateMultisigConfig,
@@ -173,6 +178,66 @@ export function buildPoolInviteTypedData(params: PoolInviteTypedDataParams): Poo
 
 export function hashPoolInviteTypedData(params: PoolInviteTypedDataParams): Hex {
   return hashTypedData(buildPoolInviteTypedData(params));
+}
+
+export interface OrderInviteTypedDataParams {
+  chainId: number;
+  orderAddress: Address;
+  orderId: bigint;
+  filler: Address;
+  deadline: bigint;
+}
+
+export interface OrderInviteTypedData {
+  domain: {
+    name: "OpenBetOrder";
+    version: "1";
+    chainId: number;
+    verifyingContract: Address;
+  };
+  types: {
+    readonly OrderInvite: readonly [
+      { readonly name: "orderId"; readonly type: "uint256" },
+      { readonly name: "filler"; readonly type: "address" },
+      { readonly name: "deadline"; readonly type: "uint256" },
+    ];
+  };
+  primaryType: "OrderInvite";
+  message: {
+    orderId: bigint;
+    filler: Address;
+    deadline: bigint;
+  };
+}
+
+export function buildOrderInviteTypedData(
+  params: OrderInviteTypedDataParams,
+): OrderInviteTypedData {
+  return {
+    domain: {
+      name: "OpenBetOrder",
+      version: "1",
+      chainId: assertChainId(params.chainId),
+      verifyingContract: normalizeAddress(params.orderAddress, "orderAddress"),
+    },
+    types: {
+      OrderInvite: [
+        { name: "orderId", type: "uint256" },
+        { name: "filler", type: "address" },
+        { name: "deadline", type: "uint256" },
+      ],
+    },
+    primaryType: "OrderInvite",
+    message: {
+      orderId: assertUint256(params.orderId, "orderId"),
+      filler: normalizeAddress(params.filler, "filler"),
+      deadline: assertUint256(params.deadline, "deadline"),
+    },
+  };
+}
+
+export function hashOrderInviteTypedData(params: OrderInviteTypedDataParams): Hex {
+  return hashTypedData(buildOrderInviteTypedData(params));
 }
 
 export interface WitnessVoteTypedDataParams {
@@ -766,6 +831,169 @@ export async function verifyOptimisticArbitrateSignature(
   });
 }
 
+export interface OrderInviteTicketV1 {
+  type: "openbet-evm-order-invite-v1";
+  chainId: number;
+  orderAddress: Address;
+  orderId: string;
+  filler: Address;
+  deadline: string;
+  gateSigner: Address;
+  signature: Hex;
+}
+
+function parseOrderInviteDecimal(value: unknown, label: string): string {
+  if (typeof value === "bigint") {
+    if (value < 0n) throw new Error(`${label} must be non-negative`);
+    return value.toString();
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error(`${label} must be a non-negative safe integer`);
+    }
+    return value.toString();
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label} must be a decimal integer string`);
+    }
+    return BigInt(trimmed).toString();
+  }
+  throw new Error(`${label} must be a decimal integer string`);
+}
+
+export function serializeOrderInviteTicket(ticket: OrderInviteTicketV1): string {
+  if (!ticket || typeof ticket !== "object") {
+    throw new Error("OrderInviteTicketV1 must be an object");
+  }
+  if (ticket.type !== "openbet-evm-order-invite-v1") {
+    throw new Error('OrderInviteTicketV1.type must be "openbet-evm-order-invite-v1"');
+  }
+  if (!isByteHex(ticket.signature, { allowEmpty: false })) {
+    throw new Error("OrderInviteTicketV1.signature must be a non-empty even-length hex string");
+  }
+  return JSON.stringify({
+    type: "openbet-evm-order-invite-v1",
+    chainId: assertChainId(ticket.chainId),
+    orderAddress: normalizeAddress(ticket.orderAddress, "orderAddress"),
+    orderId: parseOrderInviteDecimal(ticket.orderId, "orderId"),
+    filler: normalizeAddress(ticket.filler, "filler"),
+    deadline: parseOrderInviteDecimal(ticket.deadline, "deadline"),
+    gateSigner: normalizeAddress(ticket.gateSigner, "gateSigner"),
+    signature: ticket.signature.toLowerCase(),
+  });
+}
+
+export function parseOrderInviteTicket(json: string): OrderInviteTicketV1 {
+  if (typeof json !== "string") {
+    throw new Error("OrderInviteTicketV1 must be a JSON string");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch (error) {
+    throw new Error(`Failed to parse OrderInviteTicketV1 JSON: ${(error as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("OrderInviteTicketV1 must be a JSON object");
+  }
+  const raw = parsed as Record<string, unknown>;
+  if (raw.type !== "openbet-evm-order-invite-v1") {
+    throw new Error('OrderInviteTicketV1.type must be "openbet-evm-order-invite-v1"');
+  }
+  if (!isByteHex(raw.signature, { allowEmpty: false })) {
+    throw new Error("OrderInviteTicketV1.signature must be a non-empty hex string");
+  }
+  return {
+    type: "openbet-evm-order-invite-v1",
+    chainId: parseTicketChainId(raw.chainId),
+    orderAddress: normalizeAddress(String(raw.orderAddress), "orderAddress"),
+    orderId: parseOrderInviteDecimal(raw.orderId, "orderId"),
+    filler: normalizeAddress(String(raw.filler), "filler"),
+    deadline: parseOrderInviteDecimal(raw.deadline, "deadline"),
+    gateSigner: normalizeAddress(String(raw.gateSigner), "gateSigner"),
+    signature: raw.signature.toLowerCase() as Hex,
+  };
+}
+
+export interface VerifyOrderInviteSignatureParams {
+  publicClient: PublicClient;
+  ticket?: OrderInviteTicketV1;
+  chainId?: number;
+  orderAddress?: Address;
+  orderId?: bigint | string | number;
+  filler?: Address;
+  deadline?: bigint | string | number;
+  gateSigner?: Address;
+  signature?: Hex;
+}
+
+/**
+ * Rebuilds the OrderInvite EIP-712 digest locally and verifies the signature
+ * with the contract's SignatureChecker semantics (EOA low-s, deployed
+ * ERC-1271, and undeployed ERC-6492 detection).
+ */
+export async function verifyOrderInviteSignature(
+  params: VerifyOrderInviteSignatureParams | OrderInviteTicketV1,
+  maybePublicClient?: PublicClient | VerifyOrderInviteSignatureParams,
+): Promise<OnChainCompatibleSignatureResult> {
+  const container = params as VerifyOrderInviteSignatureParams;
+  let publicClient: PublicClient | undefined = isRecordValue(container)
+    ? container.publicClient
+    : undefined;
+  let ticket: Record<string, unknown> = isRecordValue(container) && container.ticket
+    ? (container.ticket as unknown as Record<string, unknown>)
+    : (params as unknown as Record<string, unknown>);
+
+  if (isPublicClientLike(params) && isRecordValue(maybePublicClient)) {
+    publicClient = params;
+    const maybeRecord = maybePublicClient as unknown as Record<string, unknown>;
+    ticket = isRecordValue(maybeRecord.ticket)
+      ? (maybeRecord.ticket as Record<string, unknown>)
+      : maybeRecord;
+  } else if (isPublicClientLike(maybePublicClient)) {
+    publicClient = maybePublicClient;
+  } else if (isRecordValue(maybePublicClient)) {
+    const maybeRecord = maybePublicClient as unknown as Record<string, unknown>;
+    const nestedClient = maybeRecord.publicClient;
+    if (isPublicClientLike(nestedClient)) {
+      publicClient = nestedClient;
+    }
+    if (isRecordValue(maybeRecord.ticket)) {
+      ticket = maybeRecord.ticket as Record<string, unknown>;
+    }
+  }
+
+  if (!publicClient || typeof publicClient.getBytecode !== "function") {
+    throw new Error("verifyOrderInviteSignature requires a publicClient");
+  }
+
+  const chainId = parseTicketChainId(ticket.chainId);
+  const orderAddress = normalizeAddress(String(ticket.orderAddress), "orderAddress");
+  const orderId = BigInt(parseOrderInviteDecimal(ticket.orderId, "orderId"));
+  const filler = normalizeAddress(String(ticket.filler), "filler");
+  const deadline = BigInt(parseOrderInviteDecimal(ticket.deadline, "deadline"));
+  const gateSigner = normalizeAddress(String(ticket.gateSigner), "gateSigner");
+  if (!isByteHex(ticket.signature, { allowEmpty: false })) {
+    throw new Error("OrderInviteTicketV1.signature must be a non-empty even-length hex string");
+  }
+
+  const digest = hashOrderInviteTypedData({
+    chainId,
+    orderAddress,
+    orderId,
+    filler,
+    deadline,
+  });
+  return verifyOnChainCompatibleTypedSignature({
+    publicClient,
+    signer: gateSigner,
+    digest,
+    signature: ticket.signature,
+  });
+}
+
 export interface WitnessVoteTicket {
   chainId: number;
   resolver: Address;
@@ -876,4 +1104,402 @@ export function aggregateWitnessVotes(
   }
 
   return null;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Dynamic EIP-2612 permit discovery and EIP-712 Permit typed data            */
+/* -------------------------------------------------------------------------- */
+
+const EIP712_DOMAIN_TYPEHASH = keccak256(
+  toBytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+);
+
+const EIP5267_DOMAIN_ABI = [
+  {
+    type: "function",
+    name: "eip5267Domain",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [
+      { name: "fields", type: "bytes1" },
+      { name: "name", type: "string" },
+      { name: "version", type: "string" },
+      { name: "chainId", type: "uint256" },
+      { name: "verifyingContract", type: "address" },
+      { name: "salt", type: "bytes32" },
+      { name: "extensions", type: "uint256[]" },
+    ],
+  },
+] as const;
+
+const ERC20_PERMIT_VERSION_ABI = [
+  {
+    type: "function",
+    name: "version",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "string" }],
+  },
+] as const;
+
+export interface ResolvedErc20PermitDomain {
+  tokenAddress: Address;
+  chainId: number;
+  name: string;
+  version: string;
+  nonce: bigint;
+  domainSeparator: Hex;
+}
+
+export interface Erc20PermitReadClient {
+  // Broad signature so viem PublicClient and lightweight test mocks are both assignable.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readContract: (...args: any[]) => Promise<unknown>;
+}
+
+export interface ResolveErc20PermitDomainParams {
+  publicClient: Erc20PermitReadClient;
+  tokenAddress: Address | string;
+  owner: Address | string;
+  chainId: number;
+}
+
+function coerceUintBigint(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value >= 0n ? value : null;
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  return null;
+}
+
+function extractEip5267NameVersion(value: unknown): { name: string; version: string } | null {
+  if (Array.isArray(value)) {
+    const name = value[1];
+    const version = value[2];
+    if (typeof name === "string" && typeof version === "string") {
+      return { name, version };
+    }
+    return null;
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (typeof record.name === "string" && typeof record.version === "string") {
+      return { name: record.name, version: record.version };
+    }
+  }
+  return null;
+}
+
+function computeErc20PermitDomainSeparator(
+  name: string,
+  version: string,
+  chainId: number,
+  tokenAddress: Address,
+): Hex {
+  return keccak256(
+    encodeAbiParameters(
+      [
+        { type: "bytes32" },
+        { type: "bytes32" },
+        { type: "bytes32" },
+        { type: "uint256" },
+        { type: "address" },
+      ],
+      [
+        EIP712_DOMAIN_TYPEHASH,
+        keccak256(toBytes(name)),
+        keccak256(toBytes(version)),
+        BigInt(chainId),
+        tokenAddress,
+      ],
+    ),
+  );
+}
+
+/**
+ * Resolves the EIP-2612 Permit domain for an ERC-20 token by probing
+ * `DOMAIN_SEPARATOR()`, `nonces(owner)`, EIP-5267 `eip5267Domain()` and the
+ * legacy `name()`/`version()` getters. The locally recomputed EIP-712 domain
+ * separator MUST match the on-chain value byte-for-byte; tokens with
+ * non-standard or salt-based domains return null so callers fall back to
+ * standard `approve`.
+ */
+export async function resolveErc20PermitDomain(
+  params: ResolveErc20PermitDomainParams,
+): Promise<ResolvedErc20PermitDomain | null> {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("resolveErc20PermitDomain requires a params object");
+  }
+  const tokenAddress = normalizeAddress(params.tokenAddress, "tokenAddress");
+  const owner = normalizeAddress(params.owner, "owner");
+  const chainId = assertChainId(params.chainId);
+  const publicClient = params.publicClient;
+  if (!publicClient || typeof publicClient.readContract !== "function") return null;
+
+  let rawSeparator: unknown;
+  let rawNonce: unknown;
+  try {
+    [rawSeparator, rawNonce] = await Promise.all([
+      publicClient.readContract({
+        address: tokenAddress,
+        abi: IERC20PermitMinimalABI,
+        functionName: "DOMAIN_SEPARATOR",
+      }),
+      publicClient.readContract({
+        address: tokenAddress,
+        abi: IERC20PermitMinimalABI,
+        functionName: "nonces",
+        args: [owner],
+      }),
+    ]);
+  } catch {
+    return null;
+  }
+  if (typeof rawSeparator !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(rawSeparator)) {
+    return null;
+  }
+  const onChainSeparator = rawSeparator as Hex;
+  const expectedSeparator = onChainSeparator.toLowerCase();
+  const nonce = coerceUintBigint(rawNonce);
+  if (nonce === null) return null;
+
+  const matches = (name: string, version: string): boolean =>
+    computeErc20PermitDomainSeparator(name, version, chainId, tokenAddress).toLowerCase() ===
+    expectedSeparator;
+
+  try {
+    const raw5267 = await publicClient.readContract({
+      address: tokenAddress,
+      abi: EIP5267_DOMAIN_ABI,
+      functionName: "eip5267Domain",
+    });
+    const domain5267 = extractEip5267NameVersion(raw5267);
+    if (domain5267) {
+      if (!matches(domain5267.name, domain5267.version)) return null;
+      return {
+        tokenAddress,
+        chainId,
+        name: domain5267.name,
+        version: domain5267.version,
+        nonce,
+        domainSeparator: onChainSeparator,
+      };
+    }
+  } catch {
+    // Tokens without EIP-5267 fall through to name()/version() discovery.
+  }
+
+  let name: string;
+  try {
+    const rawName = await publicClient.readContract({
+      address: tokenAddress,
+      abi: IERC20MetadataABI,
+      functionName: "name",
+    });
+    if (typeof rawName !== "string" || rawName.length === 0) return null;
+    name = rawName;
+  } catch {
+    return null;
+  }
+
+  let probedVersion: string | null = null;
+  try {
+    const rawVersion = await publicClient.readContract({
+      address: tokenAddress,
+      abi: ERC20_PERMIT_VERSION_ABI,
+      functionName: "version",
+    });
+    if (typeof rawVersion === "string" && rawVersion.length > 0) {
+      probedVersion = rawVersion;
+    }
+  } catch {
+    probedVersion = null;
+  }
+
+  const candidateVersions: string[] = [];
+  if (probedVersion !== null) {
+    candidateVersions.push(probedVersion);
+    for (const fallback of ["2", "1"]) {
+      if (!candidateVersions.includes(fallback)) candidateVersions.push(fallback);
+    }
+  } else {
+    candidateVersions.push("1", "2");
+  }
+
+  for (const version of candidateVersions) {
+    if (matches(name, version)) {
+      return {
+        tokenAddress,
+        chainId,
+        name,
+        version,
+        nonce,
+        domainSeparator: onChainSeparator,
+      };
+    }
+  }
+  return null;
+}
+
+export interface Erc20PermitDomain {
+  name: string;
+  version: string;
+  chainId: number;
+  verifyingContract: Address;
+}
+
+export interface Erc20PermitDomainInput {
+  name: string;
+  version: string;
+  chainId: number | string;
+  verifyingContract?: Address | string;
+  tokenAddress?: Address | string;
+  [key: string]: unknown;
+}
+
+export interface BuildErc20PermitTypedDataParams {
+  domain: ResolvedErc20PermitDomain | Erc20PermitDomain | Erc20PermitDomainInput;
+  owner: Address | string;
+  spender: Address | string;
+  value: bigint | string | number;
+  nonce: bigint | string | number;
+  deadline: bigint | string | number;
+}
+
+export interface Erc20PermitTypedData {
+  domain: Erc20PermitDomain;
+  types: {
+    readonly Permit: readonly [
+      { readonly name: "owner"; readonly type: "address" },
+      { readonly name: "spender"; readonly type: "address" },
+      { readonly name: "value"; readonly type: "uint256" },
+      { readonly name: "nonce"; readonly type: "uint256" },
+      { readonly name: "deadline"; readonly type: "uint256" },
+    ];
+  };
+  primaryType: "Permit";
+  message: {
+    owner: Address;
+    spender: Address;
+    value: bigint;
+    nonce: bigint;
+    deadline: bigint;
+  };
+}
+
+function parseUint256Like(value: unknown, label: string): bigint {
+  if (typeof value === "bigint") {
+    return assertUint256(value, label);
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`${label} must be a non-negative safe integer`);
+    }
+    return assertUint256(BigInt(value), label);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^0x[0-9a-fA-F]+$/.test(trimmed)) {
+      return assertUint256(BigInt(trimmed), label);
+    }
+    if (/^\d+$/.test(trimmed)) {
+      return assertUint256(BigInt(trimmed), label);
+    }
+  }
+  throw new RangeError(`${label} must be a uint256`);
+}
+
+export function buildErc20PermitTypedData(
+  params: BuildErc20PermitTypedDataParams,
+): Erc20PermitTypedData {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("buildErc20PermitTypedData requires a params object");
+  }
+  const rawDomain = params.domain as unknown as Record<string, unknown>;
+  if (!rawDomain || typeof rawDomain !== "object") {
+    throw new Error("domain must be an EIP-712 permit domain");
+  }
+  if (typeof rawDomain.name !== "string" || rawDomain.name.length === 0) {
+    throw new Error("domain.name must be a non-empty string");
+  }
+  if (typeof rawDomain.version !== "string") {
+    throw new Error("domain.version must be a string");
+  }
+  const verifyingRaw =
+    typeof rawDomain.verifyingContract === "string"
+      ? rawDomain.verifyingContract
+      : rawDomain.tokenAddress;
+  if (typeof verifyingRaw !== "string") {
+    throw new Error("domain.verifyingContract (or domain.tokenAddress) is required");
+  }
+  const domain: Erc20PermitDomain = {
+    name: rawDomain.name,
+    version: rawDomain.version,
+    chainId: parseTicketChainId(rawDomain.chainId),
+    verifyingContract: normalizeAddress(verifyingRaw, "domain.verifyingContract"),
+  };
+
+  return {
+    domain,
+    types: {
+      Permit: [
+        { name: "owner", type: "address" },
+        { name: "spender", type: "address" },
+        { name: "value", type: "uint256" },
+        { name: "nonce", type: "uint256" },
+        { name: "deadline", type: "uint256" },
+      ],
+    },
+    primaryType: "Permit",
+    message: {
+      owner: normalizeAddress(params.owner, "owner"),
+      spender: normalizeAddress(params.spender, "spender"),
+      value: parseUint256Like(params.value, "value"),
+      nonce: parseUint256Like(params.nonce, "nonce"),
+      deadline: parseUint256Like(params.deadline, "deadline"),
+    },
+  };
+}
+
+export function hashErc20PermitTypedData(
+  params: BuildErc20PermitTypedDataParams,
+): Hex {
+  return hashTypedData(buildErc20PermitTypedData(params));
+}
+
+export interface SplitPermitSignature {
+  value: bigint;
+  deadline: bigint;
+  v: number;
+  r: Hex;
+  s: Hex;
+}
+
+/**
+ * Splits a canonical 65-byte low-s EOA signature into the flat `permit(v,r,s)`
+ * tuple expected by OpenBetNativeRouter. Non-65-byte ERC-1271/ERC-6492 smart
+ * wallet signatures return null so callers use EIP-5792 or standard approve.
+ */
+export function splitPermitSignature(
+  signatureHex: Hex | string,
+  value: bigint | string | number,
+  deadline: bigint | string | number,
+): SplitPermitSignature | null {
+  const parsedValue = parseUint256Like(value, "value");
+  const parsedDeadline = parseUint256Like(deadline, "deadline");
+  if (typeof signatureHex !== "string" || !isValidLowSEcdsaSignatureShape(signatureHex as Hex)) {
+    return null;
+  }
+  const v = Number.parseInt(signatureHex.slice(130, 132), 16);
+  return {
+    value: parsedValue,
+    deadline: parsedDeadline,
+    v,
+    r: `0x${signatureHex.slice(2, 66)}` as Hex,
+    s: `0x${signatureHex.slice(66, 130)}` as Hex,
+  };
 }

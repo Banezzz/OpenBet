@@ -1,6 +1,15 @@
-import { encodeFunctionData, getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
+import {
+  encodeFunctionData,
+  getAddress,
+  isAddress,
+  zeroAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
 
 import { IERC20MetadataABI } from "../abi/IERC20Metadata";
+import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
 import type { ResolvedDeployment } from "../config/deployments";
 import { readPublicEnv } from "../config/env";
 
@@ -1188,4 +1197,829 @@ export function canUnwrapWethClaim(params: CanUnwrapWethClaimParams): boolean {
   const recipient = parseNonZeroAddress(params.recipientAddress, "recipientAddress");
   if (!connected || !recipient) return false;
   return connected.toLowerCase() === recipient.toLowerCase();
+}
+
+/* -------------------------------------------------------------------------- */
+/* OpenBetNativeRouter binding verification and single-tx call builders       */
+/* -------------------------------------------------------------------------- */
+
+export type NativeRouterTargetKind =
+  | "core"
+  | "pool"
+  | "order"
+  | "optimistic"
+  | "optimisticResolver";
+
+const NATIVE_ROUTER_TARGET_GETTER: Readonly<Record<string, string>> = {
+  core: "CORE",
+  pool: "POOL",
+  order: "ORDER",
+  optimistic: "OPTIMISTIC_RESOLVER",
+  optimisticresolver: "OPTIMISTIC_RESOLVER",
+  optimisticbond: "OPTIMISTIC_RESOLVER",
+  optimisticbondresolver: "OPTIMISTIC_RESOLVER",
+  resolver: "OPTIMISTIC_RESOLVER",
+};
+
+const TRUSTED_ROUTER_ABI = [
+  {
+    type: "function",
+    name: "TRUSTED_ROUTER",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "address" }],
+  },
+] as const;
+
+export interface NativeRouterReadClient {
+  // Broad signature so viem PublicClient and lightweight test mocks are both assignable.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readContract: (...args: any[]) => Promise<unknown>;
+}
+
+export interface VerifyNativeRouterBindingParams {
+  publicClient: NativeRouterReadClient;
+  routerAddress: Address | string;
+  expectedWeth: Address | string;
+  targetKind: NativeRouterTargetKind;
+  targetAddress: Address | string;
+}
+
+function parseAddressResult(value: unknown): Address | null {
+  if (typeof value !== "string" || !isAddress(value)) return null;
+  try {
+    const checksummed = getAddress(value);
+    return checksummed === zeroAddress ? null : checksummed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verifies the immutable bidirectional binding between OpenBetNativeRouter
+ * and one protocol target: router.WETH == expectedWeth, the target-specific
+ * router getter returns targetAddress, and target.TRUSTED_ROUTER returns the
+ * router address. Any mismatch or revert fails closed with `false`.
+ */
+export async function verifyNativeRouterBinding(
+  params: VerifyNativeRouterBindingParams,
+): Promise<boolean> {
+  if (!params || typeof params !== "object") return false;
+  const routerAddress = parseNonZeroAddress(params.routerAddress, "routerAddress");
+  const expectedWeth = parseNonZeroAddress(params.expectedWeth, "expectedWeth");
+  const targetAddress = parseNonZeroAddress(params.targetAddress, "targetAddress");
+  const targetGetter = NATIVE_ROUTER_TARGET_GETTER[String(params.targetKind ?? "").toLowerCase()];
+  const publicClient = params.publicClient;
+  if (
+    !routerAddress ||
+    !expectedWeth ||
+    !targetAddress ||
+    !targetGetter ||
+    !publicClient ||
+    typeof publicClient.readContract !== "function"
+  ) {
+    return false;
+  }
+
+  const read = publicClient.readContract as unknown as (args: {
+    address: Address;
+    abi: readonly unknown[];
+    functionName: string;
+  }) => Promise<unknown>;
+
+  try {
+    const [rawRouterWeth, rawRouterTarget, rawTrustedRouter] = await Promise.all([
+      read({ address: routerAddress, abi: OpenBetNativeRouterABI, functionName: "WETH" }),
+      read({ address: routerAddress, abi: OpenBetNativeRouterABI, functionName: targetGetter }),
+      read({ address: targetAddress, abi: TRUSTED_ROUTER_ABI, functionName: "TRUSTED_ROUTER" }),
+    ]);
+    const routerWeth = parseAddressResult(rawRouterWeth);
+    const routerTarget = parseAddressResult(rawRouterTarget);
+    const trustedRouter = parseAddressResult(rawTrustedRouter);
+    if (!routerWeth || !routerTarget || !trustedRouter) return false;
+    return (
+      routerWeth.toLowerCase() === expectedWeth.toLowerCase() &&
+      routerTarget.toLowerCase() === targetAddress.toLowerCase() &&
+      trustedRouter.toLowerCase() === routerAddress.toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+}
+
+export interface NativeRouterCallRequest {
+  routerAddress?: Address | string;
+  router?: Address | string;
+  routerContract?: Address | string;
+  entrypoint?: string;
+  action?: string;
+  operation?: string;
+  functionName?: string;
+  kind?: string;
+  type?: string;
+  name?: string;
+  entry?: string;
+  method?: string;
+  call?: {
+    entrypoint?: string;
+    action?: string;
+    functionName?: string;
+    name?: string;
+    args?: readonly unknown[] | Record<string, unknown>;
+    value?: bigint | string | number;
+    params?: unknown;
+    [key: string]: unknown;
+  } | null;
+  args?: readonly unknown[] | Record<string, unknown>;
+  params?: unknown;
+  permit?: unknown;
+  value?: bigint | string | number;
+  msgValue?: bigint | string | number;
+  amount?: bigint | string | number;
+  fillAmount?: bigint | string | number;
+  bondAmount?: bigint | string | number;
+  betId?: bigint | string | number;
+  orderId?: bigint | string | number;
+  poolId?: bigint | string | number;
+  outcomeId?: number | bigint | string;
+  gateDeadline?: bigint | string | number;
+  gateSig?: Hex | string;
+  core?: Address | string;
+  marketKind?: number | bigint | string;
+  marketId?: bigint | string | number;
+  proposedOutcome?: number | bigint | string;
+  recipient?: Address | string;
+  signer?: Address | string;
+  deadline?: bigint | string | number;
+  v?: number | bigint | string;
+  r?: Hex | string;
+  s?: Hex | string;
+  permitValue?: bigint | string | number;
+  permitDeadline?: bigint | string | number;
+  permitV?: number | bigint | string;
+  permitR?: Hex | string;
+  permitS?: Hex | string;
+  [key: string]: unknown;
+}
+
+type NativeRouterCallMode = "eth-deposit" | "permit-deposit" | "eth-unwrap";
+
+type NativeRouterArgKind = "uint256" | "uint8" | "address" | "bytes" | "struct";
+
+interface NativeRouterArgSpec {
+  name: string;
+  kind: NativeRouterArgKind;
+  aliases?: readonly string[];
+  defaultValue?: unknown;
+  structFields?: readonly string[];
+}
+
+const CREATE_BET_PARAM_FIELDS = [
+  "taker",
+  "token",
+  "resolver",
+  "makerStake",
+  "takerStake",
+  "acceptDeadline",
+  "expiry",
+  "resolveDeadline",
+  "termsHash",
+  "resolverData",
+] as const;
+
+const CREATE_ORDER_PARAM_FIELDS = [
+  "token",
+  "resolver",
+  "gateSigner",
+  "totalMakerStake",
+  "totalTakerStake",
+  "minFillAmount",
+  "maxFillPerUser",
+  "fillCloseTime",
+  "expiry",
+  "resolveDeadline",
+  "termsHash",
+  "resolverData",
+] as const;
+
+const ETH_DEPOSIT_SPECS: Readonly<Record<string, readonly NativeRouterArgSpec[]>> = {
+  createBetWithEth: [
+    {
+      name: "params",
+      kind: "struct",
+      aliases: ["params", "createBetParams"],
+      structFields: CREATE_BET_PARAM_FIELDS,
+    },
+  ],
+  acceptBetWithEth: [{ name: "betId", kind: "uint256" }],
+  placeBetWithEth: [
+    { name: "poolId", kind: "uint256" },
+    { name: "outcomeId", kind: "uint8", aliases: ["outcomeId", "outcome"] },
+    { name: "gateDeadline", kind: "uint256", defaultValue: 0n },
+    { name: "gateSig", kind: "bytes", defaultValue: "0x" },
+  ],
+  createOrderWithEth: [
+    {
+      name: "params",
+      kind: "struct",
+      aliases: ["params", "createOrderParams"],
+      structFields: CREATE_ORDER_PARAM_FIELDS,
+    },
+  ],
+  fillOrderWithEth: [
+    { name: "orderId", kind: "uint256" },
+    { name: "gateDeadline", kind: "uint256", defaultValue: 0n },
+    { name: "gateSig", kind: "bytes", defaultValue: "0x" },
+  ],
+  proposeOutcomeWithEth: [
+    { name: "core", kind: "address", aliases: ["core", "coreAddress"] },
+    { name: "marketKind", kind: "uint8" },
+    { name: "marketId", kind: "uint256" },
+    { name: "proposedOutcome", kind: "uint8", aliases: ["proposedOutcome", "outcome"] },
+  ],
+  challengeWithEth: [
+    { name: "core", kind: "address", aliases: ["core", "coreAddress"] },
+    { name: "marketId", kind: "uint256" },
+  ],
+};
+
+const PERMIT_DEPOSIT_SPECS: Readonly<Record<string, readonly NativeRouterArgSpec[]>> = {
+  createBetWithPermit: [
+    {
+      name: "params",
+      kind: "struct",
+      aliases: ["params", "createBetParams"],
+      structFields: CREATE_BET_PARAM_FIELDS,
+    },
+  ],
+  acceptBetWithPermit: [{ name: "betId", kind: "uint256" }],
+  placeBetWithPermit: [
+    { name: "poolId", kind: "uint256" },
+    { name: "outcomeId", kind: "uint8", aliases: ["outcomeId", "outcome"] },
+    { name: "amount", kind: "uint256" },
+    { name: "gateDeadline", kind: "uint256", defaultValue: 0n },
+    { name: "gateSig", kind: "bytes", defaultValue: "0x" },
+  ],
+  createOrderWithPermit: [
+    {
+      name: "params",
+      kind: "struct",
+      aliases: ["params", "createOrderParams"],
+      structFields: CREATE_ORDER_PARAM_FIELDS,
+    },
+  ],
+  fillOrderWithPermit: [
+    { name: "orderId", kind: "uint256" },
+    { name: "fillAmount", kind: "uint256" },
+    { name: "gateDeadline", kind: "uint256", defaultValue: 0n },
+    { name: "gateSig", kind: "bytes", defaultValue: "0x" },
+  ],
+  proposeOutcomeWithPermit: [
+    { name: "core", kind: "address", aliases: ["core", "coreAddress"] },
+    { name: "marketKind", kind: "uint8" },
+    { name: "marketId", kind: "uint256" },
+    { name: "proposedOutcome", kind: "uint8", aliases: ["proposedOutcome", "outcome"] },
+  ],
+  challengeWithPermit: [
+    { name: "core", kind: "address", aliases: ["core", "coreAddress"] },
+    { name: "marketId", kind: "uint256" },
+  ],
+};
+
+const ETH_UNWRAP_SPECS: Readonly<Record<string, readonly NativeRouterArgSpec[]>> = {
+  cancelBetWithEth: [
+    { name: "betId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  claimBetWithEth: [
+    { name: "betId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  claimPoolWithEth: [
+    { name: "poolId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  cancelOrderWithEth: [
+    { name: "orderId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  withdrawUnmatchedOrderWithEth: [
+    { name: "orderId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  claimOrderWithEth: [
+    { name: "orderId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+  claimOptimisticBondWithEth: [
+    { name: "core", kind: "address", aliases: ["core", "coreAddress"] },
+    { name: "marketId", kind: "uint256" },
+    { name: "recipient", kind: "address", aliases: ["recipient", "recipientAddress"] },
+  ],
+};
+
+const DEPOSIT_BASE_ENTRYPOINTS = [
+  "createBet",
+  "acceptBet",
+  "placeBet",
+  "createOrder",
+  "fillOrder",
+  "proposeOutcome",
+  "challenge",
+] as const;
+
+const UNWRAP_ENTRYPOINTS = [
+  "cancelBetWithEth",
+  "claimBetWithEth",
+  "claimPoolWithEth",
+  "cancelOrderWithEth",
+  "withdrawUnmatchedOrderWithEth",
+  "claimOrderWithEth",
+  "claimOptimisticBondWithEth",
+] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mergeNativeRouterCallRequest(
+  first: NativeRouterCallRequest | string,
+  rest: readonly unknown[],
+  mode: NativeRouterCallMode,
+): NativeRouterCallRequest {
+  if (typeof first === "string") {
+    const request: NativeRouterCallRequest = { routerAddress: first };
+    let index = 0;
+    if (typeof rest[index] === "string") {
+      request.entrypoint = rest[index] as string;
+      index += 1;
+    }
+    let consumedBase = false;
+    if (Array.isArray(rest[index])) {
+      request.args = rest[index] as readonly unknown[];
+      consumedBase = true;
+      index += 1;
+    } else if (isPlainRecord(rest[index])) {
+      Object.assign(request, rest[index]);
+      consumedBase = true;
+      index += 1;
+    }
+    const next = rest[index];
+    if (next !== undefined) {
+      if (isPlainRecord(next)) {
+        if (mode === "permit-deposit") {
+          if (request.permit === undefined) request.permit = next;
+          else Object.assign(request, next);
+        } else if (mode === "eth-deposit" && "value" in next && request.value === undefined) {
+          request.value = next.value as bigint | string | number;
+        } else {
+          Object.assign(request, next);
+        }
+      } else if (Array.isArray(next)) {
+        request.args = next;
+      } else if (consumedBase) {
+        if (mode === "eth-deposit" && request.value === undefined) {
+          request.value = next as bigint | string | number;
+        } else if (mode === "permit-deposit" && request.permit === undefined) {
+          request.permit = next;
+        }
+      } else {
+        request._positional = rest.slice(index);
+      }
+    }
+    return request;
+  }
+
+  const request: NativeRouterCallRequest = isPlainRecord(first)
+    ? { ...(first as Record<string, unknown>) }
+    : {};
+  const next = rest[0];
+  if (next !== undefined) {
+    if (mode === "permit-deposit" && request.permit === undefined && isPlainRecord(next)) {
+      request.permit = next;
+    } else if (isPlainRecord(next)) {
+      Object.assign(request, next);
+    } else if (Array.isArray(next)) {
+      request.args = next;
+    } else if (request._positional === undefined) {
+      request._positional = rest;
+    }
+  }
+  return request;
+}
+
+function requireRouterAddress(request: NativeRouterCallRequest): Address {
+  const raw =
+    request.routerAddress ??
+    request.router ??
+    request.routerContract ??
+    request.routerAddr ??
+    request.nativeRouterAddress ??
+    request.address ??
+    request.to;
+  if (typeof raw !== "string") {
+    throw new RangeError("routerAddress must be a valid non-zero address");
+  }
+  const address = parseNonZeroAddress(raw, "routerAddress");
+  if (!address) throw new RangeError("routerAddress must be a valid non-zero address");
+  return address;
+}
+
+function extractNativeRouterEntrypoint(request: NativeRouterCallRequest): string {
+  const call = isPlainRecord(request.call) ? request.call : null;
+  const raw =
+    request.entrypoint ??
+    request.action ??
+    request.operation ??
+    request.functionName ??
+    request.kind ??
+    request.type ??
+    request.name ??
+    request.entry ??
+    request.method ??
+    call?.entrypoint ??
+    call?.action ??
+    call?.functionName ??
+    call?.name;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new RangeError("Native router entrypoint is required");
+  }
+  return raw.trim();
+}
+
+function resolveNativeRouterEntrypoint(
+  raw: string,
+  mode: NativeRouterCallMode,
+): string {
+  if (mode === "eth-unwrap") {
+    if ((UNWRAP_ENTRYPOINTS as readonly string[]).includes(raw)) return raw;
+    const aliases: Record<string, string> = {
+      cancelBet: "cancelBetWithEth",
+      claimBet: "claimBetWithEth",
+      claimPool: "claimPoolWithEth",
+      cancelOrder: "cancelOrderWithEth",
+      withdrawUnmatchedOrder: "withdrawUnmatchedOrderWithEth",
+      withdrawUnmatched: "withdrawUnmatchedOrderWithEth",
+      claimOrder: "claimOrderWithEth",
+      claimOptimisticBond: "claimOptimisticBondWithEth",
+    };
+    const mapped = aliases[raw];
+    if (mapped) return mapped;
+    throw new RangeError(`Unsupported native router unwrap entrypoint: ${raw}`);
+  }
+
+  const suffix = mode === "eth-deposit" ? "WithEth" : "WithPermit";
+  const withoutSuffix = raw.endsWith(suffix) ? raw.slice(0, -suffix.length) : raw;
+  const base = withoutSuffix.replace(/With(?:Eth|Permit)$/, "");
+  if ((DEPOSIT_BASE_ENTRYPOINTS as readonly string[]).includes(base)) {
+    return `${base}${suffix}`;
+  }
+  throw new RangeError(`Unsupported native router ${mode} entrypoint: ${raw}`);
+}
+
+function extractNativeRouterArgsArray(
+  request: NativeRouterCallRequest,
+): readonly unknown[] | undefined {
+  if (Array.isArray(request.args)) return request.args;
+  const call = isPlainRecord(request.call) ? request.call : null;
+  if (call && Array.isArray(call.args)) return call.args;
+  return undefined;
+}
+
+function readNativeRouterArgsRecord(
+  request: NativeRouterCallRequest,
+): Record<string, unknown> | null {
+  if (isPlainRecord(request.args)) return request.args;
+  const call = isPlainRecord(request.call) ? request.call : null;
+  if (call && isPlainRecord(call.args)) return call.args;
+  return null;
+}
+
+function readNativeRouterField(
+  request: NativeRouterCallRequest,
+  names: readonly string[],
+): unknown {
+  for (const name of names) {
+    if (request[name] !== undefined && request[name] !== null) return request[name];
+  }
+  const argsRecord = readNativeRouterArgsRecord(request);
+  if (argsRecord) {
+    for (const name of names) {
+      if (argsRecord[name] !== undefined && argsRecord[name] !== null) return argsRecord[name];
+    }
+  }
+  if (isPlainRecord(request.call)) {
+    for (const name of names) {
+      const value = request.call[name];
+      if (value !== undefined && value !== null) return value;
+    }
+  }
+  return undefined;
+}
+
+function toNativeRouterUint(value: unknown, label: string): bigint {
+  if (typeof value === "bigint") {
+    if (value < 0n) throw new RangeError(`${label} must be non-negative`);
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new RangeError(`${label} must be a non-negative safe integer`);
+    }
+    return BigInt(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^0x[0-9a-fA-F]+$/.test(trimmed)) return BigInt(trimmed);
+    if (/^\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  throw new RangeError(`${label} must be a non-negative integer`);
+}
+
+function toNativeRouterUint8(value: unknown, label: string): number {
+  const parsed = toNativeRouterUint(value, label);
+  if (parsed > 0xffn) throw new RangeError(`${label} must fit in uint8`);
+  return Number(parsed);
+}
+
+function toNativeRouterHex(value: unknown, label: string): Hex {
+  if (typeof value !== "string" || !/^0x[0-9a-fA-F]*$/.test(value) || value.length % 2 !== 0) {
+    throw new RangeError(`${label} must be an even-length hex string`);
+  }
+  return value as Hex;
+}
+
+function resolveStructArg(
+  request: NativeRouterCallRequest,
+  spec: NativeRouterArgSpec,
+  rawFromArray: unknown,
+): Record<string, unknown> {
+  if (isPlainRecord(rawFromArray)) return rawFromArray;
+  const raw = readNativeRouterField(request, spec.aliases ?? [spec.name]);
+  if (isPlainRecord(raw)) return raw;
+  if (spec.structFields) {
+    const argsRecord = readNativeRouterArgsRecord(request);
+    const callRecord = isPlainRecord(request.call) ? request.call : null;
+    const constructed: Record<string, unknown> = {};
+    let found = false;
+    for (const fieldName of spec.structFields) {
+      const value =
+        request[fieldName] !== undefined
+          ? request[fieldName]
+          : argsRecord?.[fieldName] !== undefined
+            ? argsRecord[fieldName]
+            : callRecord?.[fieldName];
+      if (value !== undefined) {
+        constructed[fieldName] = value;
+        found = true;
+      }
+    }
+    if (found) return constructed;
+  }
+  throw new RangeError(`${spec.name} is required`);
+}
+
+function convertNativeRouterArg(
+  request: NativeRouterCallRequest,
+  spec: NativeRouterArgSpec,
+  rawFromArray: unknown,
+  hasArrayValue: boolean,
+): unknown {
+  const raw = hasArrayValue ? rawFromArray : readNativeRouterField(request, [spec.name, ...(spec.aliases ?? [])]);
+  if (spec.kind === "struct") {
+    return resolveStructArg(request, spec, raw);
+  }
+  let value = raw;
+  if (value === undefined || value === null) {
+    if (spec.defaultValue !== undefined) {
+      value = spec.defaultValue;
+    } else {
+      throw new RangeError(`${spec.name} is required`);
+    }
+  }
+  if (spec.kind === "uint256") return toNativeRouterUint(value, spec.name);
+  if (spec.kind === "uint8") return toNativeRouterUint8(value, spec.name);
+  if (spec.kind === "address") {
+    if (typeof value !== "string") throw new RangeError(`${spec.name} must be an address`);
+    const address = parseNonZeroAddress(value, spec.name);
+    if (!address) throw new RangeError(`${spec.name} must be a valid non-zero address`);
+    return address;
+  }
+  return toNativeRouterHex(value, spec.name);
+}
+
+function buildNativeRouterArgs(
+  request: NativeRouterCallRequest,
+  specs: readonly NativeRouterArgSpec[],
+  argsArray: readonly unknown[] | undefined,
+): unknown[] {
+  return specs.map((spec, index) => {
+    const hasArrayValue = Boolean(argsArray && index < argsArray.length);
+    return convertNativeRouterArg(
+      request,
+      spec,
+      hasArrayValue ? argsArray![index] : undefined,
+      hasArrayValue,
+    );
+  });
+}
+
+function normalizeNativeRouterPermit(raw: unknown): Record<string, unknown> {
+  let values: readonly unknown[];
+  if (Array.isArray(raw)) {
+    if (raw.length < 5) {
+      throw new RangeError("permit tuple must contain value, deadline, v, r, s");
+    }
+    values = raw;
+  } else if (isPlainRecord(raw)) {
+    values = [raw.value, raw.deadline, raw.v, raw.r, raw.s];
+  } else {
+    throw new RangeError("permit must be an object or 5-tuple");
+  }
+  return {
+    value: toNativeRouterUint(values[0], "permit.value"),
+    deadline: toNativeRouterUint(values[1], "permit.deadline"),
+    v: toNativeRouterUint8(values[2], "permit.v"),
+    r: toNativeRouterHex(values[3], "permit.r"),
+    s: toNativeRouterHex(values[4], "permit.s"),
+  };
+}
+
+function resolveNativeRouterPermit(request: NativeRouterCallRequest): Record<string, unknown> | null {
+  const direct = readNativeRouterField(request, ["permit"]);
+  if (direct !== undefined) return normalizeNativeRouterPermit(direct);
+
+  const flatValue = readNativeRouterField(request, ["permitValue"]) ?? request.value;
+  const flatDeadline = readNativeRouterField(request, ["permitDeadline"]) ?? request.deadline;
+  const flatV = readNativeRouterField(request, ["permitV"]) ?? request.v;
+  const flatR = readNativeRouterField(request, ["permitR"]) ?? request.r;
+  const flatS = readNativeRouterField(request, ["permitS"]) ?? request.s;
+  if (
+    flatValue !== undefined ||
+    flatDeadline !== undefined ||
+    flatV !== undefined ||
+    flatR !== undefined ||
+    flatS !== undefined
+  ) {
+    return normalizeNativeRouterPermit({
+      value: flatValue,
+      deadline: flatDeadline,
+      v: flatV,
+      r: flatR,
+      s: flatS,
+    });
+  }
+  return null;
+}
+
+function resolveNativeRouterEthValue(
+  request: NativeRouterCallRequest,
+  entrypoint: string,
+  args: readonly unknown[],
+): bigint {
+  const call = isPlainRecord(request.call) ? request.call : null;
+  let candidate: unknown =
+    request.value ??
+    request.msgValue ??
+    request.amount ??
+    request.fillAmount ??
+    request.bondAmount ??
+    call?.value;
+
+  if (candidate === undefined) {
+    if (entrypoint === "createBetWithEth" && isPlainRecord(args[0])) {
+      candidate = args[0].makerStake;
+    } else if (entrypoint === "createOrderWithEth" && isPlainRecord(args[0])) {
+      candidate = args[0].totalMakerStake;
+    } else if (entrypoint === "acceptBetWithEth") {
+      candidate = request.takerStake;
+    } else if (entrypoint === "placeBetWithEth") {
+      candidate = request.amount;
+    } else if (entrypoint === "fillOrderWithEth") {
+      candidate = request.fillAmount ?? request.amount;
+    } else if (entrypoint === "proposeOutcomeWithEth" || entrypoint === "challengeWithEth") {
+      candidate = request.bondAmount ?? request.amount;
+    }
+  }
+  if (candidate === undefined || candidate === null) {
+    throw new RangeError("msg.value is required for a native ETH deposit call");
+  }
+  return toNativeRouterUint(candidate, "value");
+}
+
+function encodeNativeRouterFunction(functionName: string, args: readonly unknown[]): Hex {
+  const encode = encodeFunctionData as unknown as (input: {
+    abi: readonly unknown[];
+    functionName: string;
+    args?: readonly unknown[];
+  }) => Hex;
+  return encode({
+    abi: OpenBetNativeRouterABI,
+    functionName,
+    args,
+  });
+}
+
+function makeNativeRouterCall(
+  routerAddress: Address,
+  functionName: string,
+  args: readonly unknown[],
+  value?: bigint,
+): PlannedEvmCall {
+  return {
+    to: routerAddress,
+    data: encodeNativeRouterFunction(functionName, args),
+    ...(value !== undefined ? { value: bigintToHexQuantity(value) } : {}),
+  };
+}
+
+/** Builds a single-tx payable native ETH deposit call for any of the 7 `*WithEth` entries. */
+export function buildNativeRouterEthDepositCall(
+  requestOrRouter: NativeRouterCallRequest | string,
+  ...rest: unknown[]
+): PlannedEvmCall {
+  const request = mergeNativeRouterCallRequest(requestOrRouter, rest, "eth-deposit");
+  const routerAddress = requireRouterAddress(request);
+  const entrypoint = resolveNativeRouterEntrypoint(
+    extractNativeRouterEntrypoint(request),
+    "eth-deposit",
+  );
+  const specs = ETH_DEPOSIT_SPECS[entrypoint];
+  if (!specs) throw new RangeError(`Unsupported native router deposit entrypoint: ${entrypoint}`);
+  let argsArray = extractNativeRouterArgsArray(request);
+  let positionalValue: unknown;
+  if (!argsArray && Array.isArray(request._positional)) {
+    const positional = request._positional;
+    if (positional.length > specs.length) {
+      positionalValue = positional[specs.length];
+      argsArray = positional.slice(0, specs.length);
+    } else {
+      argsArray = positional;
+    }
+  }
+  const args = buildNativeRouterArgs(request, specs, argsArray);
+  const value =
+    request.value !== undefined || request.msgValue !== undefined
+      ? resolveNativeRouterEthValue(request, entrypoint, args)
+      : positionalValue !== undefined
+        ? toNativeRouterUint(positionalValue, "value")
+        : resolveNativeRouterEthValue(request, entrypoint, args);
+  return makeNativeRouterCall(routerAddress, entrypoint, args, value);
+}
+
+/** Builds a single-tx EIP-2612 permit-routed deposit call for any of the 7 `*WithPermit` entries. */
+export function buildNativeRouterPermitDepositCall(
+  requestOrRouter: NativeRouterCallRequest | string,
+  ...rest: unknown[]
+): PlannedEvmCall {
+  const request = mergeNativeRouterCallRequest(requestOrRouter, rest, "permit-deposit");
+  const routerAddress = requireRouterAddress(request);
+  const entrypoint = resolveNativeRouterEntrypoint(
+    extractNativeRouterEntrypoint(request),
+    "permit-deposit",
+  );
+  const specs = PERMIT_DEPOSIT_SPECS[entrypoint];
+  if (!specs) throw new RangeError(`Unsupported native router permit entrypoint: ${entrypoint}`);
+
+  let argsArray = extractNativeRouterArgsArray(request);
+  let permit: Record<string, unknown> | null = null;
+  if (!argsArray && Array.isArray(request._positional)) {
+    const positional = request._positional;
+    if (positional.length > specs.length) {
+      permit = normalizeNativeRouterPermit(positional[specs.length]);
+      argsArray = positional.slice(0, specs.length);
+    } else {
+      argsArray = positional;
+    }
+  }
+  if (argsArray && argsArray.length > specs.length) {
+    permit = normalizeNativeRouterPermit(argsArray[specs.length]);
+    argsArray = argsArray.slice(0, specs.length);
+  } else if (!permit) {
+    permit = resolveNativeRouterPermit(request);
+  }
+  if (!permit) throw new RangeError("permit is required for a native router permit deposit call");
+
+  const args = buildNativeRouterArgs(request, specs, argsArray);
+  return makeNativeRouterCall(routerAddress, entrypoint, [...args, permit]);
+}
+
+/** Builds a single-tx native ETH unwrap claim or refund call for any of the 7 exit entries. */
+export function buildNativeRouterEthUnwrapCall(
+  requestOrRouter: NativeRouterCallRequest | string,
+  ...rest: unknown[]
+): PlannedEvmCall {
+  const request = mergeNativeRouterCallRequest(requestOrRouter, rest, "eth-unwrap");
+  const routerAddress = requireRouterAddress(request);
+  const entrypoint = resolveNativeRouterEntrypoint(
+    extractNativeRouterEntrypoint(request),
+    "eth-unwrap",
+  );
+  const specs = ETH_UNWRAP_SPECS[entrypoint];
+  if (!specs) throw new RangeError(`Unsupported native router unwrap entrypoint: ${entrypoint}`);
+  const argsArray =
+    extractNativeRouterArgsArray(request) ??
+    (Array.isArray(request._positional) ? request._positional : undefined);
+  const args = buildNativeRouterArgs(request, specs, argsArray);
+  return makeNativeRouterCall(routerAddress, entrypoint, args);
 }

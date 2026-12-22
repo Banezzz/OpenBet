@@ -9,16 +9,20 @@ export type MarketRoute =
   | { view: "explorer" }
   | { view: "core-desk" }
   | { view: "pool-desk" }
+  | { view: "order-desk" }
   | { view: "portfolio" }
   | { view: "solana-explorer" }
   | { view: "solana-core-desk" }
   | { view: "solana-pool-desk" }
+  | { view: "solana-order-desk" }
   | { view: "solana-portfolio" }
   | { view: "invalid"; reason: "market-query" }
   | { view: "core-detail"; market: ParsedMarketQuery }
   | { view: "pool-detail"; market: ParsedMarketQuery }
+  | { view: "order-detail"; market: ParsedMarketQuery }
   | { view: "solana-core-detail"; market: ParsedSolanaMarketQuery }
-  | { view: "solana-pool-detail"; market: ParsedSolanaMarketQuery };
+  | { view: "solana-pool-detail"; market: ParsedSolanaMarketQuery }
+  | { view: "solana-order-detail"; market: ParsedSolanaMarketQuery };
 
 const MARKET_QUERY_KEYS = [
   "chain",
@@ -88,12 +92,15 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
       if (!market) return { view: "invalid", reason: "market-query" };
       return market.kind === "core"
         ? { view: "solana-core-detail", market }
-        : { view: "solana-pool-detail", market };
+        : market.kind === "order"
+          ? { view: "solana-order-detail", market }
+          : { view: "solana-pool-detail", market };
     }
 
     if (view === "portfolio") return { view: "solana-portfolio" };
     if (view === "core") return { view: "solana-core-desk" };
     if (view === "pool") return { view: "solana-pool-desk" };
+    if (view === "order") return { view: "solana-order-desk" };
     if (view === null || view === "") return { view: "solana-explorer" };
     return { view: "invalid", reason: "market-query" };
   }
@@ -103,11 +110,14 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
     if (!market) return { view: "invalid", reason: "market-query" };
     return market.kind === "core"
       ? { view: "core-detail", market }
-      : { view: "pool-detail", market };
+      : market.kind === "order"
+        ? { view: "order-detail", market }
+        : { view: "pool-detail", market };
   }
 
   if (view === "core") return { view: "core-desk" };
   if (view === "pool") return { view: "pool-desk" };
+  if (view === "order") return { view: "order-desk" };
   if (view === "portfolio") return { view: "portfolio" };
   return { view: "explorer" };
 }

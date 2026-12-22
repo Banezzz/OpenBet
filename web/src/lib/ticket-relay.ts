@@ -11,6 +11,8 @@ export const TICKET_RELAY_KINDS = [
   "solana-pool-invite",
   "solana-witness-vote",
   "solana-optimistic-arbitrate",
+  "evm-order-invite",
+  "solana-order-invite",
 ] as const;
 
 export type TicketRelayKind = (typeof TICKET_RELAY_KINDS)[number];
@@ -210,7 +212,7 @@ function parseComparableMarketKey(
     if (
       parts.length === 5 &&
       /^\d+$/.test(parts[1]) &&
-      (parts[2] === "core" || parts[2] === "pool" || parts[2] === "market") &&
+      (parts[2] === "core" || parts[2] === "pool" || parts[2] === "market" || parts[2] === "order") &&
       /^0x[0-9a-fA-F]{40}$/.test(parts[3]) &&
       /^\d+$/.test(parts[4])
     ) {

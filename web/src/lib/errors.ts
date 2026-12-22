@@ -3,33 +3,41 @@ import { decodeErrorResult, type Hex } from "viem";
 import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
 import { IERC20ErrorsABI } from "../abi/IERC20Errors";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
 
-type TargetKind = "core" | "pool";
+export type TargetKind = "core" | "pool" | "order";
 
 const SHARED_ERROR_ABI = [
   ...SocialMultisigResolverABI,
   ...ChainlinkPriceResolverABI,
   ...OptimisticBondResolverABI,
+  ...OpenBetNativeRouterABI,
   ...IERC20ErrorsABI,
 ] as const;
 
 const CORE_ERROR_ABI = [...OpenBetCoreABI, ...SHARED_ERROR_ABI] as const;
 const POOL_ERROR_ABI = [...OpenBetPoolABI, ...SHARED_ERROR_ABI] as const;
+const ORDER_ERROR_ABI = [...OpenBetOrderABI, ...SHARED_ERROR_ABI] as const;
 
 const CORE_STATUS_KEYS = ["NONE", "OPEN", "LOCKED", "CANCELLED", "RESOLVED"] as const;
 const POOL_STATUS_KEYS = ["NONE", "OPEN", "RESOLVED"] as const;
+const ORDER_STATUS_KEYS = ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const;
 
 interface DecodedError {
   errorName: string;
   args: readonly unknown[];
 }
 
-function decodeHexError(data: string, abi: typeof CORE_ERROR_ABI | typeof POOL_ERROR_ABI): DecodedError | null {
+function decodeHexError(
+  data: string,
+  abi: typeof CORE_ERROR_ABI | typeof POOL_ERROR_ABI | typeof ORDER_ERROR_ABI,
+): DecodedError | null {
   if (!/^0x[0-9a-fA-F]{8,}$/.test(data) || data.length % 2 !== 0) return null;
   try {
     const decoded = decodeErrorResult({
@@ -57,7 +65,7 @@ function readDecodedObject(value: unknown): DecodedError | null {
 
 function extractRevertError(
   err: unknown,
-  abi: typeof CORE_ERROR_ABI | typeof POOL_ERROR_ABI,
+  abi: typeof CORE_ERROR_ABI | typeof POOL_ERROR_ABI | typeof ORDER_ERROR_ABI,
 ): DecodedError | null {
   const queue: unknown[] = [err];
   const seen = new Set<unknown>();
@@ -128,6 +136,9 @@ function statusLabel(raw: unknown, targetKind: TargetKind, dict: TranslationDict
   if (targetKind === "core") {
     const key = CORE_STATUS_KEYS[index];
     if (key) return dict.core.status[key];
+  } else if (targetKind === "order") {
+    const key = ORDER_STATUS_KEYS[index];
+    if (key) return dict.order.status[key];
   } else {
     const key = POOL_STATUS_KEYS[index];
     if (key) return dict.pool.status[key];
@@ -227,7 +238,12 @@ export function decodeOpenBetError(
   targetKind: TargetKind,
   dict: TranslationDictionary,
 ): string {
-  const abi = targetKind === "core" ? CORE_ERROR_ABI : POOL_ERROR_ABI;
+  const abi =
+    targetKind === "core"
+      ? CORE_ERROR_ABI
+      : targetKind === "order"
+        ? ORDER_ERROR_ABI
+        : POOL_ERROR_ABI;
   try {
     const decoded = extractRevertError(err, abi);
     if (decoded && decoded.errorName !== "Error" && decoded.errorName !== "Panic") {
