@@ -3496,4 +3496,216 @@ describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
       isButtonDisabled(findButton(allowedHtml, dict.solana.witness.directAction)),
     ).toBe(false);
   });
+
+  it("R3-1: disables Pool Create when mintInput changes before useSplMintState clears the previous mint", () => {
+    const MINT_A = SOLANA_MINT;
+    const MINT_B = SOLANA_CREATOR;
+    const validResolver = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "inline",
+      witnesses: [SOLANA_WITNESS],
+      threshold: 1,
+    };
+    const renderPoolDesk = (
+      mintInput: string,
+      mintState: MockSplMintState,
+    ): string => {
+      solanaMock.state.mintStateOverride = mintState;
+      reactStateOverrides.queue = [
+        mintInput,
+        "0",
+        "2",
+        ["Outcome 1", "Outcome 2"],
+        "10",
+        "",
+        "2030-01-01T00:00",
+        "2030-01-02T00:00",
+        "2030-01-03T00:00",
+        "Pool market",
+        "",
+        validResolver,
+      ];
+      try {
+        return renderToStaticMarkup(React.createElement(SolanaPoolDesk));
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+    const readyMintState: MockSplMintState = {
+      parsedMint: MINT_A,
+      mint: MINT_A,
+      decimals: 6,
+      totalAmount: null,
+      primaryTokenAccount: null,
+      accounts: [],
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+
+    const matchingHtml = renderPoolDesk(MINT_A, readyMintState);
+    expect(
+      isButtonDisabled(
+        findButton(matchingHtml, dict.solana.desks.common.createAction),
+      ),
+    ).toBe(false);
+
+    const staleHtml = renderPoolDesk(MINT_B, readyMintState);
+    expect(
+      isButtonDisabled(
+        findButton(staleHtml, dict.solana.desks.common.createAction),
+      ),
+    ).toBe(true);
+
+    const errorHtml = renderPoolDesk(MINT_A, {
+      ...readyMintState,
+      error: "Mint RPC failed",
+    });
+    expect(
+      isButtonDisabled(
+        findButton(errorHtml, dict.solana.desks.common.createAction),
+      ),
+    ).toBe(true);
+  });
+
+  it("R3-2: disables Core Create when current resolverState is invalid even if a previous valid resolution existed", () => {
+    solanaMock.state.mintStateOverride = {
+      parsedMint: SOLANA_MINT,
+      mint: SOLANA_MINT,
+      decimals: 6,
+      totalAmount: null,
+      primaryTokenAccount: null,
+      accounts: [],
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+    const validResolverState = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "inline",
+      witnesses: [SOLANA_WITNESS],
+      threshold: 1,
+    };
+    const invalidResolverState = {
+      ...validResolverState,
+      witnesses: [""],
+    };
+    const previousValidResolution = resolveSolanaResolverForm(validResolverState, {
+      numOutcomes: 2,
+      expiry: null,
+      resolveDeadline: null,
+    });
+    expect(previousValidResolution.ok).toBe(true);
+
+    const renderCoreDesk = (
+      resolverState: ReturnType<typeof createInitialSolanaResolverFormState>,
+      previousResolution: ReturnType<typeof resolveSolanaResolverForm> | null,
+    ): string => {
+      reactStateOverrides.queue = [
+        SOLANA_MINT,
+        "1",
+        "",
+        "1",
+        "1",
+        "2030-01-01T00:00",
+        "2030-01-02T00:00",
+        "2030-01-03T00:00",
+        "Core market",
+        "",
+        "Outcome 1",
+        "Outcome 2",
+        resolverState,
+        previousResolution,
+      ];
+      try {
+        return renderToStaticMarkup(React.createElement(SolanaCoreDesk));
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+
+    const validHtml = renderCoreDesk(validResolverState, null);
+    expect(
+      isButtonDisabled(
+        findButton(validHtml, dict.solana.desks.common.createAction),
+      ),
+    ).toBe(false);
+
+    const invalidHtml = renderCoreDesk(
+      invalidResolverState,
+      previousValidResolution,
+    );
+    expect(
+      isButtonDisabled(
+        findButton(invalidHtml, dict.solana.desks.common.createAction),
+      ),
+    ).toBe(true);
+  });
+
+  it("R3-3: disables Pyth Submit when the inspected account does not match the current priceUpdateAccount", () => {
+    const ACCOUNT_A = SOLANA_POOL_PDA;
+    const ACCOUNT_B = SOLANA_MAKER;
+    const expiryTime = SOLANA_SSR_NOW - 100n;
+    const expiryConfig: PythConfig = {
+      feedId: SOLANA_VERIFIED_FEED,
+      targetPrice: 1000_00000000n,
+      expectedExpo: -8,
+      maxConf: 1000_00000000n,
+      mode: "ExpiryGte",
+      maxStaleness: 3600n,
+      touchChallengeWindow: 0n,
+    };
+    const inspected = {
+      writeAuthority: SOLANA_MAKER,
+      verificationLevel: "Full" as const,
+      feedId: SOLANA_VERIFIED_FEED,
+      price: 1000_00000000n,
+      conf: 1_00000000n,
+      expo: -8,
+      publishTime: expiryTime,
+      prevPublishTime: expiryTime - 1n,
+      emaPrice: 1000_00000000n,
+      emaConf: 1_00000000n,
+      postedSlot: 999n,
+      __inspectedAccount: ACCOUNT_A,
+    };
+    const renderStudio = (priceUpdateAccount: string): string => {
+      reactStateOverrides.queue = [
+        priceUpdateAccount,
+        undefined,
+        undefined,
+        inspected,
+        true,
+      ];
+      try {
+        return renderToStaticMarkup(
+          React.createElement(SolanaPythStudio, {
+            programId: SOLANA_PROGRAM,
+            marketKind: "Pool" as const,
+            marketPda: POOL_MARKET_PDA,
+            observationStart: expiryTime - 3600n,
+            expiry: expiryTime,
+            resolveDeadline: SOLANA_SSR_NOW + 1000n,
+            config: expiryConfig,
+            outcomeLabels: { outcome1: "Outcome 1", outcome2: "Outcome 2" },
+            writeAllowed: true,
+            onResolved: async () => {},
+            cluster: "devnet" as const,
+          }),
+        );
+      } finally {
+        reactStateOverrides.queue = null;
+      }
+    };
+
+    const matchingHtml = renderStudio(ACCOUNT_A);
+    expect(
+      isButtonDisabled(findButton(matchingHtml, dict.solana.pyth.resolveAction)),
+    ).toBe(false);
+
+    const staleHtml = renderStudio(ACCOUNT_B);
+    expect(
+      isButtonDisabled(findButton(staleHtml, dict.solana.pyth.resolveAction)),
+    ).toBe(true);
+  });
 });

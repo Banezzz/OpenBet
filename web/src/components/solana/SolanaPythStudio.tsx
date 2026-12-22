@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Search } from "lucide-react";
 
 import {
@@ -56,6 +56,10 @@ export interface SolanaPythStudioProps {
   onResolved?: () => void;
   cluster?: SolanaCluster;
 }
+
+type InspectedPriceUpdate = PriceUpdateV2Data & {
+  __inspectedAccount?: string;
+};
 
 function normalizePythFeedId(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -197,24 +201,37 @@ export function SolanaPythStudio({
   const [txError, setTxError] = useState<string | null>(null);
   const [txSuccess, setTxSuccess] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const inspectSeqRef = useRef(0);
+  const latestInputPubkeyRef = useRef<string | null>(null);
 
   const parsedAccount = parseSolanaPubkey(priceUpdateAccount);
+  latestInputPubkeyRef.current = parsedAccount;
+  const inspectedRecord = inspected as InspectedPriceUpdate | null;
+  const inspectedAccount = inspectedRecord?.__inspectedAccount;
+  const inspectedMatchesAccount =
+    inspected !== null &&
+    (inspectedAccount === undefined ||
+      (parsedAccount !== null && inspectedAccount === parsedAccount));
+  const activeInspected =
+    inspected !== null && inspectedMatchesAccount ? inspected : null;
   const isTouchMode = config.mode === "TouchGte" || config.mode === "TouchLte";
   const isExpiryMode = !isTouchMode;
   const isNoTouchMode = isTouchMode && !isTouchClaim;
   const expiryStalenessValid =
     !isExpiryMode || expiry + config.maxStaleness <= MAX_INT64;
   const inspectedValid =
-    inspected !== null && isValidPythPriceUpdateForConfig(inspected, config);
+    activeInspected !== null &&
+    isValidPythPriceUpdateForConfig(activeInspected, config);
   const inspectedExpo =
-    inspected !== null
-      ? (inspected as { exponent?: number }).exponent ?? inspected.expo
+    activeInspected !== null
+      ? (activeInspected as { exponent?: number }).exponent ??
+        activeInspected.expo
       : null;
-  const inspectedDisplayExpo = inspectedExpo ?? inspected?.expo;
+  const inspectedDisplayExpo = inspectedExpo ?? activeInspected?.expo;
   const canFormatInspected =
-    inspected !== null &&
-    typeof inspected.price === "bigint" &&
-    typeof inspected.conf === "bigint" &&
+    activeInspected !== null &&
+    typeof activeInspected.price === "bigint" &&
+    typeof activeInspected.conf === "bigint" &&
     typeof inspectedDisplayExpo === "number" &&
     Number.isInteger(inspectedDisplayExpo);
   const expiryNotReached =
@@ -225,32 +242,32 @@ export function SolanaPythStudio({
   const feedSymbol = formatPythFeedSymbol(config.feedId).label;
 
   const crossingAnchorValid =
-    inspected !== null &&
+    activeInspected !== null &&
     inspectedValid &&
     isExpiryMode &&
     expiryStalenessValid
       ? isValidExpiryCrossingAnchor({
-          prevPublishTime: inspected.prevPublishTime,
-          publishTime: inspected.publishTime,
+          prevPublishTime: activeInspected.prevPublishTime,
+          publishTime: activeInspected.publishTime,
           expiry,
           maxStaleness: config.maxStaleness,
         })
       : false;
   const predictedOutcome =
-    inspected !== null &&
+    activeInspected !== null &&
     inspectedValid &&
     isExpiryMode &&
     expiryStalenessValid
-      ? resolveExpiryPrediction(config, inspected.price)
+      ? resolveExpiryPrediction(config, activeInspected.price)
       : null;
   const touchWindowValid =
-    inspected !== null && inspectedValid && isTouchMode
-      ? inspected.publishTime >= observationStart &&
-        inspected.publishTime <= expiry
+    activeInspected !== null && inspectedValid && isTouchMode
+      ? activeInspected.publishTime >= observationStart &&
+        activeInspected.publishTime <= expiry
       : false;
   const touchConditionMet =
-    inspected !== null && inspectedValid && isTouchMode
-      ? formatTouchCondition(config, inspected.price)
+    activeInspected !== null && inspectedValid && isTouchMode
+      ? formatTouchCondition(config, activeInspected.price)
       : false;
   const touchChallengeWindowValid =
     config.touchChallengeWindow >= 0n &&
@@ -268,15 +285,24 @@ export function SolanaPythStudio({
     setInspectError(null);
     setTxError(null);
     setTxSuccess(false);
-    const parsed = parseSolanaPubkey(priceUpdateAccount);
-    if (parsed === null) {
+    const seq = (inspectSeqRef.current += 1);
+    const targetAccount = parseSolanaPubkey(priceUpdateAccount);
+    latestInputPubkeyRef.current = targetAccount;
+    if (targetAccount === null) {
       setInspected(null);
       setInspectError(dict.solana.tx.invalidPubkey);
+      setInspecting(false);
       return;
     }
     setInspecting(true);
     try {
-      const info = await clusterRpc.getAccountInfo(parsed);
+      const info = await clusterRpc.getAccountInfo(targetAccount);
+      if (
+        seq !== inspectSeqRef.current ||
+        latestInputPubkeyRef.current !== targetAccount
+      ) {
+        return;
+      }
       if (
         info === null ||
         info.owner !== PYTH_SOLANA_RECEIVER_PROGRAM_ID ||
@@ -292,12 +318,24 @@ export function SolanaPythStudio({
         setInspectError(dict.errors.solana.InvalidPythAccount);
         return;
       }
-      setInspected(decoded);
+      const boundDecoded: InspectedPriceUpdate = {
+        ...decoded,
+        __inspectedAccount: targetAccount,
+      };
+      setInspected(boundDecoded);
     } catch {
+      if (
+        seq !== inspectSeqRef.current ||
+        latestInputPubkeyRef.current !== targetAccount
+      ) {
+        return;
+      }
       setInspected(null);
       setInspectError(dict.solana.pyth.preflightError);
     } finally {
-      setInspecting(false);
+      if (seq === inspectSeqRef.current) {
+        setInspecting(false);
+      }
     }
   };
 
@@ -308,7 +346,7 @@ export function SolanaPythStudio({
       : null;
   const proofValidForMode = isNoTouchMode
     ? true
-    : inspected !== null &&
+    : activeInspected !== null &&
       inspectedValid &&
       parsedAccount !== null &&
       (isExpiryMode
@@ -464,7 +502,11 @@ export function SolanaPythStudio({
               type="text"
               value={priceUpdateAccount}
               onChange={(event) => {
-                setPriceUpdateAccount(event.target.value);
+                const nextValue = event.target.value;
+                inspectSeqRef.current += 1;
+                latestInputPubkeyRef.current = parseSolanaPubkey(nextValue);
+                setPriceUpdateAccount(nextValue);
+                setInspecting(false);
                 setInspected(null);
                 setInspectError(null);
                 setTxError(null);
@@ -490,32 +532,35 @@ export function SolanaPythStudio({
 
         {inspectError ? <InlineAlert tone="plain">{inspectError}</InlineAlert> : null}
 
-        {inspected ? (
+        {activeInspected ? (
           <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
             <dl>
               <DataRow label={dict.solana.pyth.observedPriceLabel}>
                 {canFormatInspected
-                  ? formatPythPrice(inspected.price, inspectedDisplayExpo as number)
-                  : String(inspected.price ?? "")}
+                  ? formatPythPrice(
+                      activeInspected.price,
+                      inspectedDisplayExpo as number,
+                    )
+                  : String(activeInspected.price ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.observedConfLabel}>
                 {canFormatInspected
-                  ? `${formatPythPrice(inspected.conf, inspectedDisplayExpo as number)} (${String(inspected.conf)})`
-                  : String(inspected.conf ?? "")}
+                  ? `${formatPythPrice(activeInspected.conf, inspectedDisplayExpo as number)} (${String(activeInspected.conf)})`
+                  : String(activeInspected.conf ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.observedExpoLabel}>
                 {String(inspectedDisplayExpo ?? "")}
               </DataRow>
               <DataRow label={dict.solana.pyth.publishTimeLabel}>
-                {inspected.publishTime !== null &&
-                inspected.publishTime !== undefined
-                  ? `${formatUtcTimestamp(inspected.publishTime)} (${String(inspected.publishTime)})`
+                {activeInspected.publishTime !== null &&
+                activeInspected.publishTime !== undefined
+                  ? `${formatUtcTimestamp(activeInspected.publishTime)} (${String(activeInspected.publishTime)})`
                   : ""}
               </DataRow>
               <DataRow label={dict.solana.pyth.prevPublishTimeLabel}>
-                {inspected.prevPublishTime !== null &&
-                inspected.prevPublishTime !== undefined
-                  ? `${formatUtcTimestamp(inspected.prevPublishTime)} (${String(inspected.prevPublishTime)})`
+                {activeInspected.prevPublishTime !== null &&
+                activeInspected.prevPublishTime !== undefined
+                  ? `${formatUtcTimestamp(activeInspected.prevPublishTime)} (${String(activeInspected.prevPublishTime)})`
                   : ""}
               </DataRow>
             </dl>

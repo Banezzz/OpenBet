@@ -254,6 +254,14 @@ export function SolanaPoolDesk() {
     if (isPythSelected && numOutcomesInput !== "2") setNumOutcomesInput("2");
   }, [isPythSelected, numOutcomesInput]);
 
+  useEffect(() => {
+    setUpgradeableProgramAck(false);
+  }, [activeCluster, programId]);
+
+  useEffect(() => {
+    setUnverifiedPythAck(false);
+  }, [resolverState.feedId]);
+
   const poolSeed = parseUint64Decimal(poolSeedInput);
   const poolPda = useMemo(() => {
     if (programId === null || connected === null || poolSeed === null) return null;
@@ -285,6 +293,7 @@ export function SolanaPoolDesk() {
     [outcomeLabels, numOutcomes],
   );
 
+  const parsedMint = parseSolanaPubkey(mintInput);
   const decimals =
     typeof mintState.decimals === "number" &&
     Number.isInteger(mintState.decimals) &&
@@ -292,14 +301,22 @@ export function SolanaPoolDesk() {
     mintState.decimals <= 255
       ? mintState.decimals
       : null;
+  const mintMatchesInput = parsedMint !== null && mintState.mint === parsedMint;
+  const mintReady =
+    mintMatchesInput &&
+    !mintState.isLoading &&
+    mintState.error === null &&
+    decimals !== null;
+  const mintDecimals = mintReady ? decimals : null;
+  const mintPubkey = mintReady ? parsedMint : null;
   const maxStakeTrimmed = maxStakeInput.trim();
   const maxStakePerUser: bigint | null = useMemo(() => {
     if (maxStakeTrimmed === "") return 0n;
-    if (decimals === null) return maxStakeTrimmed === "0" ? 0n : null;
-    const parsed = parseTokenAmount(maxStakeTrimmed, decimals);
+    if (mintDecimals === null) return maxStakeTrimmed === "0" ? 0n : null;
+    const parsed = parseTokenAmount(maxStakeTrimmed, mintDecimals);
     if (parsed === null || parsed > MAX_UINT64) return null;
     return parsed;
-  }, [maxStakeTrimmed, decimals]);
+  }, [maxStakeTrimmed, mintDecimals]);
 
   const gateSignerTrimmed = gateSignerInput.trim();
   const gateSigner =
@@ -361,19 +378,8 @@ export function SolanaPoolDesk() {
     unverifiedPythAck,
   });
 
-  const mintPubkey =
-    typeof mintState.mint === "string"
-      ? mintState.mint
-      : typeof mintState.parsedMint === "string"
-        ? mintState.parsedMint
-        : parseSolanaPubkey(mintInput);
-  const mintReady =
-    !mintState.isLoading &&
-    decimals !== null &&
-    !mintState.error &&
-    mintPubkey !== null;
   const mintError =
-    mintInput.trim() !== "" && parseSolanaPubkey(mintInput) === null
+    mintInput.trim() !== "" && parsedMint === null
       ? dict.solana.tx.invalidPubkey
       : null;
   const seedError =
@@ -404,6 +410,8 @@ export function SolanaPoolDesk() {
       poolPda !== null &&
       vaultPda !== null &&
       mintReady &&
+      mintPubkey !== null &&
+      mintDecimals !== null &&
       maxStakePerUser !== null &&
       gateSigner !== null &&
       (isPythSelected || parsedNumOutcomes !== null) &&
@@ -434,8 +442,9 @@ export function SolanaPoolDesk() {
       poolSeed === null ||
       poolPda === null ||
       vaultPda === null ||
+      !mintReady ||
       mintPubkey === null ||
-      decimals === null ||
+      mintDecimals === null ||
       maxStakePerUser === null ||
       gateSigner === null ||
       bettingCloseTs === null ||
@@ -704,7 +713,7 @@ export function SolanaPoolDesk() {
               <Spinner />
               {dict.solana.desks.common.mintLoading}
             </p>
-          ) : decimals !== null && !mintState.error ? (
+          ) : mintReady && decimals !== null ? (
             <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
               <p className="flex flex-wrap gap-3 font-mono-tabular">
                 <span>{`${dict.solana.desks.common.mintDecimalsLabel}: ${decimals}`}</span>

@@ -135,7 +135,7 @@ export function SolanaCoreDesk() {
   const [resolverState, setResolverState] = useState(() =>
     createInitialSolanaResolverFormState(),
   );
-  const [resolverResolutionFromForm, setResolverResolutionFromForm] =
+  const [, setResolverResolutionFromForm] =
     useState<SolanaResolverResolution | null>(null);
   const [upgradeableProgramAck, setUpgradeableProgramAck] = useState(false);
   const [unverifiedPythAck, setUnverifiedPythAck] = useState(false);
@@ -162,6 +162,14 @@ export function SolanaCoreDesk() {
     setExpiry((previous) => (previous === "" ? expiryDefault : previous));
     setResolveDeadline((previous) => (previous === "" ? resolveDefault : previous));
   }, [clockNow]);
+
+  useEffect(() => {
+    setUpgradeableProgramAck(false);
+  }, [activeCluster, programId]);
+
+  useEffect(() => {
+    setUnverifiedPythAck(false);
+  }, [resolverState.feedId]);
 
   const parsedMint = mintState.parsedMint ?? parseSolanaPubkey(mintInput);
   const liveDecimals =
@@ -277,9 +285,7 @@ export function SolanaCoreDesk() {
       }),
     [resolverState, expiryTs, resolveDeadlineTs],
   );
-  const resolverResolution = computedResolverResolution.ok
-    ? computedResolverResolution
-    : resolverResolutionFromForm ?? computedResolverResolution;
+  const resolverResolution = computedResolverResolution;
   const pythResolverConfig =
     resolverResolution.ok && resolverResolution.resolver?.kind === "PythPrice"
       ? resolverResolution.resolver.config

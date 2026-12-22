@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Search, Trash2 } from "lucide-react";
 
 import {
@@ -546,6 +546,8 @@ export function SolanaResolverForm({
     resolvedSolanaDeployment,
   } = useSolana();
   const programId = resolvedSolanaDeployment?.programId ?? null;
+  const latestValueRef = useRef(value);
+  latestValueRef.current = value;
 
   const [inspectingSet, setInspectingSet] = useState(false);
   const [setInspectError, setSetInspectError] = useState<string | null>(null);
@@ -570,13 +572,16 @@ export function SolanaResolverForm({
 
   const resolutionKey = useMemo(
     () =>
-      JSON.stringify([
-        resolution.ok,
-        resolution.errorMessage,
-        resolution.witnessSetAccount ?? null,
-        resolution.pythPriceAccount ?? null,
-        resolution.resolver?.kind ?? null,
-      ]),
+      JSON.stringify(
+        [
+          resolution.ok,
+          resolution.errorMessage,
+          resolution.witnessSetAccount ?? null,
+          resolution.pythPriceAccount ?? null,
+          resolution.resolver,
+        ],
+        (_key, value) => (typeof value === "bigint" ? value.toString() : value),
+      ),
     [resolution],
   );
 
@@ -669,7 +674,7 @@ export function SolanaResolverForm({
         return;
       }
       onChange({
-        ...value,
+        ...latestValueRef.current,
         witnessSetPda: pda,
         witnessCount: String(set.witnesses.length),
       });
@@ -753,7 +758,7 @@ export function SolanaResolverForm({
         }),
       ]);
       onChange({
-        ...value,
+        ...latestValueRef.current,
         witnessSetPda,
         witnessCount: String(initialWitnesses.length),
         witnesses: context.witnesses,
@@ -802,7 +807,7 @@ export function SolanaResolverForm({
         ]);
       }
       onChange({
-        ...value,
+        ...latestValueRef.current,
         witnessSetPda,
         witnessCount: String(context.witnesses.length),
         witnesses: context.witnesses,
@@ -856,14 +861,18 @@ export function SolanaResolverForm({
           witnessSetPda,
         }),
       ]);
-      const parsed = normalizeWitnessList(witnesses, MAX_WITNESS_SET_SIZE);
+      const current = latestValueRef.current;
+      const currentWitnesses = Array.isArray(current.witnesses)
+        ? current.witnesses
+        : [];
+      const parsed = normalizeWitnessList(currentWitnesses, MAX_WITNESS_SET_SIZE);
       onChange({
-        ...value,
+        ...current,
         witnessSetPda,
         witnessCount: parsed.ok
           ? String(parsed.witnesses.length)
-          : String(value.witnessCount),
-        witnesses: parsed.ok ? parsed.witnesses : witnesses,
+          : String(current.witnessCount),
+        witnesses: parsed.ok ? parsed.witnesses : currentWitnesses,
       });
       setBuilderNotice(dict.solana.witness.frozenLabel);
     } catch (error) {
@@ -893,7 +902,7 @@ export function SolanaResolverForm({
         return;
       }
       const decoded = decodePriceUpdateV2(info.data);
-      const expectedFeed = normalizeFeedId(value.feedId);
+      const expectedFeed = normalizeFeedId(latestValueRef.current.feedId);
       if (
         expectedFeed === null ||
         decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase()
@@ -902,7 +911,7 @@ export function SolanaResolverForm({
         return;
       }
       onChange({
-        ...value,
+        ...latestValueRef.current,
         pythPriceAccount: pda,
         expectedExpo: String(decoded.expo),
       });
