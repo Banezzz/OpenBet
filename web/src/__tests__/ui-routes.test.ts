@@ -85,6 +85,12 @@ import {
   resolveSolanaResolverForm,
 } from "../components/solana/SolanaResolverForm";
 import { SolanaWitnessStudio } from "../components/solana/SolanaWitnessStudio";
+import { withPreservedAutoPublishTerms } from "../components/ContractSettingsModal";
+import {
+  readStoredEndpointOverrides,
+  RUNTIME_ENDPOINTS_STORAGE_KEY,
+  writeRuntimeEndpoints,
+} from "../components/runtime-settings";
 import {
   buildMainMarketCloseInstructions,
   buildSolanaOutcomeLabels,
@@ -4445,6 +4451,55 @@ describe("Solana main-market close instructions for non-native SPL mints", () =>
               instruction.data[0] === 9,
           ),
         ).toBe(false);
+      }
+    }
+  });
+});
+
+describe("runtime endpoint settings persistence", () => {
+  it("preserves stored autoPublishTerms when saving endpoint overrides", () => {
+    const store = new Map<string, string>();
+    const previousWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+      dispatchEvent: () => true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      store.set(
+        RUNTIME_ENDPOINTS_STORAGE_KEY,
+        JSON.stringify({ autoPublishTerms: false, companionUrl: "http://127.0.0.1:8787" }),
+      );
+      const existing = readStoredEndpointOverrides();
+      expect(existing.autoPublishTerms).toBe(false);
+      writeRuntimeEndpoints(
+        withPreservedAutoPublishTerms(
+          {
+            companionUrl: "http://127.0.0.1:9999",
+            ipfsGatewayUrl: null,
+            evmPaymasterUrl: null,
+            pythHermesUrl: null,
+          },
+          existing,
+        ),
+      );
+      const saved = readStoredEndpointOverrides();
+      expect(saved.autoPublishTerms).toBe(false);
+      expect(saved.companionUrl).toBe("http://127.0.0.1:9999");
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = previousWindow;
       }
     }
   });

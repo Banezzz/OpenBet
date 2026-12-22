@@ -115,10 +115,12 @@ function parseComparableMarketKey(key: string): ParsedMarketKey | null {
     if (parts.length === 5) {
       const [, chainId, kind, contract, id] = parts;
       if (!chainId || !kind || !contract || !id) return null;
+      const normalizedKind = kind.toLowerCase();
       return {
         family: "evm",
         chainId: normalizeDecimalKey(chainId),
-        kind: kind.toLowerCase(),
+        // Companion may emit `market` when a ticket omitted an explicit market kind.
+        kind: normalizedKind === "market" ? null : normalizedKind,
         contract: contract.toLowerCase(),
         id: normalizeDecimalKey(id),
       };
@@ -148,7 +150,8 @@ function parseComparableMarketKey(key: string): ParsedMarketKey | null {
 /**
  * Compares two market keys across their canonical 4-part / 5-part EVM and
  * 3-part / 4-part Solana alias shapes. EVM addresses compare case-insensitively
- * while Solana Base58 program and market pubkeys stay case-sensitive.
+ * while Solana Base58 program and market pubkeys stay case-sensitive. The
+ * EVM `market` kind is a wildcard that matches `core`, `pool`, and `order`.
  */
 export function marketKeysMatch(
   wantedKey: string,

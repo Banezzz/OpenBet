@@ -65,7 +65,14 @@ export interface WalletStandardWallet {
   readonly features: Readonly<Record<string, unknown>>;
 }
 
-export type SolanaWalletId = "phantom" | "solflare" | "backpack" | "injected" | "standard";
+export type SolanaWalletId =
+  | "phantom"
+  | "solflare"
+  | "backpack"
+  | "injected"
+  | "generic"
+  | "standard"
+  | `standard:${string}`;
 
 export interface DetectedSolanaWallet {
   readonly id: SolanaWalletId;
@@ -195,18 +202,6 @@ function extractTransactionPacket(transaction: unknown): Uint8Array {
   throw new SolanaWalletError(
     "Wallet transaction must be a Uint8Array or serialisable transaction",
   );
-}
-
-function extractPacketSignature(packet: Uint8Array): Uint8Array {
-  try {
-    const { value: count, byteLength } = decodeShortVecPrefix(packet);
-    if (count >= 1 && packet.length >= byteLength + 64) {
-      return packet.slice(byteLength, byteLength + 64);
-    }
-  } catch {
-    // Fall through to the explicit error below.
-  }
-  throw new SolanaWalletError("Signed transaction packet does not contain a 64-byte signature");
 }
 
 /**
@@ -352,16 +347,8 @@ export function createWalletStandardProviderAdapter(
     "solana:signAndSendTransaction",
     "signAndSendTransaction",
   );
-  if (signAndSendFeature !== null || signTransactionFeature !== null) {
+  if (signAndSendFeature !== null) {
     adapter.signAndSendTransaction = async (transaction: unknown) => {
-      if (signAndSendFeature === null) {
-        const signed = await signTransactionViaFeature(transaction);
-        const packet = normalizeTransactionPacket(signed.serialize());
-        if (packet === null) {
-          throw new SolanaWalletError("Wallet returned an unsupported signed transaction payload");
-        }
-        return { signature: extractPacketSignature(packet) };
-      }
       const account = currentAccount();
       const transactionBytes = extractTransactionPacket(transaction);
       const chain = standardAccountChain(wallet, account);
@@ -391,6 +378,14 @@ export function createWalletStandardProviderAdapter(
   }
 
   return adapter;
+}
+
+function slugifyWalletName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
 }
 
 interface WalletStandardAppAPI {
@@ -629,6 +624,7 @@ export function detectSolanaWallets(
     ...inspectNavigatorWallets(win),
   ];
   const seenStandard = new Set<WalletStandardWallet>();
+  const usedStandardIds = new Set<string>();
   for (const wallet of standardCandidates) {
     if (!isWalletStandardWallet(wallet) || seenStandard.has(wallet)) continue;
     seenStandard.add(wallet);
@@ -640,14 +636,23 @@ export function detectSolanaWallets(
     } catch {
       continue;
     }
-    const id: SolanaWalletId =
-      nameKey === "phantom"
-        ? "phantom"
-        : nameKey === "solflare"
-          ? "solflare"
-          : nameKey === "backpack"
-            ? "backpack"
-            : "standard";
+    let id: SolanaWalletId;
+    if (nameKey === "phantom") {
+      id = "phantom";
+    } else if (nameKey === "solflare") {
+      id = "solflare";
+    } else if (nameKey === "backpack") {
+      id = "backpack";
+    } else {
+      const baseId = `standard:${slugifyWalletName(wallet.name) || "wallet"}` as const;
+      id = baseId;
+      let suffix = 2;
+      while (usedStandardIds.has(id)) {
+        id = `${baseId}-${suffix}`;
+        suffix += 1;
+      }
+      usedStandardIds.add(id);
+    }
     seenNames.add(nameKey);
     detected.push({
       id,
@@ -931,19 +936,7 @@ export async function signSolanaTransaction<T = unknown>(
   return provider.signTransaction(transaction);
 }
 
-/**
- * Signs an unsigned legacy transaction packet through `signTransaction` using a
- * wallet-compatible adapter and extracts the signed packet bytes.
- */
-export async function signLegacyTransactionPacket(
-  provider: SolanaInjectedProvider,
-  unsignedPacket: Uint8Array,
-  requiredSignatures = 1,
-): Promise<Uint8Array> {
-  const response = await signSolanaTransaction(
-    provider,
-    createLegacyWalletTransactionAdapter(unsignedPacket, requiredSignatures),
-  );
+function normalizeSignedTransactionPacket(response: unknown): Uint8Array {
   let signedPacket: Uint8Array | null = null;
   if (response instanceof Uint8Array) {
     signedPacket = response;
@@ -967,22 +960,75 @@ export async function signLegacyTransactionPacket(
 }
 
 /**
+ * Signs an unsigned legacy transaction packet through `signTransaction` using a
+ * wallet-compatible adapter and extracts the signed packet bytes.
+ */
+export async function signLegacyTransactionPacket(
+  provider: SolanaInjectedProvider,
+  unsignedPacket: Uint8Array,
+  requiredSignatures = 1,
+): Promise<Uint8Array> {
+  const response = await signSolanaTransaction(
+    provider,
+    createLegacyWalletTransactionAdapter(unsignedPacket, requiredSignatures),
+  );
+  return normalizeSignedTransactionPacket(response);
+}
+
+export interface SignAndSendSolanaTransactionOptions {
+  /** Optional raw-transaction broadcaster for sign-only Wallet Standard providers. */
+  sendRawTransaction?: (rawTx: Uint8Array) => Promise<string>;
+  [key: string]: unknown;
+}
+
+/**
  * Forwards a provider-specific transaction object to `signAndSendTransaction`
- * and normalises the returned signature to Base58.
+ * and normalises the returned signature to Base58. Sign-only providers without
+ * `signAndSendTransaction` fall back to `signTransaction` + `sendRawTransaction`
+ * when a broadcast callback is supplied; otherwise they fail explicitly instead
+ * of returning an unbroadcast signature.
  */
 export async function signAndSendSolanaTransaction<T = unknown>(
   provider: SolanaInjectedProvider,
   transaction: T,
-  options?: unknown,
+  options?: SignAndSendSolanaTransactionOptions,
 ): Promise<string> {
   if (typeof provider.signAndSendTransaction !== "function") {
-    throw new SolanaWalletError("Wallet provider does not implement signAndSendTransaction()");
+    const sendRawTransaction = options?.sendRawTransaction;
+    if (
+      typeof provider.signTransaction !== "function" ||
+      typeof sendRawTransaction !== "function"
+    ) {
+      throw new SolanaWalletError(
+        "Wallet provider does not implement signAndSendTransaction() and no broadcast callback was provided",
+      );
+    }
+    const signable =
+      transaction instanceof Uint8Array
+        ? createLegacyWalletTransactionAdapter(transaction)
+        : transaction;
+    const response = await provider.signTransaction(signable);
+    const signedPacket = normalizeSignedTransactionPacket(response);
+    const signature = await sendRawTransaction(signedPacket);
+    if (typeof signature !== "string" || parseSolanaSignature(signature) === null) {
+      throw new SolanaWalletError(
+        typeof signature === "string"
+          ? `Broadcast returned a malformed Base58 signature: ${signature}`
+          : "Broadcast returned an unsupported signature payload",
+      );
+    }
+    return signature;
   }
   const payload =
     transaction instanceof Uint8Array
       ? createLegacyWalletTransactionAdapter(transaction)
       : transaction;
-  const response = await provider.signAndSendTransaction(payload, options);
+  let forwardedOptions: Record<string, unknown> | undefined;
+  if (options) {
+    const entries = Object.entries(options).filter(([key]) => key !== "sendRawTransaction");
+    if (entries.length > 0) forwardedOptions = Object.fromEntries(entries);
+  }
+  const response = await provider.signAndSendTransaction(payload, forwardedOptions);
   if (typeof response === "string") {
     if (parseSolanaSignature(response) === null) {
       throw new SolanaWalletError(`Wallet returned a malformed Base58 signature: ${response}`);

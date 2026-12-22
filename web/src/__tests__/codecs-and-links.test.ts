@@ -3,10 +3,12 @@ import {
   concat,
   encodeAbiParameters,
   encodeErrorResult,
+  encodeFunctionData,
   getAddress,
   isAddress,
   keccak256,
   toBytes,
+  toFunctionSelector,
   zeroHash,
   type Address,
   type Hex,
@@ -47,6 +49,7 @@ import {
   type MultisigConfig,
 } from "../lib/codecs";
 import {
+  EIP5267_DOMAIN_ABI,
   ERC6492_MAGIC_BYTES,
   SECP256K1_N,
   aggregateWitnessVotes,
@@ -2117,11 +2120,33 @@ describe("v1.2 dynamic EIP-2612 permit discovery and signature splitting", () =>
     } as unknown as PublicClient;
   }
 
+  it("declares the canonical ERC-5267 eip712Domain() selector matching OpenBetOrderABI", () => {
+    const domainEntry = EIP5267_DOMAIN_ABI[0];
+    expect(domainEntry.name).toBe("eip712Domain");
+    expect(toFunctionSelector(domainEntry)).toBe("0x84b0196e");
+    const orderDomainEntry = OpenBetOrderABI.find(
+      (entry) => entry.type === "function" && entry.name === "eip712Domain",
+    );
+    expect(orderDomainEntry).toBeDefined();
+    expect(toFunctionSelector(orderDomainEntry!)).toBe("0x84b0196e");
+    expect(
+      encodeFunctionData({
+        abi: EIP5267_DOMAIN_ABI,
+        functionName: "eip712Domain",
+      }),
+    ).toBe(
+      encodeFunctionData({
+        abi: OpenBetOrderABI,
+        functionName: "eip712Domain",
+      }),
+    );
+  });
+
   it("prefers EIP-5267 domains and verifies the on-chain domain separator", async () => {
     const client = makeClient({
       DOMAIN_SEPARATOR: () => domainSeparator("USD Coin", "2"),
       nonces: () => 7n,
-      eip5267Domain: () => ({
+      eip712Domain: () => ({
         fields: "0x0f",
         name: "USD Coin",
         version: "2",
@@ -2228,7 +2253,7 @@ describe("v1.2 dynamic EIP-2612 permit discovery and signature splitting", () =>
     const saltBased = makeClient({
       DOMAIN_SEPARATOR: () => keccak256(toBytes("custom salt domain")),
       nonces: () => 0n,
-      eip5267Domain: () => {
+      eip712Domain: () => {
         throw new Error("missing");
       },
       name: () => "Salt Token",

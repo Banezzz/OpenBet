@@ -1114,10 +1114,10 @@ const EIP712_DOMAIN_TYPEHASH = keccak256(
   toBytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
 );
 
-const EIP5267_DOMAIN_ABI = [
+export const EIP5267_DOMAIN_ABI = [
   {
     type: "function",
-    name: "eip5267Domain",
+    name: "eip712Domain",
     stateMutability: "view",
     inputs: [],
     outputs: [
@@ -1222,7 +1222,7 @@ function computeErc20PermitDomainSeparator(
 
 /**
  * Resolves the EIP-2612 Permit domain for an ERC-20 token by probing
- * `DOMAIN_SEPARATOR()`, `nonces(owner)`, EIP-5267 `eip5267Domain()` and the
+ * `DOMAIN_SEPARATOR()`, `nonces(owner)`, EIP-5267 `eip712Domain()` and the
  * legacy `name()`/`version()` getters. The locally recomputed EIP-712 domain
  * separator MUST match the on-chain value byte-for-byte; tokens with
  * non-standard or salt-based domains return null so callers fall back to
@@ -1275,7 +1275,7 @@ export async function resolveErc20PermitDomain(
     const raw5267 = await publicClient.readContract({
       address: tokenAddress,
       abi: EIP5267_DOMAIN_ABI,
-      functionName: "eip5267Domain",
+      functionName: "eip712Domain",
     });
     const domain5267 = extractEip5267NameVersion(raw5267);
     if (domain5267) {

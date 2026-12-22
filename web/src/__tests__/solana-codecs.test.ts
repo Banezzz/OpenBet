@@ -6292,7 +6292,7 @@ describe("Wallet Standard v1.0 discovery and mobile deep links", () => {
     const detected = detectSolanaWallets(win);
     expect(detected).toHaveLength(1);
     expect(detected[0]).toMatchObject({
-      id: "standard",
+      id: "standard:app-ready-wallet",
       name: "App Ready Wallet",
       isWalletStandard: true,
       icon: wallet.icon,
@@ -6326,6 +6326,32 @@ describe("Wallet Standard v1.0 discovery and mobile deep links", () => {
       navigator: { wallets: { get: () => [late.wallet] } },
     }) as unknown as Window;
     expect(detectSolanaWallets(navGetterWin).map((entry) => entry.name)).toEqual(["Late Wallet"]);
+  });
+
+  it("assigns distinct deterministic IDs to multiple Wallet Standard wallets", () => {
+    const { wallet: glow } = standardWalletFixture({ name: "Glow" });
+    const { wallet: brave } = standardWalletFixture({ name: "Brave Wallet" });
+    const win = Object.assign(new EventTarget(), {
+      navigator: { wallets: [glow, brave] },
+    }) as unknown as Window;
+    const detected = detectSolanaWallets(win);
+    expect(detected.map((entry) => entry.id)).toEqual([
+      "standard:glow",
+      "standard:brave-wallet",
+    ]);
+    expect(detected.find((entry) => entry.id === detected[1].id)?.name).toBe(
+      "Brave Wallet",
+    );
+
+    const { wallet: glowSpace } = standardWalletFixture({ name: "Glow Wallet" });
+    const { wallet: glowDash } = standardWalletFixture({ name: "Glow-Wallet" });
+    const collisionWin = Object.assign(new EventTarget(), {
+      navigator: { wallets: [glowSpace, glowDash] },
+    }) as unknown as Window;
+    expect(detectSolanaWallets(collisionWin).map((entry) => entry.id)).toEqual([
+      "standard:glow-wallet",
+      "standard:glow-wallet-2",
+    ]);
   });
 
   it("deduplicates legacy and Wallet Standard registrations by wallet name", () => {
@@ -6474,14 +6500,30 @@ describe("Wallet Standard v1.0 discovery and mobile deep links", () => {
       },
     });
     expect(fallbackAdapter.signTransaction).toBeTypeOf("function");
-    expect(fallbackAdapter.signAndSendTransaction).toBeTypeOf("function");
+    expect(fallbackAdapter.signAndSendTransaction).toBeUndefined();
     const unsignedFallbackPacket = serializeLegacyTransactionPacket(new Uint8Array([1, 2, 3]), [
       new Uint8Array(64),
     ]);
+    await expect(
+      signAndSendSolanaTransaction(fallbackAdapter, unsignedFallbackPacket),
+    ).rejects.toThrow(/signAndSendTransaction/);
+    let broadcasted = false;
+    const expectedSignedFallbackPacket = serializeLegacyTransactionPacket(
+      new Uint8Array([7, 8, 9]),
+      [new Uint8Array(64).fill(9)],
+    );
     const fallbackSignature = await signAndSendSolanaTransaction(
       fallbackAdapter,
       unsignedFallbackPacket,
+      {
+        sendRawTransaction: async (rawTx) => {
+          broadcasted = true;
+          expect(rawTx).toEqual(expectedSignedFallbackPacket);
+          return encodeBase58(new Uint8Array(64).fill(9));
+        },
+      },
     );
+    expect(broadcasted).toBe(true);
     expect(fallbackSignature).toBe(encodeBase58(new Uint8Array(64).fill(9)));
 
     expect(() =>

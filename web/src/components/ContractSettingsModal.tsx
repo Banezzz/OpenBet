@@ -127,6 +127,22 @@ function emptyEndpointInputs(): EndpointInputs {
 
 const HTTP_URL_PATTERN = /^https?:\/\/\S+$/i;
 
+/**
+ * Preserves the stored `autoPublishTerms` toggle while saving the four service
+ * endpoint fields from the settings modal.
+ */
+export function withPreservedAutoPublishTerms(
+  overrides: RuntimeEndpointOverrides,
+  existing: RuntimeEndpointOverrides,
+): RuntimeEndpointOverrides {
+  return {
+    ...overrides,
+    ...(typeof existing.autoPublishTerms === "boolean"
+      ? { autoPublishTerms: existing.autoPublishTerms }
+      : {}),
+  };
+}
+
 export function ContractSettingsModal({
   open,
   onClose,
@@ -307,11 +323,18 @@ export function ContractSettingsModal({
     }
     setEndpointErrors(errors);
     if (Object.keys(errors).length > 0) return;
-    writeRuntimeEndpoints(overrides);
+    writeRuntimeEndpoints(
+      withPreservedAutoPublishTerms(overrides, readStoredEndpointOverrides()),
+    );
   };
 
   const handleResetEndpoints = () => {
-    clearRuntimeEndpoints();
+    const existing = readStoredEndpointOverrides();
+    if (typeof existing.autoPublishTerms === "boolean") {
+      writeRuntimeEndpoints({ autoPublishTerms: existing.autoPublishTerms });
+    } else {
+      clearRuntimeEndpoints();
+    }
     setEndpointErrors({});
     setEndpointInputs(emptyEndpointInputs());
   };

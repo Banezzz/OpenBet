@@ -575,9 +575,11 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   const signAndSendTransaction = useCallback(
     async (transaction: Uint8Array): Promise<string> => {
       if (!selectedWallet) throw new Error("No Solana wallet detected");
-      return signAndSendSolanaTransaction(selectedWallet.provider, transaction);
+      return signAndSendSolanaTransaction(selectedWallet.provider, transaction, {
+        sendRawTransaction: (rawTx) => rpc.sendRawTransaction(rawTx),
+      });
     },
-    [selectedWallet],
+    [rpc, selectedWallet],
   );
 
   const submitInstructions = useCallback(

@@ -90,6 +90,7 @@ import {
   type OptimisticConfig,
 } from "../lib";
 import { eventMatches, marketKeysMatch } from "../components/shared/companion-live-sync";
+import { buildWagmiConnectors } from "../components/Providers";
 
 const addr = (byte: string): Address => getAddress(`0x${byte.repeat(20)}`);
 
@@ -188,6 +189,7 @@ describe("v1.1 env and deployment registry", () => {
       "NEXT_PUBLIC_OPENBET_IPFS_GATEWAY_URL",
       "NEXT_PUBLIC_EVM_PAYMASTER_URL",
       "NEXT_PUBLIC_PYTH_HERMES_URL",
+      "NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID",
     ] as const;
     const originals = new Map<string, string | undefined>();
     for (const key of keys) {
@@ -2254,6 +2256,33 @@ describe("pre-hydration locale initialization", () => {
   });
 });
 
+describe("optional WalletConnect connector configuration", () => {
+  type ConnectorFactory = (config: never) => { id?: string; type?: string };
+
+  it("registers only injected by default and adds walletConnect when a project id is configured", () => {
+    const defaultConnectors = buildWagmiConnectors({});
+    expect(defaultConnectors).toHaveLength(1);
+    const injectedConnector = (defaultConnectors[0] as unknown as ConnectorFactory)(
+      {} as never,
+    );
+    expect(injectedConnector.id).toBe("injected");
+    expect(injectedConnector.type).toBe("injected");
+
+    const withWalletConnect = buildWagmiConnectors({
+      NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: "demo-project-id",
+    });
+    expect(withWalletConnect).toHaveLength(2);
+    const firstConnector = (withWalletConnect[0] as unknown as ConnectorFactory)({} as never);
+    expect(firstConnector.id).toBe("injected");
+    expect(firstConnector.type).toBe("injected");
+    const walletConnectConnector = (
+      withWalletConnect[1] as unknown as ConnectorFactory
+    )({} as never);
+    expect(walletConnectConnector.id).toBe("walletConnect");
+    expect(walletConnectConnector.type).toBe("walletConnect");
+  });
+});
+
 describe("companion live sync market key alias matching", () => {
   const SOLANA_PROGRAM = "Bet1111111111111111111111111111111111111111";
   const SOLANA_MARKET = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
@@ -2267,6 +2296,13 @@ describe("companion live sync market key alias matching", () => {
     expect(marketKeysMatch(five, `evm:1:order:${CORE.toLowerCase()}:7`)).toBe(false);
     expect(marketKeysMatch(five, `evm:8453:order:${POOL.toLowerCase()}:7`)).toBe(false);
     expect(marketKeysMatch(five, `evm:8453:order:${CORE.toLowerCase()}:8`)).toBe(false);
+
+    const marketWildcard = `evm:8453:market:${CORE.toLowerCase()}:7`;
+    expect(marketKeysMatch(marketWildcard, `evm:8453:core:${CORE.toLowerCase()}:7`)).toBe(true);
+    expect(marketKeysMatch(`evm:8453:pool:${CORE.toLowerCase()}:7`, marketWildcard)).toBe(true);
+    expect(marketKeysMatch(marketWildcard, five)).toBe(true);
+    expect(marketKeysMatch(marketWildcard, four)).toBe(true);
+    expect(marketKeysMatch(`evm:8453:core:${CORE.toLowerCase()}:7`, `evm:8453:order:${CORE.toLowerCase()}:7`)).toBe(false);
   });
 
   it("matches 3-part and 4-part Solana market keys while preserving Base58 case", () => {

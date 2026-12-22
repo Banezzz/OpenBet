@@ -1783,6 +1783,7 @@ export function SolanaPortfolioDashboard() {
             payer: wallet,
             marketPda: market,
             optimisticTallyPda: account,
+            optimisticStatePda: deriveOptimisticStatePda(program, market),
             destinationLamports: wallet,
             args: {
               marketKind: portfolioKindToMarketKind(kind),
