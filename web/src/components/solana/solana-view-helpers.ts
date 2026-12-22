@@ -1417,10 +1417,12 @@ export interface MainMarketCloseInstructionsParams {
 
 /**
  * Builds the `CloseBet` / `ClosePool` / `CloseOrder` transaction instruction
- * sequence including Classic SPL dust recipients. For native SOL collateral,
- * an idempotent maker wSOL ATA creation is prepended; when the ATA was
- * provably absent before this transaction, a trailing SPL `CloseAccount`
- * unwraps any swept dust back into native SOL and reclaims its rent.
+ * sequence including Classic SPL dust recipients. For both native SOL and
+ * non-native SPL collateral, an idempotent maker ATA creation is prepended so
+ * on-chain dust parsing never fails when the ATA is absent; only a native
+ * wSOL ATA that was provably absent before this transaction gets a trailing
+ * SPL `CloseAccount` to unwrap swept dust back into native SOL and reclaim its
+ * rent.
  */
 export async function buildMainMarketCloseInstructions(
   params: MainMarketCloseInstructionsParams,
@@ -1460,6 +1462,14 @@ export async function buildMainMarketCloseInstructions(
     );
   } else {
     dustRecipient = deriveAssociatedTokenAddress(signer, mint);
+    instructions.push(
+      buildCreateAssociatedTokenAccountIdempotentInstruction({
+        payer: signer,
+        owner: signer,
+        mint,
+        ata: dustRecipient,
+      }),
+    );
   }
 
   const optimisticStatePda = params.optimisticStatePda ?? undefined;

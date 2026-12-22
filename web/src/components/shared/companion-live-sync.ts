@@ -66,7 +66,128 @@ function collectMarketKeys(data: Record<string, unknown>): string[] {
   return keys;
 }
 
-function eventMatches(
+interface ParsedEvmMarketKey {
+  readonly family: "evm";
+  readonly chainId: string;
+  readonly kind: string | null;
+  readonly contract: string;
+  readonly id: string;
+}
+
+interface ParsedSolanaMarketKey {
+  readonly family: "solana";
+  readonly cluster: string | null;
+  readonly program: string;
+  readonly market: string;
+}
+
+type ParsedMarketKey = ParsedEvmMarketKey | ParsedSolanaMarketKey;
+
+function normalizeDecimalKey(value: string): string {
+  const trimmed = value.trim();
+  if (/^\d+$/.test(trimmed)) {
+    try {
+      return BigInt(trimmed).toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed.toLowerCase();
+}
+
+function parseComparableMarketKey(key: string): ParsedMarketKey | null {
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split(":");
+  const family = parts[0]?.toLowerCase();
+  if (family === "evm") {
+    if (parts.length === 4) {
+      const [, chainId, contract, id] = parts;
+      if (!chainId || !contract || !id) return null;
+      return {
+        family: "evm",
+        chainId: normalizeDecimalKey(chainId),
+        kind: null,
+        contract: contract.toLowerCase(),
+        id: normalizeDecimalKey(id),
+      };
+    }
+    if (parts.length === 5) {
+      const [, chainId, kind, contract, id] = parts;
+      if (!chainId || !kind || !contract || !id) return null;
+      return {
+        family: "evm",
+        chainId: normalizeDecimalKey(chainId),
+        kind: kind.toLowerCase(),
+        contract: contract.toLowerCase(),
+        id: normalizeDecimalKey(id),
+      };
+    }
+    return null;
+  }
+  if (family === "solana") {
+    if (parts.length === 3) {
+      const [, program, market] = parts;
+      if (!program || !market) return null;
+      return { family: "solana", cluster: null, program, market };
+    }
+    if (parts.length === 4) {
+      const [, cluster, program, market] = parts;
+      if (!cluster || !program || !market) return null;
+      return {
+        family: "solana",
+        cluster: cluster.toLowerCase(),
+        program,
+        market,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Compares two market keys across their canonical 4-part / 5-part EVM and
+ * 3-part / 4-part Solana alias shapes. EVM addresses compare case-insensitively
+ * while Solana Base58 program and market pubkeys stay case-sensitive.
+ */
+export function marketKeysMatch(
+  wantedKey: string,
+  candidateKey: string,
+  clusterHint?: string | null,
+): boolean {
+  const wantedRaw = wantedKey.trim();
+  const candidateRaw = candidateKey.trim();
+  if (!wantedRaw || !candidateRaw) return false;
+  if (wantedRaw === candidateRaw) return true;
+  const wanted = parseComparableMarketKey(wantedRaw);
+  const candidate = parseComparableMarketKey(candidateRaw);
+  if (!wanted || !candidate) {
+    return normalizeValue(wantedRaw) === normalizeValue(candidateRaw);
+  }
+  if (wanted.family !== candidate.family) return false;
+  if (wanted.family === "evm" && candidate.family === "evm") {
+    if (wanted.chainId !== candidate.chainId) return false;
+    if (wanted.contract !== candidate.contract) return false;
+    if (wanted.id !== candidate.id) return false;
+    if (wanted.kind !== null && candidate.kind !== null && wanted.kind !== candidate.kind) {
+      return false;
+    }
+    return true;
+  }
+  if (wanted.family === "solana" && candidate.family === "solana") {
+    if (wanted.program !== candidate.program) return false;
+    if (wanted.market !== candidate.market) return false;
+    if (wanted.cluster !== null && candidate.cluster !== null) {
+      return wanted.cluster === candidate.cluster;
+    }
+    // A missing cluster on either side is compatible with any cluster hint.
+    void clusterHint;
+    return true;
+  }
+  return false;
+}
+
+export function eventMatches(
   params: Pick<
     UseCompanionLiveSyncParams,
     "marketKey" | "termsHash" | "family" | "chainId" | "cluster"
@@ -78,15 +199,19 @@ function eventMatches(
   const marketKeys = collectMarketKeys(data);
 
   if (params.marketKey) {
-    const wanted = normalizeValue(params.marketKey);
-    if (marketKeys.length > 0 && !marketKeys.some((key) => normalizeValue(key) === wanted)) {
+    const wanted = params.marketKey;
+    if (
+      marketKeys.length > 0 &&
+      !marketKeys.some((key) => marketKeysMatch(wanted, key, params.cluster))
+    ) {
       return false;
     }
   }
 
   if (params.termsHash) {
+    const wantedTermsHash = normalizeValue(params.termsHash);
     const eventTermsHash = normalizeValue(data.termsHash ?? data.terms_hash);
-    if (eventTermsHash && eventTermsHash !== normalizeValue(params.termsHash)) {
+    if (eventTermsHash && eventTermsHash !== wantedTermsHash) {
       return false;
     }
     // A terms.published event with a different hash but no market key must
@@ -111,12 +236,20 @@ function eventMatches(
   }
 
   if (params.chainId !== undefined && params.chainId !== null) {
-    const wanted = normalizeValue(params.chainId);
-    const eventChainId = normalizeValue(data.chainId ?? data.chain_id);
+    const wanted = normalizeDecimalKey(String(params.chainId));
+    const rawEventChainId = data.chainId ?? data.chain_id;
+    const eventChainId =
+      rawEventChainId === undefined || rawEventChainId === null
+        ? null
+        : normalizeDecimalKey(String(rawEventChainId));
     if (eventChainId && eventChainId !== wanted) return false;
-    if (!eventChainId && marketKeys.length > 0 && wanted) {
+    if (!eventChainId && marketKeys.length > 0) {
       if (
-        !marketKeys.some((key) => key.toLowerCase().startsWith(`evm:${wanted}:`))
+        !marketKeys.some((key) => {
+          const parsed = parseComparableMarketKey(key);
+          if (parsed && parsed.family === "evm") return parsed.chainId === wanted;
+          return key.toLowerCase().startsWith(`evm:${wanted}:`);
+        })
       ) {
         return false;
       }
@@ -128,7 +261,15 @@ function eventMatches(
     const eventCluster = normalizeValue(data.cluster);
     if (eventCluster && eventCluster !== wanted) return false;
     if (!eventCluster && marketKeys.length > 0 && wanted) {
-      if (!marketKeys.some((key) => key.toLowerCase().startsWith(`solana:${wanted}:`))) {
+      if (
+        !marketKeys.some((key) => {
+          const parsed = parseComparableMarketKey(key);
+          if (parsed && parsed.family === "solana") {
+            return parsed.cluster === null || parsed.cluster === wanted;
+          }
+          return key.toLowerCase().startsWith(`solana:${wanted}:`);
+        })
+      ) {
         return false;
       }
     }
@@ -140,8 +281,10 @@ function eventMatches(
 /**
  * Subscribes to Companion SSE updates for a market. Matching
  * `market.updated`, `proposal.updated`, `ticket.published`, and
- * `terms.published` frames invoke `onUpdate`, while polling stays active as a
- * fallback whenever SSE is `"polling-fallback"` or `"disabled"`.
+ * `terms.published` frames invoke `onUpdate`, while polling stays active at
+ * the normal cadence whenever SSE is `"polling-fallback"`, `"disabled"`, or
+ * `"reconnecting"`, and at a low-frequency safety cadence while `"connected"`
+ * so dropped or buffered frames cannot leave market detail views stale.
  */
 export function useCompanionLiveSync(
   params: UseCompanionLiveSyncParams = {},
@@ -202,15 +345,17 @@ export function useCompanionLiveSync(
   }, [companionUrl, marketKey, termsHash, family, chainId, cluster]);
 
   useEffect(() => {
+    if (typeof setInterval !== "function") return;
     const hasCompanion =
       typeof companionUrl === "string" && companionUrl.trim().length > 0;
-    const shouldPoll =
-      !hasCompanion || syncStatus === "polling-fallback" || syncStatus === "disabled";
-    if (!shouldPoll || typeof setInterval !== "function") return;
-    const intervalMs =
+    const baseIntervalMs =
       typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) && pollIntervalMs >= 1000
         ? Math.floor(pollIntervalMs)
         : DEFAULT_POLL_INTERVAL_MS;
+    const intervalMs =
+      hasCompanion && syncStatus === "connected"
+        ? Math.max(baseIntervalMs * 4, 60_000)
+        : baseIntervalMs;
     const handle = setInterval(() => {
       onUpdateRef.current?.();
     }, intervalMs);

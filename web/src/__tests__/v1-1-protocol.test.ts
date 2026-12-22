@@ -89,6 +89,7 @@ import {
   type OptimisticArbitrateTicket,
   type OptimisticConfig,
 } from "../lib";
+import { eventMatches, marketKeysMatch } from "../components/shared/companion-live-sync";
 
 const addr = (byte: string): Address => getAddress(`0x${byte.repeat(20)}`);
 
@@ -2211,5 +2212,129 @@ describe("v1.2 companion SSE subscription", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("pre-hydration locale initialization", () => {
+  it("restores allowlisted openbet.locale onto documentElement.lang and ignores hostile values", () => {
+    const source = fs.readFileSync(new URL("../app/layout.tsx", import.meta.url), "utf8");
+    const match = source.match(/const THEME_INIT_SCRIPT = `([\s\S]*?)`;/);
+    expect(match).not.toBeNull();
+    const script = match![1];
+    const run = (savedLocale: string | null, initialLang = "en"): string => {
+      const classes = new Set<string>();
+      const dataset: Record<string, string> = {};
+      const documentElement = {
+        lang: initialLang,
+        classList: {
+          add: (name: string) => classes.add(name),
+          remove: (name: string) => classes.delete(name),
+        },
+        dataset,
+      };
+      const window = {
+        location: { search: "" },
+        matchMedia: () => ({ matches: false }),
+      };
+      const localStorage = {
+        getItem: (key: string) => (key === "openbet.locale" ? savedLocale : null),
+      };
+      new Function("window", "document", "localStorage", script)(
+        window,
+        { documentElement },
+        localStorage,
+      );
+      return documentElement.lang;
+    };
+    expect(run("ko")).toBe("ko");
+    expect(run("zh-TW")).toBe("zh-TW");
+    expect(run("<script>")).toBe("en");
+    expect(run("en-US")).toBe("en");
+    expect(run(null)).toBe("en");
+  });
+});
+
+describe("companion live sync market key alias matching", () => {
+  const SOLANA_PROGRAM = "Bet1111111111111111111111111111111111111111";
+  const SOLANA_MARKET = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
+
+  it("matches 4-part and 5-part EVM market keys with kind agreement", () => {
+    const five = `evm:8453:order:${CORE.toLowerCase()}:7`;
+    const four = `evm:8453:${CORE.toLowerCase()}:7`;
+    expect(marketKeysMatch(five, four)).toBe(true);
+    expect(marketKeysMatch(four, five)).toBe(true);
+    expect(marketKeysMatch(five, `evm:8453:pool:${CORE.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:1:order:${CORE.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:8453:order:${POOL.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:8453:order:${CORE.toLowerCase()}:8`)).toBe(false);
+  });
+
+  it("matches 3-part and 4-part Solana market keys while preserving Base58 case", () => {
+    const four = `solana:localnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`;
+    const three = `solana:${SOLANA_PROGRAM}:${SOLANA_MARKET}`;
+    expect(marketKeysMatch(four, three, "localnet")).toBe(true);
+    expect(marketKeysMatch(three, four, "localnet")).toBe(true);
+    expect(marketKeysMatch(four, three.toLowerCase())).toBe(false);
+    expect(marketKeysMatch(four, `solana:devnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`)).toBe(false);
+  });
+
+  it("accepts terms.published by termsHash without marketKeys and market.updated by marketKey without termsHash", () => {
+    const termsHash = `0x${"ab".repeat(32)}`;
+    const params = {
+      marketKey: `evm:31337:core:${CORE.toLowerCase()}:1`,
+      termsHash,
+      family: "evm",
+      chainId: 31337,
+    };
+    expect(
+      eventMatches(params, {
+        type: "terms.published",
+        data: { termsHash },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKeys: [`evm:31337:${CORE.toLowerCase()}:1`] },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "proposal.updated",
+        data: { marketKey: `evm:31337:core:${CORE.toLowerCase()}:1` },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "terms.published",
+        data: { termsHash: `0x${"cd".repeat(32)}` },
+      }),
+    ).toBe(false);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKeys: [`evm:31337:${CORE.toLowerCase()}:2`] },
+      }),
+    ).toBe(false);
+  });
+
+  it("accepts Solana market updates keyed without a cluster when the subscription cluster matches", () => {
+    const params = {
+      marketKey: `solana:localnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`,
+      family: "solana",
+      cluster: "localnet",
+    };
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKey: `solana:${SOLANA_PROGRAM}:${SOLANA_MARKET}` },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKey: `solana:devnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}` },
+      }),
+    ).toBe(false);
   });
 });

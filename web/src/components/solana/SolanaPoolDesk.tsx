@@ -193,7 +193,7 @@ function describeError(
 
 export function SolanaPoolDesk() {
   const { dict } = useI18n();
-  const { companionUrl } = useRuntimeEndpoints();
+  const { companionUrl, autoPublishTerms } = useRuntimeEndpoints();
   const solana = useSolana();
   const navigateQuery = useNavigateQuery();
 
@@ -551,7 +551,7 @@ export function SolanaPoolDesk() {
         termsPayload.termsHash,
         solanaMarketStorageKey(ref),
       );
-      if (companionUrl) {
+      if (companionUrl && autoPublishTerms) {
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,

@@ -74,7 +74,10 @@ import { SolanaOrderDesk } from "../components/solana/SolanaOrderDesk";
 import { SolanaOrderDetail } from "../components/solana/SolanaOrderDetail";
 import { SolanaPoolDesk } from "../components/solana/SolanaPoolDesk";
 import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
-import { SolanaPortfolioDashboard } from "../components/solana/SolanaPortfolioDashboard";
+import {
+  SolanaPortfolioDashboard,
+  normalizeCompanionSolanaItem,
+} from "../components/solana/SolanaPortfolioDashboard";
 import { SolanaPythStudio } from "../components/solana/SolanaPythStudio";
 import {
   SolanaResolverForm,
@@ -83,6 +86,7 @@ import {
 } from "../components/solana/SolanaResolverForm";
 import { SolanaWitnessStudio } from "../components/solana/SolanaWitnessStudio";
 import {
+  buildMainMarketCloseInstructions,
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
   createSolanaRecipientAtaState,
@@ -96,9 +100,11 @@ import {
   type SolanaProgramImmutabilityStatus,
 } from "../components/solana/SolanaProvider";
 import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
   BPF_UPGRADEABLE_LOADER_ID,
   MAX_WITNESS_SET_SIZE,
   PRICE_UPDATE_V2_DISCRIMINATOR,
+  SPL_TOKEN_PROGRAM_ID,
   SYS_PROGRAM_ID,
   bytesToHex,
   bytesToPubkey,
@@ -4405,5 +4411,150 @@ describe("v1.2 fixed-odds order routing, OBCLOSED tombstones, challenge banners,
     }
     expect(html).toContain(dict.socialShare.title);
     expect(html).toContain(dict.socialShare.privacyNote);
+  });
+});
+
+describe("Solana main-market close instructions for non-native SPL mints", () => {
+  const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+
+  it("prepends idempotent ATA creation for USDC and USDT without closing the ATA", async () => {
+    for (const mint of [SOLANA_MINT, USDT_MINT]) {
+      for (const kind of ["core", "pool", "order"] as const) {
+        const instructions = await buildMainMarketCloseInstructions({
+          rpc: null,
+          programId: SOLANA_PROGRAM,
+          kind,
+          marketPda: SOLANA_POOL_PDA,
+          mint,
+          signer: SOLANA_MAKER,
+          destinationLamports: SOLANA_MAKER,
+        });
+        expect(instructions).toHaveLength(2);
+        const [createAta, closeMarket] = instructions;
+        const expectedAta = deriveAssociatedTokenAddress(SOLANA_MAKER, mint);
+        expect(createAta!.programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+        expect(Array.from(createAta!.data)).toEqual([1]);
+        expect(createAta!.keys[1]!.pubkey).toBe(expectedAta);
+        expect(closeMarket!.programId).toBe(SOLANA_PROGRAM);
+        expect(closeMarket!.data[0]).toBe(kind === "core" ? 27 : kind === "pool" ? 28 : 37);
+        expect(
+          instructions.some(
+            (instruction) =>
+              instruction.programId === SPL_TOKEN_PROGRAM_ID &&
+              instruction.data.length === 1 &&
+              instruction.data[0] === 9,
+          ),
+        ).toBe(false);
+      }
+    }
+  });
+});
+
+describe("Solana companion portfolio normalization", () => {
+  it("maps Companion main-market account types and preserves rent recovery fields", () => {
+    const baseRent = {
+      family: "solana",
+      cluster: "localnet",
+      programId: SOLANA_PROGRAM,
+      marketId: SOLANA_POOL_PDA,
+      address: SOLANA_POOL_PDA,
+      owner: SOLANA_MAKER,
+      lamports: "2039280",
+      mint: SOLANA_MINT,
+      marketKey: `solana:${SOLANA_PROGRAM}:${SOLANA_POOL_PDA}`,
+    };
+    const cases = [
+      { accountType: "bet", kind: "core", expectedType: "bet_main", expectedKind: "core" },
+      { accountType: "pool", kind: "pool", expectedType: "pool_main", expectedKind: "pool" },
+      { accountType: "order", kind: "order", expectedType: "order_main", expectedKind: "order" },
+    ] as const;
+    for (const entry of cases) {
+      const normalized = normalizeCompanionSolanaItem(
+        {
+          ...baseRent,
+          kind: entry.kind,
+          marketKind: entry.kind === "core" ? "Core" : entry.kind === "pool" ? "Pool" : "Order",
+          accountType: entry.accountType,
+          resolverKind: "OptimisticBondResolver",
+        },
+        "localnet",
+        "rent",
+        0,
+      );
+      expect(normalized).toMatchObject({
+        kind: entry.expectedKind,
+        accountType: entry.expectedType,
+        market: SOLANA_POOL_PDA,
+        account: SOLANA_POOL_PDA,
+        mint: SOLANA_MINT,
+        optimisticRequired: true,
+        executable: true,
+      });
+    }
+
+    const optimisticState = normalizeCompanionSolanaItem(
+      {
+        ...baseRent,
+        kind: "pool",
+        accountType: "optimistic_state",
+        address: SOLANA_WALLET_A,
+        owner: SOLANA_MAKER,
+        optimisticStateProposer: SOLANA_MAKER,
+      },
+      "localnet",
+      "rent",
+      1,
+    );
+    expect(optimisticState).toMatchObject({
+      kind: "pool",
+      accountType: "optimistic_state",
+      account: SOLANA_WALLET_A,
+      optimisticStateProposer: SOLANA_MAKER,
+      mint: SOLANA_MINT,
+    });
+
+    const optimisticTally = normalizeCompanionSolanaItem(
+      {
+        ...baseRent,
+        kind: "order",
+        accountType: "optimistic_tally",
+        address: SOLANA_WALLET_B,
+        owner: SOLANA_MAKER,
+        mint: undefined,
+        rulingOutcome: 2,
+        refundBothBonds: true,
+      },
+      "localnet",
+      "rent",
+      2,
+    );
+    expect(optimisticTally).toEqual(
+      expect.objectContaining({
+        kind: "order",
+        accountType: "optimistic_tally",
+        account: SOLANA_WALLET_B,
+        rulingOutcome: 2,
+        refundBothBonds: true,
+      }),
+    );
+    expect(optimisticTally).not.toHaveProperty("mint");
+  });
+
+  it("ignores Companion rows from another cluster", () => {
+    const normalized = normalizeCompanionSolanaItem(
+      {
+        cluster: "devnet",
+        programId: SOLANA_PROGRAM,
+        kind: "core",
+        marketId: SOLANA_POOL_PDA,
+        accountType: "bet",
+        address: SOLANA_POOL_PDA,
+        owner: SOLANA_MAKER,
+      },
+      "localnet",
+      "rent",
+      0,
+    );
+    expect(normalized).toBeNull();
   });
 });

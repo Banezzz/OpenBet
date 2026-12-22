@@ -128,7 +128,7 @@ export function SolanaCoreDesk() {
     programImmutability,
     submitInstructions,
   } = useSolana();
-  const { companionUrl } = useRuntimeEndpoints();
+  const { companionUrl, autoPublishTerms } = useRuntimeEndpoints();
 
   const clockNow = solanaClockNow ?? null;
   const marketDeployment =
@@ -538,7 +538,7 @@ export function SolanaCoreDesk() {
         termsPayload.termsHash,
         solanaMarketStorageKey(storageRef),
       );
-      if (companionUrl) {
+      if (companionUrl && autoPublishTerms) {
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,

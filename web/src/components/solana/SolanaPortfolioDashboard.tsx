@@ -21,14 +21,19 @@ import {
   type MarketKind,
   type SolanaInstruction,
 } from "../../solana";
-import type {
-  BetAccountData,
-  OptimisticStateAccountData,
-  OrderAccountData,
-  OrderFillAccountData,
-  PoolAccountData,
-  PoolPositionAccountData,
-  ResolverSpec,
+import {
+  decodeBetAccount,
+  decodeOptimisticStateAccount,
+  decodeOptimisticTallyAccount,
+  decodeOrderAccount,
+  decodePoolAccount,
+  type BetAccountData,
+  type OptimisticStateAccountData,
+  type OrderAccountData,
+  type OrderFillAccountData,
+  type PoolAccountData,
+  type PoolPositionAccountData,
+  type ResolverSpec,
 } from "../../solana/codecs";
 import { deriveOptimisticStatePda } from "../../solana/pda";
 import type { SolanaRpcClient, SolanaUserPositionsAndDuties } from "../../solana/rpc";
@@ -53,7 +58,7 @@ import {
 type SolanaPortfolioSource = "indexer" | "direct-rpc";
 type SolanaPortfolioKind = "core" | "pool" | "order";
 
-interface SolanaPortfolioItem {
+export interface SolanaPortfolioItem {
   readonly key: string;
   readonly kind: SolanaPortfolioKind | null;
   readonly program: string | null;
@@ -72,7 +77,7 @@ interface SolanaPortfolioItem {
   readonly optimisticStateProposer?: string;
 }
 
-interface SolanaPortfolioSnapshot {
+export interface SolanaPortfolioSnapshot {
   readonly activePositions: readonly SolanaPortfolioItem[];
   readonly pendingActions: readonly SolanaPortfolioItem[];
   readonly claimablePayouts: readonly SolanaPortfolioItem[];
@@ -154,6 +159,13 @@ function parseMarketKey(value: unknown): { program: string | null; market: strin
   return { program: null, market: "" };
 }
 
+function normalizeCompanionAccountType(accountType: string): string {
+  if (accountType === "bet") return "bet_main";
+  if (accountType === "pool") return "pool_main";
+  if (accountType === "order") return "order_main";
+  return accountType;
+}
+
 function inferSolanaKind(
   raw: Record<string, unknown>,
   accountType: string,
@@ -193,8 +205,17 @@ function inferSolanaKind(
   ) {
     return "order";
   }
-  if (accountType === "pool_position") return "pool";
-  if (accountType === "order_fill" || accountType === "order_main") return "order";
+  if (accountType === "bet" || accountType === "bet_main") return "core";
+  if (accountType === "pool_position" || accountType === "pool" || accountType === "pool_main") {
+    return "pool";
+  }
+  if (
+    accountType === "order_fill" ||
+    accountType === "order" ||
+    accountType === "order_main"
+  ) {
+    return "order";
+  }
   const marketKind = readString(raw.marketKind ?? raw.market_kind).toLowerCase();
   if (marketKind === "core" || marketKind === "1") return "core";
   if (marketKind === "pool" || marketKind === "2") return "pool";
@@ -202,7 +223,7 @@ function inferSolanaKind(
   return null;
 }
 
-function normalizeCompanionSolanaItem(
+export function normalizeCompanionSolanaItem(
   raw: unknown,
   cluster: string,
   mode: "position" | "action" | "payout" | "rent",
@@ -211,7 +232,9 @@ function normalizeCompanionSolanaItem(
   if (!isRecord(raw)) return null;
   const rawCluster = readString(raw.cluster);
   if (rawCluster && rawCluster !== cluster) return null;
-  const accountType = mode === "rent" ? readString(raw.accountType) : "";
+  const rawAccountType = mode === "rent" ? readString(raw.accountType) : "";
+  const accountType =
+    mode === "rent" ? normalizeCompanionAccountType(rawAccountType) : rawAccountType;
   const kind = inferSolanaKind(raw, accountType);
   const marketKey = parseMarketKey(raw.marketKey);
   let market = readString(raw.marketId);
@@ -233,8 +256,26 @@ function normalizeCompanionSolanaItem(
         ? readString(raw.totalStake ?? raw.amount)
         : readString(raw.amount);
   const lamports = mode === "rent" ? readString(raw.lamports) : "";
+  // Companion rent rows expose the closeable PDA in `address` and the
+  // owner/payer in `owner`; non-rent rows keep their wallet account mapping.
   const account =
-    readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner) || null;
+    (mode === "rent"
+      ? readString(raw.address) ||
+        readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner)
+      : readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner)) || null;
+  const mint = readString(raw.mint) || undefined;
+  const optimisticRequired =
+    typeof raw.optimisticRequired === "boolean"
+      ? raw.optimisticRequired
+      : readString(raw.resolverKind).toLowerCase().includes("optimistic") || undefined;
+  const optimisticStateProposer =
+    readString(raw.optimisticStateProposer ?? raw.proposer) || undefined;
+  const rulingOutcome =
+    typeof raw.rulingOutcome === "number" && Number.isFinite(raw.rulingOutcome)
+      ? raw.rulingOutcome
+      : undefined;
+  const refundBothBonds =
+    typeof raw.refundBothBonds === "boolean" ? raw.refundBothBonds : undefined;
   return {
     key: `${mode}:${program}:${market}:${readString(raw.address)}:${action}:${index}`,
     kind,
@@ -246,7 +287,68 @@ function normalizeCompanionSolanaItem(
     amount,
     accountType,
     lamports,
+    ...(mode === "rent" ? { executable: true } : {}),
+    ...(mint ? { mint } : {}),
+    ...(optimisticRequired !== undefined ? { optimisticRequired } : {}),
+    ...(optimisticStateProposer ? { optimisticStateProposer } : {}),
+    ...(rulingOutcome !== undefined ? { rulingOutcome } : {}),
+    ...(refundBothBonds !== undefined ? { refundBothBonds } : {}),
   };
+}
+
+type SolanaAccountInfoReader = Pick<SolanaRpcClient, "getAccountInfo">;
+
+async function recoverMainMarketMintAndOptimisticFlag(
+  rpc: SolanaAccountInfoReader | null | undefined,
+  kind: "core" | "pool" | "order",
+  market: string,
+): Promise<{ mint: string; optimisticRequired: boolean } | null> {
+  if (!rpc || typeof rpc.getAccountInfo !== "function") return null;
+  try {
+    const info = await rpc.getAccountInfo(market);
+    if (!info || !(info.data instanceof Uint8Array)) return null;
+    const decoded =
+      kind === "core"
+        ? decodeBetAccount(info.data)
+        : kind === "pool"
+          ? decodePoolAccount(info.data)
+          : decodeOrderAccount(info.data);
+    return {
+      mint: decoded.mint,
+      optimisticRequired: decoded.resolver.kind === "OptimisticBond",
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function recoverOptimisticStateProposer(
+  rpc: SolanaAccountInfoReader | null | undefined,
+  stateAddress: string,
+): Promise<string | null> {
+  if (!rpc || typeof rpc.getAccountInfo !== "function") return null;
+  try {
+    const info = await rpc.getAccountInfo(stateAddress);
+    if (!info || !(info.data instanceof Uint8Array)) return null;
+    return decodeOptimisticStateAccount(info.data).proposer;
+  } catch {
+    return null;
+  }
+}
+
+async function recoverOptimisticTallyArgs(
+  rpc: SolanaAccountInfoReader | null | undefined,
+  tallyAddress: string,
+): Promise<{ rulingOutcome: number; refundBothBonds: boolean } | null> {
+  if (!rpc || typeof rpc.getAccountInfo !== "function") return null;
+  try {
+    const info = await rpc.getAccountInfo(tallyAddress);
+    if (!info || !(info.data instanceof Uint8Array)) return null;
+    const tally = decodeOptimisticTallyAccount(info.data);
+    return { rulingOutcome: tally.rulingOutcome, refundBothBonds: tally.refundBothBonds };
+  } catch {
+    return null;
+  }
 }
 
 function parseCompanionSolanaSnapshot(
@@ -1588,22 +1690,39 @@ export function SolanaPortfolioDashboard() {
     }
     setReclaimingKey(item.key);
     try {
+      const kind = item.kind;
       const program = item.program;
       const market = item.market;
       const account = item.account;
+      const accountType = normalizeCompanionAccountType(item.accountType);
       let instructions: SolanaInstruction[] = [];
       if (
-        item.accountType === "bet_main" ||
-        item.accountType === "pool_main" ||
-        item.accountType === "order_main"
+        accountType === "bet_main" ||
+        accountType === "pool_main" ||
+        accountType === "order_main"
       ) {
         const closeKind: "core" | "pool" | "order" =
-          item.accountType === "bet_main"
+          accountType === "bet_main"
             ? "core"
-            : item.accountType === "pool_main"
+            : accountType === "pool_main"
               ? "pool"
               : "order";
-        if (!item.mint) {
+        let mint = item.mint;
+        let optimisticRequired = item.optimisticRequired;
+        if (!mint || optimisticRequired === undefined) {
+          const recovered = await recoverMainMarketMintAndOptimisticFlag(
+            rpc,
+            closeKind,
+            market,
+          );
+          if (recovered) {
+            if (!mint) mint = recovered.mint;
+            if (optimisticRequired === undefined) {
+              optimisticRequired = recovered.optimisticRequired;
+            }
+          }
+        }
+        if (!mint) {
           throw new Error(dict.solana.tx.invalidAmount);
         }
         instructions = await buildMainMarketCloseInstructions({
@@ -1611,14 +1730,14 @@ export function SolanaPortfolioDashboard() {
           programId: program,
           kind: closeKind,
           marketPda: market,
-          mint: item.mint,
+          mint,
           signer: wallet,
           destinationLamports: wallet,
-          optimisticStatePda: item.optimisticRequired
+          optimisticStatePda: optimisticRequired
             ? deriveOptimisticStatePda(program, market)
             : undefined,
         });
-      } else if (item.accountType === "pool_position") {
+      } else if (accountType === "pool_position") {
         instructions = [
           buildCloseClaimedPositionInstruction({
             programId: program,
@@ -1628,7 +1747,7 @@ export function SolanaPortfolioDashboard() {
             destinationLamports: wallet,
           }),
         ];
-      } else if (item.accountType === "order_fill") {
+      } else if (accountType === "order_fill") {
         instructions = [
           buildCloseOrderFillInstruction({
             programId: program,
@@ -1638,7 +1757,7 @@ export function SolanaPortfolioDashboard() {
             destinationLamports: wallet,
           }),
         ];
-      } else if (item.accountType === "vote_tally") {
+      } else if (accountType === "vote_tally") {
         instructions = [
           buildCloseVoteTallyInstruction({
             programId: program,
@@ -1648,7 +1767,16 @@ export function SolanaPortfolioDashboard() {
             destinationLamports: wallet,
           }),
         ];
-      } else if (item.accountType === "optimistic_tally") {
+      } else if (accountType === "optimistic_tally") {
+        let rulingOutcome = item.rulingOutcome;
+        let refundBothBonds = item.refundBothBonds;
+        if (rulingOutcome === undefined || refundBothBonds === undefined) {
+          const recovered = await recoverOptimisticTallyArgs(rpc, account);
+          if (recovered) {
+            if (rulingOutcome === undefined) rulingOutcome = recovered.rulingOutcome;
+            if (refundBothBonds === undefined) refundBothBonds = recovered.refundBothBonds;
+          }
+        }
         instructions = [
           buildCloseOptimisticTallyInstruction({
             programId: program,
@@ -1657,24 +1785,39 @@ export function SolanaPortfolioDashboard() {
             optimisticTallyPda: account,
             destinationLamports: wallet,
             args: {
-              marketKind: portfolioKindToMarketKind(item.kind),
-              rulingOutcome: item.rulingOutcome ?? 0,
-              refundBothBonds: item.refundBothBonds ?? false,
+              marketKind: portfolioKindToMarketKind(kind),
+              rulingOutcome: rulingOutcome ?? 0,
+              refundBothBonds: refundBothBonds ?? false,
             },
           }),
         ];
-      } else if (item.accountType === "optimistic_state") {
-        if (!item.mint || !item.optimisticStateProposer) {
+      } else if (accountType === "optimistic_state") {
+        let mint = item.mint;
+        let proposer = item.optimisticStateProposer;
+        if (!mint || !proposer) {
+          if (!proposer) {
+            const recoveredProposer = await recoverOptimisticStateProposer(rpc, account);
+            if (recoveredProposer) proposer = recoveredProposer;
+          }
+          if (!mint) {
+            const recoveredMarket = await recoverMainMarketMintAndOptimisticFlag(
+              rpc,
+              kind,
+              market,
+            );
+            if (recoveredMarket) mint = recoveredMarket.mint;
+          }
+        }
+        if (!mint || !proposer) {
           throw new Error(dict.solana.tx.invalidInput);
         }
-        const proposer = item.optimisticStateProposer;
         const destination = wallet === proposer ? wallet : proposer;
-        const dustAta = deriveAssociatedTokenAddress(wallet, item.mint);
+        const dustAta = deriveAssociatedTokenAddress(wallet, mint);
         instructions = [
           buildCreateAssociatedTokenAccountIdempotentInstruction({
             payer: wallet,
             owner: wallet,
-            mint: item.mint,
+            mint,
             ata: dustAta,
           }),
           buildCloseOptimisticStateInstruction({
@@ -1685,10 +1828,10 @@ export function SolanaPortfolioDashboard() {
             optimisticStatePda: account,
             optimisticAuthPda: deriveOptimisticAuthPda(program, market),
             optimisticVaultPda: deriveOptimisticVaultPda(program, market),
-            mint: item.mint,
+            mint,
             dustRecipientTokenAccount: dustAta,
             destinationLamports: destination,
-            args: { marketKind: portfolioKindToMarketKind(item.kind) },
+            args: { marketKind: portfolioKindToMarketKind(kind) },
           }),
         ];
       } else {
@@ -1729,7 +1872,8 @@ export function SolanaPortfolioDashboard() {
     return raw;
   };
 
-  const accountTypeLabel = (accountType: string): string => {
+  const accountTypeLabel = (rawAccountType: string): string => {
+    const accountType = normalizeCompanionAccountType(rawAccountType);
     if (accountType === "bet_main") return dict.rentReclaim.closeBet;
     if (accountType === "pool_main") return dict.rentReclaim.closePool;
     if (accountType === "order_main") return dict.rentReclaim.closeOrder;
