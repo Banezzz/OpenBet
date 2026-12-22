@@ -151,6 +151,27 @@ pub enum OpenBetSolanaError {
     /// SPL mint is not in the `{SOL/wSOL, USDC, USDT}` collateral allowlist.
     #[error("unsupported collateral mint")]
     UnsupportedMint = 46,
+    /// Market payouts or rent-settlement preconditions are still outstanding.
+    #[error("market payouts unclaimed")]
+    MarketPayoutsUnclaimed = 47,
+    /// Invalid order fill limits (`min_fill_amount` or `max_fill_per_user`).
+    #[error("invalid fill limits")]
+    InvalidFillLimits = 48,
+    /// Order fill exceeds remaining taker capacity or the per-user cap.
+    #[error("order capacity exceeded")]
+    OrderCapacityExceeded = 49,
+    /// Fill amount is below the effective minimum fill.
+    #[error("below minimum fill")]
+    BelowMinFill = 50,
+    /// Matched maker slice rounds down to zero.
+    #[error("fill too small")]
+    FillTooSmall = 51,
+    /// Order already has fills and cannot be cancelled or voided unmatched.
+    #[error("order already filled")]
+    OrderAlreadyFilled = 52,
+    /// Order has no fills.
+    #[error("order unmatched")]
+    OrderUnmatched = 53,
 }
 
 impl From<OpenBetSolanaError> for ProgramError {

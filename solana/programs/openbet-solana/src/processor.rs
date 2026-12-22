@@ -1,4 +1,4 @@
-//! Instruction handlers for all 27 OpenBet Solana v1 instructions (tags `0..=26`).
+//! Instruction handlers for all 39 OpenBet Solana v1.2 instructions (tags `0..=38`).
 
 use borsh::BorshDeserialize;
 use solana_program::{
@@ -14,18 +14,21 @@ use solana_program::{
 use crate::{
     ed25519::{
         extract_verified_ed25519_signers, format_arbitrate_vote_message,
-        format_mutual_resolve_message, format_pool_invite_message, format_witness_vote_message,
+        format_mutual_resolve_message, format_order_invite_message, format_pool_invite_message,
+        format_witness_vote_message,
     },
     error::OpenBetSolanaError,
     instruction::OpenBetInstruction,
     pda::{
         close_pda_account, create_pda_account_safe, derive_bet_auth_pda, derive_bet_pda,
         derive_bet_vault_pda, derive_optimistic_auth_pda, derive_optimistic_state_pda,
-        derive_optimistic_tally_pda, derive_optimistic_vault_pda, derive_pool_auth_pda,
+        derive_optimistic_tally_pda, derive_optimistic_vault_pda, derive_order_auth_pda,
+        derive_order_fill_pda, derive_order_pda, derive_order_vault_pda, derive_pool_auth_pda,
         derive_pool_pda, derive_pool_vault_pda, derive_position_pda, derive_tally_pda,
-        derive_witness_set_pda, BET_AUTH_SEED, BET_SEED, BET_VAULT_SEED, OPTIMISTIC_AUTH_SEED,
-        OPTIMISTIC_SEED, OPTIMISTIC_TALLY_SEED, OPTIMISTIC_VAULT_SEED, POOL_AUTH_SEED, POOL_SEED,
-        POOL_VAULT_SEED, POSITION_SEED, TALLY_SEED, WITNESS_SET_SEED,
+        derive_witness_set_pda, is_tombstoned_market, tombstone_market_pda, BET_AUTH_SEED,
+        BET_SEED, BET_VAULT_SEED, OPTIMISTIC_AUTH_SEED, OPTIMISTIC_SEED, OPTIMISTIC_TALLY_SEED,
+        OPTIMISTIC_VAULT_SEED, ORDER_AUTH_SEED, ORDER_FILL_SEED, ORDER_SEED, ORDER_VAULT_SEED,
+        POOL_AUTH_SEED, POOL_SEED, POOL_VAULT_SEED, POSITION_SEED, TALLY_SEED, WITNESS_SET_SEED,
     },
     pyth::{
         validate_pyth_config_and_preflight, validate_touch_window_fits_deadline,
@@ -33,21 +36,22 @@ use crate::{
     },
     state::{
         BetAccount, MultisigInlineConfig, MultisigSetConfig, OptimisticArbiterSpec,
-        OptimisticConfig, OptimisticStateAccount, OptimisticTallyAccount, PoolAccount,
-        PoolPositionAccount, ResolverSpec, VoteTallyAccount, WitnessSetAccount, BET_DISCRIMINATOR,
-        BET_STATUS_CANCELLED, BET_STATUS_LOCKED, BET_STATUS_OPEN, BET_STATUS_RESOLVED,
-        MARKET_KIND_CORE, MARKET_KIND_POOL, MAX_INLINE_ARBITERS, MAX_INLINE_WITNESSES,
-        MAX_POOL_OUTCOMES, MAX_WITNESSES, MIN_OPTIMISTIC_CHALLENGE_WINDOW,
-        MIN_OPTIMISTIC_SETTLEMENT_BUFFER, MUTUAL_NONE, OPTIMISTIC_STATE_DISCRIMINATOR,
-        OPTIMISTIC_STATUS_ARBITRATED, OPTIMISTIC_STATUS_CHALLENGED, OPTIMISTIC_STATUS_PROPOSED,
-        OPTIMISTIC_TALLY_DISCRIMINATOR, OUTCOME_VOID, POOL_DISCRIMINATOR,
+        OptimisticConfig, OptimisticStateAccount, OptimisticTallyAccount, OrderAccount,
+        OrderFillAccount, PoolAccount, PoolPositionAccount, ResolverSpec, VoteTallyAccount,
+        WitnessSetAccount, BET_DISCRIMINATOR, BET_STATUS_CANCELLED, BET_STATUS_LOCKED,
+        BET_STATUS_OPEN, BET_STATUS_RESOLVED, MARKET_KIND_CORE, MARKET_KIND_ORDER,
+        MARKET_KIND_POOL, MAX_INLINE_ARBITERS, MAX_INLINE_WITNESSES, MAX_POOL_OUTCOMES,
+        MAX_WITNESSES, MIN_OPTIMISTIC_CHALLENGE_WINDOW, MIN_OPTIMISTIC_SETTLEMENT_BUFFER,
+        MUTUAL_NONE, OPTIMISTIC_STATE_DISCRIMINATOR, OPTIMISTIC_STATUS_ARBITRATED,
+        OPTIMISTIC_STATUS_CHALLENGED, OPTIMISTIC_STATUS_PROPOSED, OPTIMISTIC_TALLY_DISCRIMINATOR,
+        ORDER_DISCRIMINATOR, ORDER_FILL_DISCRIMINATOR, OUTCOME_VOID, POOL_DISCRIMINATOR,
         POOL_POSITION_DISCRIMINATOR, POOL_STATUS_OPEN, POOL_STATUS_RESOLVED,
         VOTE_TALLY_DISCRIMINATOR, WITNESS_SET_DISCRIMINATOR,
     },
     token_utils::{
         close_vault_token_account, deposit_exact_checked, initialize_vault_token_account,
         parse_classic_token_account, parse_classic_vault, payout_checked,
-        require_classic_token_program,
+        require_classic_token_program, require_supported_mint,
     },
 };
 
@@ -207,6 +211,64 @@ pub fn process(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Pr
             ruling_outcome,
             refund_both_bonds,
         ),
+        OpenBetInstruction::CloseBet => close_bet(program_id, accounts),
+        OpenBetInstruction::ClosePool => close_pool(program_id, accounts),
+        OpenBetInstruction::CreateOrder {
+            order_seed,
+            gate_signer,
+            total_maker_stake,
+            total_taker_stake,
+            min_fill_amount,
+            max_fill_per_user,
+            fill_close_time,
+            expiry,
+            resolve_deadline,
+            terms_hash,
+            resolver,
+        } => create_order(
+            program_id,
+            accounts,
+            CreateOrderArgs {
+                order_seed,
+                gate_signer,
+                total_maker_stake,
+                total_taker_stake,
+                min_fill_amount,
+                max_fill_per_user,
+                fill_close_time,
+                expiry,
+                resolve_deadline,
+                terms_hash,
+                resolver,
+            },
+        ),
+        OpenBetInstruction::FillOrder {
+            amount,
+            expected_user_fill_before,
+            gate_deadline,
+            ed25519_ix_index,
+        } => fill_order(
+            program_id,
+            accounts,
+            amount,
+            expected_user_fill_before,
+            gate_deadline,
+            ed25519_ix_index,
+        ),
+        OpenBetInstruction::CancelOrder => cancel_order(program_id, accounts),
+        OpenBetInstruction::VoidUnmatchedOrder => void_unmatched_order(program_id, accounts),
+        OpenBetInstruction::WithdrawUnmatchedOrder => {
+            withdraw_unmatched_order(program_id, accounts)
+        }
+        OpenBetInstruction::ResolveOrder { outcome_or_flag } => {
+            resolve_order(program_id, accounts, outcome_or_flag)
+        }
+        OpenBetInstruction::TriggerTimeoutVoidOrder => {
+            trigger_timeout_void_order(program_id, accounts)
+        }
+        OpenBetInstruction::ClaimOrder => claim_order(program_id, accounts),
+        OpenBetInstruction::CloseOrder => close_order(program_id, accounts),
+        OpenBetInstruction::CloseOrderFill => close_order_fill(program_id, accounts),
     }
 }
 
@@ -232,6 +294,21 @@ struct CreatePoolArgs {
     resolve_deadline: i64,
     num_outcomes: u8,
     max_stake_per_user: u64,
+    terms_hash: [u8; 32],
+    resolver: ResolverSpec,
+}
+
+/// Arguments of `CreateOrder` (grouped to keep stack frames small).
+struct CreateOrderArgs {
+    order_seed: u64,
+    gate_signer: Pubkey,
+    total_maker_stake: u64,
+    total_taker_stake: u64,
+    min_fill_amount: u64,
+    max_fill_per_user: u64,
+    fill_close_time: i64,
+    expiry: i64,
+    resolve_deadline: i64,
     terms_hash: [u8; 32],
     resolver: ResolverSpec,
 }
@@ -447,6 +524,15 @@ fn validate_core_outcome(outcome: u8) -> ProgramResult {
         return Err(OpenBetSolanaError::InvalidOutcome.into());
     }
     Ok(())
+}
+
+/// Locate the optional resolver proof account for `CreateOrder`, tolerating
+/// builders that omit the unused rent sysvar slot.
+fn optional_resolver_index(accounts: &[AccountInfo], rent_index: usize) -> usize {
+    match accounts.get(rent_index) {
+        Some(info) if info.key == &solana_program::sysvar::rent::ID => rent_index + 1,
+        _ => rent_index,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +931,13 @@ struct WitnessConfigSnapshot {
     forbid_staked_witness: bool,
 }
 
+/// Market-specific staking context used for `forbid_staked_witness` checks.
+enum WitnessStakeContext {
+    Core { maker: Pubkey, taker: Pubkey },
+    Pool,
+    Order { maker: Pubkey },
+}
+
 fn extract_inline_witnesses(
     config: &MultisigInlineConfig,
 ) -> Result<WitnessConfigSnapshot, ProgramError> {
@@ -883,7 +976,7 @@ fn record_witness_votes(
         expiry,
         resolve_deadline,
         snapshot,
-        core_stakes,
+        stake_ctx,
     ) = match market_kind {
         MARKET_KIND_CORE => {
             let bet = BetAccount::try_from_account_box(market_info, program_id)?;
@@ -917,7 +1010,10 @@ fn record_witness_votes(
                 bet.expiry,
                 bet.resolve_deadline,
                 snapshot,
-                Some((bet.maker, bet.taker)),
+                WitnessStakeContext::Core {
+                    maker: bet.maker,
+                    taker: bet.taker,
+                },
             )
         }
         MARKET_KIND_POOL => {
@@ -958,7 +1054,45 @@ fn record_witness_votes(
                 pool.expiry,
                 pool.resolve_deadline,
                 snapshot,
-                None,
+                WitnessStakeContext::Pool,
+            )
+        }
+        MARKET_KIND_ORDER => {
+            let order = OrderAccount::try_from_account_box(market_info, program_id)?;
+            if order.status != BET_STATUS_OPEN {
+                return Err(OpenBetSolanaError::InvalidStatus.into());
+            }
+            if clock.unix_timestamp < order.fill_close_time {
+                return Err(OpenBetSolanaError::BettingNotClosed.into());
+            }
+            if clock.unix_timestamp > order.resolve_deadline {
+                return Err(OpenBetSolanaError::ResolveDeadlinePassed.into());
+            }
+            verify_order_pda(program_id, market_info, &order)?;
+            let snapshot = match &order.resolver {
+                ResolverSpec::SocialMultisigInline(config) => extract_inline_witnesses(config)?,
+                ResolverSpec::SocialMultisigSet(config) => {
+                    let set_info = account_at(accounts, cursor)?;
+                    cursor += 1;
+                    let set = load_checked_witness_set(program_id, set_info, config)?;
+                    WitnessConfigSnapshot {
+                        witnesses: set.witnesses.clone(),
+                        allow_early_resolve: config.allow_early_resolve,
+                        forbid_staked_witness: config.forbid_staked_witness,
+                    }
+                }
+                ResolverSpec::PythPrice(_) | ResolverSpec::OptimisticBond(_) => {
+                    return Err(ProgramError::InvalidInstructionData)
+                }
+            };
+            (
+                order.created_slot,
+                2u8,
+                snapshot.allow_early_resolve,
+                order.expiry,
+                order.resolve_deadline,
+                snapshot,
+                WitnessStakeContext::Order { maker: order.maker },
             )
         }
         _ => return Err(ProgramError::InvalidInstructionData),
@@ -979,10 +1113,11 @@ fn record_witness_votes(
     if let Some(ix_index) = ed25519_ix_index {
         let instructions_sysvar = account_at(accounts, cursor)?;
         cursor += 1;
-        let kind_str = if market_kind == MARKET_KIND_CORE {
-            "core"
-        } else {
-            "pool"
+        let kind_str = match market_kind {
+            MARKET_KIND_CORE => "core",
+            MARKET_KIND_POOL => "pool",
+            MARKET_KIND_ORDER => "order",
+            _ => return Err(ProgramError::InvalidInstructionData),
         };
         let message = format_witness_vote_message(
             program_id,
@@ -1046,32 +1181,62 @@ fn record_witness_votes(
 
     // 4. Anti-DoS `forbid_staked_witness`: only checked for witnesses newly counted in this call.
     if snapshot.forbid_staked_witness {
-        if market_kind == MARKET_KIND_CORE {
-            if let Some((maker_key, taker_key)) = core_stakes {
+        match &stake_ctx {
+            WitnessStakeContext::Core { maker, taker } => {
                 for witness in &new_witnesses {
-                    if *witness == maker_key || *witness == taker_key {
+                    if *witness == *maker || *witness == *taker {
                         return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
                     }
                 }
             }
-        } else {
-            for witness in &new_witnesses {
-                let (position_pda, _) = derive_position_pda(program_id, market_info.key, witness);
-                let proof = accounts
-                    .iter()
-                    .skip(cursor)
-                    .find(|info| *info.key == position_pda && !info.is_signer)
-                    .ok_or(OpenBetSolanaError::StakedWitnessForbidden)?;
-                if proof.owner == &system_program::ID && proof.data_is_empty() {
-                    continue;
+            WitnessStakeContext::Pool => {
+                for witness in &new_witnesses {
+                    let (position_pda, _) =
+                        derive_position_pda(program_id, market_info.key, witness);
+                    let proof = accounts
+                        .iter()
+                        .skip(cursor)
+                        .find(|info| *info.key == position_pda && !info.is_signer)
+                        .ok_or(OpenBetSolanaError::StakedWitnessForbidden)?;
+                    if proof.owner == &system_program::ID && proof.data_is_empty() {
+                        continue;
+                    }
+                    let position = PoolPositionAccount::try_from_account_box(proof, program_id)
+                        .map_err(|_| {
+                            ProgramError::from(OpenBetSolanaError::StakedWitnessForbidden)
+                        })?;
+                    if position.total_stake != 0
+                        || position.pool != *market_info.key
+                        || position.bettor != *witness
+                    {
+                        return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+                    }
                 }
-                let position = PoolPositionAccount::try_from_account_box(proof, program_id)
-                    .map_err(|_| ProgramError::from(OpenBetSolanaError::StakedWitnessForbidden))?;
-                if position.total_stake != 0
-                    || position.pool != *market_info.key
-                    || position.bettor != *witness
-                {
-                    return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+            }
+            WitnessStakeContext::Order { maker } => {
+                for witness in &new_witnesses {
+                    if *witness == *maker {
+                        return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+                    }
+                    let (fill_pda, _) = derive_order_fill_pda(program_id, market_info.key, witness);
+                    let proof = accounts
+                        .iter()
+                        .skip(cursor)
+                        .find(|info| *info.key == fill_pda && !info.is_signer)
+                        .ok_or(OpenBetSolanaError::StakedWitnessForbidden)?;
+                    if proof.owner == &system_program::ID && proof.data_is_empty() {
+                        continue;
+                    }
+                    let fill = OrderFillAccount::try_from_account_box(proof, program_id).map_err(
+                        |_| ProgramError::from(OpenBetSolanaError::StakedWitnessForbidden),
+                    )?;
+                    if fill.taker_stake != 0
+                        || fill.matched_maker_stake != 0
+                        || fill.order != *market_info.key
+                        || fill.filler != *witness
+                    {
+                        return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+                    }
                 }
             }
         }
@@ -1984,6 +2149,23 @@ fn claim_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(OpenBetSolanaError::NothingToClaim.into());
     }
 
+    // Track v1.2 claimed eligible stake so `ClosePool` can prove all winning
+    // (or VOID) positions have claimed. Legacy 1015-byte pools and legacy
+    // read-only `ClaimPool` transactions skip this tail update without failing.
+    if pool_info.data_len() >= PoolAccount::LEN && pool_info.is_writable {
+        let eligible_piece = if pool.final_outcome == OUTCOME_VOID {
+            position.total_stake
+        } else {
+            position.outcome_stakes[usize::from(pool.final_outcome - 1)]
+        };
+        let current = PoolAccount::read_claimed_eligible_stake(pool_info)
+            .ok_or(OpenBetSolanaError::InvalidPda)?;
+        let next = current
+            .checked_add(eligible_piece)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?;
+        PoolAccount::write_claimed_eligible_stake(pool_info, next)?;
+    }
+
     // Checks-effects-interactions: mark claimed before the SPL CPI.
     position.claimed = true;
     position.save(position_info)?;
@@ -2014,11 +2196,6 @@ fn close_claimed_position(program_id: &Pubkey, accounts: &[AccountInfo]) -> Prog
     let destination_info = account_at(accounts, 3)?;
 
     require_signer(bettor)?;
-    let pool = PoolAccount::try_from_account_box(pool_info, program_id)?;
-    if pool.status != POOL_STATUS_RESOLVED {
-        return Err(OpenBetSolanaError::InvalidStatus.into());
-    }
-    verify_pool_pda(program_id, pool_info, &pool)?;
     let position = PoolPositionAccount::try_from_account_box(position_info, program_id)?;
     let (expected_position, _) = derive_position_pda(program_id, pool_info.key, bettor.key);
     if position_info.key != &expected_position
@@ -2027,6 +2204,16 @@ fn close_claimed_position(program_id: &Pubkey, accounts: &[AccountInfo]) -> Prog
     {
         return Err(OpenBetSolanaError::UnauthorizedCaller.into());
     }
+    // Once the parent pool is tombstoned, all eligible winners have claimed
+    // and every remaining position is losing/claimed: allow closing in any order.
+    if is_tombstoned_market(pool_info, program_id, MARKET_KIND_POOL) {
+        return close_pda_account(position_info, destination_info);
+    }
+    let pool = PoolAccount::try_from_account_box(pool_info, program_id)?;
+    if pool.status != POOL_STATUS_RESOLVED {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    verify_pool_pda(program_id, pool_info, &pool)?;
     let payout = compute_pool_payout(&pool, &position)?;
     if !position.claimed && payout > 0 {
         return Err(OpenBetSolanaError::InvalidStatus.into());
@@ -2058,16 +2245,31 @@ fn close_vote_tally(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
         return Err(OpenBetSolanaError::UnauthorizedCaller.into());
     }
 
+    // A tombstoned parent market is terminal and fully settled; the recorded
+    // rent payer can close their tally in any order afterwards.
+    if is_tombstoned_market(market_info, program_id, tally.market_kind) {
+        return close_pda_account(tally_info, destination_info);
+    }
+
     match tally.market_kind {
         MARKET_KIND_CORE => {
             let bet = BetAccount::try_from_account_box(market_info, program_id)?;
+            verify_bet_pda(program_id, market_info, &bet)?;
             if bet.status != BET_STATUS_RESOLVED && bet.status != BET_STATUS_CANCELLED {
                 return Err(OpenBetSolanaError::InvalidStatus.into());
             }
         }
         MARKET_KIND_POOL => {
             let pool = PoolAccount::try_from_account_box(market_info, program_id)?;
+            verify_pool_pda(program_id, market_info, &pool)?;
             if pool.status != POOL_STATUS_RESOLVED {
+                return Err(OpenBetSolanaError::InvalidStatus.into());
+            }
+        }
+        MARKET_KIND_ORDER => {
+            let order = OrderAccount::try_from_account_box(market_info, program_id)?;
+            verify_order_pda(program_id, market_info, &order)?;
+            if order.status != BET_STATUS_RESOLVED && order.status != BET_STATUS_CANCELLED {
                 return Err(OpenBetSolanaError::InvalidStatus.into());
             }
         }
@@ -2085,6 +2287,7 @@ fn close_vote_tally(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramRes
 enum OptimisticMarket {
     Core(Box<BetAccount>),
     Pool(Box<PoolAccount>),
+    Order(Box<OrderAccount>),
 }
 
 impl OptimisticMarket {
@@ -2104,6 +2307,11 @@ impl OptimisticMarket {
                 verify_pool_pda(program_id, market_info, &pool)?;
                 Ok(Self::Pool(pool))
             }
+            MARKET_KIND_ORDER => {
+                let order = OrderAccount::try_from_account_box(market_info, program_id)?;
+                verify_order_pda(program_id, market_info, &order)?;
+                Ok(Self::Order(order))
+            }
             _ => Err(ProgramError::InvalidInstructionData),
         }
     }
@@ -2112,6 +2320,7 @@ impl OptimisticMarket {
         let resolver = match self {
             Self::Core(bet) => &bet.resolver,
             Self::Pool(pool) => &pool.resolver,
+            Self::Order(order) => &order.resolver,
         };
         match resolver {
             ResolverSpec::OptimisticBond(config) => Ok(config),
@@ -2123,6 +2332,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(bet) => bet.mint,
             Self::Pool(pool) => pool.mint,
+            Self::Order(order) => order.mint,
         }
     }
 
@@ -2130,6 +2340,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(bet) => bet.created_slot,
             Self::Pool(pool) => pool.created_slot,
+            Self::Order(order) => order.created_slot,
         }
     }
 
@@ -2137,6 +2348,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(bet) => bet.expiry,
             Self::Pool(pool) => pool.expiry,
+            Self::Order(order) => order.expiry,
         }
     }
 
@@ -2144,6 +2356,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(bet) => bet.resolve_deadline,
             Self::Pool(pool) => pool.resolve_deadline,
+            Self::Order(order) => order.resolve_deadline,
         }
     }
 
@@ -2151,6 +2364,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(_) => 2,
             Self::Pool(pool) => pool.num_outcomes,
+            Self::Order(_) => 2,
         }
     }
 
@@ -2158,6 +2372,7 @@ impl OptimisticMarket {
         match self {
             Self::Core(bet) => bet.status == BET_STATUS_LOCKED,
             Self::Pool(pool) => pool.status == POOL_STATUS_OPEN,
+            Self::Order(order) => order.status == BET_STATUS_OPEN,
         }
     }
 
@@ -2169,6 +2384,11 @@ impl OptimisticMarket {
                     || now > bet.resolve_deadline
             }
             Self::Pool(pool) => pool.status == POOL_STATUS_RESOLVED || now > pool.resolve_deadline,
+            Self::Order(order) => {
+                order.status == BET_STATUS_RESOLVED
+                    || order.status == BET_STATUS_CANCELLED
+                    || now > order.resolve_deadline
+            }
         }
     }
 }
@@ -2388,6 +2608,20 @@ fn propose_optimistic_outcome(
                 return Err(OpenBetSolanaError::PoolNotUnmatched.into());
             }
             if outcome > pool.num_outcomes {
+                return Err(OpenBetSolanaError::InvalidOutcome.into());
+            }
+        }
+        OptimisticMarket::Order(order) => {
+            if order.status != BET_STATUS_OPEN {
+                return Err(OpenBetSolanaError::InvalidStatus.into());
+            }
+            if clock.unix_timestamp < order.fill_close_time {
+                return Err(OpenBetSolanaError::BettingNotClosed.into());
+            }
+            if order.filled_taker_stake == 0 {
+                return Err(OpenBetSolanaError::OrderUnmatched.into());
+            }
+            if outcome > 2 {
                 return Err(OpenBetSolanaError::InvalidOutcome.into());
             }
         }
@@ -2698,6 +2932,32 @@ fn record_arbitrate_votes(
                     }
                 }
             }
+            OptimisticMarket::Order(order) => {
+                for arbiter in &new_arbiters {
+                    if *arbiter == order.maker {
+                        return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+                    }
+                    let (fill_pda, _) = derive_order_fill_pda(program_id, market_info.key, arbiter);
+                    let proof = accounts
+                        .iter()
+                        .skip(cursor)
+                        .find(|info| *info.key == fill_pda && !info.is_signer)
+                        .ok_or(OpenBetSolanaError::StakedWitnessForbidden)?;
+                    if proof.owner == &system_program::ID && proof.data_is_empty() {
+                        continue;
+                    }
+                    let fill = OrderFillAccount::try_from_account_box(proof, program_id).map_err(
+                        |_| ProgramError::from(OpenBetSolanaError::StakedWitnessForbidden),
+                    )?;
+                    if fill.taker_stake != 0
+                        || fill.matched_maker_stake != 0
+                        || fill.order != *market_info.key
+                        || fill.filler != *arbiter
+                    {
+                        return Err(OpenBetSolanaError::StakedWitnessForbidden.into());
+                    }
+                }
+            }
         }
     }
 
@@ -2891,7 +3151,7 @@ fn close_optimistic_state(
     accounts: &[AccountInfo],
     market_kind: u8,
 ) -> ProgramResult {
-    let proposer = account_at(accounts, 0)?;
+    let caller = account_at(accounts, 0)?;
     let market_info = account_at(accounts, 1)?;
     let state_info = account_at(accounts, 2)?;
     let auth_info = account_at(accounts, 3)?;
@@ -2901,13 +3161,15 @@ fn close_optimistic_state(
     let destination_info = account_at(accounts, 7)?;
     let token_program_info = account_at(accounts, 8)?;
 
-    require_signer(proposer)?;
+    require_signer(caller)?;
     require_classic_token_program(token_program_info)?;
     let clock = Clock::get()?;
     let market = OptimisticMarket::load(program_id, market_info, market_kind)?;
     market.optimistic_config()?;
     let state = verify_optimistic_state(program_id, state_info, market_info, market_kind)?;
-    if *proposer.key != state.proposer {
+    // The proposer may choose any destination; any other caller (maker,
+    // creator, or keeper) must route the reclaimed rents back to the proposer.
+    if *caller.key != state.proposer && *destination_info.key != state.proposer {
         return Err(OpenBetSolanaError::UnauthorizedCaller.into());
     }
     let pdas = optimistic_pdas(program_id, market_info.key);
@@ -2989,8 +3251,14 @@ fn close_optimistic_tally(
     let market_info = account_at(accounts, 1)?;
     require_signer(payer)?;
     let clock = Clock::get()?;
-    let market = OptimisticMarket::load(program_id, market_info, market_kind)?;
-    market.optimistic_config()?;
+    let tombstoned = is_tombstoned_market(market_info, program_id, market_kind);
+    let loaded_market = if tombstoned {
+        None
+    } else {
+        let market = OptimisticMarket::load(program_id, market_info, market_kind)?;
+        market.optimistic_config()?;
+        Some(market)
+    };
 
     let (expected_tally, tally_bump) = derive_optimistic_tally_pda(
         program_id,
@@ -3048,11 +3316,20 @@ fn close_optimistic_tally(
         }
     }
 
+    // A tombstoned parent market is terminal and fully settled; the recorded
+    // rent payer can close their tally in any order afterwards.
+    if tombstoned {
+        return close_pda_account(tally_info, destination_info);
+    }
+    let market = loaded_market.ok_or(OpenBetSolanaError::InvalidPda)?;
     let market_terminal = match &market {
         OptimisticMarket::Core(bet) => {
             bet.status == BET_STATUS_RESOLVED || bet.status == BET_STATUS_CANCELLED
         }
         OptimisticMarket::Pool(pool) => pool.status == POOL_STATUS_RESOLVED,
+        OptimisticMarket::Order(order) => {
+            order.status == BET_STATUS_RESOLVED || order.status == BET_STATUS_CANCELLED
+        }
     };
     if !(market_terminal
         || clock.unix_timestamp > market.resolve_deadline()
@@ -3063,4 +3340,1172 @@ fn close_optimistic_tally(
     }
 
     close_pda_account(tally_info, destination_info)
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 tombstone closure, partial-fill order lifecycle (tags 27..=38)
+// ---------------------------------------------------------------------------
+
+/// Verify an order PDA's derivation against its stored seeds.
+fn verify_order_pda(
+    program_id: &Pubkey,
+    order_info: &AccountInfo,
+    order: &OrderAccount,
+) -> ProgramResult {
+    let (expected, bump) = derive_order_pda(program_id, &order.maker, order.order_seed);
+    if &expected != order_info.key || bump != order.bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    Ok(())
+}
+
+/// Compute `(unmatched_remaining, maker_payout)` for a resolved order.
+fn compute_order_maker_payout(order: &OrderAccount) -> Result<(u64, u64), ProgramError> {
+    let unmatched_remaining = if order.unmatched_withdrawn {
+        0
+    } else {
+        order
+            .total_maker_stake
+            .checked_sub(order.matched_maker_stake)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?
+    };
+    let payout = match order.final_outcome {
+        OUTCOME_VOID => unmatched_remaining
+            .checked_add(order.matched_maker_stake)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?,
+        1 => unmatched_remaining
+            .checked_add(order.matched_maker_stake)
+            .and_then(|value| value.checked_add(order.filled_taker_stake))
+            .ok_or(OpenBetSolanaError::AmountOverflow)?,
+        2 => unmatched_remaining,
+        _ => return Err(OpenBetSolanaError::InvalidOutcome.into()),
+    };
+    Ok((unmatched_remaining, payout))
+}
+
+/// Require the optimistic state PDA (if the market uses `OptimisticBond`) to be
+/// fully closed before the main market can be tombstoned.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn require_optimistic_state_closed(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    optional_index: usize,
+    market_info: &AccountInfo,
+    market_kind: u8,
+    now: i64,
+    resolve_deadline: i64,
+) -> ProgramResult {
+    let state_info = account_at(accounts, optional_index)?;
+    let (expected_state, _) = derive_optimistic_state_pda(program_id, market_info.key);
+    if state_info.key != &expected_state {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if state_info.owner == &system_program::ID && state_info.data_is_empty() {
+        return Ok(());
+    }
+    if state_info.owner == program_id && !state_info.data_is_empty() {
+        if let Ok(state) = OptimisticStateAccount::try_from_account_box(state_info, program_id) {
+            if state.market == *market_info.key && state.market_kind == market_kind {
+                if let Ok((proposer_entitlement, challenger_entitlement)) =
+                    optimistic_bond_entitlements(&state, false, now, resolve_deadline)
+                {
+                    let proposer_owed = proposer_entitlement > 0 && !state.proposer_claimed;
+                    let challenger_owed = challenger_entitlement > 0 && !state.challenger_claimed;
+                    if proposer_owed || challenger_owed {
+                        return Err(OpenBetSolanaError::OptimisticBondsUnclaimed.into());
+                    }
+                }
+            }
+        }
+    }
+    Err(OpenBetSolanaError::OptimisticNotFinalized.into())
+}
+
+// ---------------------------------------------------------------------------
+// Tag 27 — CloseBet
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn close_bet(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let maker = account_at(accounts, 0)?;
+    let bet_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let dust_recipient_info = account_at(accounts, 5)?;
+    let destination_info = account_at(accounts, 6)?;
+    let token_program_info = account_at(accounts, 7)?;
+
+    require_signer(maker)?;
+    require_classic_token_program(token_program_info)?;
+    let bet = BetAccount::try_from_account_box(bet_info, program_id)?;
+    if *maker.key != bet.maker {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    verify_bet_pda(program_id, bet_info, &bet)?;
+    let settled = match bet.status {
+        BET_STATUS_CANCELLED => bet.maker_claimed,
+        BET_STATUS_RESOLVED => match bet.final_outcome {
+            OUTCOME_VOID => bet.maker_claimed && bet.taker_claimed,
+            1 => bet.maker_claimed,
+            2 => bet.taker_claimed,
+            _ => return Err(OpenBetSolanaError::InvalidOutcome.into()),
+        },
+        _ => false,
+    };
+    if !settled {
+        return Err(OpenBetSolanaError::MarketPayoutsUnclaimed.into());
+    }
+
+    let (expected_auth, auth_bump) = derive_bet_auth_pda(program_id, bet_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != bet.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_bet_vault_pda(program_id, bet_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != bet.vault_bump
+        || bet.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if *mint_info.key != bet.mint {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if matches!(&bet.resolver, ResolverSpec::OptimisticBond(_)) {
+        require_optimistic_state_closed(
+            program_id,
+            accounts,
+            8,
+            bet_info,
+            MARKET_KIND_CORE,
+            Clock::get()?.unix_timestamp,
+            bet.resolve_deadline,
+        )?;
+    }
+
+    if destination_info.key == vault_info.key || destination_info.key == bet_info.key {
+        return Err(ProgramError::InvalidArgument);
+    }
+    if dust_recipient_info.key == vault_info.key {
+        return Err(OpenBetSolanaError::InvalidTokenAccount.into());
+    }
+    let _dust_recipient = parse_classic_token_account(dust_recipient_info, mint_info.key)?;
+    let vault = parse_classic_vault(vault_info, mint_info.key, &expected_auth)?;
+    let auth_bump_bytes = [bet.auth_bump];
+    let seeds: &[&[u8]] = &[BET_AUTH_SEED, bet_info.key.as_ref(), &auth_bump_bytes];
+
+    if vault.amount > 0 {
+        payout_checked(
+            token_program_info,
+            mint_info,
+            vault_info,
+            vault_auth_info,
+            dust_recipient_info,
+            &expected_auth,
+            seeds,
+            vault.amount,
+        )?;
+    }
+    close_vault_token_account(
+        token_program_info,
+        vault_info,
+        destination_info,
+        vault_auth_info,
+        &expected_auth,
+        seeds,
+    )?;
+    tombstone_market_pda(bet_info, destination_info, MARKET_KIND_CORE)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 28 — ClosePool
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn close_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let creator = account_at(accounts, 0)?;
+    let pool_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let dust_recipient_info = account_at(accounts, 5)?;
+    let destination_info = account_at(accounts, 6)?;
+    let token_program_info = account_at(accounts, 7)?;
+
+    require_signer(creator)?;
+    require_classic_token_program(token_program_info)?;
+    let pool = PoolAccount::try_from_account_box(pool_info, program_id)?;
+    if *creator.key != pool.creator {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    if pool.status != POOL_STATUS_RESOLVED {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    verify_pool_pda(program_id, pool_info, &pool)?;
+    if pool.final_outcome > pool.num_outcomes {
+        return Err(OpenBetSolanaError::InvalidOutcome.into());
+    }
+    let required_eligible_stake = if pool.final_outcome == OUTCOME_VOID {
+        pool.total_pool
+    } else {
+        pool.outcome_pools[usize::from(pool.final_outcome - 1)]
+    };
+    if required_eligible_stake > 0
+        && (!pool_info.is_writable
+            || PoolAccount::read_claimed_eligible_stake(pool_info) != Some(required_eligible_stake))
+    {
+        return Err(OpenBetSolanaError::MarketPayoutsUnclaimed.into());
+    }
+
+    let (expected_auth, auth_bump) = derive_pool_auth_pda(program_id, pool_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != pool.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_pool_vault_pda(program_id, pool_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != pool.vault_bump
+        || pool.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if *mint_info.key != pool.mint {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if matches!(&pool.resolver, ResolverSpec::OptimisticBond(_)) {
+        require_optimistic_state_closed(
+            program_id,
+            accounts,
+            8,
+            pool_info,
+            MARKET_KIND_POOL,
+            Clock::get()?.unix_timestamp,
+            pool.resolve_deadline,
+        )?;
+    }
+
+    if destination_info.key == vault_info.key || destination_info.key == pool_info.key {
+        return Err(ProgramError::InvalidArgument);
+    }
+    if dust_recipient_info.key == vault_info.key {
+        return Err(OpenBetSolanaError::InvalidTokenAccount.into());
+    }
+    let _dust_recipient = parse_classic_token_account(dust_recipient_info, mint_info.key)?;
+    let vault = parse_classic_vault(vault_info, mint_info.key, &expected_auth)?;
+    let auth_bump_bytes = [pool.auth_bump];
+    let seeds: &[&[u8]] = &[POOL_AUTH_SEED, pool_info.key.as_ref(), &auth_bump_bytes];
+
+    if vault.amount > 0 {
+        payout_checked(
+            token_program_info,
+            mint_info,
+            vault_info,
+            vault_auth_info,
+            dust_recipient_info,
+            &expected_auth,
+            seeds,
+            vault.amount,
+        )?;
+    }
+    close_vault_token_account(
+        token_program_info,
+        vault_info,
+        destination_info,
+        vault_auth_info,
+        &expected_auth,
+        seeds,
+    )?;
+    tombstone_market_pda(pool_info, destination_info, MARKET_KIND_POOL)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 29 — CreateOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn create_order(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    args: CreateOrderArgs,
+) -> ProgramResult {
+    let maker = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let maker_token_account = account_at(accounts, 5)?;
+    let token_program_info = account_at(accounts, 6)?;
+    let system_program_info = account_at(accounts, 7)?;
+    let optional_index = optional_resolver_index(accounts, 8);
+
+    require_signer(maker)?;
+    require_system_program(system_program_info)?;
+    require_classic_token_program(token_program_info)?;
+    require_supported_mint(mint_info.key)?;
+
+    if args.total_maker_stake == 0 || args.total_taker_stake == 0 {
+        return Err(OpenBetSolanaError::ZeroAmount.into());
+    }
+    if args
+        .total_maker_stake
+        .checked_add(args.total_taker_stake)
+        .is_none()
+    {
+        return Err(OpenBetSolanaError::AmountOverflow.into());
+    }
+    if args.min_fill_amount > args.total_taker_stake {
+        return Err(OpenBetSolanaError::InvalidFillLimits.into());
+    }
+    if args.max_fill_per_user != 0 && args.min_fill_amount > args.max_fill_per_user {
+        return Err(OpenBetSolanaError::InvalidFillLimits.into());
+    }
+
+    let clock = Clock::get()?;
+    if !(clock.unix_timestamp < args.fill_close_time
+        && args.fill_close_time < args.expiry
+        && args.expiry < args.resolve_deadline)
+    {
+        return Err(OpenBetSolanaError::InvalidDeadlines.into());
+    }
+
+    let (expected_order, order_bump) = derive_order_pda(program_id, maker.key, args.order_seed);
+    if order_info.key != &expected_order {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, &expected_order);
+    if vault_auth_info.key != &expected_auth {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, &expected_order);
+    if vault_info.key != &expected_vault {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+
+    preflight_resolver(
+        program_id,
+        &args.resolver,
+        accounts,
+        optional_index,
+        2,
+        args.expiry,
+        args.resolve_deadline,
+        clock.unix_timestamp,
+    )?;
+
+    let order_seed_bytes = args.order_seed.to_le_bytes();
+    let order_bump_bytes = [order_bump];
+    let order_seeds: &[&[u8]] = &[
+        ORDER_SEED,
+        maker.key.as_ref(),
+        &order_seed_bytes,
+        &order_bump_bytes,
+    ];
+    create_pda_account_safe(
+        program_id,
+        maker,
+        order_info,
+        system_program_info,
+        &expected_order,
+        OrderAccount::LEN,
+        program_id,
+        order_seeds,
+    )?;
+
+    let vault_bump_bytes = [vault_bump];
+    let vault_seeds: &[&[u8]] = &[ORDER_VAULT_SEED, expected_order.as_ref(), &vault_bump_bytes];
+    initialize_vault_token_account(
+        program_id,
+        maker,
+        vault_info,
+        mint_info,
+        token_program_info,
+        system_program_info,
+        &expected_vault,
+        &expected_auth,
+        vault_seeds,
+    )?;
+
+    deposit_exact_checked(
+        token_program_info,
+        mint_info,
+        maker_token_account,
+        vault_info,
+        maker,
+        &expected_auth,
+        args.total_maker_stake,
+    )?;
+
+    let order = OrderAccount {
+        discriminator: ORDER_DISCRIMINATOR,
+        bump: order_bump,
+        auth_bump,
+        vault_bump,
+        status: BET_STATUS_OPEN,
+        final_outcome: OUTCOME_VOID,
+        maker_claimed: false,
+        unmatched_withdrawn: false,
+        filler_count: 0,
+        order_seed: args.order_seed,
+        created_slot: clock.slot,
+        created_at: clock.unix_timestamp,
+        maker: *maker.key,
+        mint: *mint_info.key,
+        vault: expected_vault,
+        gate_signer: args.gate_signer,
+        total_maker_stake: args.total_maker_stake,
+        total_taker_stake: args.total_taker_stake,
+        filled_taker_stake: 0,
+        matched_maker_stake: 0,
+        claimed_filler_stake: 0,
+        min_fill_amount: args.min_fill_amount,
+        max_fill_per_user: args.max_fill_per_user,
+        fill_close_time: args.fill_close_time,
+        expiry: args.expiry,
+        resolve_deadline: args.resolve_deadline,
+        terms_hash: args.terms_hash,
+        resolver: args.resolver,
+    };
+    order.save(order_info)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 30 — FillOrder
+// ---------------------------------------------------------------------------
+
+/// Verify the optional `OrderInvite` gate for an invite-gated order.
+#[allow(clippy::too_many_arguments)]
+fn verify_order_gate(
+    program_id: &Pubkey,
+    order_info: &AccountInfo,
+    order: &OrderAccount,
+    filler: &AccountInfo,
+    accounts: &[AccountInfo],
+    remaining_start: usize,
+    gate_deadline: i64,
+    ed25519_ix_index: Option<u8>,
+    clock_unix_timestamp: i64,
+) -> ProgramResult {
+    if order.gate_signer == Pubkey::default() {
+        return Ok(());
+    }
+    let mut direct_signer = false;
+    let mut sysvar_info: Option<&AccountInfo> = None;
+    for info in accounts.iter().skip(remaining_start) {
+        if *info.key == order.gate_signer && info.is_signer {
+            direct_signer = true;
+        }
+        if *info.key == INSTRUCTIONS_SYSVAR_ID {
+            sysvar_info = Some(info);
+        }
+    }
+    if direct_signer {
+        return Ok(());
+    }
+    let ix_index = ed25519_ix_index.ok_or(OpenBetSolanaError::UnauthorizedCaller)?;
+    let instructions_sysvar = sysvar_info.ok_or(OpenBetSolanaError::InvalidSignature)?;
+    let message = format_order_invite_message(
+        program_id,
+        order_info.key,
+        order.created_slot,
+        filler.key,
+        gate_deadline,
+    );
+    let signers =
+        extract_verified_ed25519_signers(instructions_sysvar, ix_index, message.as_bytes())?;
+    if !signers.contains(&order.gate_signer) {
+        return Err(OpenBetSolanaError::InvalidSignature.into());
+    }
+    if clock_unix_timestamp > gate_deadline {
+        return Err(OpenBetSolanaError::SignatureExpired.into());
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn fill_order(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    amount: u64,
+    expected_user_fill_before: Option<u64>,
+    gate_deadline: i64,
+    ed25519_ix_index: Option<u8>,
+) -> ProgramResult {
+    let filler = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let fill_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let filler_token_account = account_at(accounts, 5)?;
+    let token_program_info = account_at(accounts, 6)?;
+    let system_program_info = account_at(accounts, 7)?;
+
+    require_signer(filler)?;
+    require_system_program(system_program_info)?;
+    require_classic_token_program(token_program_info)?;
+
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if order.status != BET_STATUS_OPEN {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp >= order.fill_close_time {
+        return Err(OpenBetSolanaError::BettingClosed.into());
+    }
+    if *filler.key == order.maker {
+        return Err(OpenBetSolanaError::SelfBetForbidden.into());
+    }
+    if amount == 0 {
+        return Err(OpenBetSolanaError::ZeroAmount.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    if *mint_info.key != order.mint || *vault_info.key != order.vault {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, order_info.key);
+    if auth_bump != order.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, order_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != order.vault_bump
+        || order.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_fill, fill_bump) = derive_order_fill_pda(program_id, order_info.key, filler.key);
+    if fill_info.key != &expected_fill {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+
+    let fill_exists = !(fill_info.data_is_empty() && fill_info.owner == &system_program::ID);
+    let existing_fill = if fill_exists {
+        let fill = OrderFillAccount::try_from_account_box(fill_info, program_id)?;
+        if fill.order != *order_info.key || fill.filler != *filler.key || fill.bump != fill_bump {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        Some(fill)
+    } else {
+        None
+    };
+    let user_stake_before = existing_fill
+        .as_ref()
+        .map(|fill| fill.taker_stake)
+        .unwrap_or(0);
+    if let Some(expected) = expected_user_fill_before {
+        if expected != user_stake_before {
+            return Err(OpenBetSolanaError::CasStakeMismatch.into());
+        }
+    }
+
+    let remaining = order
+        .total_taker_stake
+        .checked_sub(order.filled_taker_stake)
+        .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    if remaining == 0 {
+        return Err(OpenBetSolanaError::OrderAlreadyFilled.into());
+    }
+    if amount > remaining {
+        return Err(OpenBetSolanaError::OrderCapacityExceeded.into());
+    }
+    let effective_min = order.min_fill_amount.min(remaining);
+    if amount < effective_min {
+        return Err(OpenBetSolanaError::BelowMinFill.into());
+    }
+    let new_user_stake = user_stake_before
+        .checked_add(amount)
+        .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    if order.max_fill_per_user != 0 && new_user_stake > order.max_fill_per_user {
+        return Err(OpenBetSolanaError::OrderCapacityExceeded.into());
+    }
+
+    let matched_slice = u64::try_from(
+        (u128::from(amount) * u128::from(order.total_maker_stake))
+            / u128::from(order.total_taker_stake),
+    )
+    .map_err(|_| OpenBetSolanaError::AmountOverflow)?;
+    if matched_slice == 0 {
+        return Err(OpenBetSolanaError::FillTooSmall.into());
+    }
+    let new_filled = order
+        .filled_taker_stake
+        .checked_add(amount)
+        .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    let new_matched = order
+        .matched_maker_stake
+        .checked_add(matched_slice)
+        .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    if new_matched > order.total_maker_stake {
+        return Err(OpenBetSolanaError::AmountOverflow.into());
+    }
+
+    verify_order_gate(
+        program_id,
+        order_info,
+        &order,
+        filler,
+        accounts,
+        8,
+        gate_deadline,
+        ed25519_ix_index,
+        clock.unix_timestamp,
+    )?;
+
+    deposit_exact_checked(
+        token_program_info,
+        mint_info,
+        filler_token_account,
+        vault_info,
+        filler,
+        &expected_auth,
+        amount,
+    )?;
+
+    let is_first_fill = existing_fill.is_none();
+    if let Some(mut fill) = existing_fill {
+        fill.taker_stake = new_user_stake;
+        fill.matched_maker_stake = fill
+            .matched_maker_stake
+            .checked_add(matched_slice)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?;
+        fill.save(fill_info)?;
+    } else {
+        let fill_bump_bytes = [fill_bump];
+        let seeds: &[&[u8]] = &[
+            ORDER_FILL_SEED,
+            order_info.key.as_ref(),
+            filler.key.as_ref(),
+            &fill_bump_bytes,
+        ];
+        create_pda_account_safe(
+            program_id,
+            filler,
+            fill_info,
+            system_program_info,
+            &expected_fill,
+            OrderFillAccount::LEN,
+            program_id,
+            seeds,
+        )?;
+        let fill = OrderFillAccount {
+            discriminator: ORDER_FILL_DISCRIMINATOR,
+            bump: fill_bump,
+            claimed: false,
+            order: *order_info.key,
+            filler: *filler.key,
+            taker_stake: amount,
+            matched_maker_stake: matched_slice,
+        };
+        fill.save(fill_info)?;
+    }
+
+    order.filled_taker_stake = new_filled;
+    order.matched_maker_stake = new_matched;
+    if is_first_fill {
+        order.filler_count = order
+            .filler_count
+            .checked_add(1)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    }
+    order.save(order_info)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 31 — CancelOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn cancel_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let maker = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let recipient_info = account_at(accounts, 5)?;
+    let token_program_info = account_at(accounts, 6)?;
+
+    require_signer(maker)?;
+    require_classic_token_program(token_program_info)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if *maker.key != order.maker {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    if order.status != BET_STATUS_OPEN {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    if order.filled_taker_stake != 0 {
+        return Err(OpenBetSolanaError::OrderAlreadyFilled.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, order_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != order.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, order_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != order.vault_bump
+        || order.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if *mint_info.key != order.mint {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+
+    // Checks-effects-interactions: persist cancellation before the SPL CPI.
+    let payout = order.total_maker_stake;
+    order.status = BET_STATUS_CANCELLED;
+    order.maker_claimed = true;
+    order.save(order_info)?;
+
+    let auth_bump_bytes = [order.auth_bump];
+    let seeds: &[&[u8]] = &[ORDER_AUTH_SEED, order_info.key.as_ref(), &auth_bump_bytes];
+    payout_checked(
+        token_program_info,
+        mint_info,
+        vault_info,
+        vault_auth_info,
+        recipient_info,
+        &expected_auth,
+        seeds,
+        payout,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tag 32 — VoidUnmatchedOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn void_unmatched_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let order_info = account_at(accounts, 0)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if order.status != BET_STATUS_OPEN {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp < order.fill_close_time {
+        return Err(OpenBetSolanaError::BettingNotClosed.into());
+    }
+    if order.filled_taker_stake != 0 {
+        return Err(OpenBetSolanaError::OrderAlreadyFilled.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    order.final_outcome = OUTCOME_VOID;
+    order.status = BET_STATUS_RESOLVED;
+    order.save(order_info)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 33 — WithdrawUnmatchedOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn withdraw_unmatched_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let maker = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let recipient_info = account_at(accounts, 5)?;
+    let token_program_info = account_at(accounts, 6)?;
+
+    require_signer(maker)?;
+    require_classic_token_program(token_program_info)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if *maker.key != order.maker {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    if order.status != BET_STATUS_OPEN && order.status != BET_STATUS_RESOLVED {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    if order.filled_taker_stake == 0 {
+        return Err(OpenBetSolanaError::OrderUnmatched.into());
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp < order.fill_close_time
+        && order.filled_taker_stake != order.total_taker_stake
+    {
+        return Err(OpenBetSolanaError::BettingNotClosed.into());
+    }
+    if order.unmatched_withdrawn {
+        return Err(OpenBetSolanaError::AlreadyClaimed.into());
+    }
+    let unmatched = order
+        .total_maker_stake
+        .checked_sub(order.matched_maker_stake)
+        .ok_or(OpenBetSolanaError::AmountOverflow)?;
+    if unmatched == 0 {
+        return Err(OpenBetSolanaError::NothingToClaim.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, order_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != order.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, order_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != order.vault_bump
+        || order.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if *mint_info.key != order.mint {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+
+    // Checks-effects-interactions: mark withdrawn before the SPL CPI.
+    order.unmatched_withdrawn = true;
+    order.save(order_info)?;
+
+    let auth_bump_bytes = [order.auth_bump];
+    let seeds: &[&[u8]] = &[ORDER_AUTH_SEED, order_info.key.as_ref(), &auth_bump_bytes];
+    payout_checked(
+        token_program_info,
+        mint_info,
+        vault_info,
+        vault_auth_info,
+        recipient_info,
+        &expected_auth,
+        seeds,
+        unmatched,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tag 34 — ResolveOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn resolve_order(
+    program_id: &Pubkey,
+    accounts: &[AccountInfo],
+    outcome_or_flag: u8,
+) -> ProgramResult {
+    let order_info = account_at(accounts, 0)?;
+    let proof_info = account_at(accounts, 1)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if order.status != BET_STATUS_OPEN {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp < order.fill_close_time {
+        return Err(OpenBetSolanaError::BettingNotClosed.into());
+    }
+    if clock.unix_timestamp > order.resolve_deadline {
+        return Err(OpenBetSolanaError::ResolveDeadlinePassed.into());
+    }
+    if order.filled_taker_stake == 0 {
+        return Err(OpenBetSolanaError::OrderUnmatched.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+
+    let final_outcome = match &order.resolver {
+        ResolverSpec::SocialMultisigInline(config) => {
+            validate_core_outcome(outcome_or_flag)?;
+            verify_tally_proof(
+                program_id,
+                order_info,
+                proof_info,
+                MARKET_KIND_ORDER,
+                outcome_or_flag,
+                config.threshold,
+            )?;
+            outcome_or_flag
+        }
+        ResolverSpec::SocialMultisigSet(config) => {
+            validate_core_outcome(outcome_or_flag)?;
+            verify_tally_proof(
+                program_id,
+                order_info,
+                proof_info,
+                MARKET_KIND_ORDER,
+                outcome_or_flag,
+                config.threshold,
+            )?;
+            outcome_or_flag
+        }
+        ResolverSpec::PythPrice(config) => verify_pyth_resolution(
+            config,
+            proof_info,
+            clock.unix_timestamp,
+            order.expiry,
+            order.fill_close_time,
+            is_touch_claim_flag(outcome_or_flag),
+        )?,
+        ResolverSpec::OptimisticBond(config) => {
+            let resolved = resolve_optimistic_outcome(
+                program_id,
+                order_info,
+                proof_info,
+                MARKET_KIND_ORDER,
+                config,
+                outcome_or_flag,
+                clock.unix_timestamp,
+            )?;
+            validate_core_outcome(resolved)?;
+            resolved
+        }
+    };
+
+    order.final_outcome = final_outcome;
+    order.status = BET_STATUS_RESOLVED;
+    order.save(order_info)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 35 — TriggerTimeoutVoidOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn trigger_timeout_void_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let order_info = account_at(accounts, 0)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if order.status != BET_STATUS_OPEN {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    let clock = Clock::get()?;
+    if clock.unix_timestamp <= order.resolve_deadline {
+        return Err(OpenBetSolanaError::ResolveDeadlineNotReached.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    order.final_outcome = OUTCOME_VOID;
+    order.status = BET_STATUS_RESOLVED;
+    order.save(order_info)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 36 — ClaimOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn claim_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let claimant = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let recipient_info = account_at(accounts, 5)?;
+    let token_program_info = account_at(accounts, 6)?;
+
+    require_signer(claimant)?;
+    require_classic_token_program(token_program_info)?;
+    let mut order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if order.status != BET_STATUS_RESOLVED {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    if *mint_info.key != order.mint || *vault_info.key != order.vault {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, order_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != order.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, order_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != order.vault_bump
+        || order.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+
+    let payout: u64;
+    if *claimant.key == order.maker {
+        if order.maker_claimed {
+            return Err(OpenBetSolanaError::AlreadyClaimed.into());
+        }
+        let (unmatched_remaining, maker_payout) = compute_order_maker_payout(&order)?;
+        if maker_payout == 0 {
+            return Err(OpenBetSolanaError::NothingToClaim.into());
+        }
+        order.maker_claimed = true;
+        if unmatched_remaining > 0 {
+            order.unmatched_withdrawn = true;
+        }
+        order.save(order_info)?;
+        payout = maker_payout;
+    } else {
+        let fill_info = account_at(accounts, 7)?;
+        let (expected_fill, fill_bump) =
+            derive_order_fill_pda(program_id, order_info.key, claimant.key);
+        if fill_info.key != &expected_fill {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        let mut fill = OrderFillAccount::try_from_account_box(fill_info, program_id)?;
+        if fill.order != *order_info.key || fill.filler != *claimant.key || fill.bump != fill_bump {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        if fill.claimed {
+            return Err(OpenBetSolanaError::AlreadyClaimed.into());
+        }
+        let filler_payout = match order.final_outcome {
+            OUTCOME_VOID => fill.taker_stake,
+            1 => 0,
+            2 => fill
+                .taker_stake
+                .checked_add(fill.matched_maker_stake)
+                .ok_or(OpenBetSolanaError::AmountOverflow)?,
+            _ => return Err(OpenBetSolanaError::InvalidOutcome.into()),
+        };
+        if filler_payout == 0 {
+            return Err(OpenBetSolanaError::NothingToClaim.into());
+        }
+        // Checks-effects-interactions: mark fill claimed and update tracker.
+        fill.claimed = true;
+        fill.save(fill_info)?;
+        order.claimed_filler_stake = order
+            .claimed_filler_stake
+            .checked_add(fill.taker_stake)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?;
+        order.save(order_info)?;
+        payout = filler_payout;
+    }
+
+    let auth_bump_bytes = [order.auth_bump];
+    let seeds: &[&[u8]] = &[ORDER_AUTH_SEED, order_info.key.as_ref(), &auth_bump_bytes];
+    payout_checked(
+        token_program_info,
+        mint_info,
+        vault_info,
+        vault_auth_info,
+        recipient_info,
+        &expected_auth,
+        seeds,
+        payout,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tag 37 — CloseOrder
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn close_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let maker = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let vault_auth_info = account_at(accounts, 2)?;
+    let vault_info = account_at(accounts, 3)?;
+    let mint_info = account_at(accounts, 4)?;
+    let dust_recipient_info = account_at(accounts, 5)?;
+    let destination_info = account_at(accounts, 6)?;
+    let token_program_info = account_at(accounts, 7)?;
+
+    require_signer(maker)?;
+    require_classic_token_program(token_program_info)?;
+    let order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    if *maker.key != order.maker {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    verify_order_pda(program_id, order_info, &order)?;
+    match order.status {
+        BET_STATUS_CANCELLED => {}
+        BET_STATUS_RESOLVED => {
+            let (_, maker_payout) = compute_order_maker_payout(&order)?;
+            if maker_payout > 0 && !order.maker_claimed {
+                return Err(OpenBetSolanaError::MarketPayoutsUnclaimed.into());
+            }
+            if !order.unmatched_withdrawn && order.total_maker_stake != order.matched_maker_stake {
+                return Err(OpenBetSolanaError::MarketPayoutsUnclaimed.into());
+            }
+            let required_filler_stake = if order.final_outcome == 1 {
+                0
+            } else {
+                order.filled_taker_stake
+            };
+            if order.claimed_filler_stake != required_filler_stake {
+                return Err(OpenBetSolanaError::MarketPayoutsUnclaimed.into());
+            }
+        }
+        _ => return Err(OpenBetSolanaError::InvalidStatus.into()),
+    }
+
+    let (expected_auth, auth_bump) = derive_order_auth_pda(program_id, order_info.key);
+    if vault_auth_info.key != &expected_auth || auth_bump != order.auth_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    let (expected_vault, vault_bump) = derive_order_vault_pda(program_id, order_info.key);
+    if vault_info.key != &expected_vault
+        || vault_bump != order.vault_bump
+        || order.vault != expected_vault
+    {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if *mint_info.key != order.mint {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if matches!(&order.resolver, ResolverSpec::OptimisticBond(_)) {
+        require_optimistic_state_closed(
+            program_id,
+            accounts,
+            8,
+            order_info,
+            MARKET_KIND_ORDER,
+            Clock::get()?.unix_timestamp,
+            order.resolve_deadline,
+        )?;
+    }
+
+    if destination_info.key == vault_info.key || destination_info.key == order_info.key {
+        return Err(ProgramError::InvalidArgument);
+    }
+    if dust_recipient_info.key == vault_info.key {
+        return Err(OpenBetSolanaError::InvalidTokenAccount.into());
+    }
+    let _dust_recipient = parse_classic_token_account(dust_recipient_info, mint_info.key)?;
+    let vault = parse_classic_vault(vault_info, mint_info.key, &expected_auth)?;
+    let auth_bump_bytes = [order.auth_bump];
+    let seeds: &[&[u8]] = &[ORDER_AUTH_SEED, order_info.key.as_ref(), &auth_bump_bytes];
+
+    if vault.amount > 0 {
+        payout_checked(
+            token_program_info,
+            mint_info,
+            vault_info,
+            vault_auth_info,
+            dust_recipient_info,
+            &expected_auth,
+            seeds,
+            vault.amount,
+        )?;
+    }
+    close_vault_token_account(
+        token_program_info,
+        vault_info,
+        destination_info,
+        vault_auth_info,
+        &expected_auth,
+        seeds,
+    )?;
+    tombstone_market_pda(order_info, destination_info, MARKET_KIND_ORDER)
+}
+
+// ---------------------------------------------------------------------------
+// Tag 38 — CloseOrderFill
+// ---------------------------------------------------------------------------
+
+#[inline(never)]
+fn close_order_fill(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
+    let filler = account_at(accounts, 0)?;
+    let order_info = account_at(accounts, 1)?;
+    let fill_info = account_at(accounts, 2)?;
+    let destination_info = account_at(accounts, 3)?;
+
+    require_signer(filler)?;
+    let fill = OrderFillAccount::try_from_account_box(fill_info, program_id)?;
+    if fill.filler != *filler.key {
+        return Err(OpenBetSolanaError::UnauthorizedCaller.into());
+    }
+    let (expected_fill, fill_bump) = derive_order_fill_pda(program_id, order_info.key, filler.key);
+    if fill_info.key != &expected_fill || fill.order != *order_info.key || fill.bump != fill_bump {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if is_tombstoned_market(order_info, program_id, MARKET_KIND_ORDER) {
+        return close_pda_account(fill_info, destination_info);
+    }
+    let order = OrderAccount::try_from_account_box(order_info, program_id)?;
+    verify_order_pda(program_id, order_info, &order)?;
+    if order.status != BET_STATUS_RESOLVED || (!fill.claimed && order.final_outcome != 1) {
+        return Err(OpenBetSolanaError::InvalidStatus.into());
+    }
+    close_pda_account(fill_info, destination_info)
 }

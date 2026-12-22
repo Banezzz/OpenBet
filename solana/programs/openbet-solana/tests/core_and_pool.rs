@@ -2372,6 +2372,7 @@ fn token_2022_and_invalid_token_accounts_rejected() {
 fn account_size_constants_match_serialized_layouts() {
     use openbet_solana::state::{
         BetAccount, PoolAccount, PoolPositionAccount, VoteTallyAccount, WitnessSetAccount,
+        POOL_ACCOUNT_V1_1_LEN,
     };
 
     let resolver = inline_config(vec![Pubkey::new_from_array([1u8; 32]); 16], 8, false, false);
@@ -2431,7 +2432,10 @@ fn account_size_constants_match_serialized_layouts() {
         terms_hash: [0u8; 32],
         resolver,
     };
-    assert_eq!(borsh::to_vec(&pool).unwrap().len(), PoolAccount::LEN);
+    // The Borsh struct payload remains v1.1-sized; the v1.2 account reserves 8
+    // trailing bytes for `claimed_eligible_stake`.
+    assert_eq!(borsh::to_vec(&pool).unwrap().len(), POOL_ACCOUNT_V1_1_LEN);
+    assert_eq!(PoolAccount::LEN, POOL_ACCOUNT_V1_1_LEN + 8);
 
     let position = PoolPositionAccount {
         discriminator: *b"OBPOS1v1",

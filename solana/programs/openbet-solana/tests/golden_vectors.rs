@@ -8,18 +8,21 @@ use openbet_solana::{
     pda::{
         derive_bet_auth_pda, derive_bet_pda, derive_bet_vault_pda, derive_optimistic_auth_pda,
         derive_optimistic_state_pda, derive_optimistic_tally_pda, derive_optimistic_vault_pda,
+        derive_order_auth_pda, derive_order_fill_pda, derive_order_pda, derive_order_vault_pda,
         derive_pool_auth_pda, derive_pool_pda, derive_pool_vault_pda, derive_position_pda,
         derive_tally_pda, derive_witness_set_pda,
     },
     pyth::PRICE_UPDATE_V2_DISCRIMINATOR,
     state::{
         BetAccount, MultisigInlineConfig, OptimisticArbiterSpec, OptimisticConfig,
-        OptimisticStateAccount, OptimisticTallyAccount, PoolAccount, PoolPositionAccount,
-        PriceMode, PythConfig, ResolverSpec, VoteTallyAccount, WitnessSetAccount,
-        BET_DISCRIMINATOR, BET_STATUS_LOCKED, MAX_POOL_OUTCOMES, MUTUAL_NONE,
+        OptimisticStateAccount, OptimisticTallyAccount, OrderAccount, OrderFillAccount,
+        PoolAccount, PoolPositionAccount, PriceMode, PythConfig, ResolverSpec, VoteTallyAccount,
+        WitnessSetAccount, BET_DISCRIMINATOR, BET_STATUS_LOCKED, BET_STATUS_OPEN,
+        CLOSED_MARKET_DISCRIMINATOR, CLOSED_MARKET_TOMBSTONE_LEN, MAX_POOL_OUTCOMES, MUTUAL_NONE,
         OPTIMISTIC_STATE_DISCRIMINATOR, OPTIMISTIC_STATUS_CHALLENGED,
-        OPTIMISTIC_TALLY_DISCRIMINATOR, POOL_DISCRIMINATOR, POOL_POSITION_DISCRIMINATOR,
-        POOL_STATUS_OPEN, VOTE_TALLY_DISCRIMINATOR, WITNESS_SET_DISCRIMINATOR,
+        OPTIMISTIC_TALLY_DISCRIMINATOR, ORDER_DISCRIMINATOR, ORDER_FILL_DISCRIMINATOR,
+        POOL_DISCRIMINATOR, POOL_POSITION_DISCRIMINATOR, POOL_STATUS_OPEN,
+        VOTE_TALLY_DISCRIMINATOR, WITNESS_SET_DISCRIMINATOR,
     },
 };
 use serde_json::{json, Value};
@@ -76,7 +79,9 @@ fn build_golden_vectors() -> Value {
     let bet_seed = 1u64;
     let pool_seed = 7u64;
     let set_seed = 3u64;
+    let order_seed = 9u64;
     let outcome = 1u8;
+    let filler = bettor;
 
     // --- PDAs ---
     let witness_set = derive_witness_set_pda(&program_id, &creator, set_seed);
@@ -92,6 +97,10 @@ fn build_golden_vectors() -> Value {
     let opt_auth = derive_optimistic_auth_pda(&program_id, &bet.0);
     let opt_vault = derive_optimistic_vault_pda(&program_id, &bet.0);
     let opt_tally = derive_optimistic_tally_pda(&program_id, &bet.0, outcome, false);
+    let order = derive_order_pda(&program_id, &maker, order_seed);
+    let order_auth = derive_order_auth_pda(&program_id, &order.0);
+    let order_vault = derive_order_vault_pda(&program_id, &order.0);
+    let order_fill = derive_order_fill_pda(&program_id, &order.0, &filler);
 
     let pdas = json!({
         "inputs": {
@@ -104,6 +113,8 @@ fn build_golden_vectors() -> Value {
             "outcome": outcome,
             "optimisticRulingOutcome": outcome,
             "optimisticRefundBothBonds": false,
+            "orderSeed": order_seed.to_string(),
+            "filler": b58(&filler),
         },
         "witnessSet": pda_json(&witness_set),
         "bet": pda_json(&bet),
@@ -118,6 +129,10 @@ fn build_golden_vectors() -> Value {
         "optimisticAuth": pda_json(&opt_auth),
         "optimisticVault": pda_json(&opt_vault),
         "optimisticTally": pda_json(&opt_tally),
+        "order": pda_json(&order),
+        "orderAuth": pda_json(&order_auth),
+        "orderVault": pda_json(&order_vault),
+        "orderFill": pda_json(&order_fill),
     });
 
     // --- Messages ---
@@ -174,6 +189,29 @@ fn build_golden_vectors() -> Value {
         true,
     )
     .expect("format arbitrate pool message");
+    let order_invite_text = openbet_solana::ed25519::format_order_invite_message(
+        &program_id,
+        &order.0,
+        invite_slot,
+        &filler,
+        invite_deadline,
+    );
+    let vote_order_text = openbet_solana::ed25519::format_witness_vote_message(
+        &program_id,
+        "order",
+        &order.0,
+        mutual_slot,
+        outcome,
+    );
+    let arbitrate_order_text = openbet_solana::ed25519::format_arbitrate_vote_message(
+        &program_id,
+        3,
+        &order.0,
+        mutual_slot,
+        outcome,
+        false,
+    )
+    .expect("format arbitrate order message");
 
     let messages = json!({
         "mutualResolve": {
@@ -243,6 +281,40 @@ fn build_golden_vectors() -> Value {
             },
             "utf8": arbitrate_pool_text,
             "hex": hex(arbitrate_pool_text.as_bytes()),
+        },
+        "orderInvite": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "order": b58(&order.0),
+                "createdSlot": invite_slot.to_string(),
+                "filler": b58(&filler),
+                "deadline": invite_deadline.to_string(),
+            },
+            "utf8": order_invite_text,
+            "hex": hex(order_invite_text.as_bytes()),
+        },
+        "witnessVoteOrder": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "kind": "order",
+                "market": b58(&order.0),
+                "createdSlot": mutual_slot.to_string(),
+                "outcome": outcome,
+            },
+            "utf8": vote_order_text,
+            "hex": hex(vote_order_text.as_bytes()),
+        },
+        "arbitrateVoteOrder": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "marketKind": 3,
+                "market": b58(&order.0),
+                "createdSlot": mutual_slot.to_string(),
+                "rulingOutcome": outcome,
+                "refundBothBonds": false,
+            },
+            "utf8": arbitrate_order_text,
+            "hex": hex(arbitrate_order_text.as_bytes()),
         },
     });
 
@@ -363,7 +435,7 @@ fn build_golden_vectors() -> Value {
         num_outcomes: 3,
         max_stake_per_user: 0,
         terms_hash,
-        resolver: inline_resolver,
+        resolver: inline_resolver.clone(),
     };
     let place_bet = OpenBetInstruction::PlaceBet {
         outcome_id: outcome,
@@ -404,6 +476,37 @@ fn build_golden_vectors() -> Value {
         ruling_outcome: outcome,
         refund_both_bonds: false,
     };
+    let close_bet = OpenBetInstruction::CloseBet;
+    let close_pool = OpenBetInstruction::ClosePool;
+    let create_order = OpenBetInstruction::CreateOrder {
+        order_seed,
+        gate_signer,
+        total_maker_stake: 300,
+        total_taker_stake: 700,
+        min_fill_amount: 50,
+        max_fill_per_user: 250,
+        fill_close_time: accept_deadline,
+        expiry,
+        resolve_deadline,
+        terms_hash,
+        resolver: inline_resolver.clone(),
+    };
+    let fill_order = OpenBetInstruction::FillOrder {
+        amount: 100,
+        expected_user_fill_before: Some(0),
+        gate_deadline: sig_deadline,
+        ed25519_ix_index: None,
+    };
+    let cancel_order = OpenBetInstruction::CancelOrder;
+    let void_unmatched_order = OpenBetInstruction::VoidUnmatchedOrder;
+    let withdraw_unmatched_order = OpenBetInstruction::WithdrawUnmatchedOrder;
+    let resolve_order = OpenBetInstruction::ResolveOrder {
+        outcome_or_flag: outcome,
+    };
+    let trigger_timeout_void_order = OpenBetInstruction::TriggerTimeoutVoidOrder;
+    let claim_order = OpenBetInstruction::ClaimOrder;
+    let close_order = OpenBetInstruction::CloseOrder;
+    let close_order_fill = OpenBetInstruction::CloseOrderFill;
 
     let instructions = json!({
         "InitWitnessSet": ix_json(&init_witness_set, 0),
@@ -437,6 +540,18 @@ fn build_golden_vectors() -> Value {
         "ClaimOptimisticBond": ix_json(&claim_optimistic_bond, 24),
         "CloseOptimisticState": ix_json(&close_optimistic_state, 25),
         "CloseOptimisticTally": ix_json(&close_optimistic_tally, 26),
+        "CloseBet": ix_json(&close_bet, 27),
+        "ClosePool": ix_json(&close_pool, 28),
+        "CreateOrder": ix_json(&create_order, 29),
+        "FillOrder": ix_json(&fill_order, 30),
+        "CancelOrder": ix_json(&cancel_order, 31),
+        "VoidUnmatchedOrder": ix_json(&void_unmatched_order, 32),
+        "WithdrawUnmatchedOrder": ix_json(&withdraw_unmatched_order, 33),
+        "ResolveOrder": ix_json(&resolve_order, 34),
+        "TriggerTimeoutVoidOrder": ix_json(&trigger_timeout_void_order, 35),
+        "ClaimOrder": ix_json(&claim_order, 36),
+        "CloseOrder": ix_json(&close_order, 37),
+        "CloseOrderFill": ix_json(&close_order_fill, 38),
     });
 
     // --- Sample accounts ---
@@ -561,6 +676,45 @@ fn build_golden_vectors() -> Value {
         market: bet.0,
         seen_mask: 0b101,
     };
+    let order_account = OrderAccount {
+        discriminator: ORDER_DISCRIMINATOR,
+        bump: order.1,
+        auth_bump: order_auth.1,
+        vault_bump: order_vault.1,
+        status: BET_STATUS_OPEN,
+        final_outcome: 0,
+        maker_claimed: false,
+        unmatched_withdrawn: false,
+        filler_count: 2,
+        order_seed,
+        created_slot,
+        created_at,
+        maker,
+        mint,
+        vault: order_vault.0,
+        gate_signer,
+        total_maker_stake: 300,
+        total_taker_stake: 700,
+        filled_taker_stake: 400,
+        matched_maker_stake: 171,
+        claimed_filler_stake: 100,
+        min_fill_amount: 50,
+        max_fill_per_user: 250,
+        fill_close_time: accept_deadline,
+        expiry,
+        resolve_deadline,
+        terms_hash,
+        resolver: inline_resolver,
+    };
+    let order_fill_account = OrderFillAccount {
+        discriminator: ORDER_FILL_DISCRIMINATOR,
+        bump: order_fill.1,
+        claimed: false,
+        order: order.0,
+        filler,
+        taker_stake: 100,
+        matched_maker_stake: 42,
+    };
 
     let bet_bytes = borsh::to_vec(&bet_account).unwrap();
     let pool_bytes = borsh::to_vec(&pool_account).unwrap();
@@ -569,6 +723,8 @@ fn build_golden_vectors() -> Value {
     let witness_set_bytes = borsh::to_vec(&witness_set_account).unwrap();
     let optimistic_state_bytes = borsh::to_vec(&optimistic_state_account).unwrap();
     let optimistic_tally_bytes = borsh::to_vec(&optimistic_tally_account).unwrap();
+    let order_bytes = borsh::to_vec(&order_account).unwrap();
+    let order_fill_bytes = borsh::to_vec(&order_fill_account).unwrap();
     let optimistic_config_inline_bytes = borsh::to_vec(&optimistic_config_inline).unwrap();
     let optimistic_config_set_bytes = borsh::to_vec(&optimistic_config_set).unwrap();
 
@@ -580,6 +736,8 @@ fn build_golden_vectors() -> Value {
         "WitnessSetAccount": { "borshHex": hex(&witness_set_bytes), "len": witness_set_bytes.len() },
         "OptimisticStateAccount": { "borshHex": hex(&optimistic_state_bytes), "len": optimistic_state_bytes.len() },
         "OptimisticTallyAccount": { "borshHex": hex(&optimistic_tally_bytes), "len": optimistic_tally_bytes.len() },
+        "OrderAccount": { "borshHex": hex(&order_bytes), "len": order_bytes.len() },
+        "OrderFillAccount": { "borshHex": hex(&order_fill_bytes), "len": order_fill_bytes.len() },
     });
 
     json!({
@@ -592,7 +750,15 @@ fn build_golden_vectors() -> Value {
             "VoteTallyAccount": hex(&VOTE_TALLY_DISCRIMINATOR),
             "OptimisticStateAccount": hex(&OPTIMISTIC_STATE_DISCRIMINATOR),
             "OptimisticTallyAccount": hex(&OPTIMISTIC_TALLY_DISCRIMINATOR),
+            "OrderAccount": hex(&ORDER_DISCRIMINATOR),
+            "OrderFillAccount": hex(&ORDER_FILL_DISCRIMINATOR),
+            "ClosedMarketTombstone": hex(&CLOSED_MARKET_DISCRIMINATOR),
             "PriceUpdateV2": hex(&PRICE_UPDATE_V2_DISCRIMINATOR),
+        },
+        "tombstone": {
+            "discriminator": hex(&CLOSED_MARKET_DISCRIMINATOR),
+            "len": CLOSED_MARKET_TOMBSTONE_LEN,
+            "marketKinds": { "core": 1, "pool": 2, "order": 3 },
         },
         "optimisticConfig": {
             "inline": { "borshHex": hex(&optimistic_config_inline_bytes), "len": optimistic_config_inline_bytes.len() },
@@ -692,6 +858,26 @@ fn golden_vectors_are_deterministic_and_match_file() {
         first["instructions"]["CloseOptimisticTally"]["tag"],
         json!(26)
     );
+    assert_eq!(first["instructions"]["CloseBet"]["tag"], json!(27));
+    assert_eq!(first["instructions"]["ClosePool"]["tag"], json!(28));
+    assert_eq!(first["instructions"]["CreateOrder"]["tag"], json!(29));
+    assert_eq!(first["instructions"]["CloseOrder"]["tag"], json!(37));
+    assert_eq!(first["instructions"]["CloseOrderFill"]["tag"], json!(38));
+    assert_eq!(
+        first["discriminators"]["OrderAccount"],
+        json!("4f424f5244527631")
+    );
+    assert_eq!(
+        first["discriminators"]["OrderFillAccount"],
+        json!("4f4246494c4c7631")
+    );
+    assert_eq!(
+        first["discriminators"]["ClosedMarketTombstone"],
+        json!("4f42434c4f534544")
+    );
+    assert_eq!(first["tombstone"]["len"], json!(9));
+    assert_eq!(first["accounts"]["OrderAccount"]["len"], json!(387));
+    assert_eq!(first["accounts"]["OrderFillAccount"]["len"], json!(90));
 }
 
 #[test]
@@ -905,4 +1091,72 @@ fn account_layout_offsets_match_spec() {
         0b101
     ); // seen_mask
     assert_eq!(optimistic_tally.len(), 80);
+
+    // --- OrderAccount offsets ---
+    let order_bump = vectors["pdas"]["order"]["bump"].as_u64().unwrap() as u8;
+    let order_auth_bump = vectors["pdas"]["orderAuth"]["bump"].as_u64().unwrap() as u8;
+    let order_vault_bump = vectors["pdas"]["orderVault"]["bump"].as_u64().unwrap() as u8;
+    let order_fill_bump = vectors["pdas"]["orderFill"]["bump"].as_u64().unwrap() as u8;
+    let order_pda = parse(&vectors["pdas"]["order"]["address"]);
+    let order = decode("OrderAccount");
+    assert_eq!(&order[0..8], b"OBORDRv1");
+    assert_eq!(order[8], order_bump);
+    assert_eq!(order[9], order_auth_bump);
+    assert_eq!(order[10], order_vault_bump);
+    assert_eq!(order[11], BET_STATUS_OPEN);
+    assert_eq!(order[12], 0); // final_outcome
+    assert_eq!(order[13], 0); // maker_claimed
+    assert_eq!(order[14], 0); // unmatched_withdrawn
+    assert_eq!(u32::from_le_bytes(order[15..19].try_into().unwrap()), 2); // filler_count
+    assert_eq!(u64::from_le_bytes(order[19..27].try_into().unwrap()), 9); // order_seed
+    assert_eq!(
+        u64::from_le_bytes(order[27..35].try_into().unwrap()),
+        123_456
+    ); // created_slot
+    assert_eq!(
+        i64::from_le_bytes(order[35..43].try_into().unwrap()),
+        1_000_000
+    ); // created_at
+    assert_eq!(&order[43..75], fixed(1).as_ref()); // maker
+    assert_eq!(&order[75..107], fixed(4).as_ref()); // mint
+    assert_eq!(&order[139..171], fixed(9).as_ref()); // gate_signer
+    assert_eq!(u64::from_le_bytes(order[171..179].try_into().unwrap()), 300);
+    assert_eq!(u64::from_le_bytes(order[179..187].try_into().unwrap()), 700);
+    assert_eq!(u64::from_le_bytes(order[187..195].try_into().unwrap()), 400);
+    assert_eq!(u64::from_le_bytes(order[195..203].try_into().unwrap()), 171);
+    assert_eq!(u64::from_le_bytes(order[203..211].try_into().unwrap()), 100);
+    assert_eq!(u64::from_le_bytes(order[211..219].try_into().unwrap()), 50);
+    assert_eq!(u64::from_le_bytes(order[219..227].try_into().unwrap()), 250);
+    assert_eq!(
+        i64::from_le_bytes(order[227..235].try_into().unwrap()),
+        1_001_000
+    ); // fill_close_time
+    assert_eq!(
+        i64::from_le_bytes(order[235..243].try_into().unwrap()),
+        1_005_000
+    ); // expiry
+    assert_eq!(
+        i64::from_le_bytes(order[243..251].try_into().unwrap()),
+        1_010_000
+    ); // resolve_deadline
+    assert_eq!(&order[251..283], [0xAAu8; 32].as_ref()); // terms_hash
+    assert_eq!(order[283], 0); // resolver variant tag (SocialMultisigInline)
+    assert_eq!(order.len(), 283 + 1 + 4 + 3 * 32 + 3);
+
+    // --- OrderFillAccount offsets ---
+    let order_fill = decode("OrderFillAccount");
+    assert_eq!(&order_fill[0..8], b"OBFILLv1");
+    assert_eq!(order_fill[8], order_fill_bump);
+    assert_eq!(order_fill[9], 0); // claimed
+    assert_eq!(&order_fill[10..42], order_pda.as_ref()); // order
+    assert_eq!(&order_fill[42..74], fixed(3).as_ref()); // filler
+    assert_eq!(
+        u64::from_le_bytes(order_fill[74..82].try_into().unwrap()),
+        100
+    ); // taker_stake
+    assert_eq!(
+        u64::from_le_bytes(order_fill[82..90].try_into().unwrap()),
+        42
+    ); // matched_maker_stake
+    assert_eq!(order_fill.len(), 90);
 }
