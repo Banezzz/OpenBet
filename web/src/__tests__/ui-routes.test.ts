@@ -24,7 +24,10 @@ import {
   decodeOpenBetError,
   encodeChainlinkConfig,
   encodeMultisigConfig,
+  encodeOptimisticConfig,
   encodeTermsPayload,
+  computeIpfsRawCidV1,
+  encodeCanonicalTermsBytes,
   formatPythPrice,
   type ChainlinkConfig,
   type MultisigConfig,
@@ -53,6 +56,7 @@ import {
 import { resolveMarketRoute } from "../components/market-routing";
 import { CoreBetDetail } from "../components/CoreBetDetail";
 import { PoolDetail } from "../components/PoolDetail";
+import { PortfolioDashboard } from "../components/PortfolioDashboard";
 import { ChainlinkProofStudio } from "../components/ChainlinkProofStudio";
 import { MarketExplorer } from "../components/MarketExplorer";
 import {
@@ -65,6 +69,7 @@ import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
 import { SolanaPoolDesk } from "../components/solana/SolanaPoolDesk";
 import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
+import { SolanaPortfolioDashboard } from "../components/solana/SolanaPortfolioDashboard";
 import { SolanaPythStudio } from "../components/solana/SolanaPythStudio";
 import {
   SolanaResolverForm,
@@ -3707,5 +3712,293 @@ describe("SolanaCoreBetDetail and SolanaPoolDetail SSR wiring", () => {
     expect(
       isButtonDisabled(findButton(staleHtml, dict.solana.pyth.resolveAction)),
     ).toBe(true);
+  });
+});
+
+describe("v1.1 routing, post-resolution optimistic bond persistence, slippage, and portfolio SSR", () => {
+  const dict = getDictionary("en");
+  const OPTIMISTIC = addr("99");
+  const TOKEN = addr("aa");
+  const ARBITER = addr("bb");
+  const CORE_MARKET_PDA = deriveBetPda(SOLANA_PROGRAM, SOLANA_MAKER, 1n);
+  const CORE_VAULT_PDA = deriveBetVaultPda(SOLANA_PROGRAM, CORE_MARKET_PDA);
+  const POOL_MARKET_PDA = derivePoolPda(SOLANA_PROGRAM, SOLANA_CREATOR, 7n);
+  const POOL_VAULT_PDA = derivePoolVaultPda(SOLANA_PROGRAM, POOL_MARKET_PDA);
+
+  beforeEach(() => {
+    resetSolanaMock();
+    mockState.chainNow = 1_500n;
+    mockState.account = { address: BETTOR, isConnected: true, chainId: 8453 };
+    mockState.deploymentOverride.activeChainId = 8453;
+    mockState.deploymentOverride.walletChainId = 8453;
+    mockState.deploymentOverride.resolvedDeployment = {
+      chainId: 8453,
+      contracts: {
+        core: CORE,
+        pool: POOL,
+        socialMultisigResolver: SOCIAL,
+        chainlinkPriceResolver: CHAINLINK,
+        optimisticBondResolver: OPTIMISTIC,
+      },
+      source: "registry",
+      isCustomOverride: false,
+    };
+    mockState.tokenInfo = {
+      token: TOKEN,
+      symbol: "USDC",
+      decimals: 6,
+      balance: 500_000_000n,
+      allowance: 500_000_000n,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+    mockState.coreClaimed = { claimed: false, refresh: () => {} };
+  });
+
+  it("routes ?view=portfolio, ?family=solana&view=portfolio, and CIDv1 deep links while failing closed on malformed CIDs", () => {
+    expect(resolveMarketRoute("?view=portfolio")).toEqual({ view: "portfolio" });
+    expect(resolveMarketRoute("?family=solana&view=portfolio")).toEqual({
+      view: "solana-portfolio",
+    });
+
+    const terms = encodeTermsPayload({
+      v: 1,
+      title: "CID Deep-Link Check",
+      outcomes: ["YES", "NO"],
+    });
+    const cid = computeIpfsRawCidV1(encodeCanonicalTermsBytes(terms.envelope));
+
+    const evmQuery = buildMarketQuery({
+      chainId: 8453,
+      kind: "core",
+      contract: CORE,
+      id: 9n,
+      cid,
+    });
+    const evmRoute = resolveMarketRoute(evmQuery);
+    expect(evmRoute.view).toBe("core-detail");
+    if (evmRoute.view === "core-detail") {
+      expect(evmRoute.market.cid).toBe(cid);
+    }
+
+    const solQuery = buildSolanaMarketQuery({
+      cluster: "devnet",
+      kind: "pool",
+      program: SOLANA_PROGRAM,
+      market: POOL_MARKET_PDA,
+      cid,
+    });
+    const solRoute = resolveMarketRoute(`?family=solana&${solQuery}`);
+    expect(solRoute.view).toBe("solana-pool-detail");
+    if (solRoute.view === "solana-pool-detail") {
+      expect(solRoute.market.cid).toBe(cid);
+    }
+
+    expect(
+      resolveMarketRoute(`?chain=8453&kind=core&contract=${CORE}&id=9&cid=not-a-valid-cid`),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      resolveMarketRoute(
+        `?family=solana&cluster=devnet&kind=pool&program=${SOLANA_PROGRAM}&market=${POOL_MARKET_PDA}&cid=QmLegacyCidV0`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+  });
+
+  it("keeps OptimisticBondStudio mounted after EVM Core and Pool markets enter RESOLVED", () => {
+    const optimisticData = encodeOptimisticConfig({
+      bondAmount: 25_000_000n,
+      challengeWindow: 3600n,
+      settlementBuffer: 3600n,
+      arbiters: [ARBITER],
+      arbiterThreshold: 1,
+      allowEarlyPropose: true,
+      forbidStakedArbiter: true,
+    });
+
+    mockState.coreBet = {
+      bet: {
+        maker: BETTOR,
+        taker: OTHER,
+        token: TOKEN,
+        resolver: OPTIMISTIC,
+        makerStake: 100_000_000n,
+        takerStake: 100_000_000n,
+        acceptDeadline: 500n,
+        lockedAt: 600n,
+        expiry: 2_000n,
+        resolveDeadline: 12_000n,
+        status: 4, // RESOLVED
+        finalOutcome: 1,
+        termsHash: zeroHash,
+        resolverData: optimisticData,
+      } satisfies CoreBetData,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+
+    const resolvedCoreHtml = renderToStaticMarkup(
+      React.createElement(CoreBetDetail, {
+        market: { chainId: 8453, kind: "core", contract: CORE, id: 12n },
+      }),
+    );
+    expect(resolvedCoreHtml).toContain(dict.resolvers.optimisticBond.title);
+    expect(resolvedCoreHtml).toContain(dict.core.claim.title);
+
+    mockState.poolData = {
+      pool: {
+        creator: BETTOR,
+        token: TOKEN,
+        resolver: OPTIMISTIC,
+        gateSigner: ZERO,
+        bettingCloseTime: 1_000n,
+        expiry: 2_000n,
+        resolveDeadline: 12_000n,
+        numOutcomes: 2,
+        activeOutcomesCount: 2,
+        finalOutcome: 1,
+        status: 2, // RESOLVED
+        maxStakePerUser: 0n,
+        totalPool: 200_000_000n,
+        termsHash: zeroHash,
+        resolverData: optimisticData,
+      } satisfies PoolData,
+      outcomePools: [120_000_000n, 80_000_000n],
+      userStakes: [120_000_000n, 0n],
+      userTotalStake: 120_000_000n,
+      claimed: false,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+
+    const resolvedPoolHtml = renderToStaticMarkup(
+      React.createElement(PoolDetail, {
+        market: { chainId: 8453, kind: "pool", contract: POOL, id: 15n },
+      }),
+    );
+    expect(resolvedPoolHtml).toContain(dict.resolvers.optimisticBond.title);
+    expect(resolvedPoolHtml).toContain(dict.pool.claim.title);
+  });
+
+  it("keeps SolanaOptimisticStudio mounted after Solana Core and Pool markets enter Resolved", () => {
+    const optimisticSpec: ResolverSpec = {
+      kind: "OptimisticBond",
+      config: {
+        bondAmount: 10_000_000n,
+        challengeWindow: 3600n,
+        settlementBuffer: 3600n,
+        arbiters: { kind: "Inline", arbiters: [SOLANA_WITNESS] },
+        arbiterThreshold: 1,
+        allowEarlyPropose: true,
+        forbidStakedArbiter: true,
+      },
+    };
+
+    const resolvedSolanaBet: BetAccountData = {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Resolved",
+      finalOutcome: "MakerWins",
+      makerClaimed: false,
+      takerClaimed: false,
+      betSeed: 1n,
+      createdSlot: 101n,
+      createdAt: SOLANA_SSR_NOW - 1000n,
+      maker: SOLANA_MAKER,
+      taker: SOLANA_WALLET_B,
+      mint: SOLANA_MINT,
+      vault: CORE_VAULT_PDA,
+      makerStake: 100_000n,
+      takerStake: 100_000n,
+      acceptDeadline: SOLANA_SSR_NOW - 500n,
+      lockedAt: SOLANA_SSR_NOW - 400n,
+      expiry: SOLANA_SSR_NOW + 1000n,
+      resolveDeadline: SOLANA_SSR_NOW + 10_000n,
+      termsHash: zeroHash,
+      makerMutualOutcome: 255,
+      makerMutualDeadline: 0n,
+      takerMutualOutcome: 255,
+      takerMutualDeadline: 0n,
+      resolver: optimisticSpec,
+    };
+
+    const coreHtml = renderToStaticMarkup(
+      React.createElement(SolanaCoreBetDetail, {
+        market: {
+          family: "solana",
+          cluster: "devnet",
+          kind: "core",
+          program: SOLANA_PROGRAM,
+          market: CORE_MARKET_PDA,
+        },
+        initialBet: resolvedSolanaBet,
+      }),
+    );
+    expect(coreHtml).toContain(dict.resolvers.optimisticBond.title);
+    expect(coreHtml).toContain(dict.solana.coreDetail.claimTitle);
+
+    const outcomePools = Array.from({ length: 32 }, (_, idx) =>
+      idx === 0 ? 60_000n : idx === 1 ? 40_000n : 0n,
+    );
+    const resolvedSolanaPool: PoolAccountData = {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Resolved",
+      numOutcomes: 2,
+      activeOutcomesCount: 2,
+      finalOutcome: 1,
+      poolSeed: 7n,
+      createdSlot: 202n,
+      createdAt: SOLANA_SSR_NOW - 1000n,
+      creator: SOLANA_CREATOR,
+      mint: SOLANA_MINT,
+      vault: POOL_VAULT_PDA,
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: SOLANA_SSR_NOW - 200n,
+      expiry: SOLANA_SSR_NOW + 1000n,
+      resolveDeadline: SOLANA_SSR_NOW + 10_000n,
+      maxStakePerUser: 0n,
+      totalPool: 100_000n,
+      outcomePools,
+      termsHash: zeroHash,
+      resolver: optimisticSpec,
+    };
+
+    const poolHtml = renderToStaticMarkup(
+      React.createElement(SolanaPoolDetail, {
+        market: {
+          family: "solana",
+          cluster: "devnet",
+          kind: "pool",
+          program: SOLANA_PROGRAM,
+          market: POOL_MARKET_PDA,
+        },
+        initialPool: resolvedSolanaPool,
+      }),
+    );
+    expect(poolHtml).toContain(dict.resolvers.optimisticBond.title);
+    expect(poolHtml).toContain(dict.solana.poolDetail.claimTitle);
+  });
+
+  it("renders PortfolioDashboard and SolanaPortfolioDashboard SSR shells cleanly with all 4 sections", () => {
+    const evmPortfolioHtml = renderToStaticMarkup(React.createElement(PortfolioDashboard));
+    expect(evmPortfolioHtml).toContain(dict.portfolio.title);
+    expect(evmPortfolioHtml).toContain(dict.portfolio.activePositions);
+    expect(evmPortfolioHtml).toContain(dict.portfolio.pendingActions);
+    expect(evmPortfolioHtml).toContain(dict.portfolio.claimablePayouts);
+    expect(evmPortfolioHtml).toContain(dict.portfolio.reclaimableRent);
+
+    const solanaPortfolioHtml = renderToStaticMarkup(
+      React.createElement(SolanaPortfolioDashboard),
+    );
+    expect(solanaPortfolioHtml).toContain(dict.portfolio.title);
+    expect(solanaPortfolioHtml).toContain(dict.portfolio.activePositions);
+    expect(solanaPortfolioHtml).toContain(dict.portfolio.pendingActions);
+    expect(solanaPortfolioHtml).toContain(dict.portfolio.claimablePayouts);
+    expect(solanaPortfolioHtml).toContain(dict.portfolio.reclaimableRent);
   });
 });
