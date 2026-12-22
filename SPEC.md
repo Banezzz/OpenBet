@@ -549,6 +549,7 @@ Coding Agent 完成编码后，必须执行 `forge test -vvv` 并确保以下全
 4. 编写 `SPEC.md` 第 7 节要求的全部 Mock 合约、单元测试、跨合约重放测试以及 Handler 驱动的 Foundry Invariant 测试。
 5. 运行 `forge build --sizes` 检查合约体积（确保每个合约远小于 24KB EIP-170 上限），并运行 `forge test -vvv` 直到所有 Unit、Fuzz（runs=1000）与 Invariant（runs=256, depth=64）测试 100% 通过。
 6. 最后输出一份简明的实现摘要，列出：每个合约的部署字节码大小、测试通过统计，以及是否存在任何与 `SPEC.md` 的偏差或值得人工复审的边界点。
+```
 
 ---
 
@@ -636,4 +637,98 @@ Coding Agent 完成编码后，必须执行 `forge test -vvv` 并确保以下全
 - `DeployOpenBet.deployWithFeed` 额外部署 `OptimisticBondResolver` 并在 `DeploymentResult.optimisticBondResolver` 返回。
 - `script/LocalDevMocks.sol` 新增 `LocalDevWETH9`（`"Wrapped Ether"` / `"WETH"`，支持 `deposit()`、`withdraw(uint256)` 与 `receive()` 自动包装），`DeployLocalDev` 保持 `usdc`、`mWeth`、`ethUsdFeed` 原有创建顺序并新增部署 `LocalDevWETH9`（`mockWeth9`）。
 - 测试覆盖见 `test/OptimisticBondResolver.t.sol`、`test/invariants/OptimisticBondInvariant.t.sol` 与更新后的 `test/DeployOpenBet.t.sol`。
+
+---
+
+## 10. v1.2 Extension: `OpenBetNativeRouter` and `OpenBetOrder`
+
+> This section is additive. It does not change the v1.0 Core/Pool contracts, interfaces, or invariants in Sections 1–8, nor the v1.1 `OptimisticBondResolver` in Section 9.
+
+### 10.1 Overview and Immutable Bidirectional Binding
+
+v1.2 adds a fixed-odds, partially fillable order product:
+
+* **`OpenBetOrder`** (EVM order core) and **`OrderAccount`** (Solana PDA account) hold maker stake `TotalMakerStake` against opposing taker stake `TotalTakerStake` at fixed odds. Independent fillers (`f1`, `f2` in the formal bounds) fill additive slices; each 1-unit taker fill matches `MatchedSlice` units of maker stake.
+* **`OpenBetNativeRouter`** is an adminless, non-upgradeable native-asset adapter. It accepts the chain's native asset, wraps/unwraps only through the canonical wrapped-native token (`WETH9` on EVM; Classic SPL wSOL on Solana), and forwards exact value to the bound order.
+* **Bidirectional immutable binding:** `OpenBetNativeRouter` stores `OpenBetOrder` as an immutable deployment value (`order()`), and `OpenBetOrder` stores the router as an immutable value (`nativeRouter()`). Both directions are validated on every native-routed path:
+  * `OpenBetNativeRouter` reverts unless the destination equals its immutable `order()` and `order.nativeRouter()` equals the router address;
+  * `OpenBetOrder` reverts unless the caller of a native-entry path equals its immutable `nativeRouter()`.
+  Neither address can be changed after deployment; there is no owner, proxy, pause, or emergency withdrawal.
+
+### 10.2 `OpenBetNativeRouter` Interface
+
+`OpenBetNativeRouter` (`src/OpenBetNativeRouter.sol`, `src/interfaces/IOpenBetNativeRouter.sol`) binds all four immutable protocol targets (`CORE`, `POOL`, `ORDER`, `OPTIMISTIC_RESOLVER`) and canonical `WETH` at construction time (`_verifyBinding` checks `target.TRUSTED_ROUTER() == address(this)` and `target.WETH() == WETH`), never accepting arbitrary caller-supplied approval targets:
+
+* **EIP-2612 Permit-Routed Entries** (`createBetWithPermit`, `acceptBetWithPermit`, `placeBetWithPermit`, `createOrderWithPermit`, `fillOrderWithPermit`, `proposeOutcomeWithPermit`, `challengeWithPermit`): require `permit.value == exactStake` (`InvalidPermitAmount`), wrap `IERC20PermitMinimal.permit(...)` in `try/catch` to prevent mempool permit front-running DoS, pull exact tokens with balance-delta checks, clear allowance, and assert zero router token balance delta.
+* **Native ETH Auto-Wrap Entries** (`createBetWithEth`, `acceptBetWithEth`, `placeBetWithEth`, `createOrderWithEth`, `fillOrderWithEth`, `proposeOutcomeWithEth`, `challengeWithEth`): require `token == WETH` and `msg.value == exactStake` (`InvalidMsgValue`), wrap via `IWETH9.deposit`, invoke `*FromRouter(msg.sender, ...)`, and assert zero router `WETH` delta.
+* **Native ETH Single-Tx Unwrap Claim & Refund Entries** (`cancelBetWithEth`, `claimBetWithEth`, `claimPoolWithEth`, `cancelOrderWithEth`, `withdrawUnmatchedOrderWithEth`, `claimOrderWithEth`, `claimOptimisticBondWithEth`): invoke `*FromRouter(msg.sender, ..., address(this))`, unwrap exact `WETH` delta via `IWETH9.withdraw`, forward native ETH to `recipient`, and revert atomically (`EthTransferFailed`) if `recipient` rejects ETH so the claimant can retry with an alternate `recipient`. Direct ETH transfers outside `WETH` revert with `DirectEthTransferForbidden`.
+
+### 10.3 `OpenBetOrder` / Solana `OrderAccount` Interface and State
+
+* **EVM (`src/OpenBetOrder.sol`, `src/interfaces/IOpenBetOrder.sol`)**: implements `EIP712("OpenBetOrder", "1")` (`OrderInvite(uint256 orderId,address filler,uint256 deadline)`), `ReentrancyGuard`, `IMarketStakeQuery` (`hasStake`), immutable `{WETH, USDC, USDT, TRUSTED_ROUTER}`, `createOrder` / `createOrderFromRouter`, `fillOrder` / `fillOrderFromRouter`, `cancelOrder` / `cancelOrderFromRouter`, `voidUnmatchedOrder`, `withdrawUnmatched` / `withdrawUnmatchedFromRouter`, `resolve`, `triggerTimeoutVoid`, and `claim` / `claimFromRouter`. `OptimisticBondResolver` natively supports `MARKET_KIND_ORDER = 3` (`observationStart = order.fillCloseTime`, proposable once `status == OPEN && block.timestamp >= fillCloseTime && filledTakerStake > 0`).
+* **Solana (`solana/programs/openbet-solana`)**: implements `CloseBet` (`Tag 27`), `ClosePool` (`Tag 28`, 8-byte `claimed_eligible_stake` tail at `[1015..1023]` preserving legacy 1015-byte pool compatibility), and `MARKET_KIND_ORDER = 3` (`OrderAccount` `*b"OBORDRv1"`, `OrderFillAccount` `*b"OBFILLv1"`, instructions `Tags 29..=38`: `CreateOrder`, `FillOrder`, `CancelOrder`, `VoidUnmatchedOrder`, `WithdrawUnmatchedOrder`, `ResolveOrder`, `TriggerTimeoutVoidOrder`, `ClaimOrder`, `CloseOrder`, `CloseOrderFill`), plus `CloseOptimisticState` (`Tag 25`) permissionless rent return to `state.proposer`.
+
+**Solana 9-byte `OBCLOSED` anti-resurrection tombstone:**
+
+* Terminal main-market closure (`CloseBet`, `ClosePool`, `CloseOrder`) sweeps residual/rounding SPL dust, closes the 165-byte SPL vault account, and shrinks the main market PDA via `realloc(9, true)` to a **9-byte `*b"OBCLOSED" + [market_kind]` tombstone** still owned by the program, transferring all excess rent lamports above 9-byte rent exemption to `destination`.
+* Keeping the 9-byte program-owned tombstone permanently prevents same-seed PDA resurrection (`AttemptReinitSameSeed`) while allowing `CloseClaimedPosition` (`Tag 18`), `CloseVoteTally` (`Tag 19`), `CloseOptimisticTally` (`Tag 26`), and `CloseOrderFill` (`Tag 38`) to verify the tombstoned parent and close child PDAs in any order.
+
+### 10.4 Fixed-Odds Partial-Fill Zero-Dust Math
+
+Formal model bounds: `TotalMakerStake = 4`, `TotalTakerStake = 2` (2:1 odds), two independent fillers each filling `t_i = 1` unit with additive `matchedSlice = m_i = 2`. Let:
+
 ```
+F = filledTakerStake = sum_i t_i                 (0..2)
+M_matched = sum_i m_i = 2F                       (0..4)
+M_unmatched = TotalMakerStake - M_matched = 4 - 2F
+```
+
+For every outcome (`0 = VOID`, `1 = MAKER_WINS`, `2 = TAKERS_WIN`):
+
+| Outcome | Maker entitlement | Filler `i` entitlement | Total paid |
+| --- | --- | --- | --- |
+| `VOID (0)` | `M = 4` | `t_i = 1` | `4 + F` |
+| `MAKER_WINS (1)` | `M + F = 4 + F` | `0` | `4 + F` |
+| `TAKERS_WIN (2)` | `M_unmatched = 4 - 2F` | `t_i + m_i = 3` | `4 + F` |
+
+No division is performed, so there is zero rounding dust:
+
+```
+unmatchedPaid + makerPaid + f1Paid + f2Paid
+    <= TotalMakerStake + filledTakerStake          (all states)
+    =  TotalMakerStake + filledTakerStake          (when vaultOpen = FALSE)
+```
+
+`WithdrawUnmatchedMaker` and `ClaimMaker` share the single `unmatchedWithdrawn` latch. `ClaimMaker` always sets `unmatchedWithdrawn = TRUE`, even when it pays the unmatched component in `TAKERS_WIN`; either ordering of the two calls pays `M_unmatched` at most once.
+
+### 10.5 State Transitions
+
+| Current phase | Action | Guards | Effect |
+| --- | --- | --- | --- |
+| `FILLING_OPEN` | `FillF1` / `FillF2` | `fillingOpen`, not cancelled/resolved, slot not filled | set `f1Filled` / `f2Filled`; add 1 taker unit and `matchedSlice = 2` maker match |
+| `FILLING_OPEN` / `FILLING_CLOSED` | `CancelUnfilled` | not cancelled/resolved, zero fills (`¬f1Filled ∧ ¬f2Filled`), `vaultOpen`, `LIVE` | `fillingOpen = FALSE`, `cancelled = TRUE`, `makerClaimed = TRUE`, `unmatchedWithdrawn = TRUE`, refund `TotalMakerStake` |
+| `FILLING_OPEN` | `CloseFillingWindow` | `fillingOpen` | `fillingOpen = FALSE` |
+| `FILLING_OPEN` / `FILLING_CLOSED` | `WithdrawUnmatchedMaker` | not cancelled, `filledTakerStake > 0`, (`¬fillingOpen` or 100% filled), `unmatchedMakerStake > 0`, `¬unmatchedWithdrawn`, `vaultOpen`, `LIVE` | pay `M_unmatched`, set `unmatchedWithdrawn = TRUE` |
+| `FILLING_CLOSED` | `OpenOptimisticProposal` | not cancelled/resolved, `filledTakerStake > 0`, `optState = NONE`, `LIVE`, `vaultOpen` | `optState = PROPOSED` |
+| `RESOLVED` | `SettleOptimisticBonds` | `optState = PROPOSED`, `LIVE`, `vaultOpen` | `optState = SETTLED_UNCLAIMED` |
+| `RESOLVED` | `CloseOptimisticStateAnyCaller` | `optState = SETTLED_UNCLAIMED`, `LIVE` | `optState = CLOSED` |
+| `FILLING_CLOSED` | `ResolveOrder(o)` | `o ∈ {0,1,2}`, not cancelled/resolved, `filledTakerStake > 0`, `LIVE`, `vaultOpen` | `resolved = TRUE`, `resolvedOutcome = o` |
+| `FILLING_CLOSED` | `TriggerTimeoutVoid` | not cancelled/resolved, `LIVE`, `vaultOpen` | `resolved = TRUE`, `resolvedOutcome = 0` |
+| `RESOLVED` | `ClaimMaker` | not cancelled, `¬makerClaimed`, positive remaining payout, `vaultOpen`, `LIVE` | pay unmatched component if not already withdrawn + `makerMatchedEntitlement`; set `makerClaimed = TRUE` and `unmatchedWithdrawn = TRUE` |
+| `RESOLVED` | `ClaimF1` / `ClaimF2` | not cancelled, slot filled, not claimed, positive entitlement, `vaultOpen`, `LIVE` | pay `1` or `3` entitlement, set claimed flag |
+| `CANCELLED` / `RESOLVED` | `CloseOrderToTombstone` | `cancelled ∨ resolved`, all owed claims settled, `optState ∈ {NONE, CLOSED}`, `vaultOpen`, `LIVE` | sweep `vaultDust`, set `vaultOpen = FALSE`, write 9-byte `OBCLOSED` `TOMBSTONED` |
+| `TOMBSTONED` | `CloseF1Child` / `CloseF2Child` | child filled, open, claimed or losing (`MAKER_WINS`) | close child; remains callable after tombstone |
+| `TOMBSTONED` | `CloseVoteTally` | tally open and cancelled/resolved/closed/tombstoned | close tally; remains callable after tombstone |
+| Any live open vault | `DonateVaultDust` | `vaultOpen`, `vaultDust < MaxVaultDust` | `vaultDust += 1` (adversarial dust model) |
+| `TOMBSTONED` | `AttemptReinitSameSeed` | impossible in normal model; Mutation G only (`EMPTY`) | must fail; never sets `reinitSucceeded` on tombstoned accounts |
+
+### 10.6 v1.2 Invariants and Formal Verification
+
+`formal/OrderTombstone.tla` (+ `formal/OrderTombstone.cfg`) is directly AST-evaluated by `formal/verify-statechart.mjs` over all reachable states:
+
+1. **`OrderVaultSolvency`** — total withdrawals never exceed `TotalMakerStake + filledTakerStake`; at terminal vault closure (`vaultOpen = FALSE`) exact equality holds with zero dust.
+2. **`NoDoubleUnmatchedPayout`** — `unmatchedPaid <= TotalMakerStake - matchedMakerStake` and `unmatchedWithdrawn ⇒ unmatchedPaid = TotalMakerStake - matchedMakerStake`; `WithdrawUnmatchedMaker` and `ClaimMaker` cannot pay unmatched stake twice in either order.
+3. **`TombstoneAntiResurrection`** — `reinitSucceeded = FALSE` across all reachable states; once `marketAccountState = TOMBSTONED` (9-byte `OBCLOSED`), `AttemptReinitSameSeed` is permanently disabled.
+4. **`NoPrematureTombstone`** — `TOMBSTONED` implies `(cancelled ∨ resolved)`, all owed maker/filler payouts are settled, `optState ∈ {NONE, CLOSED}`, and `vaultOpen = FALSE`.
+5. **`OrderIndependentChildClosure`** — after tombstone, unclosed losing/claimed `OrderFill` children and `VoteTally` remain closable.
+6. **`UniversalRentRecovery` (`AG EF AllAccountsReclaimed`)** — reverse BFS proves every reachable state reaches a fully reclaimed state; verified counts are **1,486 states**, **4,601 transitions** (including **24** terminal stutter self-loops), **0 deadlocks**, **0 unrecoverable states**, with negative mutations **F, G, H** caught. Combined with the preserved OptimisticEscrow results (**78,578 states**, **186,680 transitions**, **5/5** A–E mutations), the gate reports **8/8** mutations caught.
