@@ -48,6 +48,11 @@ export function getSolanaRpcUrl(cluster: SolanaCluster, env: EnvRecord = readPub
 export interface SolanaDeploymentRegistryEntry {
   cluster?: string;
   programId?: string;
+  /**
+   * Immutable legacy program ids (for example a finalized v1.0 deployment)
+   * that remain valid for deep links after a cluster adds a v1.1 program id.
+   */
+  legacyProgramIds?: readonly string[];
   deploymentSignature?: string;
   slot?: number;
   executable?: boolean;
@@ -66,6 +71,7 @@ export type SolanaDeploymentRegistry = Readonly<
 export interface SolanaRuntimeDeploymentOverride {
   programId?: string;
   upgradeAuthority?: string | null;
+  legacyProgramIds?: readonly string[];
 }
 
 export type RuntimeSolanaDeploymentOverrides = Readonly<
@@ -80,6 +86,11 @@ export interface ResolvedSolanaDeployment {
   upgradeAuthority: string | null;
   source: SolanaDeploymentSource;
   isCustomOverride: boolean;
+  /**
+   * Validated, deduplicated legacy program ids that stay accepted by
+   * `verifySolanaProgram` alongside the active `programId`. Defaults to `[]`.
+   */
+  legacyProgramIds?: readonly string[];
 }
 
 const SOLANA_DEPLOYMENT_REGISTRY = solanaDeploymentsJson as SolanaDeploymentRegistry;
@@ -99,6 +110,54 @@ function parseUpgradeAuthority(value: unknown): string | null {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.toLowerCase() === "none") return null;
   return parseSolanaPubkey(trimmed);
+}
+
+function parseLegacyProgramIds(value: unknown): string[] {
+  let entries: unknown[];
+  if (typeof value === "string") {
+    entries = value.split(",");
+  } else if (Array.isArray(value)) {
+    entries = value;
+  } else {
+    return [];
+  }
+  const seen = new Set<string>();
+  const parsed: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const programId = parseProgramId(trimmed);
+    if (programId === null || seen.has(programId)) continue;
+    seen.add(programId);
+    parsed.push(programId);
+  }
+  return parsed;
+}
+
+function mergeLegacyProgramIds(
+  activeProgramId: string,
+  ...sources: ReadonlyArray<readonly string[]>
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const source of sources) {
+    for (const programId of source) {
+      if (programId === activeProgramId || seen.has(programId)) continue;
+      seen.add(programId);
+      merged.push(programId);
+    }
+  }
+  return merged;
+}
+
+function readLegacyProgramIdsEnv(env: EnvRecord): string | undefined {
+  const fromEnv = env.NEXT_PUBLIC_OPENBET_SOLANA_LEGACY_PROGRAM_IDS;
+  if (fromEnv !== undefined) return fromEnv;
+  if (typeof process !== "undefined" && process.env) {
+    return process.env.NEXT_PUBLIC_OPENBET_SOLANA_LEGACY_PROGRAM_IDS;
+  }
+  return undefined;
 }
 
 function envMatchesCluster(env: EnvRecord, cluster: SolanaCluster): boolean {
@@ -121,6 +180,11 @@ export function resolveSolanaDeployment(
   env: EnvRecord = readPublicEnv(),
   registry: SolanaDeploymentRegistry = SOLANA_DEPLOYMENT_REGISTRY,
 ): ResolvedSolanaDeployment {
+  const clusterMatchedEnv = envMatchesCluster(env, cluster);
+  const envLegacyProgramIds = clusterMatchedEnv
+    ? parseLegacyProgramIds(readLegacyProgramIdsEnv(env))
+    : [];
+
   const override = isRecord(runtimeOverrides) ? runtimeOverrides[cluster] : undefined;
   if (isRecord(override)) {
     const programId = parseProgramId(override.programId);
@@ -131,11 +195,16 @@ export function resolveSolanaDeployment(
         upgradeAuthority: parseUpgradeAuthority(override.upgradeAuthority),
         source: "runtime-override",
         isCustomOverride: true,
+        legacyProgramIds: mergeLegacyProgramIds(
+          programId,
+          parseLegacyProgramIds(override.legacyProgramIds),
+          envLegacyProgramIds,
+        ),
       };
     }
   }
 
-  if (envMatchesCluster(env, cluster)) {
+  if (clusterMatchedEnv) {
     const envProgramId = parseProgramId(env.NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID);
     if (envProgramId !== null) {
       return {
@@ -144,6 +213,7 @@ export function resolveSolanaDeployment(
         upgradeAuthority: null,
         source: "env",
         isCustomOverride: false,
+        legacyProgramIds: mergeLegacyProgramIds(envProgramId, envLegacyProgramIds),
       };
     }
   }
@@ -158,6 +228,11 @@ export function resolveSolanaDeployment(
         upgradeAuthority: parseUpgradeAuthority(entry.upgradeAuthority),
         source: "registry",
         isCustomOverride: false,
+        legacyProgramIds: mergeLegacyProgramIds(
+          programId,
+          parseLegacyProgramIds(entry.legacyProgramIds),
+          envLegacyProgramIds,
+        ),
       };
     }
   }
@@ -168,6 +243,7 @@ export function resolveSolanaDeployment(
     upgradeAuthority: null,
     source: "unconfigured",
     isCustomOverride: false,
+    legacyProgramIds: [],
   };
 }
 
@@ -186,9 +262,35 @@ export function verifySolanaProgram(
   if (resolvedDeployment.cluster !== cluster) return "unverified-program";
   const resolved = resolvedDeployment.programId;
   if (resolved === null || typeof programId !== "string") return "unverified-program";
-  if (parseSolanaPubkey(programId) === null) return "unverified-program";
-  if (programId.trim() !== resolved) return "unverified-program";
+  const parsed = parseSolanaPubkey(programId);
+  if (parsed === null) return "unverified-program";
+  const matchesActive = parsed === resolved;
+  const matchesLegacy = (resolvedDeployment.legacyProgramIds ?? []).some(
+    (legacyProgramId) => parseSolanaPubkey(legacyProgramId) === parsed,
+  );
+  if (!matchesActive && !matchesLegacy) return "unverified-program";
   return resolvedDeployment.isCustomOverride ? "custom-override" : "canonical";
+}
+
+/**
+ * True when `programId` matches one of the resolved deployment's immutable
+ * legacy program ids (for example a finalized v1.0 deployment) rather than the
+ * active program id. UI desks use this to restrict legacy markets to variants
+ * `0..=2` and instruction tags `0..=19`.
+ */
+export function isLegacySolanaProgram(
+  programId: string | null | undefined,
+  resolvedDeployment: ResolvedSolanaDeployment,
+): boolean {
+  if (typeof programId !== "string") return false;
+  const parsed = parseSolanaPubkey(programId);
+  if (parsed === null) return false;
+  if (resolvedDeployment.programId !== null && parsed === resolvedDeployment.programId) {
+    return false;
+  }
+  return (resolvedDeployment.legacyProgramIds ?? []).some(
+    (legacyProgramId) => parseSolanaPubkey(legacyProgramId) === parsed,
+  );
 }
 
 /** Curated official Pyth pull-oracle feed ids (32-byte lowercase `0x` hex). */

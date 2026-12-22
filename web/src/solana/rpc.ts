@@ -11,6 +11,7 @@ import {
   bytesToPubkey,
   encodeBase58,
   parseSolanaPubkey,
+  pubkeyToBytes,
   SPL_TOKEN_PROGRAM_ID,
   SYS_PROGRAM_ID,
   SYSVAR_CLOCK_ID,
@@ -23,19 +24,33 @@ import {
   readU64LE,
 } from "./bytes";
 import {
+  BET_ACCOUNT_LEN,
   BET_DISCRIMINATOR,
   BET_OUTCOME_CODES,
   BET_STATUS_CODES,
   decodeBetAccount,
+  decodeOptimisticStateAccount,
+  decodeOptimisticTallyAccount,
   decodePoolAccount,
   decodePoolPositionAccount,
   decodeVoteTallyAccount,
   decodeWitnessSetAccount,
+  OPTIMISTIC_STATE_ACCOUNT_LEN,
+  OPTIMISTIC_STATE_DISCRIMINATOR,
+  OPTIMISTIC_TALLY_ACCOUNT_LEN,
+  OPTIMISTIC_TALLY_DISCRIMINATOR,
+  POOL_ACCOUNT_LEN,
   POOL_DISCRIMINATOR,
+  POOL_POSITION_ACCOUNT_LEN,
+  POOL_POSITION_DISCRIMINATOR,
   POOL_STATUS_CODES,
+  VOTE_TALLY_ACCOUNT_LEN,
+  VOTE_TALLY_DISCRIMINATOR,
   type BetAccountData,
   type BetOutcome,
   type BetStatus,
+  type OptimisticStateAccountData,
+  type OptimisticTallyAccountData,
   type PoolAccountData,
   type PoolPositionAccountData,
   type PoolStatus,
@@ -44,6 +59,8 @@ import {
 } from "./codecs";
 import {
   deriveBetPda,
+  deriveOptimisticStatePda,
+  deriveOptimisticTallyPda,
   derivePositionPda,
   derivePoolPda,
   deriveProgramDataAddress,
@@ -198,6 +215,22 @@ export interface SolanaPoolMarketSummary {
 
 /** Header bytes returned by the explorer `dataSlice` (both markets fit in 167 bytes). */
 export const MARKET_EXPLORER_SLICE_LENGTH = 168;
+
+export interface SolanaUserAccount<T> {
+  readonly address: string;
+  readonly account: T;
+}
+
+export interface SolanaUserPositionsAndDuties {
+  readonly poolPositions: readonly SolanaUserAccount<PoolPositionAccountData>[];
+  readonly voteTallies: readonly SolanaUserAccount<VoteTallyAccountData>[];
+  readonly optimisticTallies: readonly SolanaUserAccount<OptimisticTallyAccountData>[];
+  readonly optimisticStates: readonly SolanaUserAccount<OptimisticStateAccountData>[];
+  readonly bets: readonly SolanaUserAccount<BetAccountData>[];
+  readonly pools: readonly SolanaUserAccount<PoolAccountData>[];
+  /** True when `getProgramAccounts` was rejected (e.g. rate limited). */
+  readonly rpcLimited: boolean;
+}
 
 export interface SendAndConfirmParams {
   readonly transaction: Uint8Array | string;
@@ -808,6 +841,212 @@ export class SolanaRpcClient {
   }
 
   /**
+   * Reads an `OptimisticStateAccount` PDA at `["optimistic", market_pda]`.
+   * Pre-funded 0-byte System-owned PDAs return `null`; foreign owners and
+   * non-`OBOPTIv1` discriminators are rejected.
+   */
+  async fetchOptimisticState(
+    programId: string,
+    marketPda: string,
+  ): Promise<OptimisticStateAccountData | null> {
+    const program = requirePubkey(programId, "programId");
+    const market = requirePubkey(marketPda, "marketPda");
+    const statePda = deriveOptimisticStatePda(program, market);
+    const info = await this.getAccountInfo(statePda);
+    if (info === null || isUninitializedPdaAccount(info)) return null;
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${statePda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    return decodeOptimisticStateAccount(info.data);
+  }
+
+  /**
+   * Reads an `OptimisticTallyAccount` PDA at
+   * `["opt_tally", market_pda, &[ruling_outcome, refund_both_bonds]]`.
+   * Pre-funded 0-byte System-owned PDAs return `null`.
+   */
+  async fetchOptimisticTally(
+    programId: string,
+    marketPda: string,
+    rulingOutcome: number,
+    refundBothBonds: boolean,
+  ): Promise<OptimisticTallyAccountData | null> {
+    const program = requirePubkey(programId, "programId");
+    const market = requirePubkey(marketPda, "marketPda");
+    const tallyPda = deriveOptimisticTallyPda(program, market, rulingOutcome, refundBothBonds);
+    const info = await this.getAccountInfo(tallyPda);
+    if (info === null || isUninitializedPdaAccount(info)) return null;
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${tallyPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    return decodeOptimisticTallyAccount(info.data);
+  }
+
+  private async getProgramAccountsEntries(
+    programId: string,
+    filters: ReadonlyArray<{ readonly memcmp: { readonly offset: number; readonly bytes: string } }>,
+    dataSliceLength: number,
+  ): Promise<Array<{ pubkey: string; account: SolanaRpcAccountInfo | null }>> {
+    const rawResult = await this.request<
+      | Array<{ pubkey: string; account: RawAccountValue }>
+      | { value?: Array<{ pubkey: string; account: RawAccountValue }> }
+    >("getProgramAccounts", [
+      programId,
+      {
+        encoding: "base64",
+        commitment: this.defaultCommitment,
+        filters,
+        dataSlice: { offset: 0, length: dataSliceLength },
+      },
+    ]);
+    const entries = Array.isArray(rawResult) ? rawResult : (rawResult?.value ?? []);
+    const results: Array<{ pubkey: string; account: SolanaRpcAccountInfo | null }> = [];
+    for (const entry of entries) {
+      if (typeof entry?.pubkey !== "string") continue;
+      const address = parseSolanaPubkey(entry.pubkey, { allowDefault: true });
+      if (address === null) continue;
+      results.push({ pubkey: address, account: decodeAccountValue(entry.account) });
+    }
+    return results;
+  }
+
+  /**
+   * Lists every account tied to a wallet via bounded `getProgramAccounts`
+   * `memcmp` filters: pool positions, witness/arbiter tallies, optimistic
+   * proposals/challenges, bet maker/taker roles, and created pools. If the RPC
+   * endpoint rejects `getProgramAccounts` (for example public mainnet rate
+   * limits), returns the partial result with `rpcLimited: true` instead of
+   * throwing.
+   */
+  async listUserPositionsAndDuties(
+    programId: string,
+    walletPubkey: string,
+  ): Promise<SolanaUserPositionsAndDuties> {
+    const program = requirePubkey(programId, "programId");
+    const wallet = requirePubkey(walletPubkey, "walletPubkey");
+    const walletFilter = encodeBase58(pubkeyToBytes(wallet));
+    const result: {
+      poolPositions: SolanaUserAccount<PoolPositionAccountData>[];
+      voteTallies: SolanaUserAccount<VoteTallyAccountData>[];
+      optimisticTallies: SolanaUserAccount<OptimisticTallyAccountData>[];
+      optimisticStates: SolanaUserAccount<OptimisticStateAccountData>[];
+      bets: SolanaUserAccount<BetAccountData>[];
+      pools: SolanaUserAccount<PoolAccountData>[];
+      rpcLimited: boolean;
+    } = {
+      poolPositions: [],
+      voteTallies: [],
+      optimisticTallies: [],
+      optimisticStates: [],
+      bets: [],
+      pools: [],
+      rpcLimited: false,
+    };
+
+    const queryAccounts = async <T>(
+      discriminator: Uint8Array,
+      fieldOffset: number,
+      dataSliceLength: number,
+      decode: (data: Uint8Array) => T,
+      target: SolanaUserAccount<T>[],
+      seen?: Set<string>,
+    ): Promise<void> => {
+      if (result.rpcLimited) return;
+      try {
+        const entries = await this.getProgramAccountsEntries(
+          program,
+          [
+            { memcmp: { offset: 0, bytes: encodeBase58(discriminator) } },
+            { memcmp: { offset: fieldOffset, bytes: walletFilter } },
+          ],
+          dataSliceLength,
+        );
+        for (const entry of entries) {
+          if (entry.account === null) continue;
+          if (seen?.has(entry.pubkey)) continue;
+          try {
+            const account = decode(entry.account.data);
+            seen?.add(entry.pubkey);
+            target.push({ address: entry.pubkey, account });
+          } catch {
+            // Ignore malformed accounts so one bad entry cannot break duties.
+          }
+        }
+      } catch {
+        result.rpcLimited = true;
+      }
+    };
+
+    await queryAccounts(
+      POOL_POSITION_DISCRIMINATOR,
+      42,
+      POOL_POSITION_ACCOUNT_LEN,
+      decodePoolPositionAccount,
+      result.poolPositions,
+    );
+    await queryAccounts(
+      VOTE_TALLY_DISCRIMINATOR,
+      11,
+      VOTE_TALLY_ACCOUNT_LEN,
+      decodeVoteTallyAccount,
+      result.voteTallies,
+    );
+    await queryAccounts(
+      OPTIMISTIC_TALLY_DISCRIMINATOR,
+      12,
+      OPTIMISTIC_TALLY_ACCOUNT_LEN,
+      decodeOptimisticTallyAccount,
+      result.optimisticTallies,
+    );
+    const seenOptimisticStates = new Set<string>();
+    await queryAccounts(
+      OPTIMISTIC_STATE_DISCRIMINATOR,
+      51,
+      OPTIMISTIC_STATE_ACCOUNT_LEN,
+      decodeOptimisticStateAccount,
+      result.optimisticStates,
+      seenOptimisticStates,
+    );
+    await queryAccounts(
+      OPTIMISTIC_STATE_DISCRIMINATOR,
+      83,
+      OPTIMISTIC_STATE_ACCOUNT_LEN,
+      decodeOptimisticStateAccount,
+      result.optimisticStates,
+      seenOptimisticStates,
+    );
+    const seenBets = new Set<string>();
+    await queryAccounts(
+      BET_DISCRIMINATOR,
+      39,
+      BET_ACCOUNT_LEN,
+      decodeBetAccount,
+      result.bets,
+      seenBets,
+    );
+    await queryAccounts(
+      BET_DISCRIMINATOR,
+      71,
+      BET_ACCOUNT_LEN,
+      decodeBetAccount,
+      result.bets,
+      seenBets,
+    );
+    await queryAccounts(
+      POOL_DISCRIMINATOR,
+      39,
+      POOL_ACCOUNT_LEN,
+      decodePoolAccount,
+      result.pools,
+    );
+    return result;
+  }
+
+  /**
    * Reads the current `PoolPositionAccount.total_stake` (0 when uninitialised).
    * `PlaceBet` uses this value as `expected_user_total_before` so a retried
    * blockhash can never double-stake.
@@ -932,6 +1171,35 @@ function requirePubkey(value: string | null | undefined, label: string): string 
     throw new SolanaRpcError(`${label} is not a valid 32-byte Base58 public key: ${String(value)}`);
   }
   return parsed;
+}
+
+/** Functional wrapper around `SolanaRpcClient.fetchOptimisticState`. */
+export function fetchOptimisticState(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+  marketPda: string,
+): Promise<OptimisticStateAccountData | null> {
+  return rpcClient.fetchOptimisticState(programId, marketPda);
+}
+
+/** Functional wrapper around `SolanaRpcClient.fetchOptimisticTally`. */
+export function fetchOptimisticTally(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+  marketPda: string,
+  rulingOutcome: number,
+  refundBothBonds: boolean,
+): Promise<OptimisticTallyAccountData | null> {
+  return rpcClient.fetchOptimisticTally(programId, marketPda, rulingOutcome, refundBothBonds);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listUserPositionsAndDuties`. */
+export function listUserPositionsAndDuties(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+  walletPubkey: string,
+): Promise<SolanaUserPositionsAndDuties> {
+  return rpcClient.listUserPositionsAndDuties(programId, walletPubkey);
 }
 
 function decodeBetSummary(address: string, data: Uint8Array): SolanaBetMarketSummary {

@@ -1896,7 +1896,8 @@ export function SolanaPoolDetail({
                   onResolved={refreshAfterTx}
                   cluster={market.cluster}
                 />
-              ) : (
+              ) : pool.resolver.kind === "SocialMultisigInline" ||
+                pool.resolver.kind === "SocialMultisigSet" ? (
                 <SolanaWitnessStudio
                   programId={market.program}
                   marketKind="Pool"
@@ -1912,7 +1913,7 @@ export function SolanaPoolDetail({
                   cluster={market.cluster}
                   marketStatus={pool.status}
                 />
-              )}
+              ) : null}
             </Card>
           ) : null}
 

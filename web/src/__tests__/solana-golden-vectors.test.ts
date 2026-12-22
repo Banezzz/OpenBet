@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   BET_DISCRIMINATOR,
+  OPTIMISTIC_STATE_DISCRIMINATOR,
+  OPTIMISTIC_TALLY_DISCRIMINATOR,
   POOL_DISCRIMINATOR,
   POOL_POSITION_DISCRIMINATOR,
   PRICE_UPDATE_V2_DISCRIMINATOR,
@@ -12,18 +14,28 @@ import {
   WITNESS_SET_DISCRIMINATOR,
   bytesToHex,
   decodeBetAccount,
+  decodeOptimisticStateAccount,
+  decodeOptimisticTallyAccount,
   decodePoolAccount,
   decodePoolPositionAccount,
   decodeVoteTallyAccount,
   decodeWitnessSetAccount,
+  deriveOptimisticAuthPda,
+  deriveOptimisticStatePda,
+  deriveOptimisticTallyPda,
+  deriveOptimisticVaultPda,
   encodeBetAccount,
   encodeOpenBetInstruction,
+  encodeOptimisticConfig,
+  encodeOptimisticStateAccount,
+  encodeOptimisticTallyAccount,
   encodePoolAccount,
   encodePoolPositionAccount,
   encodeU64LE,
   encodeVoteTallyAccount,
   encodeWitnessSetAccount,
   findProgramAddressSync,
+  formatSolanaArbitrateVoteMessage,
   formatSolanaMutualResolveMessage,
   formatSolanaPoolInviteMessage,
   formatSolanaWitnessVoteMessage,
@@ -31,6 +43,7 @@ import {
   pubkeyToBytes,
   utf8ToBytes,
   type OpenBetInstruction,
+  type OptimisticConfig,
   type ResolverSpec,
 } from "../solana/index";
 
@@ -51,6 +64,8 @@ interface GoldenVectors {
       poolSeed: string;
       setSeed: string;
       outcome: number;
+      optimisticRulingOutcome: number;
+      optimisticRefundBothBonds: boolean;
     };
     witnessSet: PdaVector;
     bet: PdaVector;
@@ -61,11 +76,21 @@ interface GoldenVectors {
     poolVault: PdaVector;
     position: PdaVector;
     tally: PdaVector;
+    optimisticState: PdaVector;
+    optimisticAuth: PdaVector;
+    optimisticVault: PdaVector;
+    optimisticTally: PdaVector;
   };
+  optimisticConfig: Record<"inline" | "set", { borshHex: string; len: number }>;
   messages: Record<
-    "mutualResolve" | "poolInvite" | "witnessVoteCore" | "witnessVotePool",
+    | "mutualResolve"
+    | "poolInvite"
+    | "witnessVoteCore"
+    | "witnessVotePool"
+    | "arbitrateVoteCore"
+    | "arbitrateVotePool",
     {
-      inputs: Record<string, string | number>;
+      inputs: Record<string, string | number | boolean>;
       utf8: string;
       hex: string;
     }
@@ -80,19 +105,35 @@ const vectors = JSON.parse(
 ) as GoldenVectors;
 
 describe("Rust ↔ TypeScript golden vector parity", () => {
-  it("matches program id and all 6 discriminators", () => {
+  it("matches program id and all 8 discriminators", () => {
     expect(vectors.programId).toBe("Bet1111111111111111111111111111111111111111");
     expect(bytesToHex(WITNESS_SET_DISCRIMINATOR)).toBe(vectors.discriminators.WitnessSetAccount);
     expect(bytesToHex(BET_DISCRIMINATOR)).toBe(vectors.discriminators.BetAccount);
     expect(bytesToHex(POOL_DISCRIMINATOR)).toBe(vectors.discriminators.PoolAccount);
     expect(bytesToHex(POOL_POSITION_DISCRIMINATOR)).toBe(vectors.discriminators.PoolPositionAccount);
     expect(bytesToHex(VOTE_TALLY_DISCRIMINATOR)).toBe(vectors.discriminators.VoteTallyAccount);
+    expect(bytesToHex(OPTIMISTIC_STATE_DISCRIMINATOR)).toBe(
+      vectors.discriminators.OptimisticStateAccount,
+    );
+    expect(bytesToHex(OPTIMISTIC_TALLY_DISCRIMINATOR)).toBe(
+      vectors.discriminators.OptimisticTallyAccount,
+    );
     expect(bytesToHex(PRICE_UPDATE_V2_DISCRIMINATOR)).toBe(vectors.discriminators.PriceUpdateV2);
   });
 
-  it("matches all 9 PDA derivations byte-for-byte (address and bump)", () => {
+  it("matches all 13 PDA derivations byte-for-byte (address and bump)", () => {
     const programId = vectors.programId;
-    const { maker, creator, bettor, betSeed, poolSeed, setSeed, outcome } = vectors.pdas.inputs;
+    const {
+      maker,
+      creator,
+      bettor,
+      betSeed,
+      poolSeed,
+      setSeed,
+      outcome,
+      optimisticRulingOutcome,
+      optimisticRefundBothBonds,
+    } = vectors.pdas.inputs;
     const betPda = vectors.pdas.bet.address;
     const poolPda = vectors.pdas.pool.address;
 
@@ -137,7 +178,39 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
         [utf8ToBytes("tally"), pubkeyToBytes(betPda), new Uint8Array([outcome])],
         programId,
       ),
+      optimisticState: findProgramAddressSync(
+        [utf8ToBytes("optimistic"), pubkeyToBytes(betPda)],
+        programId,
+      ),
+      optimisticAuth: findProgramAddressSync(
+        [utf8ToBytes("optimistic_auth"), pubkeyToBytes(betPda)],
+        programId,
+      ),
+      optimisticVault: findProgramAddressSync(
+        [utf8ToBytes("optimistic_vault"), pubkeyToBytes(betPda)],
+        programId,
+      ),
+      optimisticTally: findProgramAddressSync(
+        [
+          utf8ToBytes("opt_tally"),
+          pubkeyToBytes(betPda),
+          new Uint8Array([optimisticRulingOutcome, optimisticRefundBothBonds ? 1 : 0]),
+        ],
+        programId,
+      ),
     };
+
+    expect(deriveOptimisticStatePda(programId, betPda)).toBe(vectors.pdas.optimisticState.address);
+    expect(deriveOptimisticAuthPda(programId, betPda)).toBe(vectors.pdas.optimisticAuth.address);
+    expect(deriveOptimisticVaultPda(programId, betPda)).toBe(vectors.pdas.optimisticVault.address);
+    expect(
+      deriveOptimisticTallyPda(
+        programId,
+        betPda,
+        optimisticRulingOutcome,
+        optimisticRefundBothBonds,
+      ),
+    ).toBe(vectors.pdas.optimisticTally.address);
 
     for (const [name, value] of Object.entries(derived)) {
       const expected = vectors.pdas[name as keyof typeof derived];
@@ -146,7 +219,7 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
     }
   });
 
-  it("matches all 4 canonical UTF-8 messages (text and hex bytes)", () => {
+  it("matches all 6 canonical UTF-8 messages (text and hex bytes)", () => {
     const programId = vectors.programId;
 
     const mutual = vectors.messages.mutualResolve;
@@ -192,9 +265,25 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
     });
     expect(votePoolText).toBe(votePool.utf8);
     expect(bytesToHex(utf8ToBytes(votePoolText))).toBe(votePool.hex);
+
+    for (const [name, expected] of [
+      ["arbitrateVoteCore", vectors.messages.arbitrateVoteCore],
+      ["arbitrateVotePool", vectors.messages.arbitrateVotePool],
+    ] as const) {
+      const text = formatSolanaArbitrateVoteMessage({
+        programId: String(expected.inputs.programId),
+        marketKind: Number(expected.inputs.marketKind) as 1 | 2,
+        marketPda: String(expected.inputs.market),
+        createdSlot: BigInt(String(expected.inputs.createdSlot)),
+        rulingOutcome: Number(expected.inputs.rulingOutcome),
+        refundBothBonds: expected.inputs.refundBothBonds === true,
+      });
+      expect(text, name).toBe(expected.utf8);
+      expect(bytesToHex(utf8ToBytes(text)), `${name} hex`).toBe(expected.hex);
+    }
   });
 
-  it("matches all 20 Borsh instruction payloads byte-for-byte", () => {
+  it("matches all 27 Borsh instruction payloads and 3 CreateBet resolvers byte-for-byte", () => {
     const {
       maker,
       creator,
@@ -248,6 +337,42 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
     const resolveDeadline = created + 10_000n;
     const sigDeadline = 1_800_000_000n;
     const hash = `0x${termsHash}`;
+
+    const optimisticInlineConfig: OptimisticConfig = {
+      bondAmount: 500n,
+      challengeWindow: 3_600n,
+      settlementBuffer: 3_600n,
+      arbiters: { kind: "Inline", arbiters: [witnessA, witnessB, witnessC] },
+      arbiterThreshold: 2,
+      allowEarlyPropose: true,
+      forbidStakedArbiter: true,
+    };
+    expect(bytesToHex(encodeOptimisticConfig(optimisticInlineConfig))).toBe(
+      vectors.optimisticConfig.inline.borshHex,
+    );
+    expect(encodeOptimisticConfig(optimisticInlineConfig).length).toBe(
+      vectors.optimisticConfig.inline.len,
+    );
+
+    const optimisticSetConfig: OptimisticConfig = {
+      bondAmount: 500n,
+      challengeWindow: 7_200n,
+      settlementBuffer: 3_600n,
+      arbiters: {
+        kind: "Set",
+        witnessSet: vectors.pdas.witnessSet.address,
+        witnessCount: 3,
+      },
+      arbiterThreshold: 2,
+      allowEarlyPropose: false,
+      forbidStakedArbiter: false,
+    };
+    expect(bytesToHex(encodeOptimisticConfig(optimisticSetConfig))).toBe(
+      vectors.optimisticConfig.set.borshHex,
+    );
+    expect(encodeOptimisticConfig(optimisticSetConfig).length).toBe(
+      vectors.optimisticConfig.set.len,
+    );
 
     const instructions: Record<string, OpenBetInstruction> = {
       InitWitnessSet: {
@@ -305,6 +430,36 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
       ClaimPool: { name: "ClaimPool" },
       CloseClaimedPosition: { name: "CloseClaimedPosition" },
       CloseVoteTally: { name: "CloseVoteTally" },
+      ProposeOptimisticOutcome: {
+        name: "ProposeOptimisticOutcome",
+        marketKind: "Core",
+        outcome: 1,
+      },
+      ChallengeOptimisticOutcome: {
+        name: "ChallengeOptimisticOutcome",
+        marketKind: "Core",
+      },
+      RecordArbitrateVotes: {
+        name: "RecordArbitrateVotes",
+        marketKind: "Core",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+        ed25519IxIndex: 0,
+      },
+      ArbitrateOptimisticOutcome: {
+        name: "ArbitrateOptimisticOutcome",
+        marketKind: "Core",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+      },
+      ClaimOptimisticBond: { name: "ClaimOptimisticBond", marketKind: "Core" },
+      CloseOptimisticState: { name: "CloseOptimisticState", marketKind: "Core" },
+      CloseOptimisticTally: {
+        name: "CloseOptimisticTally",
+        marketKind: "Core",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+      },
     };
 
     const createBetInline: OpenBetInstruction = {
@@ -331,6 +486,18 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
       termsHash: hash,
       resolver: pythResolver,
     };
+    const createBetOptimistic: OpenBetInstruction = {
+      name: "CreateBet",
+      betSeed: 1n,
+      designatedTaker: taker,
+      makerStake: 300n,
+      takerStake: 700n,
+      acceptDeadline,
+      expiry: created + 2_000n,
+      resolveDeadline,
+      termsHash: hash,
+      resolver: { kind: "OptimisticBond", config: optimisticInlineConfig },
+    };
 
     for (const [name, instruction] of Object.entries(instructions)) {
       const expected = vectors.instructions[name] as { tag: number; borshHex: string };
@@ -346,6 +513,7 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
     for (const [variant, instruction] of [
       ["SocialMultisigInline", createBetInline],
       ["PythPrice", createBetPyth],
+      ["OptimisticBond", createBetOptimistic],
     ] as const) {
       const expected = createBet[variant];
       const encoded = encodeOpenBetInstruction(instruction);
@@ -354,7 +522,7 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
     }
   });
 
-  it("decodes and re-encodes all 5 Borsh account layouts byte-for-byte", () => {
+  it("decodes and re-encodes all 7 Borsh account layouts byte-for-byte", () => {
     const { maker, creator, bettor, taker, mint, witnessA, witnessB, witnessC, gateSigner, termsHash, feedId } =
       vectors._inputs;
     const hash = `0x${termsHash}`;
@@ -493,5 +661,49 @@ describe("Rust ↔ TypeScript golden vector parity", () => {
       witnesses: [witnessA, witnessB, witnessC],
     });
     expect(bytesToHex(encodeWitnessSetAccount(witnessSet))).toBe(witnessSetHex);
+
+    // OptimisticStateAccount
+    const optimisticStateHex = vectors.accounts.OptimisticStateAccount.borshHex;
+    const optimisticStateBytes = hexToBytes(optimisticStateHex);
+    expect(optimisticStateBytes.length).toBe(vectors.accounts.OptimisticStateAccount.len);
+    expect(optimisticStateBytes.length).toBe(139);
+    const optimisticState = decodeOptimisticStateAccount(optimisticStateBytes);
+    expect(optimisticState).toEqual({
+      bump: vectors.pdas.optimisticState.bump,
+      authBump: vectors.pdas.optimisticAuth.bump,
+      vaultBump: vectors.pdas.optimisticVault.bump,
+      marketKind: "Core",
+      status: "Challenged",
+      proposedOutcome: 1,
+      finalOutcome: 2,
+      refundBothBonds: false,
+      proposerClaimed: false,
+      challengerClaimed: false,
+      reserved: 0,
+      market: vectors.pdas.bet.address,
+      proposer: maker,
+      challenger: taker,
+      bondAmount: 500n,
+      proposedAt: 1_000_100n,
+      challengeDeadline: 1_003_700n,
+    });
+    expect(bytesToHex(encodeOptimisticStateAccount(optimisticState))).toBe(optimisticStateHex);
+
+    // OptimisticTallyAccount
+    const optimisticTallyHex = vectors.accounts.OptimisticTallyAccount.borshHex;
+    const optimisticTallyBytes = hexToBytes(optimisticTallyHex);
+    expect(optimisticTallyBytes.length).toBe(vectors.accounts.OptimisticTallyAccount.len);
+    expect(optimisticTallyBytes.length).toBe(80);
+    const optimisticTally = decodeOptimisticTallyAccount(optimisticTallyBytes);
+    expect(optimisticTally).toEqual({
+      bump: vectors.pdas.optimisticTally.bump,
+      marketKind: "Core",
+      rulingOutcome: 1,
+      refundBothBonds: false,
+      payer: creator,
+      market: vectors.pdas.bet.address,
+      seenMask: 0b101,
+    });
+    expect(bytesToHex(encodeOptimisticTallyAccount(optimisticTally))).toBe(optimisticTallyHex);
   });
 });

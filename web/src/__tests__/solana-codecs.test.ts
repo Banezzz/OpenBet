@@ -12,11 +12,17 @@ import {
   buildAcceptBetInstruction,
   buildAppendWitnessesInstruction,
   buildApproveMutualResolveBetInstruction,
+  buildArbitrateOptimisticOutcomeInstruction,
   buildCancelBetInstruction,
+  buildChallengeOptimisticOutcomeInstruction,
   buildClaimBetInstruction,
+  buildClaimOptimisticBondInstruction,
   buildClaimPoolInstruction,
   buildCloseClaimedPositionInstruction,
+  buildCloseOptimisticStateInstruction,
+  buildCloseOptimisticTallyInstruction,
   buildCloseVoteTallyInstruction,
+  buildCreateAssociatedTokenAccountIdempotentInstruction,
   buildCreateBetInstruction,
   buildCreatePoolInstruction,
   buildEd25519VerifyInstruction,
@@ -24,9 +30,14 @@ import {
   buildInitWitnessSetInstruction,
   buildMutualResolveBetInstruction,
   buildPlaceBetInstruction,
+  buildProposeOptimisticOutcomeInstruction,
+  buildRecordArbitrateVotesInstruction,
   buildRecordWitnessVotesInstruction,
   buildResolveBetInstruction,
   buildResolvePoolInstruction,
+  buildSplCloseAccountInstruction,
+  buildSplSyncNativeInstruction,
+  buildSystemTransferInstruction,
   buildTriggerTimeoutVoidBetInstruction,
   buildTriggerTimeoutVoidPoolInstruction,
   buildVoidUnmatchedPoolInstruction,
@@ -39,6 +50,8 @@ import {
   createProgramAddressSync,
   decodeBase58,
   decodeBetAccount,
+  decodeOptimisticStateAccount,
+  decodeOptimisticTallyAccount,
   decodePoolAccount,
   decodePoolPositionAccount,
   decodePriceUpdateV2,
@@ -49,19 +62,29 @@ import {
   deriveBetAuthPda,
   deriveBetPda,
   deriveBetVaultPda,
+  deriveOptimisticAuthPda,
+  deriveOptimisticStatePda,
+  deriveOptimisticTallyPda,
+  deriveOptimisticVaultPda,
   derivePoolAuthPda,
   derivePoolPda,
   derivePoolVaultPda,
   derivePositionPda,
   deriveProgramDataAddress,
+  derivePythPushFeedShardPda,
   deriveTallyPda,
   deriveWitnessSetPda,
+  DEFAULT_PYTH_HERMES_URL,
+  discoverOnChainPythPriceUpdates,
   ED25519_PROGRAM_ID,
   encodeBase58,
   encodeBetAccount,
   encodeI32LE,
   encodeI64LE,
   encodeOpenBetInstruction,
+  encodeOptimisticConfig,
+  encodeOptimisticStateAccount,
+  encodeOptimisticTallyAccount,
   encodePoolAccount,
   encodePoolPositionAccount,
   encodeShortVec,
@@ -69,18 +92,31 @@ import {
   encodeVoteTallyAccount,
   encodeWitnessSetAccount,
   extractSolanaOpenBetErrorCode,
+  fetchHermesLatestPriceUpdate,
+  fetchHermesTimestampPriceUpdate,
   findProgramAddressSync,
+  formatSolanaArbitrateVoteMessage,
   formatSolanaMutualResolveMessage,
   formatSolanaPoolInviteMessage,
   formatSolanaWitnessVoteMessage,
   getOpenBetSolanaErrorName,
+  HermesError,
   hexToBytes,
+  isNativeSolMint,
   isValidExpiryCrossingAnchor,
   isTouchConditionMet,
+  arbitrateVoteTicketMessage,
+  assembleTransactionWithOptionalEd25519,
   MAX_WITNESSES_PER_BATCH_TX,
   OPENBET_INSTRUCTION_CODES,
   OPENBET_SOLANA_ERROR_NAMES,
+  OPTIMISTIC_STATE_ACCOUNT_LEN,
+  OPTIMISTIC_STATE_DISCRIMINATOR,
+  OPTIMISTIC_TALLY_ACCOUNT_LEN,
+  OPTIMISTIC_TALLY_DISCRIMINATOR,
   PACKET_DATA_SIZE,
+  parseSolanaArbitrateVoteMessage,
+  parseSolanaArbitrateVoteTicket,
   parseSolanaMutualResolveMessage,
   parseSolanaMutualSignatureTicket,
   parseSolanaPoolInviteMessage,
@@ -88,12 +124,16 @@ import {
   parseSolanaPubkey,
   parseSolanaWitnessVoteMessage,
   parseSolanaWitnessVoteTicket,
+  planWsolClaimInstructions,
+  planWsolFundingInstructions,
   PRICE_UPDATE_V2_DISCRIMINATOR,
   pubkeyToBytes,
+  PYTH_PUSH_ORACLE_PROGRAM_ID,
   PYTH_RECEIVER_PROGRAM_ID,
   resolveExpiryOutcome,
-  SPL_TOKEN_PROGRAM_ID,
+  selectBestPythAccountForMarket,
   serializeLegacyTransactionPacket,
+  serializeSolanaArbitrateVoteTicket,
   serializeSolanaMutualSignatureTicket,
   serializeSolanaPoolInviteTicket,
   serializeSolanaWitnessVoteTicket,
@@ -105,20 +145,35 @@ import {
   SolanaRpcError,
   SolanaTransactionError,
   solanaAccount,
+  SPL_TOKEN_PROGRAM_ID,
   SYS_PROGRAM_ID,
+  SYSTEM_ACCOUNT_RENT_EXEMPT_MINIMUM,
   SYSVAR_CLOCK_ID,
   SYSVAR_INSTRUCTIONS_ID,
   SYSVAR_RENT_ID,
+  TOKEN_ACCOUNT_RENT_ESTIMATE,
+  verifySolanaArbitrateVoteTicket,
   verifySolanaOffchainSignature,
   verifySolanaWitnessVoteTicket,
   witnessVoteTicketMessage,
+  WSOL_DECIMALS,
+  WSOL_MINT,
+  type DiscoveredPythPriceUpdate,
   type OpenBetInstruction,
+  type OptimisticConfig,
+  type OptimisticStateAccountData,
+  type OptimisticTallyAccountData,
+  type PythDiscoveryRpcClient,
   type ResolverSpec,
+  type SolanaArbitrateVoteTicket,
+  type SolanaRpcAccountInfo,
   type SolanaWitnessVoteTicket,
+  utf8ToBytes,
 } from "../solana/index";
 import {
   classifyPythFeed,
   getSolanaRpcUrl,
+  isLegacySolanaProgram,
   KNOWN_PYTH_PRICE_FEEDS,
   PYTH_SOLANA_RECEIVER_PROGRAM_ID,
   resolveSolanaDeployment,
@@ -321,6 +376,33 @@ describe("solana PDA derivation", () => {
     );
   });
 
+  it("derives all four optimistic PDAs from the documented seeds", () => {
+    const market = deriveBetPda(PROGRAM_ID, MAKER, 7n);
+    const state = findProgramAddressSync(
+      [utf8ToBytes("optimistic"), pubkeyToBytes(market)],
+      PROGRAM_ID,
+    );
+    const auth = findProgramAddressSync(
+      [utf8ToBytes("optimistic_auth"), pubkeyToBytes(market)],
+      PROGRAM_ID,
+    );
+    const vault = findProgramAddressSync(
+      [utf8ToBytes("optimistic_vault"), pubkeyToBytes(market)],
+      PROGRAM_ID,
+    );
+    const tally = findProgramAddressSync(
+      [utf8ToBytes("opt_tally"), pubkeyToBytes(market), new Uint8Array([1, 0])],
+      PROGRAM_ID,
+    );
+    expect(deriveOptimisticStatePda(PROGRAM_ID, market)).toBe(state.address);
+    expect(deriveOptimisticAuthPda(PROGRAM_ID, market)).toBe(auth.address);
+    expect(deriveOptimisticVaultPda(PROGRAM_ID, market)).toBe(vault.address);
+    expect(deriveOptimisticTallyPda(PROGRAM_ID, market, 1, false)).toBe(tally.address);
+    expect(deriveOptimisticTallyPda(PROGRAM_ID, market, 1, true)).not.toBe(tally.address);
+    expect(deriveOptimisticTallyPda(PROGRAM_ID, market, 2, false)).not.toBe(tally.address);
+    expect(() => deriveOptimisticTallyPda(PROGRAM_ID, market, 256, false)).toThrow(/u8/);
+  });
+
   it("derives Classic SPL Associated Token Accounts and ProgramData addresses", () => {
     expect(deriveAssociatedTokenAddress(MAKER, MINT)).toBe(
       "FGETo8T8wMcN2wCjav8VK6eh3dLk63evNDPxzLSJra8B",
@@ -393,10 +475,32 @@ function sampleResolverPyth(): ResolverSpec {
   };
 }
 
+function sampleOptimisticConfig(overrides: Partial<OptimisticConfig> = {}): OptimisticConfig {
+  return {
+    bondAmount: 500n,
+    challengeWindow: 3_600n,
+    settlementBuffer: 3_600n,
+    arbiters: { kind: "Inline", arbiters: [MAKER, WITNESS_2, WITNESS_3] },
+    arbiterThreshold: 2,
+    allowEarlyPropose: true,
+    forbidStakedArbiter: true,
+    ...overrides,
+  };
+}
+
+function sampleResolverOptimistic(overrides: Partial<OptimisticConfig> = {}): ResolverSpec {
+  return { kind: "OptimisticBond", config: sampleOptimisticConfig(overrides) };
+}
+
 describe("solana account codecs", () => {
   it("round-trips all five account layouts with every ResolverSpec variant", () => {
     const betPda = deriveBetPda(PROGRAM_ID, MAKER, 7n);
-    for (const resolver of [sampleResolverInline(), sampleResolverSet(), sampleResolverPyth()]) {
+    for (const resolver of [
+      sampleResolverInline(),
+      sampleResolverSet(),
+      sampleResolverPyth(),
+      sampleResolverOptimistic(),
+    ]) {
       const bet = {
         bump: 251,
         authBump: 254,
@@ -485,6 +589,163 @@ describe("solana account codecs", () => {
       seenMask: 0b1011,
     };
     expect(decodeVoteTallyAccount(encodeVoteTallyAccount(tally))).toEqual(tally);
+  });
+
+  it("round-trips OptimisticStateAccount and OptimisticTallyAccount", () => {
+    const market = deriveBetPda(PROGRAM_ID, MAKER, 7n);
+    const state: OptimisticStateAccountData = {
+      bump: 253,
+      authBump: 254,
+      vaultBump: 255,
+      marketKind: "Core",
+      status: "Challenged",
+      proposedOutcome: 1,
+      finalOutcome: 2,
+      refundBothBonds: false,
+      proposerClaimed: false,
+      challengerClaimed: false,
+      reserved: 0,
+      market,
+      proposer: MAKER,
+      challenger: TAKER,
+      bondAmount: 500n,
+      proposedAt: 1_000_100n,
+      challengeDeadline: 1_003_700n,
+    };
+    const encodedState = encodeOptimisticStateAccount(state);
+    expect(encodedState).toHaveLength(OPTIMISTIC_STATE_ACCOUNT_LEN);
+    expect(encodedState.length).toBe(139);
+    expect(encodedState.subarray(0, 8)).toEqual(OPTIMISTIC_STATE_DISCRIMINATOR);
+    expect(decodeOptimisticStateAccount(encodedState)).toEqual(state);
+    expect(() => decodeOptimisticStateAccount(encodedState.subarray(0, 100))).toThrow(/Truncated/);
+    const wrongStateDisc = new Uint8Array(encodedState);
+    wrongStateDisc[0] = 0;
+    expect(() => decodeOptimisticStateAccount(wrongStateDisc)).toThrow(/discriminator/i);
+
+    const tally: OptimisticTallyAccountData = {
+      bump: 252,
+      marketKind: "Core",
+      rulingOutcome: 1,
+      refundBothBonds: true,
+      payer: MAKER,
+      market,
+      seenMask: 0b101,
+    };
+    const encodedTally = encodeOptimisticTallyAccount(tally);
+    expect(encodedTally).toHaveLength(OPTIMISTIC_TALLY_ACCOUNT_LEN);
+    expect(encodedTally.length).toBe(80);
+    expect(encodedTally.subarray(0, 8)).toEqual(OPTIMISTIC_TALLY_DISCRIMINATOR);
+    expect(decodeOptimisticTallyAccount(encodedTally)).toEqual(tally);
+    expect(() => decodeOptimisticTallyAccount(encodedTally.subarray(0, 40))).toThrow(
+      /Truncated/,
+    );
+    const wrongTallyDisc = new Uint8Array(encodedTally);
+    wrongTallyDisc[0] = 0;
+    expect(() => decodeOptimisticTallyAccount(wrongTallyDisc)).toThrow(/discriminator/i);
+  });
+
+  it("validates OptimisticConfig invariants byte-precisely", () => {
+    const inline = encodeOptimisticConfig(sampleOptimisticConfig());
+    expect(inline).toHaveLength(128);
+    expect(bytesToHex(inline.subarray(0, 8))).toBe("f401000000000000");
+    expect(inline[24]).toBe(0);
+    expect(inline[25]).toBe(3); // inline vector length u32 LE
+    const set = encodeOptimisticConfig(
+      sampleOptimisticConfig({
+        challengeWindow: 7_200n,
+        arbiters: {
+          kind: "Set",
+          witnessSet: deriveWitnessSetPda(PROGRAM_ID, MAKER, 1n),
+          witnessCount: 3,
+        },
+        allowEarlyPropose: false,
+        forbidStakedArbiter: false,
+      }),
+    );
+    expect(set).toHaveLength(61);
+    expect(set[24]).toBe(1);
+
+    const maxU64 = (1n << 64n) - 1n;
+    const maxI64 = (1n << 63n) - 1n;
+    expect(() => encodeOptimisticConfig(sampleOptimisticConfig({ bondAmount: 0n }))).toThrow(
+      /bondAmount/,
+    );
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ bondAmount: maxU64 / 2n + 1n })),
+    ).toThrow(/bondAmount/);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({ bondAmount: maxU64 / 2n, arbiterThreshold: 2 }),
+      ),
+    ).not.toThrow();
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ challengeWindow: 3_599n })),
+    ).toThrow(/challengeWindow/);
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ settlementBuffer: 3_599n })),
+    ).toThrow(/settlementBuffer/);
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ challengeWindow: maxI64 + 1n })),
+    ).toThrow(/challengeWindow/);
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ settlementBuffer: maxI64 + 1n })),
+    ).toThrow(/settlementBuffer/);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({ arbiters: { kind: "Inline", arbiters: [] } }),
+      ),
+    ).toThrow(/between 1 and 12/);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({
+          arbiters: {
+            kind: "Inline",
+            arbiters: Array.from({ length: 13 }, (_, index) => deriveBetPda(PROGRAM_ID, MAKER, BigInt(index + 1))),
+          },
+        }),
+      ),
+    ).toThrow(/between 1 and 12/);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({ arbiters: { kind: "Inline", arbiters: [MAKER, MAKER] } }),
+      ),
+    ).toThrow(/duplicate/i);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({
+          arbiters: { kind: "Set", witnessSet: MAKER, witnessCount: 0 },
+          arbiterThreshold: 1,
+        }),
+      ),
+    ).toThrow(/witnessCount/);
+    expect(() =>
+      encodeOptimisticConfig(
+        sampleOptimisticConfig({
+          arbiters: { kind: "Set", witnessSet: MAKER, witnessCount: 33 },
+          arbiterThreshold: 1,
+        }),
+      ),
+    ).toThrow(/witnessCount/);
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ arbiterThreshold: 0 })),
+    ).toThrow(/arbiterThreshold/);
+    expect(() =>
+      encodeOptimisticConfig(sampleOptimisticConfig({ arbiterThreshold: 4 })),
+    ).toThrow(/arbiterThreshold/);
+    expect(() =>
+      encodeOpenBetInstruction({
+        name: "CreateBet",
+        betSeed: 1n,
+        designatedTaker: TAKER,
+        makerStake: 1n,
+        takerStake: 1n,
+        acceptDeadline: 10n,
+        expiry: 100n,
+        resolveDeadline: 7_299n,
+        termsHash: TERMS_HASH,
+        resolver: sampleResolverOptimistic(),
+      }),
+    ).toThrow(/resolveDeadline/);
   });
 
   it("rejects discriminator mismatches and truncated account data", () => {
@@ -644,9 +905,9 @@ describe("Pyth PriceUpdateV2 decoding", () => {
 });
 
 describe("OpenBetInstruction encodings", () => {
-  it("assigns tags 0..=19 in declaration order", () => {
+  it("assigns tags 0..=26 in declaration order", () => {
     expect(Object.values(OPENBET_INSTRUCTION_CODES)).toEqual(
-      Array.from({ length: 20 }, (_, index) => index),
+      Array.from({ length: 27 }, (_, index) => index),
     );
   });
 
@@ -855,6 +1116,75 @@ describe("OpenBetInstruction encodings", () => {
     expect(() => encodeWith({ touchChallengeWindow: maxI64 + 1n })).toThrow(SolanaCodecError);
     expect(() => encodeWith({ touchChallengeWindow: maxI64 + 1n })).toThrow(/touchChallengeWindow/);
     expect(() => encodeWith({ maxStaleness: maxI64, touchChallengeWindow: maxI64 })).not.toThrow();
+  });
+
+  it("encodes optimistic instruction tags 20..=26 with exact Borsh payloads", () => {
+    const cases: Array<[OpenBetInstruction, number[]]> = [
+      [
+        { name: "ProposeOptimisticOutcome", marketKind: "Core", outcome: 1 },
+        [20, 1, 1],
+      ],
+      [
+        { name: "ChallengeOptimisticOutcome", marketKind: "Pool" },
+        [21, 2],
+      ],
+      [
+        {
+          name: "RecordArbitrateVotes",
+          marketKind: "Core",
+          rulingOutcome: 1,
+          refundBothBonds: false,
+          ed25519IxIndex: 0,
+        },
+        [22, 1, 1, 0, 1, 0],
+      ],
+      [
+        {
+          name: "ArbitrateOptimisticOutcome",
+          marketKind: "Pool",
+          rulingOutcome: 2,
+          refundBothBonds: true,
+        },
+        [23, 2, 2, 1],
+      ],
+      [{ name: "ClaimOptimisticBond", marketKind: "Core" }, [24, 1]],
+      [{ name: "CloseOptimisticState", marketKind: "Core" }, [25, 1]],
+      [
+        {
+          name: "CloseOptimisticTally",
+          marketKind: "Pool",
+          rulingOutcome: 3,
+          refundBothBonds: true,
+        },
+        [26, 2, 3, 1],
+      ],
+    ];
+    for (const [instruction, expected] of cases) {
+      expect(Array.from(encodeOpenBetInstruction(instruction)), instruction.name).toEqual(expected);
+    }
+    const noEd25519 = encodeOpenBetInstruction({
+      name: "RecordArbitrateVotes",
+      marketKind: "Core",
+      rulingOutcome: 1,
+      refundBothBonds: true,
+      ed25519IxIndex: null,
+    });
+    expect(Array.from(noEd25519)).toEqual([22, 1, 1, 1, 0]);
+    expect(() =>
+      encodeOpenBetInstruction({
+        name: "RecordArbitrateVotes",
+        marketKind: "Core",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+        ed25519IxIndex: 256,
+      }),
+    ).toThrow(/u8/);
+    expect(() =>
+      encodeOpenBetInstruction({
+        name: "ChallengeOptimisticOutcome",
+        marketKind: "Unknown" as never,
+      }),
+    ).toThrow(/marketKind/);
   });
 });
 
@@ -1256,6 +1586,265 @@ describe("instruction account-meta builders", () => {
       }).keys.map((key) => key.pubkey),
     ).toEqual([TAKER, betPda, deriveTallyPda(PROGRAM_ID, betPda, 1), TAKER]);
   });
+
+  it("builds optimistic instruction account lists matching the Rust handlers", () => {
+    const betPda = deriveBetPda(PROGRAM_ID, MAKER, 1n);
+    const optimisticStatePda = deriveOptimisticStatePda(PROGRAM_ID, betPda);
+    const optimisticAuthPda = deriveOptimisticAuthPda(PROGRAM_ID, betPda);
+    const optimisticVaultPda = deriveOptimisticVaultPda(PROGRAM_ID, betPda);
+    const optimisticTallyPda = deriveOptimisticTallyPda(PROGRAM_ID, betPda, 1, false);
+    const proposerToken = deriveAssociatedTokenAddress(MAKER, MINT);
+    const takerToken = deriveAssociatedTokenAddress(TAKER, MINT);
+    const witnessSet = deriveWitnessSetPda(PROGRAM_ID, MAKER, 1n);
+
+    const propose = buildProposeOptimisticOutcomeInstruction({
+      programId: PROGRAM_ID,
+      proposer: MAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticAuthPda,
+      optimisticVaultPda,
+      mint: MINT,
+      proposerTokenAccount: proposerToken,
+      args: { marketKind: "Core", outcome: 1 },
+    });
+    expect(propose.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, true],
+      [betPda, false, false],
+      [optimisticStatePda, false, true],
+      [optimisticAuthPda, false, false],
+      [optimisticVaultPda, false, true],
+      [MINT, false, false],
+      [proposerToken, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+      [SYS_PROGRAM_ID, false, false],
+      [SYSVAR_RENT_ID, false, false],
+    ]);
+    expect(Array.from(propose.data)).toEqual([20, 1, 1]);
+
+    const challenge = buildChallengeOptimisticOutcomeInstruction({
+      programId: PROGRAM_ID,
+      challenger: TAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticVaultPda,
+      mint: MINT,
+      challengerTokenAccount: takerToken,
+      args: { marketKind: "Core" },
+    });
+    expect(challenge.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [TAKER, true, true],
+      [betPda, false, false],
+      [optimisticStatePda, false, true],
+      [optimisticVaultPda, false, true],
+      [MINT, false, false],
+      [takerToken, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+    ]);
+    expect(Array.from(challenge.data)).toEqual([21, 1]);
+
+    const positionProof = derivePositionPda(PROGRAM_ID, betPda, WITNESS_2);
+    const record = buildRecordArbitrateVotesInstruction({
+      programId: PROGRAM_ID,
+      payer: TAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticTallyPda,
+      witnessSetAccount: witnessSet,
+      directArbiterSigners: [WITNESS_2],
+      positionProofAccounts: [positionProof],
+      args: {
+        marketKind: "Core",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+        ed25519IxIndex: 0,
+      },
+    });
+    expect(record.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [TAKER, true, true],
+      [betPda, false, false],
+      [optimisticStatePda, false, false],
+      [optimisticTallyPda, false, true],
+      [SYS_PROGRAM_ID, false, false],
+      [witnessSet, false, false],
+      [SYSVAR_INSTRUCTIONS_ID, false, false],
+      [WITNESS_2, true, false],
+      [positionProof, false, false],
+    ]);
+    expect(Array.from(record.data)).toEqual([22, 1, 1, 0, 1, 0]);
+
+    const recordDirect = buildRecordArbitrateVotesInstruction({
+      programId: PROGRAM_ID,
+      payer: TAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticTallyPda,
+      directArbiterSigners: [WITNESS_2, WITNESS_3],
+      args: {
+        marketKind: "Core",
+        rulingOutcome: 2,
+        refundBothBonds: true,
+        ed25519IxIndex: null,
+      },
+    });
+    expect(recordDirect.keys.map((key) => key.pubkey)).toEqual([
+      TAKER,
+      betPda,
+      optimisticStatePda,
+      optimisticTallyPda,
+      SYS_PROGRAM_ID,
+      WITNESS_2,
+      WITNESS_3,
+    ]);
+    expect(Array.from(recordDirect.data)).toEqual([22, 1, 2, 1, 0]);
+
+    const arbitrate = buildArbitrateOptimisticOutcomeInstruction({
+      programId: PROGRAM_ID,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticTallyPda,
+      args: { marketKind: "Core", rulingOutcome: 1, refundBothBonds: false },
+    });
+    expect(arbitrate.keys.map((key) => [key.pubkey, key.isWritable])).toEqual([
+      [betPda, false],
+      [optimisticStatePda, true],
+      [optimisticTallyPda, false],
+    ]);
+    expect(Array.from(arbitrate.data)).toEqual([23, 1, 1, 0]);
+
+    const claim = buildClaimOptimisticBondInstruction({
+      programId: PROGRAM_ID,
+      claimant: MAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticAuthPda,
+      optimisticVaultPda,
+      mint: MINT,
+      recipientTokenAccount: proposerToken,
+      args: { marketKind: "Core" },
+    });
+    expect(claim.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, false],
+      [betPda, false, false],
+      [optimisticStatePda, false, true],
+      [optimisticAuthPda, false, false],
+      [optimisticVaultPda, false, true],
+      [MINT, false, false],
+      [proposerToken, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+    ]);
+    expect(Array.from(claim.data)).toEqual([24, 1]);
+    expect(() =>
+      buildClaimOptimisticBondInstruction({
+        programId: PROGRAM_ID,
+        claimant: MAKER,
+        marketPda: betPda,
+        optimisticStatePda,
+        optimisticAuthPda,
+        optimisticVaultPda,
+        mint: MINT,
+        recipientTokenAccount: optimisticVaultPda,
+        args: { marketKind: "Core" },
+      }),
+    ).toThrow(/vaultPda/);
+
+    const closeState = buildCloseOptimisticStateInstruction({
+      programId: PROGRAM_ID,
+      proposer: MAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticAuthPda,
+      optimisticVaultPda,
+      mint: MINT,
+      dustRecipientTokenAccount: proposerToken,
+      destinationLamports: MAKER,
+      args: { marketKind: "Core" },
+    });
+    expect(closeState.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, false],
+      [betPda, false, false],
+      [optimisticStatePda, false, true],
+      [optimisticAuthPda, false, false],
+      [optimisticVaultPda, false, true],
+      [MINT, false, false],
+      [proposerToken, false, true],
+      [MAKER, false, true],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+    ]);
+    expect(Array.from(closeState.data)).toEqual([25, 1]);
+    expect(() =>
+      buildCloseOptimisticStateInstruction({
+        programId: PROGRAM_ID,
+        proposer: MAKER,
+        marketPda: betPda,
+        optimisticStatePda,
+        optimisticAuthPda,
+        optimisticVaultPda,
+        mint: MINT,
+        dustRecipientTokenAccount: optimisticVaultPda,
+        destinationLamports: MAKER,
+        args: { marketKind: "Core" },
+      }),
+    ).toThrow(/dustRecipientTokenAccount/);
+    expect(() =>
+      buildCloseOptimisticStateInstruction({
+        programId: PROGRAM_ID,
+        proposer: MAKER,
+        marketPda: betPda,
+        optimisticStatePda,
+        optimisticAuthPda,
+        optimisticVaultPda,
+        mint: MINT,
+        dustRecipientTokenAccount: proposerToken,
+        destinationLamports: optimisticStatePda,
+        args: { marketKind: "Core" },
+      }),
+    ).toThrow(/destinationLamports/);
+
+    const closeTally5 = buildCloseOptimisticTallyInstruction({
+      programId: PROGRAM_ID,
+      payer: MAKER,
+      marketPda: betPda,
+      optimisticStatePda,
+      optimisticTallyPda,
+      destinationLamports: MAKER,
+      args: { marketKind: "Core", rulingOutcome: 1, refundBothBonds: false },
+    });
+    expect(closeTally5.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, false],
+      [betPda, false, false],
+      [optimisticStatePda, false, false],
+      [optimisticTallyPda, false, true],
+      [MAKER, false, true],
+    ]);
+    expect(Array.from(closeTally5.data)).toEqual([26, 1, 1, 0]);
+
+    const closeTally4 = buildCloseOptimisticTallyInstruction({
+      programId: PROGRAM_ID,
+      payer: MAKER,
+      marketPda: betPda,
+      optimisticTallyPda,
+      destinationLamports: MAKER,
+      args: { marketKind: "Core", rulingOutcome: 1, refundBothBonds: false },
+    });
+    expect(closeTally4.keys.map((key) => key.pubkey)).toEqual([
+      MAKER,
+      betPda,
+      optimisticTallyPda,
+      MAKER,
+    ]);
+    expect(() =>
+      buildCloseOptimisticTallyInstruction({
+        programId: PROGRAM_ID,
+        payer: MAKER,
+        marketPda: betPda,
+        optimisticStatePda: optimisticTallyPda,
+        optimisticTallyPda,
+        destinationLamports: MAKER,
+        args: { marketKind: "Core", rulingOutcome: 1, refundBothBonds: false },
+      }),
+    ).toThrow(/ambiguous/i);
+  });
 });
 
 describe("canonical UTF-8 off-chain messages, tickets & signatures", () => {
@@ -1462,6 +2051,110 @@ describe("canonical UTF-8 off-chain messages, tickets & signatures", () => {
     expect(() =>
       parseSolanaMutualSignatureTicket(JSON.stringify({ ...mutualTicket, signature: "0x12" })),
     ).toThrow(/64-byte Ed25519 signature/);
+  });
+
+  it("formats, parses and verifies ArbitrateVote messages and tickets", () => {
+    const market = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
+    const text = formatSolanaArbitrateVoteMessage({
+      programId: PROGRAM_ID,
+      marketKind: "Core",
+      marketPda: market,
+      createdSlot: 123n,
+      rulingOutcome: 2,
+      refundBothBonds: true,
+    });
+    expect(text).toBe(
+      [
+        "OpenBetSolanaArbitrateVote v1",
+        `program: ${PROGRAM_ID}`,
+        "kind: core",
+        `market: ${market}`,
+        "slot: 123",
+        "ruling: 2",
+        "refund_both_bonds: 1",
+      ].join("\n"),
+    );
+    expect(text.endsWith("\n")).toBe(false);
+    expect(text.split("\n")).toHaveLength(7);
+    expect(
+      formatSolanaArbitrateVoteMessage({
+        programId: PROGRAM_ID,
+        marketKind: 2,
+        marketPda: market,
+        createdSlot: 456n,
+        rulingOutcome: 1,
+        refundBothBonds: false,
+      }),
+    ).toContain("kind: pool\n");
+    expect(
+      formatSolanaArbitrateVoteMessage({
+        programId: PROGRAM_ID,
+        marketKind: "Pool",
+        marketPda: market,
+        createdSlot: 456n,
+        rulingOutcome: 1,
+        refundBothBonds: false,
+      }),
+    ).toContain("refund_both_bonds: 0");
+    expect(() =>
+      formatSolanaArbitrateVoteMessage({
+        programId: PROGRAM_ID,
+        marketKind: "bad" as never,
+        marketPda: market,
+        createdSlot: 1n,
+        rulingOutcome: 1,
+        refundBothBonds: false,
+      }),
+    ).toThrow(/marketKind/);
+    expect(parseSolanaArbitrateVoteMessage(text)).toEqual({
+      programId: PROGRAM_ID,
+      marketKind: "core",
+      marketPda: market,
+      createdSlot: 123n,
+      rulingOutcome: 2,
+      refundBothBonds: true,
+    });
+    expect(() => parseSolanaArbitrateVoteMessage(`${text}\n`)).toThrow(/canonical/i);
+    expect(() =>
+      parseSolanaArbitrateVoteMessage(text.replace("refund_both_bonds: 1", "refund_both_bonds: 2")),
+    ).toThrow(/refund_both_bonds/);
+
+    const signer = keypair(31);
+    const ticketBase: SolanaArbitrateVoteTicket = {
+      ticketKind: "arbitrate-vote",
+      kind: "core",
+      programId: PROGRAM_ID,
+      market,
+      createdSlot: "123",
+      rulingOutcome: 2,
+      refundBothBonds: true,
+      signer: signer.pubkey,
+      signature: "",
+    };
+    const message = arbitrateVoteTicketMessage(ticketBase);
+    expect(message).toBe(text);
+    const signature = signSolanaOffchainMessage(signer.secretKey, message);
+    const ticket: SolanaArbitrateVoteTicket = {
+      ...ticketBase,
+      signature: encodeBase58(signature),
+    };
+    const json = serializeSolanaArbitrateVoteTicket(ticket);
+    const parsed = parseSolanaArbitrateVoteTicket(json);
+    expect(parsed).toEqual(ticket);
+    expect(verifySolanaArbitrateVoteTicket(parsed)).toBe(true);
+    // Flipping refund_both_bonds invalidates the signature over the same slot/market.
+    expect(verifySolanaArbitrateVoteTicket({ ...parsed, refundBothBonds: false })).toBe(false);
+    expect(verifySolanaArbitrateVoteTicket({ ...parsed, rulingOutcome: 1 })).toBe(false);
+    expect(parseSolanaArbitrateVoteTicket(JSON.stringify({ ...ticket, signature: bytesToHex(signature) }))).toEqual(
+      ticket,
+    );
+    expect(() => parseSolanaArbitrateVoteTicket("{not json")).toThrow(/Failed to parse/);
+    expect(() =>
+      parseSolanaArbitrateVoteTicket(JSON.stringify({ ...ticket, ticketKind: "witness-vote" })),
+    ).toThrow(/ticketKind/);
+    expect(() =>
+      parseSolanaArbitrateVoteTicket(JSON.stringify({ ...ticket, refundBothBonds: "true" })),
+    ).toThrow(/refundBothBonds/);
   });
 });
 
@@ -1744,17 +2437,784 @@ describe("ed25519 verify instruction and legacy transaction compilation", () => 
   });
 });
 
+describe("native wSOL wrap/unwrap builders and planners", () => {
+  it("exposes canonical wSOL constants and SPL/System instruction encodings", () => {
+    expect(WSOL_MINT).toBe("So11111111111111111111111111111111111111112");
+    expect(WSOL_DECIMALS).toBe(9);
+    expect(SYSTEM_ACCOUNT_RENT_EXEMPT_MINIMUM).toBe(890_880n);
+    expect(TOKEN_ACCOUNT_RENT_ESTIMATE).toBe(2_039_280n);
+    expect(isNativeSolMint(WSOL_MINT)).toBe(true);
+    expect(isNativeSolMint(` ${WSOL_MINT} `)).toBe(true);
+    expect(isNativeSolMint(MINT)).toBe(false);
+    expect(isNativeSolMint(null)).toBe(false);
+    expect(isNativeSolMint(undefined)).toBe(false);
+
+    const ata = deriveAssociatedTokenAddress(MAKER, WSOL_MINT);
+    const createAta = buildCreateAssociatedTokenAccountIdempotentInstruction({
+      payer: MAKER,
+      owner: MAKER,
+      mint: WSOL_MINT,
+    });
+    expect(createAta.programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+    expect(Array.from(createAta.data)).toEqual([1]);
+    expect(createAta.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, true],
+      [ata, false, true],
+      [MAKER, false, false],
+      [WSOL_MINT, false, false],
+      [SYS_PROGRAM_ID, false, false],
+      [SPL_TOKEN_PROGRAM_ID, false, false],
+    ]);
+
+    const transfer = buildSystemTransferInstruction({
+      from: MAKER,
+      to: ata,
+      lamports: 0x0102030405060708n,
+    });
+    expect(transfer.programId).toBe(SYS_PROGRAM_ID);
+    expect(Array.from(transfer.data)).toEqual([
+      2, 0, 0, 0,
+      8, 7, 6, 5, 4, 3, 2, 1,
+    ]);
+    expect(transfer.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [MAKER, true, true],
+      [ata, false, true],
+    ]);
+
+    const syncNative = buildSplSyncNativeInstruction(ata);
+    expect(syncNative.programId).toBe(SPL_TOKEN_PROGRAM_ID);
+    expect(Array.from(syncNative.data)).toEqual([17]);
+    expect(syncNative.keys).toEqual([{ pubkey: ata, isSigner: false, isWritable: true }]);
+
+    const close = buildSplCloseAccountInstruction({
+      account: ata,
+      destination: MAKER,
+      authority: MAKER,
+    });
+    expect(close.programId).toBe(SPL_TOKEN_PROGRAM_ID);
+    expect(Array.from(close.data)).toEqual([9]);
+    expect(close.keys.map((key) => [key.pubkey, key.isSigner, key.isWritable])).toEqual([
+      [ata, false, true],
+      [MAKER, false, true],
+      [MAKER, true, false],
+    ]);
+  });
+
+  it("plans wSOL funding with exact deficit and rent-reserve math", () => {
+    const requiredAmount = 1_000_000n;
+    const baseNeeded =
+      requiredAmount + TOKEN_ACCOUNT_RENT_ESTIMATE + SYSTEM_ACCOUNT_RENT_EXEMPT_MINIMUM;
+
+    const short = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: 0n,
+      nativeLamportsBalance: baseNeeded - 1n,
+    });
+    expect(short.ok).toBe(false);
+    if (short.ok) throw new Error("expected insufficient-sol");
+    expect(short.reason).toBe("insufficient-sol");
+    expect(short.neededLamports).toBe(baseNeeded);
+    expect(short.ata).toBe(deriveAssociatedTokenAddress(MAKER, WSOL_MINT));
+    expect(short.deficit).toBe(requiredAmount);
+
+    const withReserve = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: 0n,
+      nativeLamportsBalance: 0n,
+      extraRentReserveLamports: 250_000n,
+    });
+    expect(withReserve.ok).toBe(false);
+    if (!withReserve.ok) expect(withReserve.neededLamports).toBe(baseNeeded + 250_000n);
+
+    const funded = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: 0n,
+      nativeLamportsBalance: baseNeeded,
+    });
+    expect(funded.ok).toBe(true);
+    if (!funded.ok) throw new Error("expected funded plan");
+    const ata = deriveAssociatedTokenAddress(MAKER, WSOL_MINT);
+    expect(funded.ata).toBe(ata);
+    expect(funded.deficit).toBe(requiredAmount);
+    expect(funded.instructions).toHaveLength(3);
+    expect(funded.instructions[0].programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+    expect(Array.from(funded.instructions[0].data)).toEqual([1]);
+    expect(funded.instructions[1].programId).toBe(SYS_PROGRAM_ID);
+    expect(funded.instructions[1].data.subarray(4)).toEqual(encodeU64LE(requiredAmount));
+    expect(funded.instructions[2].programId).toBe(SPL_TOKEN_PROGRAM_ID);
+    expect(Array.from(funded.instructions[2].data)).toEqual([17]);
+
+    const toppedUp = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: 600_000n,
+      nativeLamportsBalance: 400_000n + SYSTEM_ACCOUNT_RENT_EXEMPT_MINIMUM,
+    });
+    expect(toppedUp.ok).toBe(true);
+    if (toppedUp.ok) {
+      expect(toppedUp.deficit).toBe(400_000n);
+      expect(toppedUp.ataRentLamports).toBe(0n);
+      expect(toppedUp.instructions).toHaveLength(3);
+      expect(toppedUp.instructions[1].data.subarray(4)).toEqual(encodeU64LE(400_000n));
+    }
+
+    const alreadySufficient = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: requiredAmount,
+      nativeLamportsBalance: SYSTEM_ACCOUNT_RENT_EXEMPT_MINIMUM,
+    });
+    expect(alreadySufficient.ok).toBe(true);
+    if (alreadySufficient.ok) {
+      expect(alreadySufficient.deficit).toBe(0n);
+      expect(alreadySufficient.instructions).toHaveLength(1);
+      expect(alreadySufficient.instructions[0].programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+    }
+
+    const existingZeroBalanceAta = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount,
+      existingAtaBalance: 0n,
+      nativeLamportsBalance: baseNeeded,
+      ataExists: true,
+    });
+    expect(existingZeroBalanceAta.ok).toBe(true);
+    if (existingZeroBalanceAta.ok) expect(existingZeroBalanceAta.ataRentLamports).toBe(0n);
+
+    expect(() =>
+      planWsolFundingInstructions({
+        owner: MAKER,
+        requiredAmount: -1n,
+        existingAtaBalance: 0n,
+        nativeLamportsBalance: 0n,
+      }),
+    ).toThrow(/requiredAmount/);
+  });
+
+  it("plans idempotent ATA recreation and guarded native unwrap for claims", () => {
+    const claimantAta = deriveAssociatedTokenAddress(MAKER, WSOL_MINT);
+    const thirdPartyAta = deriveAssociatedTokenAddress(TAKER, WSOL_MINT);
+    const close = buildSplCloseAccountInstruction({
+      account: claimantAta,
+      destination: MAKER,
+      authority: MAKER,
+    });
+
+    const wrapOnly = planWsolClaimInstructions({
+      claimant: MAKER,
+      recipientTokenAccount: claimantAta,
+      unwrapToNativeSol: false,
+    });
+    expect(wrapOnly.recipientIsClaimantWsolAta).toBe(true);
+    expect(wrapOnly.prefixInstructions).toHaveLength(1);
+    expect(wrapOnly.suffixInstructions).toHaveLength(0);
+    expect(wrapOnly.instructions).toHaveLength(1);
+    expect(wrapOnly.createAtaInstruction?.programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+    expect(Array.from(wrapOnly.createAtaInstruction?.data ?? [])).toEqual([1]);
+    expect(wrapOnly.closeAccountInstruction).toBeNull();
+
+    const claimIx = buildClaimBetInstruction({
+      programId: PROGRAM_ID,
+      claimant: MAKER,
+      betPda: deriveBetPda(PROGRAM_ID, MAKER, 1n),
+      vaultAuthPda: deriveBetAuthPda(PROGRAM_ID, deriveBetPda(PROGRAM_ID, MAKER, 1n)),
+      vaultPda: deriveBetVaultPda(PROGRAM_ID, deriveBetPda(PROGRAM_ID, MAKER, 1n)),
+      mint: WSOL_MINT,
+      recipientTokenAccount: claimantAta,
+    });
+    const unwrap = planWsolClaimInstructions({
+      claimant: MAKER,
+      recipientTokenAccount: claimantAta,
+      unwrapToNativeSol: true,
+      mainInstructions: [claimIx],
+    });
+    expect(unwrap.instructions).toHaveLength(3);
+    expect(unwrap.instructions[0].programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+    expect(unwrap.instructions[1]).toBe(claimIx);
+    expect(unwrap.instructions[2]).toEqual(close);
+    expect(unwrap.closeAccountInstruction).toEqual(close);
+    expect(unwrap.closeAccountInstruction?.keys[0].pubkey).toBe(claimantAta);
+    expect(unwrap.closeAccountInstruction?.keys[1].pubkey).toBe(MAKER);
+    expect(unwrap.closeAccountInstruction?.keys[2]).toEqual({
+      pubkey: MAKER,
+      isSigner: true,
+      isWritable: false,
+    });
+
+    const customRecipient = planWsolClaimInstructions({
+      claimant: MAKER,
+      recipientTokenAccount: thirdPartyAta,
+      unwrapToNativeSol: false,
+    });
+    expect(customRecipient.recipientIsClaimantWsolAta).toBe(false);
+    expect(customRecipient.instructions).toHaveLength(0);
+    expect(customRecipient.createAtaInstruction).toBeNull();
+    expect(customRecipient.closeAccountInstruction).toBeNull();
+
+    expect(() =>
+      planWsolClaimInstructions({
+        claimant: MAKER,
+        recipientTokenAccount: thirdPartyAta,
+        unwrapToNativeSol: true,
+      }),
+    ).toThrow(/claimant's wSOL ATA/);
+    expect(() =>
+      planWsolClaimInstructions({
+        claimant: MAKER,
+        recipientTokenAccount: claimantAta,
+        unwrapToNativeSol: true,
+        existingAtaHasDelegate: true,
+      }),
+    ).toThrow(/delegate/);
+  });
+
+  it("assembles PoolInvite + wSOL transactions with Ed25519 at index 0 and <= 1232 bytes", () => {
+    const poolPda = derivePoolPda(PROGRAM_ID, MAKER, 42n);
+    const positionPda = derivePositionPda(PROGRAM_ID, poolPda, MAKER);
+    const vaultPda = derivePoolVaultPda(PROGRAM_ID, poolPda);
+    const vaultAuthPda = derivePoolAuthPda(PROGRAM_ID, poolPda);
+    const bettorAta = deriveAssociatedTokenAddress(MAKER, WSOL_MINT);
+
+    const funding = planWsolFundingInstructions({
+      owner: MAKER,
+      requiredAmount: 5_000_000n,
+      existingAtaBalance: 0n,
+      nativeLamportsBalance: 10_000_000_000n,
+    });
+    if (!funding.ok) throw new Error("expected funded wSOL plan");
+
+    const signer = keypair(41);
+    const inviteMessage = formatSolanaPoolInviteMessage({
+      programId: PROGRAM_ID,
+      poolPda,
+      createdSlot: 42n,
+      bettor: MAKER,
+      deadline: 1_760_001_000n,
+    });
+    const ed25519Instruction = buildEd25519VerifyInstruction(
+      [
+        {
+          pubkey: signer.pubkey,
+          signature: signSolanaOffchainMessage(signer.secretKey, inviteMessage),
+        },
+      ],
+      inviteMessage,
+    );
+    const placeBet = buildPlaceBetInstruction({
+      programId: PROGRAM_ID,
+      bettor: MAKER,
+      poolPda,
+      positionPda,
+      vaultPda,
+      mint: WSOL_MINT,
+      bettorTokenAccount: bettorAta,
+      args: {
+        outcomeId: 1,
+        amount: 5_000_000n,
+        expectedUserTotalBefore: 0n,
+        gateDeadline: 1_760_001_000n,
+        ed25519IxIndex: 0,
+      },
+    });
+    expect(placeBet.keys.at(-1)?.pubkey).toBe(SYSVAR_INSTRUCTIONS_ID);
+
+    const assembled = assembleTransactionWithOptionalEd25519({
+      ed25519Instruction,
+      prefixInstructions: funding.instructions,
+      mainInstructions: [placeBet],
+      feePayer: MAKER,
+      recentBlockhash: BLOCKHASH,
+    });
+    expect(assembled.ed25519IxIndex).toBe(0);
+    expect(assembled.instructions[0]).toBe(ed25519Instruction);
+    expect(assembled.instructions.slice(1, 4)).toEqual(funding.instructions);
+    expect(assembled.instructions[4]).toBe(placeBet);
+    expect(assembled.instructions).toHaveLength(5);
+    expect(assembled.estimatedPacketBytes).toBeLessThanOrEqual(PACKET_DATA_SIZE);
+    expect(assembled.estimatedPacketBytes).toBeLessThanOrEqual(1232);
+    const compiled = compileLegacyTransactionMessage({
+      feePayer: MAKER,
+      recentBlockhash: BLOCKHASH,
+      instructions: assembled.instructions,
+    });
+    expect(compiled.estimatedPacketBytes).toBe(assembled.estimatedPacketBytes);
+    expect(compiled.requiredSignatures).toBe(assembled.requiredSignatures);
+
+    // Omitting feePayer/recentBlockhash still derives a signer and enforces the packet bound.
+    const inferred = assembleTransactionWithOptionalEd25519({
+      ed25519Instruction,
+      prefixInstructions: funding.instructions,
+      mainInstructions: [placeBet],
+    });
+    expect(inferred.ed25519IxIndex).toBe(0);
+    expect(inferred.estimatedPacketBytes).toBeLessThanOrEqual(1232);
+
+    const withoutEd25519 = assembleTransactionWithOptionalEd25519({
+      prefixInstructions: funding.instructions,
+      mainInstructions: [placeBet],
+      feePayer: MAKER,
+      recentBlockhash: BLOCKHASH,
+    });
+    expect(withoutEd25519.ed25519IxIndex).toBeNull();
+    expect(withoutEd25519.instructions[0]).toBe(funding.instructions[0]);
+    expect(withoutEd25519.instructions.at(-1)).toBe(placeBet);
+
+    const hugeMessage = "a".repeat(1_200);
+    const hugeEd25519 = buildEd25519VerifyInstruction(
+      [
+        {
+          pubkey: signer.pubkey,
+          signature: signSolanaOffchainMessage(signer.secretKey, inviteMessage),
+        },
+      ],
+      hugeMessage,
+    );
+    expect(() =>
+      assembleTransactionWithOptionalEd25519({
+        ed25519Instruction: hugeEd25519,
+        prefixInstructions: funding.instructions,
+        mainInstructions: [placeBet],
+        feePayer: MAKER,
+        recentBlockhash: BLOCKHASH,
+      }),
+    ).toThrow(SolanaPacketTooLargeError);
+
+    expect(() =>
+      assembleTransactionWithOptionalEd25519({
+        ed25519Instruction: {
+          programId: PROGRAM_ID,
+          keys: [],
+          data: new Uint8Array([1]),
+        },
+        mainInstructions: [placeBet],
+      }),
+    ).toThrow(/Ed25519SigVerify/);
+  });
+});
+
+describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
+  const updateBuffer = buildPriceUpdateV2Buffer({});
+  const basePayload = {
+    parsed: [
+      {
+        id: ETH_USD_FEED.slice(2),
+        price: {
+          price: "305000000000",
+          conf: "100000000",
+          expo: -8,
+          publish_time: 1760003700,
+        },
+        ema_price: {
+          price: "304000000000",
+          conf: "90000000",
+          expo: -8,
+          publish_time: 1760003699,
+        },
+        metadata: { slot: 123, prev_publish_time: 1760003500 },
+      },
+    ],
+    binary: {
+      encoding: "base64",
+      data: [bytesToBase64(updateBuffer)],
+    },
+  };
+
+  function mockHermesFetch(payload: unknown, status = 200): {
+    fetchImpl: typeof fetch;
+    urls: string[];
+  } {
+    const urls: string[] = [];
+    const fetchImpl = (async (input: RequestInfo | URL) => {
+      urls.push(String(input));
+      return new Response(JSON.stringify(payload), { status });
+    }) as unknown as typeof fetch;
+    return { fetchImpl, urls };
+  }
+
+  function accountInfo(data: Uint8Array, owner: string): SolanaRpcAccountInfo {
+    return {
+      lamports: 1n,
+      owner,
+      executable: false,
+      rentEpoch: 0n,
+      space: data.length,
+      data,
+    };
+  }
+
+  function discoveredPrice(
+    address: string,
+    options: Parameters<typeof buildPriceUpdateV2Buffer>[0],
+  ): DiscoveredPythPriceUpdate {
+    const data = buildPriceUpdateV2Buffer(options);
+    return {
+      address,
+      owner: PYTH_RECEIVER_PROGRAM_ID,
+      data,
+      decoded: decodePriceUpdateV2(data),
+    };
+  }
+
+  it("parses Hermes latest/timestamp responses strictly into bigint values", async () => {
+    expect(DEFAULT_PYTH_HERMES_URL).toBe("https://hermes.pyth.network");
+    expect(PYTH_PUSH_ORACLE_PROGRAM_ID).toBe(
+      "pythWSnswVUd12oZpeFP8e9CVaEqJg2fpJVtc2biRsT",
+    );
+
+    const latest = mockHermesFetch(basePayload);
+    const update = await fetchHermesLatestPriceUpdate(ETH_USD_FEED, {
+      fetchImpl: latest.fetchImpl,
+    });
+    expect(latest.urls).toEqual([
+      `https://hermes.pyth.network/v2/updates/price/latest?ids[]=${ETH_USD_FEED}&encoding=base64&parsed=true`,
+    ]);
+    expect(update.id).toBe(ETH_USD_FEED.slice(2));
+    expect(update.feedId).toBe(ETH_USD_FEED);
+    expect(update.price.price).toBe(3_050_00000000n);
+    expect(update.price.conf).toBe(1_00000000n);
+    expect(update.price.expo).toBe(-8);
+    expect(update.price.publish_time).toBe(1_760_003_700n);
+    expect(update.price.publishTime).toBe(1_760_003_700n);
+    expect(update.ema_price).toBe(update.emaPrice);
+    expect(update.emaPrice.price).toBe(3_040_00000000n);
+    expect(update.prev_publish_time).toBe(1_760_003_500n);
+    expect(update.prevPublishTime).toBe(1_760_003_500n);
+    expect(update.metadata.prev_publish_time).toBe(1_760_003_500n);
+    expect(update.binary).toEqual(updateBuffer);
+    expect(update.binaryData).toEqual(updateBuffer);
+
+    // Optional metadata.prev_publish_time is allowed to be missing or null.
+    const withoutMetadata = {
+      ...basePayload,
+      parsed: [
+        {
+          id: basePayload.parsed[0].id,
+          price: basePayload.parsed[0].price,
+          ema_price: basePayload.parsed[0].ema_price,
+        },
+      ],
+    };
+    const noMeta = mockHermesFetch(withoutMetadata);
+    const parsedNoMeta = await fetchHermesLatestPriceUpdate(ETH_USD_FEED, {
+      fetchImpl: noMeta.fetchImpl,
+    });
+    expect(parsedNoMeta.prevPublishTime).toBeNull();
+    expect(parsedNoMeta.prev_publish_time).toBeNull();
+    expect(parsedNoMeta.metadata.prev_publish_time).toBeNull();
+
+    const nullMeta = mockHermesFetch({
+      ...basePayload,
+      parsed: [
+        {
+          ...basePayload.parsed[0],
+          metadata: { prev_publish_time: null },
+        },
+      ],
+    });
+    expect(
+      (await fetchHermesLatestPriceUpdate(ETH_USD_FEED, { fetchImpl: nullMeta.fetchImpl }))
+        .prevPublishTime,
+    ).toBeNull();
+
+    const timestamp = mockHermesFetch(basePayload);
+    await fetchHermesTimestampPriceUpdate(ETH_USD_FEED, 1_760_003_700, {
+      fetchImpl: timestamp.fetchImpl,
+      baseUrl: "https://hermes.example///",
+    });
+    expect(timestamp.urls).toEqual([
+      `https://hermes.example/v2/updates/price/1760003700?ids[]=${ETH_USD_FEED}&encoding=base64&parsed=true`,
+    ]);
+
+    const httpError = mockHermesFetch({}, 429);
+    await expect(
+      fetchHermesLatestPriceUpdate(ETH_USD_FEED, { fetchImpl: httpError.fetchImpl }),
+    ).rejects.toMatchObject({ name: "HermesError", status: 429 });
+
+    const wrongFeed = mockHermesFetch({
+      ...basePayload,
+      parsed: [{ ...basePayload.parsed[0], id: "11".repeat(32) }],
+    });
+    await expect(
+      fetchHermesLatestPriceUpdate(ETH_USD_FEED, { fetchImpl: wrongFeed.fetchImpl }),
+    ).rejects.toThrow(/expected/);
+
+    const missingBinary = mockHermesFetch({ parsed: basePayload.parsed });
+    await expect(
+      fetchHermesLatestPriceUpdate(ETH_USD_FEED, { fetchImpl: missingBinary.fetchImpl }),
+    ).rejects.toThrow(/binary/i);
+
+    await expect(
+      fetchHermesLatestPriceUpdate("0x1234", {
+        fetchImpl: mockHermesFetch(basePayload).fetchImpl,
+      }),
+    ).rejects.toThrow(/32 bytes/i);
+    await expect(
+      fetchHermesTimestampPriceUpdate(ETH_USD_FEED, -1, {
+        fetchImpl: mockHermesFetch(basePayload).fetchImpl,
+      }),
+    ).rejects.toThrow(/non-negative/);
+  });
+
+  it("derives Pyth Push Oracle shard PDAs and discovers candidates via getMultipleAccounts", async () => {
+    const feedBytes = hexToBytes(ETH_USD_FEED);
+    const shard0 = findProgramAddressSync(
+      [new Uint8Array([0, 0]), feedBytes],
+      PYTH_PUSH_ORACLE_PROGRAM_ID,
+    ).address;
+    expect(derivePythPushFeedShardPda(0, feedBytes)).toBe(shard0);
+    expect(derivePythPushFeedShardPda(1, feedBytes)).toBe(
+      findProgramAddressSync([new Uint8Array([1, 0]), feedBytes], PYTH_PUSH_ORACLE_PROGRAM_ID)
+        .address,
+    );
+    expect(new Set([0, 1, 2, 3, 4].map((shard) => derivePythPushFeedShardPda(shard, feedBytes))).size).toBe(5);
+    expect(() => derivePythPushFeedShardPda(-1, feedBytes)).toThrow(/shard id/);
+    expect(() => derivePythPushFeedShardPda(1, new Uint8Array(31))).toThrow(/32 bytes/);
+
+    const shard2 = derivePythPushFeedShardPda(2, feedBytes);
+    const multipleCalls: Array<readonly string[]> = [];
+    let programCalls = 0;
+    const client: PythDiscoveryRpcClient = {
+      getMultipleAccountsInfo: async (pubkeys) => {
+        multipleCalls.push([...pubkeys]);
+        return pubkeys.map((pubkey) =>
+          pubkey === shard2 ? accountInfo(updateBuffer, PYTH_RECEIVER_PROGRAM_ID) : null,
+        );
+      },
+      request: async <T,>(_method: string, _params: unknown[]): Promise<T> => {
+        programCalls += 1;
+        return [] as unknown as T;
+      },
+    };
+    const result = await discoverOnChainPythPriceUpdates(client, ETH_USD_FEED, {
+      hints: [MAKER],
+    });
+    expect(multipleCalls).toHaveLength(1);
+    expect(programCalls).toBe(0);
+    expect(multipleCalls[0][0]).toBe(MAKER);
+    expect(multipleCalls[0]).toHaveLength(6);
+    expect(multipleCalls[0].slice(1)).toEqual(
+      [0, 1, 2, 3, 4].map((shard) => derivePythPushFeedShardPda(shard, feedBytes)),
+    );
+    expect(result.rpcLimited).toBe(false);
+    expect(result.accounts).toHaveLength(1);
+    expect(result.accounts[0].address).toBe(shard2);
+    expect(result.accounts[0].owner).toBe(PYTH_RECEIVER_PROGRAM_ID);
+    expect(result.accounts[0].decoded.price).toBe(3_050_00000000n);
+    expect(result.accounts[0].decoded.feedId).toBe(ETH_USD_FEED);
+
+    // Push Oracle shard accounts are also accepted when owned by the push program.
+    const pushOwned: PythDiscoveryRpcClient = {
+      getMultipleAccountsInfo: async (pubkeys) =>
+        pubkeys.map((pubkey) =>
+          pubkey === shard2 ? accountInfo(updateBuffer, PYTH_PUSH_ORACLE_PROGRAM_ID) : null,
+        ),
+      request: async <T,>(): Promise<T> => [] as unknown as T,
+    };
+    const pushResult = await discoverOnChainPythPriceUpdates(pushOwned, ETH_USD_FEED, {
+      shardIds: [2],
+    });
+    expect(pushResult.accounts).toHaveLength(1);
+    expect(pushResult.accounts[0].owner).toBe(PYTH_PUSH_ORACLE_PROGRAM_ID);
+  });
+
+  it("falls back to filtered getProgramAccounts and degrades to rpcLimited on rate limits", async () => {
+    const feedBytes = hexToBytes(ETH_USD_FEED);
+    const wrongFeedData = buildPriceUpdateV2Buffer({ feedId: BTC_USD_FEED });
+    const calls: Array<{ method: string; params: unknown[] }> = [];
+    const client: PythDiscoveryRpcClient = {
+      getMultipleAccountsInfo: async () => [null, null, null, null, null],
+      request: async <T,>(method: string, params: unknown[]): Promise<T> => {
+        calls.push({ method, params });
+        return [
+          {
+            pubkey: TAKER,
+            account: {
+              data: [bytesToBase64(wrongFeedData), "base64"],
+              owner: PYTH_RECEIVER_PROGRAM_ID,
+              lamports: 1,
+              executable: false,
+              rentEpoch: 0,
+            },
+          },
+          {
+            pubkey: MAKER,
+            account: {
+              data: [bytesToBase64(updateBuffer), "base64"],
+              owner: PYTH_RECEIVER_PROGRAM_ID,
+              lamports: 1,
+              executable: false,
+              rentEpoch: 0,
+            },
+          },
+        ] as unknown as T;
+      },
+    };
+    const result = await discoverOnChainPythPriceUpdates(client, ETH_USD_FEED);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("getProgramAccounts");
+    expect(calls[0].params[0]).toBe(PYTH_RECEIVER_PROGRAM_ID);
+    const config = calls[0].params[1] as {
+      encoding: string;
+      filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+    };
+    expect(config.encoding).toBe("base64");
+    expect(config.filters).toEqual([
+      { memcmp: { offset: 0, bytes: encodeBase58(PRICE_UPDATE_V2_DISCRIMINATOR) } },
+      { memcmp: { offset: 40, bytes: encodeBase58(new Uint8Array([1])) } },
+      { memcmp: { offset: 41, bytes: encodeBase58(feedBytes) } },
+    ]);
+    expect(result.rpcLimited).toBe(false);
+    expect(result.accounts).toHaveLength(1);
+    expect(result.accounts[0].address).toBe(MAKER);
+    expect(result.accounts[0].decoded.feedId).toBe(ETH_USD_FEED);
+
+    const limitedClient: PythDiscoveryRpcClient = {
+      getMultipleAccountsInfo: async () => [null, null, null, null, null],
+      request: async <T,>(): Promise<T> => {
+        throw new SolanaRpcError("rate limited (-32005)", -32005);
+      },
+    };
+    await expect(discoverOnChainPythPriceUpdates(limitedClient, ETH_USD_FEED)).resolves.toEqual({
+      accounts: [],
+      rpcLimited: true,
+    });
+  });
+
+  it("ranks creation, expiry crossing-anchor and touch proofs deterministically", () => {
+    const expiry = 1_760_003_600n;
+    const before = discoveredPrice(MAKER, {
+      prevPublishTime: 1_760_003_000n,
+      publishTime: 1_760_003_500n,
+    });
+    const crossing = discoveredPrice(TAKER, {
+      prevPublishTime: 1_760_003_500n,
+      publishTime: 1_760_003_600n,
+    });
+    const tooLate = discoveredPrice(WITNESS_2, {
+      prevPublishTime: 1_760_003_590n,
+      publishTime: 1_760_003_721n,
+    });
+    const expiryCriteria = {
+      mode: "ExpiryGte" as const,
+      expiry,
+      maxStaleness: 120n,
+      expectedExpo: -8,
+      maxConf: 5_00000000n,
+      targetPrice: 3_000_00000000n,
+      feedId: ETH_USD_FEED,
+    };
+    expect(
+      selectBestPythAccountForMarket([before, crossing, tooLate], expiryCriteria)?.address,
+    ).toBe(TAKER);
+
+    const observationStart = 1_760_003_000n;
+    const touchValid = discoveredPrice(MAKER, {
+      publishTime: 1_760_003_100n,
+      prevPublishTime: 1_760_003_000n,
+    });
+    const tooLow = discoveredPrice(TAKER, {
+      publishTime: 1_760_003_200n,
+      prevPublishTime: 1_760_003_100n,
+      price: 2_900_00000000n,
+    });
+    const outsideWindow = discoveredPrice(WITNESS_2, {
+      publishTime: 1_760_003_700n,
+      prevPublishTime: 1_760_003_600n,
+    });
+    const wideConf = discoveredPrice(WITNESS_3, {
+      publishTime: 1_760_003_300n,
+      prevPublishTime: 1_760_003_200n,
+      conf: 9_00000000n,
+    });
+    const touchAccounts = [touchValid, tooLow, outsideWindow, wideConf];
+    expect(
+      selectBestPythAccountForMarket(touchAccounts, {
+        mode: "TouchGte",
+        targetPrice: 3_000_00000000n,
+        maxConf: 5_00000000n,
+        observationStart,
+        expiry,
+        expectedExpo: -8,
+        feedId: ETH_USD_FEED,
+      })?.address,
+    ).toBe(MAKER);
+    // TouchLte ranks the lowest valid price first.
+    expect(
+      selectBestPythAccountForMarket(touchAccounts, {
+        mode: "TouchLte",
+        targetPrice: 3_100_00000000n,
+        maxConf: 5_00000000n,
+        observationStart,
+        expiry,
+        expectedExpo: -8,
+        feedId: ETH_USD_FEED,
+      })?.address,
+    ).toBe(TAKER);
+
+    const stale = discoveredPrice(MAKER, {
+      publishTime: 1_760_003_500n,
+      prevPublishTime: 1_760_003_400n,
+    });
+    const fresh = discoveredPrice(TAKER, {
+      publishTime: 1_760_003_650n,
+      prevPublishTime: 1_760_003_540n,
+    });
+    const fresher = discoveredPrice(WITNESS_2, {
+      publishTime: 1_760_003_690n,
+      prevPublishTime: 1_760_003_580n,
+    });
+    const creationCriteria = {
+      now: 1_760_003_700n,
+      maxStaleness: 120n,
+      expectedExpo: -8,
+      maxConf: 5_00000000n,
+      feedId: ETH_USD_FEED,
+    };
+    expect(
+      selectBestPythAccountForMarket([stale, fresh, fresher], creationCriteria)?.address,
+    ).toBe(WITNESS_2);
+    expect(
+      selectBestPythAccountForMarket([stale, fresh, fresher], {
+        ...creationCriteria,
+        purpose: "creation",
+      })?.address,
+    ).toBe(WITNESS_2);
+    expect(
+      selectBestPythAccountForMarket([stale, fresh], {
+        ...creationCriteria,
+        feedId: BTC_USD_FEED,
+      }),
+    ).toBeNull();
+    expect(() =>
+      selectBestPythAccountForMarket([crossing], { mode: "ExpiryGte", expiry }),
+    ).toThrow(/maxStaleness/);
+  });
+});
+
 describe("OpenBet custom error table", () => {
-  it("maps codes 0..=38 to their exact variant names", () => {
-    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(39);
+  it("maps codes 0..=45 to their exact variant names", () => {
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(46);
     expect(getOpenBetSolanaErrorName(0)).toBe("ZeroAddress");
     expect(getOpenBetSolanaErrorName(14)).toBe("CasStakeMismatch");
     expect(getOpenBetSolanaErrorName(19)).toBe("UnsupportedTokenProgram");
     expect(getOpenBetSolanaErrorName(24)).toBe("InvalidPda");
     expect(getOpenBetSolanaErrorName(35)).toBe("InvalidPythAccount");
     expect(getOpenBetSolanaErrorName(38)).toBe("PythPublishTimeInvalid");
-    expect(getOpenBetSolanaErrorName(39)).toBeNull();
+    expect(getOpenBetSolanaErrorName(39)).toBe("InvalidOptimisticConfig");
+    expect(getOpenBetSolanaErrorName(40)).toBe("ProposalWindowClosed");
+    expect(getOpenBetSolanaErrorName(41)).toBe("ProposalAlreadyExists");
+    expect(getOpenBetSolanaErrorName(42)).toBe("ChallengeWindowActive");
+    expect(getOpenBetSolanaErrorName(43)).toBe("SelfChallengeForbidden");
+    expect(getOpenBetSolanaErrorName(44)).toBe("OptimisticNotFinalized");
+    expect(getOpenBetSolanaErrorName(45)).toBe("OptimisticBondsUnclaimed");
+    expect(getOpenBetSolanaErrorName(46)).toBeNull();
     expect(getOpenBetSolanaErrorName(-1)).toBeNull();
+    expect(
+      decodeSolanaOpenBetError({ InstructionError: [0, { Custom: 39 }] }, enDictionary),
+    ).toContain("OptimisticBond");
   });
 
   it("does not mislabel foreign CPI custom errors as OpenBet errors", () => {
@@ -1813,6 +3273,7 @@ describe("Solana config resolvers & security classifiers", () => {
       upgradeAuthority: null,
       source: "registry",
       isCustomOverride: false,
+      legacyProgramIds: [],
     });
 
     const env = {
@@ -1843,6 +3304,7 @@ describe("Solana config resolvers & security classifiers", () => {
       upgradeAuthority: TAKER,
       source: "runtime-override",
       isCustomOverride: true,
+      legacyProgramIds: [],
     });
 
     expect(resolveSolanaDeployment("localnet", {}, {}, registry)).toEqual({
@@ -1851,6 +3313,7 @@ describe("Solana config resolvers & security classifiers", () => {
       upgradeAuthority: null,
       source: "unconfigured",
       isCustomOverride: false,
+      legacyProgramIds: [],
     });
   });
 
@@ -1885,6 +3348,78 @@ describe("Solana config resolvers & security classifiers", () => {
     expect(
       verifySolanaProgram("devnet", registryProgram, resolveSolanaDeployment("devnet")),
     ).toBe("unverified-program");
+  });
+
+  it("supports immutable legacyProgramIds coexistence across registry, override and cluster-scoped env", () => {
+    const active = envProgram;
+    const legacyA = MAKER;
+    const legacyB = TAKER;
+    const registry = {
+      devnet: {
+        programId: active,
+        legacyProgramIds: [legacyA, legacyA, "not-a-key", SYS_PROGRAM_ID, active, legacyB],
+      },
+      "mainnet-beta": { programId: active, legacyProgramIds: [legacyB] },
+    };
+
+    const resolved = resolveSolanaDeployment("devnet", {}, {}, registry);
+    expect(resolved.legacyProgramIds).toEqual([legacyA, legacyB]);
+    expect(verifySolanaProgram("devnet", active, resolved)).toBe("canonical");
+    expect(verifySolanaProgram("devnet", legacyA, resolved)).toBe("canonical");
+    expect(verifySolanaProgram("devnet", legacyB, resolved)).toBe("canonical");
+    expect(verifySolanaProgram("devnet", WITNESS_2, resolved)).toBe("unverified-program");
+    expect(isLegacySolanaProgram(legacyA, resolved)).toBe(true);
+    expect(isLegacySolanaProgram(legacyB, resolved)).toBe(true);
+    expect(isLegacySolanaProgram(active, resolved)).toBe(false);
+    expect(isLegacySolanaProgram(WITNESS_2, resolved)).toBe(false);
+    expect(isLegacySolanaProgram("not-a-key", resolved)).toBe(false);
+
+    const override = resolveSolanaDeployment(
+      "devnet",
+      { devnet: { programId: WITNESS_3, legacyProgramIds: [legacyA, WITNESS_3] } },
+      {},
+      registry,
+    );
+    expect(override.source).toBe("runtime-override");
+    expect(override.legacyProgramIds).toEqual([legacyA]);
+    expect(verifySolanaProgram("devnet", WITNESS_3, override)).toBe("custom-override");
+    expect(verifySolanaProgram("devnet", legacyA, override)).toBe("custom-override");
+    expect(isLegacySolanaProgram(legacyA, override)).toBe(true);
+    expect(isLegacySolanaProgram(WITNESS_3, override)).toBe(false);
+
+    const env = {
+      NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER: "devnet",
+      NEXT_PUBLIC_OPENBET_SOLANA_PROGRAM_ID: active,
+      NEXT_PUBLIC_OPENBET_SOLANA_LEGACY_PROGRAM_IDS: ` ${legacyA}, ${legacyB}, ${legacyA}, invalid `,
+    };
+    const envResolved = resolveSolanaDeployment("devnet", {}, env, registry);
+    expect(envResolved.source).toBe("env");
+    expect(envResolved.legacyProgramIds).toEqual([legacyA, legacyB]);
+    expect(verifySolanaProgram("devnet", legacyB, envResolved)).toBe("canonical");
+
+    // Cluster-scoped legacy env must not leak into another cluster.
+    const otherCluster = resolveSolanaDeployment("mainnet-beta", {}, env, registry);
+    expect(otherCluster.source).toBe("registry");
+    expect(otherCluster.legacyProgramIds).toEqual([legacyB]);
+
+    // Env legacy ids also complement a registry-resolved active program.
+    const envLegacyOnly = resolveSolanaDeployment(
+      "devnet",
+      {},
+      {
+        NEXT_PUBLIC_OPENBET_SOLANA_CLUSTER: "devnet",
+        NEXT_PUBLIC_OPENBET_SOLANA_LEGACY_PROGRAM_IDS: `${WITNESS_2},${WITNESS_3}`,
+      },
+      registry,
+    );
+    expect(envLegacyOnly.source).toBe("registry");
+    expect(envLegacyOnly.legacyProgramIds).toEqual([
+      legacyA,
+      legacyB,
+      WITNESS_2,
+      WITNESS_3,
+    ]);
+    expect(isLegacySolanaProgram(WITNESS_2, envLegacyOnly)).toBe(true);
   });
 
   it("classifies curated Pyth feed ids and rejects unknown or malformed ones", () => {
@@ -2687,6 +4222,310 @@ describe("SolanaRpcClient", () => {
     const { client } = mockRpc({});
     await expect(client.getGenesisHash()).rejects.toThrow(/-32601/);
     await expect(client.getAccountInfo("not-a-pubkey")).rejects.toThrow(/valid 32-byte Base58/);
+  });
+
+  it("fetches OptimisticState and OptimisticTally PDAs with owner/discriminator safety", async () => {
+    const market = deriveBetPda(PROGRAM_ID, MAKER, 7n);
+    const statePda = deriveOptimisticStatePda(PROGRAM_ID, market);
+    const state: OptimisticStateAccountData = {
+      bump: 253,
+      authBump: 254,
+      vaultBump: 255,
+      marketKind: "Core",
+      status: "Proposed",
+      proposedOutcome: 1,
+      finalOutcome: 0,
+      refundBothBonds: false,
+      proposerClaimed: false,
+      challengerClaimed: false,
+      reserved: 0,
+      market,
+      proposer: MAKER,
+      challenger: SYS_PROGRAM_ID,
+      bondAmount: 500n,
+      proposedAt: 1_000_100n,
+      challengeDeadline: 1_003_700n,
+    };
+    const stateData = encodeOptimisticStateAccount(state);
+    const stateRpc = mockRpc({
+      getAccountInfo: (params) => ({
+        context: { slot: 1 },
+        value:
+          params[0] === statePda
+            ? {
+                data: b64(stateData),
+                executable: false,
+                lamports: 1,
+                owner: PROGRAM_ID,
+                rentEpoch: 0,
+              }
+            : null,
+      }),
+    });
+    expect(await stateRpc.client.fetchOptimisticState(PROGRAM_ID, market)).toEqual(state);
+    expect(stateRpc.calls[0].params[0]).toBe(statePda);
+
+    const prefundedState = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(new Uint8Array(0)),
+          executable: false,
+          lamports: 890_880,
+          owner: SYS_PROGRAM_ID,
+          rentEpoch: 0,
+        },
+      }),
+    });
+    expect(await prefundedState.client.fetchOptimisticState(PROGRAM_ID, market)).toBeNull();
+
+    const foreignState = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(stateData),
+          executable: false,
+          lamports: 1,
+          owner: TAKER,
+          rentEpoch: 0,
+        },
+      }),
+    });
+    await expect(foreignState.client.fetchOptimisticState(PROGRAM_ID, market)).rejects.toThrow(
+      /owned by/,
+    );
+
+    const wrongDisc = new Uint8Array(stateData);
+    wrongDisc[0] = 0;
+    const badState = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(wrongDisc),
+          executable: false,
+          lamports: 1,
+          owner: PROGRAM_ID,
+          rentEpoch: 0,
+        },
+      }),
+    });
+    await expect(badState.client.fetchOptimisticState(PROGRAM_ID, market)).rejects.toThrow(
+      /discriminator/,
+    );
+
+    const tallyPda = deriveOptimisticTallyPda(PROGRAM_ID, market, 1, true);
+    const tally: OptimisticTallyAccountData = {
+      bump: 252,
+      marketKind: "Core",
+      rulingOutcome: 1,
+      refundBothBonds: true,
+      payer: MAKER,
+      market,
+      seenMask: 0b101,
+    };
+    const tallyData = encodeOptimisticTallyAccount(tally);
+    const tallyRpc = mockRpc({
+      getAccountInfo: (params) => ({
+        context: { slot: 1 },
+        value:
+          params[0] === tallyPda
+            ? {
+                data: b64(tallyData),
+                executable: false,
+                lamports: 1,
+                owner: PROGRAM_ID,
+                rentEpoch: 0,
+              }
+            : null,
+      }),
+    });
+    expect(await tallyRpc.client.fetchOptimisticTally(PROGRAM_ID, market, 1, true)).toEqual(
+      tally,
+    );
+    expect(tallyRpc.calls[0].params[0]).toBe(tallyPda);
+
+    const prefundedTally = mockRpc({
+      getAccountInfo: () => ({
+        context: { slot: 1 },
+        value: {
+          data: b64(new Uint8Array(0)),
+          executable: false,
+          lamports: 1,
+          owner: SYS_PROGRAM_ID,
+          rentEpoch: 0,
+        },
+      }),
+    });
+    expect(
+      await prefundedTally.client.fetchOptimisticTally(PROGRAM_ID, market, 1, true),
+    ).toBeNull();
+  });
+
+  it("lists wallet positions and duties with bounded memcmp filters and graceful fallback", async () => {
+    const poolPda = derivePoolPda(PROGRAM_ID, TAKER, 5n);
+    const positionPda = derivePositionPda(PROGRAM_ID, poolPda, TAKER);
+    const market = deriveBetPda(PROGRAM_ID, TAKER, 7n);
+    const positionData = encodePoolPositionAccount({
+      bump: 254,
+      claimed: false,
+      pool: poolPda,
+      bettor: TAKER,
+      totalStake: 1_000n,
+      outcomeStakes: Array.from({ length: 32 }, (_, index) => (index === 0 ? 600n : index === 1 ? 400n : 0n)),
+    });
+    const voteTallyData = encodeVoteTallyAccount({
+      bump: 255,
+      marketKind: "Core",
+      outcome: 1,
+      payer: TAKER,
+      market,
+      seenMask: 0b1,
+    });
+    const optimisticTallyData = encodeOptimisticTallyAccount({
+      bump: 252,
+      marketKind: "Pool",
+      rulingOutcome: 2,
+      refundBothBonds: true,
+      payer: TAKER,
+      market: poolPda,
+      seenMask: 0b11,
+    });
+    const optimisticStateData = encodeOptimisticStateAccount({
+      bump: 253,
+      authBump: 254,
+      vaultBump: 255,
+      marketKind: "Pool",
+      status: "Proposed",
+      proposedOutcome: 2,
+      finalOutcome: 0,
+      refundBothBonds: false,
+      proposerClaimed: false,
+      challengerClaimed: false,
+      reserved: 0,
+      market: poolPda,
+      proposer: TAKER,
+      challenger: SYS_PROGRAM_ID,
+      bondAmount: 500n,
+      proposedAt: 1_000_100n,
+      challengeDeadline: 1_003_700n,
+    });
+    const statePda = deriveOptimisticStatePda(PROGRAM_ID, poolPda);
+    const betData = encodeBetAccount({
+      bump: 251,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      finalOutcome: "Void",
+      makerClaimed: false,
+      takerClaimed: false,
+      betSeed: 7n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      maker: TAKER,
+      taker: SYS_PROGRAM_ID,
+      mint: MINT,
+      vault: deriveBetVaultPda(PROGRAM_ID, market),
+      makerStake: 10n,
+      takerStake: 20n,
+      acceptDeadline: 1_760_000_100n,
+      lockedAt: 0n,
+      expiry: 1_760_003_600n,
+      resolveDeadline: 1_760_007_200n,
+      termsHash: TERMS_HASH,
+      makerMutualOutcome: 255,
+      makerMutualDeadline: 0n,
+      takerMutualOutcome: 255,
+      takerMutualDeadline: 0n,
+      resolver: sampleResolverInline(),
+    });
+    const poolData = encodePoolAccount({
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      numOutcomes: 3,
+      activeOutcomesCount: 2,
+      finalOutcome: 0,
+      poolSeed: 5n,
+      createdSlot: 123n,
+      createdAt: 1_760_000_000n,
+      creator: TAKER,
+      mint: MINT,
+      vault: derivePoolVaultPda(PROGRAM_ID, poolPda),
+      gateSigner: SYS_PROGRAM_ID,
+      bettingCloseTime: 1_760_003_000n,
+      expiry: 1_760_003_600n,
+      resolveDeadline: 1_760_007_200n,
+      maxStakePerUser: 0n,
+      totalPool: 1_000n,
+      outcomePools: Array.from({ length: 32 }, (_, index) => (index < 2 ? 500n : 0n)),
+      termsHash: TERMS_HASH,
+      resolver: sampleResolverInline(),
+    });
+
+    const entry = (pubkey: string, data: Uint8Array) => ({
+      pubkey,
+      account: {
+        data: b64(data),
+        executable: false,
+        lamports: 1,
+        owner: PROGRAM_ID,
+        rentEpoch: 0,
+      },
+    });
+    const filterOffsets: number[] = [];
+    const { client, calls } = mockRpc({
+      getProgramAccounts: (params) => {
+        const config = params[1] as {
+          filters: Array<{ memcmp: { offset: number; bytes: string } }>;
+        };
+        const [discFilter, walletFilter] = config.filters;
+        expect(walletFilter.memcmp.bytes).toBe(TAKER);
+        const offset = walletFilter.memcmp.offset;
+        filterOffsets.push(offset);
+        if (offset === 42) return [entry(positionPda, positionData)];
+        if (offset === 11) return [entry(deriveTallyPda(PROGRAM_ID, market, 1), voteTallyData)];
+        if (offset === 12) {
+          return [entry(deriveOptimisticTallyPda(PROGRAM_ID, poolPda, 2, true), optimisticTallyData)];
+        }
+        if (offset === 51) return [entry(statePda, optimisticStateData)];
+        if (offset === 83) return [entry(statePda, optimisticStateData)];
+        if (offset === 39) {
+          if (discFilter.memcmp.bytes === encodeBase58(BET_DISCRIMINATOR)) {
+            return [entry(market, betData)];
+          }
+          return [entry(poolPda, poolData)];
+        }
+        if (offset === 71) return [entry(market, betData)];
+        return [];
+      },
+    });
+    const result = await client.listUserPositionsAndDuties(PROGRAM_ID, TAKER);
+    expect(filterOffsets).toEqual([42, 11, 12, 51, 83, 39, 71, 39]);
+    expect(calls.every((call) => call.method === "getProgramAccounts")).toBe(true);
+    expect(result.rpcLimited).toBe(false);
+    expect(result.poolPositions).toHaveLength(1);
+    expect(result.poolPositions[0].address).toBe(positionPda);
+    expect(result.voteTallies).toHaveLength(1);
+    expect(result.optimisticTallies).toHaveLength(1);
+    expect(result.optimisticTallies[0].account.refundBothBonds).toBe(true);
+    expect(result.optimisticStates).toHaveLength(1);
+    expect(result.optimisticStates[0].address).toBe(statePda);
+    expect(result.bets).toHaveLength(1);
+    expect(result.bets[0].account.maker).toBe(TAKER);
+    expect(result.pools).toHaveLength(1);
+    expect(result.pools[0].address).toBe(poolPda);
+
+    const limited = mockRpc({
+      getProgramAccounts: () => {
+        throw new Error("rate limited: -32005");
+      },
+    });
+    const limitedResult = await limited.client.listUserPositionsAndDuties(PROGRAM_ID, TAKER);
+    expect(limitedResult.rpcLimited).toBe(true);
+    expect(limitedResult.poolPositions).toHaveLength(0);
+    expect(limitedResult.bets).toHaveLength(0);
+    expect(limited.calls).toHaveLength(1);
   });
 });
 

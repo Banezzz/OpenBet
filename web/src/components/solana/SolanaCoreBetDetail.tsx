@@ -1585,7 +1585,8 @@ function SolanaCoreBetDetailContent({
                   onResolved={refreshBet}
                   cluster={market.cluster}
                 />
-              ) : (
+              ) : bet.resolver.kind === "SocialMultisigInline" ||
+                bet.resolver.kind === "SocialMultisigSet" ? (
                 <SolanaWitnessStudio
                   programId={market.program}
                   marketKind="Core"
@@ -1602,7 +1603,7 @@ function SolanaCoreBetDetailContent({
                   cluster={market.cluster}
                   marketStatus={bet.status}
                 />
-              )}
+              ) : null}
             </div>
           ) : null}
 

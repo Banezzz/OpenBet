@@ -2,7 +2,7 @@
  * Exact Borsh codecs for `solana/SPEC.md` §§2–6:
  *   - discriminator constants + account decoders/encoders
  *   - Pyth `PriceUpdateV2` Full-verification decoder + expiry/touch semantics
- *   - all 20 `OpenBetInstruction` encoders (tags 0..=19) + account-meta builders
+ *   - all 27 `OpenBetInstruction` encoders (tags 0..=26) + account-meta builders
  *   - canonical printable-UTF-8 off-chain signature envelopes + JSON tickets
  *   - tradeable Ed25519 signature sign/verify + custom error name table
  */
@@ -49,16 +49,31 @@ export const BET_DISCRIMINATOR = DISCRIMINATOR("OBBET1v1");
 export const POOL_DISCRIMINATOR = DISCRIMINATOR("OBPOOLv1");
 export const POOL_POSITION_DISCRIMINATOR = DISCRIMINATOR("OBPOS1v1");
 export const VOTE_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBTALYv1");
+export const OPTIMISTIC_STATE_DISCRIMINATOR = DISCRIMINATOR("OBOPTIv1");
+export const OPTIMISTIC_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBOTALv1");
 export const PRICE_UPDATE_V2_DISCRIMINATOR = new Uint8Array([34, 241, 35, 99, 157, 126, 244, 205]);
 
 export const PRICE_UPDATE_V2_MIN_LENGTH = 133;
 export const PYTH_RECEIVER_PROGRAM_ID = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ";
+
+export const RESOLVER_SPEC_MAX_LEN = 520;
+export const BET_ACCOUNT_FIXED_LEN = 265;
+export const POOL_ACCOUNT_FIXED_LEN = 495;
+export const BET_ACCOUNT_LEN = BET_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+export const POOL_ACCOUNT_LEN = POOL_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+export const POOL_POSITION_ACCOUNT_LEN = 338;
+export const VOTE_TALLY_ACCOUNT_LEN = 79;
+export const OPTIMISTIC_STATE_ACCOUNT_LEN = 139;
+export const OPTIMISTIC_TALLY_ACCOUNT_LEN = 80;
 
 export const BET_STATUS_CODES = { Open: 1, Locked: 2, Cancelled: 3, Resolved: 4 } as const;
 export type BetStatus = keyof typeof BET_STATUS_CODES;
 
 export const POOL_STATUS_CODES = { Open: 1, Resolved: 2 } as const;
 export type PoolStatus = keyof typeof POOL_STATUS_CODES;
+
+export const OPTIMISTIC_STATUS_CODES = { Proposed: 1, Challenged: 2, Arbitrated: 3 } as const;
+export type OptimisticStatus = keyof typeof OPTIMISTIC_STATUS_CODES;
 
 export const BET_OUTCOME_CODES = { Void: 0, MakerWins: 1, TakerWins: 2 } as const;
 export type BetOutcome = keyof typeof BET_OUTCOME_CODES;
@@ -77,9 +92,13 @@ export type PriceMode = keyof typeof PRICE_MODE_CODES;
 export const MUTUAL_OUTCOME_NONE = 255;
 export const MAX_OUTCOMES = 32;
 export const MAX_INLINE_WITNESSES = 16;
+export const MAX_INLINE_ARBITERS = 12;
 export const MAX_WITNESS_SET_SIZE = 32;
+export const MIN_OPTIMISTIC_CHALLENGE_WINDOW = 3_600n;
+export const MIN_OPTIMISTIC_SETTLEMENT_BUFFER = 3_600n;
+const MAX_U64 = (1n << 64n) - 1n;
 
-/** `OpenBetSolanaError::ProgramError::Custom(code)` names, indexed by code 0..=38. */
+/** `OpenBetSolanaError::ProgramError::Custom(code)` names, indexed by code 0..=45. */
 export const OPENBET_SOLANA_ERROR_NAMES = [
   "ZeroAddress",
   "ZeroAmount",
@@ -120,6 +139,13 @@ export const OPENBET_SOLANA_ERROR_NAMES = [
   "ExpiryNotReached",
   "TouchChallengeWindowActive",
   "PythPublishTimeInvalid",
+  "InvalidOptimisticConfig",
+  "ProposalWindowClosed",
+  "ProposalAlreadyExists",
+  "ChallengeWindowActive",
+  "SelfChallengeForbidden",
+  "OptimisticNotFinalized",
+  "OptimisticBondsUnclaimed",
 ] as const;
 
 export type OpenBetSolanaErrorName = (typeof OPENBET_SOLANA_ERROR_NAMES)[number];
@@ -151,6 +177,13 @@ export const OPENBET_INSTRUCTION_CODES = {
   ClaimPool: 17,
   CloseClaimedPosition: 18,
   CloseVoteTally: 19,
+  ProposeOptimisticOutcome: 20,
+  ChallengeOptimisticOutcome: 21,
+  RecordArbitrateVotes: 22,
+  ArbitrateOptimisticOutcome: 23,
+  ClaimOptimisticBond: 24,
+  CloseOptimisticState: 25,
+  CloseOptimisticTally: 26,
 } as const;
 export type OpenBetInstructionName = keyof typeof OPENBET_INSTRUCTION_CODES;
 
@@ -272,6 +305,110 @@ function requireUniqueWitnesses(
   return normalized;
 }
 
+interface ValidatedOptimisticConfig {
+  readonly bondAmount: bigint;
+  readonly challengeWindow: bigint;
+  readonly settlementBuffer: bigint;
+  readonly inlineArbiters: readonly string[] | null;
+  readonly witnessSet: string | null;
+  readonly witnessCount: number;
+  readonly arbiterThreshold: number;
+}
+
+function validateOptimisticConfig(
+  config: OptimisticConfig,
+  label = "OptimisticBond.config",
+): ValidatedOptimisticConfig {
+  if (typeof config !== "object" || config === null) {
+    throw new SolanaCodecError(`${label} must be an object`);
+  }
+  const bondAmount = requireU64(config.bondAmount, `${label}.bondAmount`);
+  if (bondAmount <= 0n || bondAmount > MAX_U64 / 2n) {
+    throw new SolanaCodecError(
+      `${label}.bondAmount must be in 1..=${MAX_U64 / 2n}, got ${bondAmount}`,
+    );
+  }
+  const challengeWindow = requireU64FittingI64(config.challengeWindow, `${label}.challengeWindow`);
+  if (challengeWindow < MIN_OPTIMISTIC_CHALLENGE_WINDOW) {
+    throw new SolanaCodecError(
+      `${label}.challengeWindow must be >= ${MIN_OPTIMISTIC_CHALLENGE_WINDOW} seconds, got ${challengeWindow}`,
+    );
+  }
+  const settlementBuffer = requireU64FittingI64(
+    config.settlementBuffer,
+    `${label}.settlementBuffer`,
+  );
+  if (settlementBuffer < MIN_OPTIMISTIC_SETTLEMENT_BUFFER) {
+    throw new SolanaCodecError(
+      `${label}.settlementBuffer must be >= ${MIN_OPTIMISTIC_SETTLEMENT_BUFFER} seconds, got ${settlementBuffer}`,
+    );
+  }
+
+  const spec = config.arbiters;
+  if (typeof spec !== "object" || spec === null) {
+    throw new SolanaCodecError(`${label}.arbiters must be an OptimisticArbiterSpec`);
+  }
+  let inlineArbiters: string[] | null = null;
+  let witnessSet: string | null = null;
+  let witnessCount = 0;
+  let arbiterCount: number;
+  if (spec.kind === "Inline") {
+    inlineArbiters = requireUniqueWitnesses(
+      spec.arbiters,
+      `${label}.arbiters`,
+      1,
+      MAX_INLINE_ARBITERS,
+    );
+    arbiterCount = inlineArbiters.length;
+  } else if (spec.kind === "Set") {
+    witnessSet = requireNonDefaultPubkey(spec.witnessSet, `${label}.arbiters.witnessSet`);
+    witnessCount = requireU8(spec.witnessCount, `${label}.arbiters.witnessCount`);
+    if (witnessCount < 1 || witnessCount > MAX_WITNESS_SET_SIZE) {
+      throw new SolanaCodecError(
+        `${label}.arbiters.witnessCount must be in 1..=${MAX_WITNESS_SET_SIZE}, got ${witnessCount}`,
+      );
+    }
+    arbiterCount = witnessCount;
+  } else {
+    throw new SolanaCodecError(
+      `Unknown OptimisticArbiterSpec variant: ${JSON.stringify(spec)}`,
+    );
+  }
+
+  const arbiterThreshold = requireU8(config.arbiterThreshold, `${label}.arbiterThreshold`);
+  if (arbiterThreshold < 1 || arbiterThreshold > arbiterCount) {
+    throw new SolanaCodecError(
+      `${label}.arbiterThreshold must be in 1..=${arbiterCount}, got ${arbiterThreshold}`,
+    );
+  }
+  return {
+    bondAmount,
+    challengeWindow,
+    settlementBuffer,
+    inlineArbiters,
+    witnessSet,
+    witnessCount,
+    arbiterThreshold,
+  };
+}
+
+function validateOptimisticDeadlineFit(
+  config: OptimisticConfig,
+  expiry: bigint,
+  resolveDeadline: bigint,
+  label: string,
+): void {
+  const validated = validateOptimisticConfig(config, `${label}.resolver.config`);
+  if (
+    expiry + validated.challengeWindow + validated.settlementBuffer >
+    resolveDeadline
+  ) {
+    throw new SolanaCodecError(
+      `${label}: expiry + challengeWindow + settlementBuffer exceeds resolveDeadline`,
+    );
+  }
+}
+
 /* -------------------------------------------------------------------------- */
 /* ResolverSpec                                                               */
 /* -------------------------------------------------------------------------- */
@@ -302,10 +439,25 @@ export interface PythConfig {
   readonly touchChallengeWindow: bigint;
 }
 
+export type OptimisticArbiterSpec =
+  | { readonly kind: "Inline"; readonly arbiters: readonly string[] }
+  | { readonly kind: "Set"; readonly witnessSet: string; readonly witnessCount: number };
+
+export interface OptimisticConfig {
+  readonly bondAmount: bigint;
+  readonly challengeWindow: bigint;
+  readonly settlementBuffer: bigint;
+  readonly arbiters: OptimisticArbiterSpec;
+  readonly arbiterThreshold: number;
+  readonly allowEarlyPropose: boolean;
+  readonly forbidStakedArbiter: boolean;
+}
+
 export type ResolverSpec =
   | { readonly kind: "SocialMultisigInline"; readonly config: MultisigInlineConfig }
   | { readonly kind: "SocialMultisigSet"; readonly config: MultisigSetConfig }
-  | { readonly kind: "PythPrice"; readonly config: PythConfig };
+  | { readonly kind: "PythPrice"; readonly config: PythConfig }
+  | { readonly kind: "OptimisticBond"; readonly config: OptimisticConfig };
 
 /* -------------------------------------------------------------------------- */
 /* Borsh reader / writer                                                      */
@@ -381,6 +533,23 @@ class BorshWriter {
     return this.u8(1).u64(value, label);
   }
 
+  optimisticConfig(config: OptimisticConfig, label = "OptimisticBond.config"): this {
+    const validated = validateOptimisticConfig(config, label);
+    this.u64(validated.bondAmount, `${label}.bondAmount`);
+    this.u64(validated.challengeWindow, `${label}.challengeWindow`);
+    this.u64(validated.settlementBuffer, `${label}.settlementBuffer`);
+    if (validated.inlineArbiters !== null) {
+      this.u8(0).pubkeyVec(validated.inlineArbiters, `${label}.arbiters`);
+    } else {
+      this.u8(1);
+      this.pubkey(validated.witnessSet as string, `${label}.arbiters.witnessSet`);
+      this.u8(validated.witnessCount);
+    }
+    this.u8(validated.arbiterThreshold);
+    this.bool(config.allowEarlyPropose).bool(config.forbidStakedArbiter);
+    return this;
+  }
+
   resolver(spec: ResolverSpec): this {
     switch (spec.kind) {
       case "SocialMultisigInline": {
@@ -438,6 +607,10 @@ class BorshWriter {
         this.u8(mode);
         this.u64(maxStaleness, "PythPrice.maxStaleness");
         this.u64(touchChallengeWindow, "PythPrice.touchChallengeWindow");
+        return this;
+      }
+      case "OptimisticBond": {
+        this.u8(3).optimisticConfig(spec.config, "OptimisticBond.config");
         return this;
       }
       default: {
@@ -594,6 +767,40 @@ class BorshReader {
           mode,
           maxStaleness,
           touchChallengeWindow,
+        },
+      };
+    }
+    if (variant === 3) {
+      const bondAmount = this.u64("OptimisticBond.bond_amount");
+      const challengeWindow = this.u64("OptimisticBond.challenge_window");
+      const settlementBuffer = this.u64("OptimisticBond.settlement_buffer");
+      const arbiterVariant = this.u8("OptimisticArbiterSpec.variant");
+      let arbiters: OptimisticArbiterSpec;
+      if (arbiterVariant === 0) {
+        arbiters = {
+          kind: "Inline",
+          arbiters: this.pubkeyVec("OptimisticArbiterSpec.Inline", MAX_INLINE_ARBITERS),
+        };
+      } else if (arbiterVariant === 1) {
+        const witnessSet = this.pubkey("OptimisticArbiterSpec.Set.witness_set");
+        const witnessCount = this.u8("OptimisticArbiterSpec.Set.witness_count");
+        arbiters = { kind: "Set", witnessSet, witnessCount };
+      } else {
+        throw new SolanaCodecError(`Unknown OptimisticArbiterSpec variant: ${arbiterVariant}`);
+      }
+      const arbiterThreshold = this.u8("OptimisticBond.arbiter_threshold");
+      const allowEarlyPropose = this.bool("OptimisticBond.allow_early_propose");
+      const forbidStakedArbiter = this.bool("OptimisticBond.forbid_staked_arbiter");
+      return {
+        kind: "OptimisticBond",
+        config: {
+          bondAmount,
+          challengeWindow,
+          settlementBuffer,
+          arbiters,
+          arbiterThreshold,
+          allowEarlyPropose,
+          forbidStakedArbiter,
         },
       };
     }
@@ -1004,6 +1211,163 @@ export function decodeVoteTallyAccount(data: Uint8Array): VoteTallyAccountData {
   return { bump, marketKind, outcome, payer, market, seenMask };
 }
 
+export function encodeOptimisticConfig(config: OptimisticConfig): Uint8Array {
+  return new BorshWriter().optimisticConfig(config, "OptimisticConfig").toBytes();
+}
+
+export interface OptimisticStateAccountData {
+  readonly bump: number;
+  readonly authBump: number;
+  readonly vaultBump: number;
+  readonly marketKind: MarketKind;
+  readonly status: OptimisticStatus;
+  readonly proposedOutcome: number;
+  readonly finalOutcome: number;
+  readonly refundBothBonds: boolean;
+  readonly proposerClaimed: boolean;
+  readonly challengerClaimed: boolean;
+  readonly reserved: number;
+  readonly market: string;
+  readonly proposer: string;
+  readonly challenger: string;
+  readonly bondAmount: bigint;
+  readonly proposedAt: bigint;
+  readonly challengeDeadline: bigint;
+}
+
+export function encodeOptimisticStateAccount(account: OptimisticStateAccountData): Uint8Array {
+  const kindCode = MARKET_KIND_CODES[account.marketKind];
+  if (kindCode === undefined) {
+    throw new SolanaCodecError(`Unknown MarketKind: ${String(account.marketKind)}`);
+  }
+  const statusCode = OPTIMISTIC_STATUS_CODES[account.status];
+  if (statusCode === undefined) {
+    throw new SolanaCodecError(`Unknown OptimisticStatus: ${String(account.status)}`);
+  }
+  return new BorshWriter()
+    .raw(OPTIMISTIC_STATE_DISCRIMINATOR)
+    .u8(account.bump)
+    .u8(account.authBump)
+    .u8(account.vaultBump)
+    .u8(kindCode)
+    .u8(statusCode)
+    .u8(requireOutcome(account.proposedOutcome, "OptimisticStateAccount.proposedOutcome", 255))
+    .u8(requireOutcome(account.finalOutcome, "OptimisticStateAccount.finalOutcome", 255))
+    .bool(account.refundBothBonds)
+    .bool(account.proposerClaimed)
+    .bool(account.challengerClaimed)
+    .u8(requireU8(account.reserved, "OptimisticStateAccount.reserved"))
+    .pubkey(account.market, "OptimisticStateAccount.market")
+    .pubkey(account.proposer, "OptimisticStateAccount.proposer")
+    .pubkey(account.challenger, "OptimisticStateAccount.challenger")
+    .u64(account.bondAmount, "OptimisticStateAccount.bondAmount")
+    .i64(account.proposedAt, "OptimisticStateAccount.proposedAt")
+    .i64(account.challengeDeadline, "OptimisticStateAccount.challengeDeadline")
+    .toBytes();
+}
+
+export function decodeOptimisticStateAccount(data: Uint8Array): OptimisticStateAccountData {
+  expectDiscriminator(data, OPTIMISTIC_STATE_DISCRIMINATOR, "OptimisticStateAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OptimisticStateAccount.discriminator");
+  const bump = reader.u8("OptimisticStateAccount.bump");
+  const authBump = reader.u8("OptimisticStateAccount.auth_bump");
+  const vaultBump = reader.u8("OptimisticStateAccount.vault_bump");
+  const kindCode = reader.u8("OptimisticStateAccount.market_kind");
+  const statusCode = reader.u8("OptimisticStateAccount.status");
+  const proposedOutcome = reader.u8("OptimisticStateAccount.proposed_outcome");
+  const finalOutcome = reader.u8("OptimisticStateAccount.final_outcome");
+  const refundBothBonds = reader.bool("OptimisticStateAccount.refund_both_bonds");
+  const proposerClaimed = reader.bool("OptimisticStateAccount.proposer_claimed");
+  const challengerClaimed = reader.bool("OptimisticStateAccount.challenger_claimed");
+  const reserved = reader.u8("OptimisticStateAccount.reserved");
+  const market = reader.pubkey("OptimisticStateAccount.market");
+  const proposer = reader.pubkey("OptimisticStateAccount.proposer");
+  const challenger = reader.pubkey("OptimisticStateAccount.challenger");
+  const bondAmount = reader.u64("OptimisticStateAccount.bond_amount");
+  const proposedAt = reader.i64("OptimisticStateAccount.proposed_at");
+  const challengeDeadline = reader.i64("OptimisticStateAccount.challenge_deadline");
+
+  const marketKind = (Object.keys(MARKET_KIND_CODES) as MarketKind[]).find(
+    (key) => MARKET_KIND_CODES[key] === kindCode,
+  );
+  if (marketKind === undefined) {
+    throw new SolanaCodecError(`Unknown MarketKind code: ${kindCode}`);
+  }
+  const status = (Object.keys(OPTIMISTIC_STATUS_CODES) as OptimisticStatus[]).find(
+    (key) => OPTIMISTIC_STATUS_CODES[key] === statusCode,
+  );
+  if (status === undefined) {
+    throw new SolanaCodecError(`Unknown OptimisticStatus code: ${statusCode}`);
+  }
+  return {
+    bump,
+    authBump,
+    vaultBump,
+    marketKind,
+    status,
+    proposedOutcome,
+    finalOutcome,
+    refundBothBonds,
+    proposerClaimed,
+    challengerClaimed,
+    reserved,
+    market,
+    proposer,
+    challenger,
+    bondAmount,
+    proposedAt,
+    challengeDeadline,
+  };
+}
+
+export interface OptimisticTallyAccountData {
+  readonly bump: number;
+  readonly marketKind: MarketKind;
+  readonly rulingOutcome: number;
+  readonly refundBothBonds: boolean;
+  readonly payer: string;
+  readonly market: string;
+  readonly seenMask: number;
+}
+
+export function encodeOptimisticTallyAccount(account: OptimisticTallyAccountData): Uint8Array {
+  const kindCode = MARKET_KIND_CODES[account.marketKind];
+  if (kindCode === undefined) {
+    throw new SolanaCodecError(`Unknown MarketKind: ${String(account.marketKind)}`);
+  }
+  return new BorshWriter()
+    .raw(OPTIMISTIC_TALLY_DISCRIMINATOR)
+    .u8(account.bump)
+    .u8(kindCode)
+    .u8(requireOutcome(account.rulingOutcome, "OptimisticTallyAccount.rulingOutcome", 255))
+    .bool(account.refundBothBonds)
+    .pubkey(account.payer, "OptimisticTallyAccount.payer")
+    .pubkey(account.market, "OptimisticTallyAccount.market")
+    .u32(requireU32(account.seenMask, "OptimisticTallyAccount.seenMask"))
+    .toBytes();
+}
+
+export function decodeOptimisticTallyAccount(data: Uint8Array): OptimisticTallyAccountData {
+  expectDiscriminator(data, OPTIMISTIC_TALLY_DISCRIMINATOR, "OptimisticTallyAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OptimisticTallyAccount.discriminator");
+  const bump = reader.u8("OptimisticTallyAccount.bump");
+  const kindCode = reader.u8("OptimisticTallyAccount.market_kind");
+  const rulingOutcome = reader.u8("OptimisticTallyAccount.ruling_outcome");
+  const refundBothBonds = reader.bool("OptimisticTallyAccount.refund_both_bonds");
+  const payer = reader.pubkey("OptimisticTallyAccount.payer");
+  const market = reader.pubkey("OptimisticTallyAccount.market");
+  const seenMask = reader.u32("OptimisticTallyAccount.seen_mask");
+  const marketKind = (Object.keys(MARKET_KIND_CODES) as MarketKind[]).find(
+    (key) => MARKET_KIND_CODES[key] === kindCode,
+  );
+  if (marketKind === undefined) {
+    throw new SolanaCodecError(`Unknown MarketKind code: ${kindCode}`);
+  }
+  return { bump, marketKind, rulingOutcome, refundBothBonds, payer, market, seenMask };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Pyth PriceUpdateV2 (SPEC §4)                                               */
 /* -------------------------------------------------------------------------- */
@@ -1183,7 +1547,34 @@ export type OpenBetInstruction =
   | { readonly name: "TriggerTimeoutVoidPool" }
   | { readonly name: "ClaimPool" }
   | { readonly name: "CloseClaimedPosition" }
-  | { readonly name: "CloseVoteTally" };
+  | { readonly name: "CloseVoteTally" }
+  | {
+      readonly name: "ProposeOptimisticOutcome";
+      readonly marketKind: MarketKind;
+      readonly outcome: number;
+    }
+  | { readonly name: "ChallengeOptimisticOutcome"; readonly marketKind: MarketKind }
+  | {
+      readonly name: "RecordArbitrateVotes";
+      readonly marketKind: MarketKind;
+      readonly rulingOutcome: number;
+      readonly refundBothBonds: boolean;
+      readonly ed25519IxIndex: number | null;
+    }
+  | {
+      readonly name: "ArbitrateOptimisticOutcome";
+      readonly marketKind: MarketKind;
+      readonly rulingOutcome: number;
+      readonly refundBothBonds: boolean;
+    }
+  | { readonly name: "ClaimOptimisticBond"; readonly marketKind: MarketKind }
+  | { readonly name: "CloseOptimisticState"; readonly marketKind: MarketKind }
+  | {
+      readonly name: "CloseOptimisticTally";
+      readonly marketKind: MarketKind;
+      readonly rulingOutcome: number;
+      readonly refundBothBonds: boolean;
+    };
 
 /** Borsh-serializes any `OpenBetInstruction` variant (tag byte + payload). */
 export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8Array {
@@ -1217,6 +1608,14 @@ export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8
     case "FreezeWitnessSet":
       return writer.u8(OPENBET_INSTRUCTION_CODES.FreezeWitnessSet).toBytes();
     case "CreateBet": {
+      if (instruction.resolver.kind === "OptimisticBond") {
+        validateOptimisticDeadlineFit(
+          instruction.resolver.config,
+          requireI64(instruction.expiry, "expiry"),
+          requireI64(instruction.resolveDeadline, "resolveDeadline"),
+          "CreateBet",
+        );
+      }
       return writer
         .u8(OPENBET_INSTRUCTION_CODES.CreateBet)
         .u64(instruction.betSeed, "betSeed")
@@ -1269,6 +1668,14 @@ export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8
     case "ClaimBet":
       return writer.u8(OPENBET_INSTRUCTION_CODES.ClaimBet).toBytes();
     case "CreatePool": {
+      if (instruction.resolver.kind === "OptimisticBond") {
+        validateOptimisticDeadlineFit(
+          instruction.resolver.config,
+          requireI64(instruction.expiry, "expiry"),
+          requireI64(instruction.resolveDeadline, "resolveDeadline"),
+          "CreatePool",
+        );
+      }
       return writer
         .u8(OPENBET_INSTRUCTION_CODES.CreatePool)
         .u64(instruction.poolSeed, "poolSeed")
@@ -1307,11 +1714,73 @@ export function encodeOpenBetInstruction(instruction: OpenBetInstruction): Uint8
       return writer.u8(OPENBET_INSTRUCTION_CODES.CloseClaimedPosition).toBytes();
     case "CloseVoteTally":
       return writer.u8(OPENBET_INSTRUCTION_CODES.CloseVoteTally).toBytes();
+    case "ProposeOptimisticOutcome": {
+      const kindCode = marketKindCode(instruction.marketKind);
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ProposeOptimisticOutcome)
+        .u8(kindCode)
+        .u8(requireOutcome(instruction.outcome, "ProposeOptimisticOutcome.outcome", 255))
+        .toBytes();
+    }
+    case "ChallengeOptimisticOutcome":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ChallengeOptimisticOutcome)
+        .u8(marketKindCode(instruction.marketKind))
+        .toBytes();
+    case "RecordArbitrateVotes": {
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.RecordArbitrateVotes)
+        .u8(marketKindCode(instruction.marketKind))
+        .u8(requireOutcome(instruction.rulingOutcome, "RecordArbitrateVotes.rulingOutcome", 255))
+        .bool(instruction.refundBothBonds)
+        .optionU8(instruction.ed25519IxIndex, "RecordArbitrateVotes.ed25519IxIndex")
+        .toBytes();
+    }
+    case "ArbitrateOptimisticOutcome": {
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ArbitrateOptimisticOutcome)
+        .u8(marketKindCode(instruction.marketKind))
+        .u8(
+          requireOutcome(
+            instruction.rulingOutcome,
+            "ArbitrateOptimisticOutcome.rulingOutcome",
+            255,
+          ),
+        )
+        .bool(instruction.refundBothBonds)
+        .toBytes();
+    }
+    case "ClaimOptimisticBond":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ClaimOptimisticBond)
+        .u8(marketKindCode(instruction.marketKind))
+        .toBytes();
+    case "CloseOptimisticState":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.CloseOptimisticState)
+        .u8(marketKindCode(instruction.marketKind))
+        .toBytes();
+    case "CloseOptimisticTally": {
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.CloseOptimisticTally)
+        .u8(marketKindCode(instruction.marketKind))
+        .u8(requireOutcome(instruction.rulingOutcome, "CloseOptimisticTally.rulingOutcome", 255))
+        .bool(instruction.refundBothBonds)
+        .toBytes();
+    }
     default: {
       const exhaustive: never = instruction;
       throw new SolanaCodecError(`Unknown OpenBetInstruction: ${JSON.stringify(exhaustive)}`);
     }
   }
+}
+
+function marketKindCode(marketKind: MarketKind): number {
+  const kindCode = MARKET_KIND_CODES[marketKind];
+  if (kindCode === undefined) {
+    throw new SolanaCodecError(`Unknown marketKind: ${String(marketKind)}`);
+  }
+  return kindCode;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1840,6 +2309,261 @@ export function buildCloseVoteTallyInstruction(params: {
   };
 }
 
+export function buildProposeOptimisticOutcomeInstruction(params: {
+  programId: string;
+  proposer: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticAuthPda: string;
+  optimisticVaultPda: string;
+  mint: string;
+  proposerTokenAccount: string;
+  tokenProgram?: string;
+  systemProgram?: string;
+  rentSysvar?: string;
+  args: { marketKind: MarketKind; outcome: number };
+}): SolanaInstruction {
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(params.proposer, { isSigner: true, isWritable: true }),
+      solanaAccount(params.marketPda),
+      solanaAccount(params.optimisticStatePda, { isWritable: true }),
+      solanaAccount(params.optimisticAuthPda),
+      solanaAccount(params.optimisticVaultPda, { isWritable: true }),
+      solanaAccount(params.mint),
+      solanaAccount(params.proposerTokenAccount, { isWritable: true }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+      solanaAccount(params.systemProgram ?? SYS_PROGRAM_ID),
+      solanaAccount(params.rentSysvar ?? SYSVAR_RENT_ID),
+    ],
+    data: encodeOpenBetInstruction({
+      name: "ProposeOptimisticOutcome",
+      marketKind: params.args.marketKind,
+      outcome: params.args.outcome,
+    }),
+  };
+}
+
+export function buildChallengeOptimisticOutcomeInstruction(params: {
+  programId: string;
+  challenger: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticVaultPda: string;
+  mint: string;
+  challengerTokenAccount: string;
+  tokenProgram?: string;
+  args: { marketKind: MarketKind };
+}): SolanaInstruction {
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(params.challenger, { isSigner: true, isWritable: true }),
+      solanaAccount(params.marketPda),
+      solanaAccount(params.optimisticStatePda, { isWritable: true }),
+      solanaAccount(params.optimisticVaultPda, { isWritable: true }),
+      solanaAccount(params.mint),
+      solanaAccount(params.challengerTokenAccount, { isWritable: true }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeOpenBetInstruction({
+      name: "ChallengeOptimisticOutcome",
+      marketKind: params.args.marketKind,
+    }),
+  };
+}
+
+export function buildRecordArbitrateVotesInstruction(params: {
+  programId: string;
+  payer: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticTallyPda: string;
+  systemProgram?: string;
+  witnessSetAccount?: string;
+  instructionsSysvar?: string;
+  directArbiterSigners?: readonly string[];
+  positionProofAccounts?: readonly string[];
+  args: {
+    marketKind: MarketKind;
+    rulingOutcome: number;
+    refundBothBonds: boolean;
+    ed25519IxIndex: number | null;
+  };
+}): SolanaInstruction {
+  const keys = [
+    solanaAccount(params.payer, { isSigner: true, isWritable: true }),
+    solanaAccount(params.marketPda),
+    solanaAccount(params.optimisticStatePda),
+    solanaAccount(params.optimisticTallyPda, { isWritable: true }),
+    solanaAccount(params.systemProgram ?? SYS_PROGRAM_ID),
+  ];
+  if (params.witnessSetAccount !== undefined) {
+    keys.push(solanaAccount(params.witnessSetAccount));
+  }
+  if (params.args.ed25519IxIndex !== null || params.instructionsSysvar !== undefined) {
+    keys.push(solanaAccount(params.instructionsSysvar ?? SYSVAR_INSTRUCTIONS_ID));
+  }
+  for (const signer of params.directArbiterSigners ?? []) {
+    keys.push(solanaAccount(signer, { isSigner: true }));
+  }
+  for (const proof of params.positionProofAccounts ?? []) {
+    keys.push(solanaAccount(proof));
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({
+      name: "RecordArbitrateVotes",
+      marketKind: params.args.marketKind,
+      rulingOutcome: params.args.rulingOutcome,
+      refundBothBonds: params.args.refundBothBonds,
+      ed25519IxIndex: params.args.ed25519IxIndex,
+    }),
+  };
+}
+
+export function buildArbitrateOptimisticOutcomeInstruction(params: {
+  programId: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticTallyPda: string;
+  args: { marketKind: MarketKind; rulingOutcome: number; refundBothBonds: boolean };
+}): SolanaInstruction {
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(params.marketPda),
+      solanaAccount(params.optimisticStatePda, { isWritable: true }),
+      solanaAccount(params.optimisticTallyPda),
+    ],
+    data: encodeOpenBetInstruction({
+      name: "ArbitrateOptimisticOutcome",
+      marketKind: params.args.marketKind,
+      rulingOutcome: params.args.rulingOutcome,
+      refundBothBonds: params.args.refundBothBonds,
+    }),
+  };
+}
+
+export function buildClaimOptimisticBondInstruction(params: {
+  programId: string;
+  claimant: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticAuthPda: string;
+  optimisticVaultPda: string;
+  mint: string;
+  recipientTokenAccount: string;
+  tokenProgram?: string;
+  args: { marketKind: MarketKind };
+}): SolanaInstruction {
+  requireRecipientNotVault(params.recipientTokenAccount, params.optimisticVaultPda);
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(params.claimant, { isSigner: true }),
+      solanaAccount(params.marketPda),
+      solanaAccount(params.optimisticStatePda, { isWritable: true }),
+      solanaAccount(params.optimisticAuthPda),
+      solanaAccount(params.optimisticVaultPda, { isWritable: true }),
+      solanaAccount(params.mint),
+      solanaAccount(params.recipientTokenAccount, { isWritable: true }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeOpenBetInstruction({
+      name: "ClaimOptimisticBond",
+      marketKind: params.args.marketKind,
+    }),
+  };
+}
+
+export function buildCloseOptimisticStateInstruction(params: {
+  programId: string;
+  proposer: string;
+  marketPda: string;
+  optimisticStatePda: string;
+  optimisticAuthPda: string;
+  optimisticVaultPda: string;
+  mint: string;
+  dustRecipientTokenAccount: string;
+  destinationLamports: string;
+  tokenProgram?: string;
+  args: { marketKind: MarketKind };
+}): SolanaInstruction {
+  const vault = requirePubkey(params.optimisticVaultPda, "optimisticVaultPda");
+  const state = requirePubkey(params.optimisticStatePda, "optimisticStatePda");
+  if (requirePubkey(params.dustRecipientTokenAccount, "dustRecipientTokenAccount") === vault) {
+    throw new SolanaCodecError(
+      "dustRecipientTokenAccount must not equal optimisticVaultPda (self-vault dust payout)",
+    );
+  }
+  const destination = requirePubkey(params.destinationLamports, "destinationLamports");
+  if (destination === vault || destination === state) {
+    throw new SolanaCodecError(
+      "destinationLamports must not equal optimisticVaultPda or optimisticStatePda",
+    );
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      solanaAccount(params.proposer, { isSigner: true }),
+      solanaAccount(params.marketPda),
+      solanaAccount(params.optimisticStatePda, { isWritable: true }),
+      solanaAccount(params.optimisticAuthPda),
+      solanaAccount(params.optimisticVaultPda, { isWritable: true }),
+      solanaAccount(params.mint),
+      solanaAccount(params.dustRecipientTokenAccount, { isWritable: true }),
+      solanaAccount(params.destinationLamports, { isWritable: true }),
+      solanaAccount(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeOpenBetInstruction({
+      name: "CloseOptimisticState",
+      marketKind: params.args.marketKind,
+    }),
+  };
+}
+
+export function buildCloseOptimisticTallyInstruction(params: {
+  programId: string;
+  payer: string;
+  marketPda: string;
+  optimisticTallyPda: string;
+  optimisticStatePda?: string;
+  destinationLamports: string;
+  args: { marketKind: MarketKind; rulingOutcome: number; refundBothBonds: boolean };
+}): SolanaInstruction {
+  const tally = requirePubkey(params.optimisticTallyPda, "optimisticTallyPda");
+  const hasState = params.optimisticStatePda !== undefined;
+  if (hasState && requirePubkey(params.optimisticStatePda, "optimisticStatePda") === tally) {
+    throw new SolanaCodecError(
+      "optimisticStatePda must not equal optimisticTallyPda (ambiguous CloseOptimisticTally account layout)",
+    );
+  }
+  const keys = [
+    solanaAccount(params.payer, { isSigner: true }),
+    solanaAccount(params.marketPda),
+  ];
+  if (hasState) {
+    keys.push(solanaAccount(params.optimisticStatePda as string));
+  }
+  keys.push(
+    solanaAccount(params.optimisticTallyPda, { isWritable: true }),
+    solanaAccount(params.destinationLamports, { isWritable: true }),
+  );
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({
+      name: "CloseOptimisticTally",
+      marketKind: params.args.marketKind,
+      rulingOutcome: params.args.rulingOutcome,
+      refundBothBonds: params.args.refundBothBonds,
+    }),
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Canonical printable UTF-8 messages (SPEC §3)                               */
 /* -------------------------------------------------------------------------- */
@@ -2010,6 +2734,94 @@ export function parseSolanaWitnessVoteMessage(message: string): SolanaWitnessVot
     marketPda: requireNonDefaultPubkey(field(3, "market: "), "WitnessVote.market"),
     createdSlot: requireU64(parseDecimal(field(4, "slot: "), "WitnessVote.slot", false), "WitnessVote.slot"),
     outcome: parseOutcomeField(field(5, "outcome: "), "WitnessVote.outcome", 255),
+  };
+}
+
+export type SolanaArbitrateKind = "core" | "pool";
+export type SolanaArbitrateKindInput = SolanaArbitrateKind | MarketKind | 1 | 2;
+
+export interface SolanaArbitrateVoteMessage {
+  readonly programId: string;
+  readonly marketKind?: SolanaArbitrateKindInput;
+  readonly kind?: SolanaArbitrateKindInput;
+  readonly marketPda: string;
+  readonly createdSlot: bigint;
+  readonly rulingOutcome: number;
+  readonly refundBothBonds: boolean;
+}
+
+export interface ParsedSolanaArbitrateVoteMessage {
+  readonly programId: string;
+  readonly marketKind: SolanaArbitrateKind;
+  readonly marketPda: string;
+  readonly createdSlot: bigint;
+  readonly rulingOutcome: number;
+  readonly refundBothBonds: boolean;
+}
+
+function normalizeArbitrateKind(value: SolanaArbitrateKindInput | undefined): SolanaArbitrateKind {
+  if (value === "core" || value === "Core" || value === 1) return "core";
+  if (value === "pool" || value === "Pool" || value === 2) return "pool";
+  throw new SolanaCodecError(
+    `ArbitrateVote.marketKind must be "core"/"pool", "Core"/"Pool", 1 or 2, got: ${String(value)}`,
+  );
+}
+
+/** Formats the exact 7-line `ArbitrateVote` envelope bound to `refund_both_bonds`. */
+export function formatSolanaArbitrateVoteMessage(message: SolanaArbitrateVoteMessage): string {
+  const kind = normalizeArbitrateKind(message.marketKind ?? message.kind);
+  const programId = requireNonDefaultPubkey(message.programId, "ArbitrateVote.program");
+  const marketPda = requireNonDefaultPubkey(message.marketPda, "ArbitrateVote.market");
+  const createdSlot = requireU64(message.createdSlot, "ArbitrateVote.slot");
+  const rulingOutcome = requireOutcome(message.rulingOutcome, "ArbitrateVote.rulingOutcome", 255);
+  if (typeof message.refundBothBonds !== "boolean") {
+    throw new SolanaCodecError("ArbitrateVote.refundBothBonds must be a boolean");
+  }
+  return assertPrintableEnvelope(
+    [
+      "OpenBetSolanaArbitrateVote v1",
+      `program: ${programId}`,
+      `kind: ${kind}`,
+      `market: ${marketPda}`,
+      `slot: ${createdSlot.toString()}`,
+      `ruling: ${rulingOutcome}`,
+      `refund_both_bonds: ${message.refundBothBonds ? 1 : 0}`,
+    ].join("\n"),
+    "ArbitrateVote message",
+  );
+}
+
+export function parseSolanaArbitrateVoteMessage(message: string): ParsedSolanaArbitrateVoteMessage {
+  const lines = message.split("\n");
+  if (lines.length !== 7 || lines[0] !== "OpenBetSolanaArbitrateVote v1") {
+    throw new SolanaCodecError("Not a canonical ArbitrateVote message");
+  }
+  const field = (index: number, prefix: string): string => {
+    if (!lines[index].startsWith(prefix)) {
+      throw new SolanaCodecError(`ArbitrateVote message line ${index + 1} must start with "${prefix}"`);
+    }
+    return lines[index].slice(prefix.length);
+  };
+  const kindField = field(2, "kind: ");
+  if (kindField !== "core" && kindField !== "pool") {
+    throw new SolanaCodecError(`ArbitrateVote.kind must be "core" or "pool", got: ${kindField}`);
+  }
+  const refundField = field(6, "refund_both_bonds: ");
+  if (refundField !== "0" && refundField !== "1") {
+    throw new SolanaCodecError(
+      `ArbitrateVote.refund_both_bonds must be 0 or 1, got: ${refundField}`,
+    );
+  }
+  return {
+    programId: requireNonDefaultPubkey(field(1, "program: "), "ArbitrateVote.program"),
+    marketKind: kindField,
+    marketPda: requireNonDefaultPubkey(field(3, "market: "), "ArbitrateVote.market"),
+    createdSlot: requireU64(
+      parseDecimal(field(4, "slot: "), "ArbitrateVote.slot", false),
+      "ArbitrateVote.slot",
+    ),
+    rulingOutcome: parseOutcomeField(field(5, "ruling: "), "ArbitrateVote.rulingOutcome", 255),
+    refundBothBonds: refundField === "1",
   };
 }
 
@@ -2299,6 +3111,103 @@ export function verifySolanaPoolInviteTicket(ticket: SolanaPoolInviteTicket): bo
     return verifySolanaOffchainSignature(
       ticket.signer,
       poolInviteTicketMessage(ticket),
+      ticket.signature,
+    );
+  } catch {
+    return false;
+  }
+}
+
+interface SolanaArbitrateVoteTicketBase {
+  readonly ticketKind: "arbitrate-vote";
+  readonly programId: string;
+  readonly market: string;
+  readonly createdSlot: string;
+  readonly rulingOutcome: number;
+  readonly refundBothBonds: boolean;
+  readonly signer: string;
+  readonly signature: string;
+}
+
+export type SolanaArbitrateVoteTicket =
+  | (SolanaArbitrateVoteTicketBase & {
+      readonly kind: SolanaArbitrateKind;
+      readonly marketKind?: SolanaArbitrateKind;
+    })
+  | (SolanaArbitrateVoteTicketBase & {
+      readonly marketKind: SolanaArbitrateKind;
+      readonly kind?: SolanaArbitrateKind;
+    });
+
+function arbitrateTicketKind(ticket: SolanaArbitrateVoteTicket): SolanaArbitrateKind {
+  return normalizeArbitrateKind(ticket.kind ?? ticket.marketKind);
+}
+
+export function serializeSolanaArbitrateVoteTicket(ticket: SolanaArbitrateVoteTicket): string {
+  if (ticket.ticketKind !== "arbitrate-vote") {
+    throw new SolanaCodecError(`ArbitrateVoteTicket.ticketKind must be "arbitrate-vote"`);
+  }
+  const kind = arbitrateTicketKind(ticket);
+  if (typeof ticket.refundBothBonds !== "boolean") {
+    throw new SolanaCodecError("ArbitrateVoteTicket.refundBothBonds must be a boolean");
+  }
+  return JSON.stringify({
+    ticketKind: "arbitrate-vote",
+    kind,
+    programId: requireNonDefaultPubkey(ticket.programId, "programId"),
+    market: requireNonDefaultPubkey(ticket.market, "market"),
+    createdSlot: requireU64(
+      BigInt(requireDecimalString(ticket.createdSlot, "createdSlot")),
+      "createdSlot",
+    ).toString(),
+    rulingOutcome: requireOutcome(ticket.rulingOutcome, "rulingOutcome", 255),
+    refundBothBonds: ticket.refundBothBonds,
+    signer: requireNonDefaultPubkey(ticket.signer, "signer"),
+    signature: requireSignatureString(ticket.signature, "signature"),
+  });
+}
+
+export function parseSolanaArbitrateVoteTicket(json: string): SolanaArbitrateVoteTicket {
+  const raw = parseTicketJson(json, "ArbitrateVoteTicket");
+  if (raw.ticketKind !== "arbitrate-vote") {
+    throw new SolanaCodecError(
+      `ArbitrateVoteTicket.ticketKind must be "arbitrate-vote", got: ${String(raw.ticketKind)}`,
+    );
+  }
+  const kind = normalizeArbitrateKind((raw.kind ?? raw.marketKind) as SolanaArbitrateKindInput);
+  if (typeof raw.refundBothBonds !== "boolean") {
+    throw new SolanaCodecError("ArbitrateVoteTicket.refundBothBonds must be a boolean");
+  }
+  return {
+    ticketKind: "arbitrate-vote",
+    kind,
+    programId: requireNonDefaultPubkey(raw.programId as string, "programId"),
+    market: requireNonDefaultPubkey(raw.market as string, "market"),
+    createdSlot: requireDecimalString(raw.createdSlot, "createdSlot"),
+    rulingOutcome: requireOutcome(Number(raw.rulingOutcome), "rulingOutcome", 255),
+    refundBothBonds: raw.refundBothBonds,
+    signer: requireNonDefaultPubkey(raw.signer as string, "signer"),
+    signature: requireSignatureString(raw.signature, "signature"),
+  };
+}
+
+/** Rebuilds the canonical 7-line `ArbitrateVote` envelope for a ticket. */
+export function arbitrateVoteTicketMessage(ticket: SolanaArbitrateVoteTicket): string {
+  return formatSolanaArbitrateVoteMessage({
+    programId: ticket.programId,
+    marketKind: arbitrateTicketKind(ticket),
+    marketPda: ticket.market,
+    createdSlot: BigInt(ticket.createdSlot),
+    rulingOutcome: ticket.rulingOutcome,
+    refundBothBonds: ticket.refundBothBonds,
+  });
+}
+
+export function verifySolanaArbitrateVoteTicket(ticket: SolanaArbitrateVoteTicket): boolean {
+  try {
+    return verifySolanaOffchainSignature(
+      ticket.signer,
+      arbitrateVoteTicketMessage(ticket),
       ticket.signature,
     );
   } catch {
