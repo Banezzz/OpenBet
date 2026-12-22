@@ -1,17 +1,19 @@
 # OpenBet Deployment & Integration Guide
 
-This guide covers the full deployment handoff for OpenBet v1/v1.1: deploying the immutable contracts with Foundry, syncing confirmed on-chain addresses into `deployments/<chainId>.json` and the frontend registry, running a local Anvil playground, running the dual-stack companion server and keeper, and hosting the static-export frontend.
+This guide covers the full deployment handoff for OpenBet v1/v1.1/v1.2: deploying the immutable contracts with Foundry, syncing confirmed on-chain addresses into `deployments/<chainId>.json` and the frontend registry, running a local Anvil playground, running the dual-stack companion server and keeper, and hosting the static-export frontend.
 
 ## 1. Architecture & Contract-to-Frontend Handoff
 
 OpenBet has no admin, no proxy, and no privileged deployment script writes. All deploy scripts are deterministic broadcast scripts:
 
 - `script/DeployOpenBet.s.sol` resolves the chain's L2 sequencer uptime feed and canonical `{ WETH9, USDC, USDT }` collateral addresses (overridable via `OPENBET_WETH_TOKEN`, `OPENBET_USDC_TOKEN`, `OPENBET_USDT_TOKEN`) and deploys:
-  - `OpenBetCore(weth, usdc, usdt)`
-  - `OpenBetPool(weth, usdc, usdt)`
+  - `OpenBetCore(weth, usdc, usdt, router)`
+  - `OpenBetPool(weth, usdc, usdt, router)`
+  - `OpenBetOrder(weth, usdc, usdt, router)` (v1.2 partial-fill fixed-odds order recorded as `contracts.order`)
   - `SocialMultisigResolver`
   - `ChainlinkPriceResolver` (constructed with the resolved sequencer uptime feed)
   - `OptimisticBondResolver` (optional v1.1 contract recorded as `contracts.optimisticBondResolver`; legacy v1.0 broadcasts without it remain valid)
+  - `OpenBetNativeRouter(weth, core, pool, order, optimisticBondResolver)` (v1.2 immutable bidirectional router recorded as `contracts.nativeRouter`; its address is predicted at nonce `[+6]` so every target commits to it in its constructor with zero admin setter)
 - `script/LocalDevMocks.sol` contains `LocalDevERC20`, `LocalDevWETH9`, and `LocalDevAggregatorV3`.
 - `script/DeployLocalDev.s.sol` deploys `LocalDevWETH9` (`samples.weth9`), `mUSDC` (`samples.usdc`), `mUSDT` (`samples.usdt`), an unlisted `mWETH` sample (`samples.weth`), a local `ETH / USD` price feed, and the OpenBet contracts wired to `{ WETH9, mUSDC, mUSDT }` for one-command Anvil testing.
 - The Solidity scripts **never** call `vm.writeFile` or `vm.writeJson`. Foundry has no `fs_permissions`; simulations and tests cannot mutate committed manifests.
@@ -97,9 +99,11 @@ What `DeployLocalDev` deploys:
 | --- | --- |
 | `OpenBetCore` | 1v1 escrow, `nextBetId() == 1` |
 | `OpenBetPool` | Multi-party pari-mutuel pool, `nextPoolId() == 1` |
+| `OpenBetOrder` | Partial-fill fixed-odds order, `nextOrderId() == 1`, zero-dust additive `floor(fillAmount * totalMakerStake / totalTakerStake)` matching |
 | `SocialMultisigResolver` | Stateless M-of-N EIP-712 witness resolver |
 | `ChainlinkPriceResolver` | Stateless price resolver with `SEQUENCER_UPTIME_FEED == address(0)` on local Anvil |
-| `OptimisticBondResolver` | Bonded optimistic proposal/challenge/arbitration resolver (optional `contracts.optimisticBondResolver` field in synced manifests) |
+| `OptimisticBondResolver` | Bonded optimistic proposal/challenge/arbitration resolver (`contracts.optimisticBondResolver`) |
+| `OpenBetNativeRouter` | Immutable bidirectional 1-tx native ETH wrap/unwrap + EIP-2612 permit router (`contracts.nativeRouter`) |
 | `LocalDevERC20("Mock USD Coin", "mUSDC", 6)` | `100,000 mUSDC` minted to `msg.sender` (the broadcasting account); open `mint(address,uint256)` |
 | `LocalDevERC20("Mock Wrapped Ether", "mWETH", 18)` | `100 mWETH` minted to `msg.sender`; open `mint(address,uint256)` |
 | `LocalDevWETH9()` | Local wrapped-ether sample recorded as `samples.weth9` |
@@ -136,7 +140,7 @@ npm --prefix web run sync-deployment -- --chain 31337 --script DeployLocalDev.s.
 
 This validates `broadcast/DeployLocalDev.s.sol/31337/run-latest.json`, then writes:
 
-- `deployments/31337.json` — canonical per-chain manifest including `contracts` (including optional `optimisticBondResolver`) and local `samples` (`usdc`, `weth`, `weth9`, `ethUsdFeed`).
+- `deployments/31337.json` — canonical per-chain manifest including `contracts` (`core`, `pool`, `order`, `nativeRouter`, `socialMultisigResolver`, `chainlinkPriceResolver`, and optional `optimisticBondResolver`) and local `samples` (`usdc`, `weth`, `weth9`, `ethUsdFeed`).
 - `web/src/config/deployments.json` — multi-chain registry keyed by chain id, preserving entries for other chains.
 
 The local Anvil `31337` entry is disposable. Re-running `DeployLocalDev` produces new addresses, so re-run the sync command after each fresh deployment. Do not commit throwaway local addresses unless you intentionally need a shared fixture.
@@ -302,6 +306,9 @@ The web app resolves chain-specific contract addresses with the following preced
    NEXT_PUBLIC_OPENBET_POOL_ADDRESS=0x...
    NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS=0x...
    NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS=0x...
+   NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS=0x...
+   NEXT_PUBLIC_OPENBET_ORDER_ADDRESS=0x...
+   NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS=0x...
    ```
    If the wallet is connected to a different chain, these variables are ignored and the committed registry entry for the connected chain is used. Because `NEXT_PUBLIC_*` values are inlined into the static build, restart the dev server or rebuild after changing them.
 3. **Committed multi-chain registry `web/src/config/deployments.json`** — generated by `npm --prefix web run sync-deployment`; contains one entry per chain id with `contracts` and optional local `samples`. This is the shared source of truth for all deployments.
@@ -317,6 +324,9 @@ Reference variable list (see `web/.env.example`):
 | `NEXT_PUBLIC_OPENBET_POOL_ADDRESS` | Overrides `contracts.pool` when on `NEXT_PUBLIC_OPENBET_CHAIN_ID` |
 | `NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS` | Overrides `contracts.socialMultisigResolver` |
 | `NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS` | Overrides `contracts.chainlinkPriceResolver` |
+| `NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS` | Overrides `contracts.optimisticBondResolver` |
+| `NEXT_PUBLIC_OPENBET_ORDER_ADDRESS` | Overrides `contracts.order` (`OpenBetOrder`) |
+| `NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS` | Overrides `contracts.nativeRouter` (`OpenBetNativeRouter`) |
 | `NEXT_PUBLIC_RPC_URL_1` | Custom RPC endpoint for Ethereum Mainnet |
 | `NEXT_PUBLIC_RPC_URL_8453` | Custom RPC endpoint for Base Mainnet |
 | `NEXT_PUBLIC_RPC_URL_42161` | Custom RPC endpoint for Arbitrum One |
@@ -562,7 +572,7 @@ Security gates applied before a Solana transaction is built:
 - **Canonical printable UTF-8 envelopes** (`solana/SPEC.md` §3): `MutualResolve`, `PoolInvite`, and `WitnessVote` messages are formatted by `formatSolanaMutualResolveMessage`, `formatSolanaPoolInviteMessage`, and `formatSolanaWitnessVoteMessage` (no `\x00`, no trailing newline, `program`, `market`/`bet`/`pool`, and `slot` all bound). JSON tickets (`SolanaMutualSignatureTicket`, `SolanaPoolInviteTicket`, `SolanaWitnessVoteTicket`) are parsed strictly and verified with `verifySolanaOffchainSignature` (Ed25519 over the exact UTF-8 bytes; signatures accepted as 64-byte hex or Base58).
 - **Self-contained `Ed25519SigVerify` batches**: `buildEd25519VerifyInstruction` writes every instruction index as `0xFFFF` and appends the shared message bytes once at the end of the instruction data, so witnesses sign identical bytes and offsets cannot be redirected into another instruction. `MAX_WITNESSES_PER_BATCH_TX = 4` and `chunkWitnessVotes` group votes into `<= 1232`-byte batches; `compileLegacyTransactionMessage` enforces the packet limit and throws `SolanaPacketTooLargeError` before anything is signed.
 - **`PlaceBet` CAS idempotency & blockhash expiry**: `PlaceBet` carries `expected_user_total_before: Option<u64>`, compared on-chain against `PoolPositionAccount.total_stake`. `SolanaRpcClient.sendAndConfirmWithBlockhashExpiry` polls `getSignatureStatuses` and `getBlockHeight` until the transaction confirms or `lastValidBlockHeight` passes, and on expiry throws `SolanaBlockhashExpiredError` **without re-signing**. Callers must re-read `PoolPositionAccount.total_stake` (e.g. `client.getPoolPositionTotalStake(...)`) and rebuild `expected_user_total_before` before retrying, otherwise a stake that landed before the expiry could be counted twice.
-- **Injected wallet support**: `web/src/solana/wallet.ts` detects `window.phantom.solana`, `window.solflare`, `window.backpack.solana`, and generic `window.solana`, and wraps `connect` / `disconnect` / `signMessage` / `signTransaction` / `signAndSendTransaction` without importing any wallet-adapter package.
+- **Injected + Wallet Standard v1.0 support**: `web/src/solana/wallet.ts` detects `window.phantom.solana`, `window.solflare`, `window.backpack.solana`, and generic `window.solana`, plus genuine Wallet Standard v1.0 registrations (`wallet-standard:register-wallet`, `wallet-standard:app-ready`, and `navigator.wallets`). `SolanaProvider` subscribes reactively via `subscribeSolanaWallets`, and `Header` renders Wallet Standard badges alongside Phantom/Solflare mobile deep links. EVM uses wagmi EIP-6963 discovery (`multiInjectedProviderDiscovery: true`) with the injected fallback plus MetaMask/Coinbase/Rainbow mobile deep links.
 
 ### 6.8 Troubleshooting
 
@@ -839,3 +849,48 @@ never be committed to `deployments/*.json` or `web/src/config/*.json`.
 | `KEEPER_SOLANA_SECRET_KEY` | `keeper.mjs` | Solana fee-payer key (32-byte seed or 64-byte keypair; omit to remain dry-run). |
 | `PYTH_HERMES_URL` | `keeper.mjs` | Optional Pyth Hermes v2 base URL used to report `hermes_update_available_needs_post` when no on-chain `PriceUpdateV2` matches. |
 | `NEXT_PUBLIC_*` | web frontend only | Build-time frontend configuration (see Sections 4 and 6.6); companion/keeper read RPC/deployment config from CLI flags, config files, or programmatic options instead. |
+
+---
+
+## 8. v1.2 Architecture Upgrades
+
+OpenBet v1.2 keeps the adminless, immutable v1/v1.1 contracts and adds the following dual-stack capabilities:
+
+### 8.1 EVM `OpenBetOrder` and `OpenBetNativeRouter`
+
+- **`OpenBetOrder`** (`contracts.order`): partially fillable fixed-odds escrow. Multiple independent fillers add `OrderFill` positions; each fill matches `floor(fillAmount * totalMakerStake / totalTakerStake)` of maker stake additively, so there is zero rounding dust and no division at claim time. Supports optional EIP-712 `OrderInvite` gates, `withdrawUnmatchedOrder`, `cancelOrder`, permissionless `voidUnmatchedOrder` after `fillCloseTime`, `triggerTimeoutVoidOrder`, resolver-gated `resolveOrder`, and pull-payment `claimOrder` for the maker and each filler. Manifest field: `contracts.order`; env override: `NEXT_PUBLIC_OPENBET_ORDER_ADDRESS`.
+- **`OpenBetNativeRouter`** (`contracts.nativeRouter`): deployed at the predicted nonce `[+6]` address and committed in every target constructor (no admin setter). It offers single-transaction native ETH deposits (`createBetWithEth`, `acceptBetWithEth`, `placeBetWithEth`, `createOrderWithEth`, `fillOrderWithEth`, `proposeOutcomeWithEth`) that wrap `msg.value` into `WETH9` and forward the exact stake, dynamic EIP-2612 permit deposits (`*WithPermit`) that validate `permit.value == exactStake` without arbitrary approval targets, and single-transaction native ETH unwrap claims/refunds. Direct ETH transfers to the router revert unless sent by `WETH9`. Manifest field: `contracts.nativeRouter`; env override: `NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS`.
+- The web Settings modal exposes `order` and `nativeRouter` in the runtime override drawer and bytecode status rows alongside the existing contracts.
+
+### 8.2 Solana partial-fill Orders and 9-byte `OBCLOSED` tombstones
+
+- **`OrderAccount` / `OrderFillAccount` (`Tags 29..=38`)**: mirrors the EVM fixed-odds partial-fill model with per-order vaults, additive per-fill matching, `OrderInvite` gates, unmatched withdrawal, cancel/void/timeout paths, maker/filler claims, and witness/optimistic resolution for `market_kind = 3` (`"order"`). See `solana/SPEC.md` §1.7 and instruction tags 29..=38.
+- **Anti-resurrection 9-byte `OBCLOSED` tombstone rent reclamation (`Tags 25, 27, 28, 37, 38`)**: once a Core/Pool/Order market is terminal and fully settled (all payouts claimed, unmatched withdrawn, optimistic state closed with bonds settled), `CloseBet` (Tag 27), `ClosePool` (Tag 28), or `CloseOrder` (Tag 37) sweeps residual vault dust, closes the SPL vault, and shrinks the main market PDA to a permanent 9-byte program-owned tombstone (`*b"OBCLOSED"` + kind byte `1/2/3`), refunding excess lamports. The non-empty program-owned PDA permanently blocks re-initialization. Unclosed child accounts (`CloseClaimedPosition` Tag 18, `CloseVoteTally` Tag 19, `CloseOptimisticTally` Tag 26, `CloseOrderFill` Tag 38) remain closable in any order and the detail UI renders a tombstoned view with child rent-reclaim actions.
+
+### 8.3 Companion multi-RPC failover, reorg rollback, Solana WS indexer, SSE, and OG PNG
+
+- **Multi-RPC failover**: `web/scripts/companion/rpc-pool.mjs` pools multiple endpoints per chain/cluster with automatic failover, endpoint cooldowns, and per-pool health counters exposed via `/v1/health` (`rpcHealth`). Configure with `--evm-rpc` / fallback flags or `--solana-rpc` / `--solana-ws-url`.
+- **Block-pinned EVM indexer + reorg rollback**: `web/scripts/companion/evm-indexer.mjs` records block hashes, detects reorgs against the stored cursor, walks back to a common ancestor, and rolls back indexed rows before re-indexing, covering `OpenBetCore`, `OpenBetPool`, and `OpenBetOrder`.
+- **Solana hybrid indexer**: `web/scripts/companion/solana-indexer.mjs` performs a cold-start `getProgramAccounts` snapshot and maintains incremental account updates via Solana WebSocket subscriptions when `--solana-ws-url` (or `SOLANA_WS_URL_*`) is configured.
+- **`/v1/events` SSE**: `web/scripts/companion/sse-hub.mjs` serves `GET /v1/events` with `text/event-stream`, emits `event: connected` immediately plus live `terms.published`, `market.updated`, `proposal.updated`, and `ticket.published` events with market/terms/cluster filters and heartbeat comments.
+- **`/v1/og.png` raster social cards**: `GET /v1/og.png?...` (and `GET /v1/og.svg`) renders a 1200x630 social preview card server-side with rate limiting, invite-secret stripping, XSS-safe text/value escaping, and `nosniff` headers. `ShareLinkCard` in the web UI links the sanitized companion preview URL.
+
+### 8.4 Keeper gas ceilings, Solana `ComputeBudget`, and observability
+
+- **EVM EIP-1559 fee control**: every broadcast computes `maxPriorityFeePerGas` (base fee/gas-price floor, urgent multiplier) and `maxFeePerGas` and enforces a configurable gas ceiling; transactions above the ceiling are skipped (`gas_ceiling_exceeded`) instead of broadcast.
+- **Solana `ComputeBudget` priority fees**: keeper transaction assembly optionally prepends `SetComputeUnitLimit` and `SetComputeUnitPrice` instructions with configurable default/min/max micro-lamports per compute unit.
+- **`/health` and `/metrics`**: launching the keeper with `--metrics-port` exposes a loopback HTTP server with JSON `/health` and Prometheus-format `/metrics` (RPC failovers, cycles, broadcasts, errors).
+
+### 8.5 Web pre-hydration family init, code splitting, and wallet discovery
+
+- **Pre-hydration family init**: `web/src/app/layout.tsx` runs a synchronous inline `<head>` script that derives the initial chain family from URL deep-link parameters + `localStorage["openbet.family.v1"]` and sets `document.documentElement.dataset.openbetFamily` before first paint. `SolanaProvider` keeps its initial `useState("evm")` deterministic for React 19 hydration safety, then syncs persisted/URL family on mount and updates the dataset attribute whenever `chainFamily` changes.
+- **`next/dynamic` view splitting**: `MarketRouter` lazy-loads all 16 EVM/Solana view components (including `OrderDesk`/`OrderDetail` and `SolanaOrderDesk`/`SolanaOrderDetail`) with a monochrome loading Card, and `Header` lazy-loads `ContractSettingsModal` only when opened.
+- **Wallet discovery & deep links**: wagmi enables `multiInjectedProviderDiscovery: true` for EIP-6963 multi-injected wallets while retaining the `injected({ shimDisconnect: true })` fallback; the Solana provider subscribes to Wallet Standard v1.0 registrations. The Header wallet menus list all discovered connectors/wallets with Wallet Standard badges and surface validated mobile deep-link launchers (MetaMask, Coinbase Wallet, Rainbow, Phantom, Solflare) when no extension is detected or on mobile.
+
+### 8.6 Formal verification: `OrderTombstone.tla`
+
+`formal/OrderTombstone.tla` + `formal/OrderTombstone.cfg` model the v1.2 fixed-odds partial-fill Order lifecycle (`OpenBetOrder` / Solana `OrderAccount`) with two independent fillers, additive matched slices, optimistic proposal states, and the 9-byte `OBCLOSED` tombstone / SPL vault closure. `formal/verify-statechart.mjs` exhaustively enumerates the coupled `OptimisticEscrow` + `OrderTombstone` state spaces, checks safety invariants, runs negative mutation self-tests (F, G, H), and verifies universal rent recovery (`AG EF AllAccountsReclaimed`) and absence of deadlocks:
+
+```bash
+node formal/verify-statechart.mjs --check
+```
