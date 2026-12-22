@@ -560,9 +560,9 @@ contract OptimisticBondInvariantTest is StdInvariant, Test {
     function setUp() public {
         vm.warp(1_700_000_000);
         resolver = new OptimisticBondResolver();
-        core = new OpenBetCore();
-        pool = new OpenBetPool();
         token = new MockERC20("Mock", "MOCK");
+        core = new OpenBetCore(address(0), address(token), address(0));
+        pool = new OpenBetPool(address(0), address(token), address(0));
         handler = new OptimisticBondHandler(core, pool, resolver, token);
         targetContract(address(handler));
     }

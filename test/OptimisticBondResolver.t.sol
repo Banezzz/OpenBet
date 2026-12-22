@@ -60,9 +60,9 @@ contract OptimisticBondResolverTest is Test {
         vm.warp(1_000_000);
 
         resolver = new OptimisticBondResolver();
-        core = new OpenBetCore();
-        pool = new OpenBetPool();
         token = new MockERC20("Test Token", "TST");
+        core = new OpenBetCore(address(0), address(token), address(0));
+        pool = new OpenBetPool(address(0), address(token), address(0));
 
         maker = vm.addr(PK_MAKER);
         taker = vm.addr(PK_TAKER);
@@ -571,6 +571,7 @@ contract OptimisticBondResolverTest is Test {
 
     function test_FeeOnTransferBondDepositRejected() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 0);
+        OpenBetCore feeCore = new OpenBetCore(address(0), address(token), address(feeToken));
         address feeMaker = makeAddr("feeMaker");
         address feeTaker = makeAddr("feeTaker");
 
@@ -580,9 +581,9 @@ contract OptimisticBondResolverTest is Test {
         feeToken.mint(challenger, 100 ether);
 
         vm.prank(feeMaker);
-        feeToken.approve(address(core), type(uint256).max);
+        feeToken.approve(address(feeCore), type(uint256).max);
         vm.prank(feeTaker);
-        feeToken.approve(address(core), type(uint256).max);
+        feeToken.approve(address(feeCore), type(uint256).max);
         vm.prank(proposer);
         feeToken.approve(address(resolver), type(uint256).max);
         vm.prank(challenger);
@@ -591,7 +592,7 @@ contract OptimisticBondResolverTest is Test {
         uint64 nowTs = uint64(block.timestamp);
         bytes memory data = abi.encode(_defaultConfig());
         vm.prank(feeMaker);
-        uint256 betId = core.createBet(
+        uint256 betId = feeCore.createBet(
             IOpenBetCore.CreateBetParams({
                 taker: feeTaker,
                 token: address(feeToken),
@@ -606,34 +607,35 @@ contract OptimisticBondResolverTest is Test {
             })
         );
         vm.prank(feeTaker);
-        core.acceptBet(betId);
+        feeCore.acceptBet(betId);
 
         feeToken.setFeeBps(100);
         vm.prank(proposer);
         vm.expectRevert(IOptimisticBondResolver.UnsupportedTokenTransfer.selector);
-        resolver.proposeOutcome(address(core), 1, betId, 1);
+        resolver.proposeOutcome(address(feeCore), 1, betId, 1);
         assertEq(
-            uint8(resolver.getProposal(address(core), betId).status), uint8(IOptimisticBondResolver.ProposalStatus.NONE)
+            uint8(resolver.getProposal(address(feeCore), betId).status),
+            uint8(IOptimisticBondResolver.ProposalStatus.NONE)
         );
 
         feeToken.setFeeBps(0);
         vm.prank(proposer);
-        resolver.proposeOutcome(address(core), 1, betId, 1);
+        resolver.proposeOutcome(address(feeCore), 1, betId, 1);
 
         feeToken.setFeeBps(100);
         vm.prank(challenger);
         vm.expectRevert(IOptimisticBondResolver.UnsupportedTokenTransfer.selector);
-        resolver.challengeOutcome(address(core), betId);
+        resolver.challengeOutcome(address(feeCore), betId);
         assertEq(
-            uint8(resolver.getProposal(address(core), betId).status),
+            uint8(resolver.getProposal(address(feeCore), betId).status),
             uint8(IOptimisticBondResolver.ProposalStatus.PROPOSED)
         );
 
         feeToken.setFeeBps(0);
         vm.prank(challenger);
-        resolver.challengeOutcome(address(core), betId);
+        resolver.challengeOutcome(address(feeCore), betId);
         assertEq(
-            uint8(resolver.getProposal(address(core), betId).status),
+            uint8(resolver.getProposal(address(feeCore), betId).status),
             uint8(IOptimisticBondResolver.ProposalStatus.CHALLENGED)
         );
     }

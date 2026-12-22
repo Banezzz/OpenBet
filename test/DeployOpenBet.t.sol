@@ -57,6 +57,9 @@ contract DeployOpenBetTest is Test {
         vm.setEnv("SEQUENCER_UPTIME_FEED", "");
         vm.setEnv("ALLOW_ZERO_SEQUENCER_FEED", "false");
         vm.setEnv("SKIP_SEQUENCER_PREFLIGHT", "false");
+        vm.setEnv("OPENBET_WETH_TOKEN", "");
+        vm.setEnv("OPENBET_USDC_TOKEN", "");
+        vm.setEnv("OPENBET_USDT_TOKEN", "");
     }
 
     // -------------------------------------------------------------------------
@@ -72,6 +75,7 @@ contract DeployOpenBetTest is Test {
         _checkEmptyStringOverrideSafety();
         _checkExplicitOverrideAndHealthyPreflight();
         _checkPreflightRejectionsAndSkip();
+        _checkSupportedTokenResolution();
         _checkDeployOpenBetRuns();
     }
 
@@ -207,6 +211,44 @@ contract DeployOpenBetTest is Test {
         assertEq(address(ChainlinkPriceResolver(res.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()), eoa);
     }
 
+    function _checkSupportedTokenResolution() internal {
+        _resetEnv();
+
+        DeployOpenBet.SupportedTokens memory baseTokens = deployer.resolveSupportedTokens(BASE_MAINNET_CHAIN_ID);
+        assertEq(baseTokens.weth, 0x4200000000000000000000000000000000000006);
+        assertEq(baseTokens.usdc, 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913);
+        assertEq(baseTokens.usdt, 0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2);
+
+        DeployOpenBet.SupportedTokens memory ethTokens = deployer.resolveSupportedTokens(ETHEREUM_MAINNET_CHAIN_ID);
+        assertEq(ethTokens.weth, 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
+        assertEq(ethTokens.usdc, 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
+        assertEq(ethTokens.usdt, 0xdAC17F958D2ee523a2206206994597C13D831ec7);
+
+        DeployOpenBet.SupportedTokens memory arbTokens = deployer.resolveSupportedTokens(ARBITRUM_ONE_CHAIN_ID);
+        assertEq(arbTokens.weth, 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1);
+        assertEq(arbTokens.usdc, 0xaf88d065e77c8cC2239327C5EDb3A432268e5831);
+        assertEq(arbTokens.usdt, 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9);
+
+        DeployOpenBet.SupportedTokens memory opTokens = deployer.resolveSupportedTokens(OP_MAINNET_CHAIN_ID);
+        assertEq(opTokens.weth, 0x4200000000000000000000000000000000000006);
+        assertEq(opTokens.usdc, 0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85);
+        assertEq(opTokens.usdt, 0x94b008aA00579c1307B0EF2c499aD98a8ce58e58);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployOpenBet.UnknownChainRequiresExplicitTokenConfig.selector, UNKNOWN_SCROLL_CHAIN_ID
+            )
+        );
+        deployer.resolveSupportedTokens(UNKNOWN_SCROLL_CHAIN_ID);
+
+        address customUsdc = address(0x123456);
+        vm.setEnv("OPENBET_USDC_TOKEN", vm.toString(customUsdc));
+        DeployOpenBet.SupportedTokens memory scrollTokens = deployer.resolveSupportedTokens(UNKNOWN_SCROLL_CHAIN_ID);
+        assertEq(scrollTokens.weth, address(0));
+        assertEq(scrollTokens.usdc, customUsdc);
+        assertEq(scrollTokens.usdt, address(0));
+    }
+
     function _checkDeployOpenBetRuns() internal {
         _resetEnv();
         DeployOpenBet defaultDeployer = new DeployOpenBet();
@@ -232,18 +274,32 @@ contract DeployOpenBetTest is Test {
         _assertDeployed(res, address(0));
 
         LocalDevERC20 usdc = _assertLocalDevMocks(localDev);
+        assertEq(OpenBetCore(res.core).WETH(), localDev.mockWeth9());
+        assertEq(OpenBetCore(res.core).USDC(), localDev.mockUsdc());
+        assertEq(OpenBetCore(res.core).USDT(), localDev.mockUsdt());
+        assertEq(OpenBetPool(res.pool).WETH(), localDev.mockWeth9());
+        assertEq(OpenBetPool(res.pool).USDC(), localDev.mockUsdc());
+        assertEq(OpenBetPool(res.pool).USDT(), localDev.mockUsdt());
+        assertFalse(OpenBetCore(res.core).isSupportedToken(localDev.mockWeth()));
+        assertFalse(OpenBetPool(res.pool).isSupportedToken(localDev.mockWeth()));
         _exerciseDeployedMarkets(res, usdc, LocalDevAggregatorV3(localDev.ethUsdFeed()));
     }
 
     function _assertLocalDevMocks(DeployLocalDev localDev) internal returns (LocalDevERC20 usdc) {
         usdc = LocalDevERC20(localDev.mockUsdc());
         LocalDevERC20 weth = LocalDevERC20(localDev.mockWeth());
+        LocalDevERC20 usdt = LocalDevERC20(localDev.mockUsdt());
         LocalDevAggregatorV3 feed = LocalDevAggregatorV3(localDev.ethUsdFeed());
 
         assertEq(usdc.name(), "Mock USD Coin");
         assertEq(usdc.symbol(), "mUSDC");
         assertEq(usdc.decimals(), 6);
         assertEq(usdc.balanceOf(address(this)), 100_000e6);
+
+        assertEq(usdt.name(), "Mock Tether USD");
+        assertEq(usdt.symbol(), "mUSDT");
+        assertEq(usdt.decimals(), 6);
+        assertEq(usdt.balanceOf(address(this)), 100_000e6);
 
         assertEq(weth.name(), "Mock Wrapped Ether");
         assertEq(weth.symbol(), "mWETH");

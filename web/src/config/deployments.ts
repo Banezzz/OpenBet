@@ -18,6 +18,7 @@ export interface ChainContracts {
 
 export interface DeploymentSamples {
   usdc?: `0x${string}`;
+  usdt?: `0x${string}`;
   weth?: `0x${string}`;
   weth9?: `0x${string}`;
   ethUsdFeed?: `0x${string}`;
@@ -30,6 +31,7 @@ export interface ResolvedDeployment {
   contracts: ChainContracts | null;
   samples?: {
     usdc?: `0x${string}`;
+    usdt?: `0x${string}`;
     weth?: `0x${string}`;
     weth9?: `0x${string}`;
     ethUsdFeed?: `0x${string}`;
@@ -124,10 +126,12 @@ function parseSamples(value: unknown): DeploymentSamples | undefined {
   if (!isRecord(value)) return undefined;
   const samples: DeploymentSamples = {};
   const usdc = parseNonZeroAddress(value.usdc);
+  const usdt = parseNonZeroAddress(value.usdt);
   const weth = parseNonZeroAddress(value.weth);
   const weth9 = parseNonZeroAddress(value.weth9);
   const ethUsdFeed = parseNonZeroAddress(value.ethUsdFeed);
   if (usdc) samples.usdc = usdc;
+  if (usdt) samples.usdt = usdt;
   if (weth) samples.weth = weth;
   if (weth9) samples.weth9 = weth9;
   if (ethUsdFeed) samples.ethUsdFeed = ethUsdFeed;

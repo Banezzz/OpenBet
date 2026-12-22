@@ -165,6 +165,9 @@ function extractMocks(transactions, receipts) {
   if (tokenAddresses.length > 1) {
     mockTokens.weth = tokenAddresses[1];
   }
+  if (tokenAddresses.length > 2) {
+    mockTokens.usdt = tokenAddresses[2];
+  }
   if (weth9Addresses.length > 0) {
     mockTokens.weth9 = weth9Addresses[0];
   }
@@ -276,6 +279,9 @@ export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPrice
     }
     if (mockTokens.weth !== undefined && mockTokens.weth !== null) {
       samples.weth = normalizeAddress(mockTokens.weth, "samples.weth");
+    }
+    if (mockTokens.usdt !== undefined && mockTokens.usdt !== null) {
+      samples.usdt = normalizeAddress(mockTokens.usdt, "samples.usdt");
     }
     if (mockTokens.weth9 !== undefined && mockTokens.weth9 !== null) {
       samples.weth9 = normalizeAddress(mockTokens.weth9, "samples.weth9");

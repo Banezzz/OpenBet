@@ -20,12 +20,21 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
     bytes32 public constant MUTUAL_RESOLVE_TYPEHASH =
         keccak256("MutualResolve(uint256 betId,uint8 outcome,uint256 deadline)");
 
+    address public immutable override WETH;
+    address public immutable override USDC;
+    address public immutable override USDT;
+
     mapping(uint256 => BetTypes.Bet) private _bets;
     mapping(uint256 => mapping(address => bool)) public claimed;
 
     uint256 public override nextBetId = 1;
 
-    constructor() EIP712("OpenBetCore", "1") {}
+    constructor(address weth, address usdc, address usdt) EIP712("OpenBetCore", "1") {
+        if (weth == address(0) && usdc == address(0) && usdt == address(0)) revert ZeroAddress();
+        WETH = weth;
+        USDC = usdc;
+        USDT = usdt;
+    }
 
     // -------------------------------------------------------------------------
     // EIP-712 helpers
@@ -45,6 +54,7 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
 
     function createBet(CreateBetParams calldata params) external override nonReentrant returns (uint256 betId) {
         if (params.token == address(0) || params.resolver == address(0)) revert ZeroAddress();
+        if (!isSupportedToken(params.token)) revert UnsupportedToken();
         if (params.makerStake == 0 || params.takerStake == 0) revert ZeroAmount();
         if (
             block.timestamp >= params.acceptDeadline || params.acceptDeadline >= params.expiry
@@ -193,6 +203,10 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
 
     function getBet(uint256 betId) external view override returns (BetTypes.Bet memory) {
         return _bets[betId];
+    }
+
+    function isSupportedToken(address token) public view override returns (bool) {
+        return token != address(0) && (token == WETH || token == USDC || token == USDT);
     }
 
     function hasStake(uint256 marketId, address account) external view override returns (bool) {
