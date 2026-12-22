@@ -513,12 +513,23 @@ fn legacy_1015_pool_and_readonly_claim_pool_still_claim_without_tail() {
     let legacy_data = env.svm.account(&pdas.pool).unwrap().data[..1015].to_vec();
     env.svm.set_data(&pdas.pool, legacy_data);
     let recipient = env.fund_token_account(bettor.pubkey(), 0);
+    let readonly_legacy_claim = Instruction {
+        program_id: openbet_solana::id(),
+        accounts: vec![
+            signer(bettor.pubkey()),
+            readonly(pdas.pool),
+            writable(position),
+            readonly(pdas.vault_auth),
+            writable(pdas.vault),
+            readonly(env.mint),
+            writable(recipient),
+            readonly(openbet_solana::token_utils::SPL_TOKEN_PROGRAM_ID),
+        ],
+        data: OpenBetInstruction::ClaimPool.pack(),
+    };
     env.svm
-        .execute(
-            &claim_pool_ix(bettor.pubkey(), &pdas, position, env.mint, recipient),
-            &[&bettor],
-        )
-        .expect("legacy 1015 pool claim");
+        .execute(&readonly_legacy_claim, &[&bettor])
+        .expect("legacy 1015 readonly pool claim");
     assert_eq!(env.svm.token_amount(&recipient), 100);
     assert_eq!(env.svm.account(&pdas.pool).unwrap().data.len(), 1015);
     let dust_recipient = env.fund_token_account(creator.pubkey(), 0);
@@ -541,7 +552,7 @@ fn legacy_1015_pool_and_readonly_claim_pool_still_claim_without_tail() {
 }
 
 #[test]
-fn readonly_claim_pool_tx_succeeds_without_updating_tail() {
+fn v1_2_pool_rejects_readonly_claim_pool_preserving_close_pool() {
     let witness = TestKey::new(21);
     let creator = TestKey::new(41);
     let mut env = Env::new();
@@ -605,7 +616,7 @@ fn readonly_claim_pool_tx_succeeds_without_updating_tail() {
         .execute(&resolve_pool_ix(pdas.pool, tally, 1), &[&payer])
         .expect("resolve pool");
     let recipient = env.fund_token_account(bettor.pubkey(), 0);
-    let legacy_readonly_claim = Instruction {
+    let readonly_claim = Instruction {
         program_id: openbet_solana::id(),
         accounts: vec![
             signer(bettor.pubkey()),
@@ -619,15 +630,52 @@ fn readonly_claim_pool_tx_succeeds_without_updating_tail() {
         ],
         data: OpenBetInstruction::ClaimPool.pack(),
     };
-    env.svm
-        .execute(&legacy_readonly_claim, &[&bettor])
-        .expect("readonly pool claim");
-    assert_eq!(env.svm.token_amount(&recipient), 100);
+    assert_eq!(
+        env.svm.execute(&readonly_claim, &[&bettor]),
+        Err(err_code(OpenBetSolanaError::InvalidPda))
+    );
+    assert_eq!(env.svm.token_amount(&recipient), 0);
     let pool_data = env.svm.account(&pdas.pool).unwrap().data.clone();
+    assert_eq!(pool_data.len(), 1023);
     assert_eq!(
         u64::from_le_bytes(pool_data[1015..1023].try_into().unwrap()),
         0
     );
+
+    env.svm
+        .execute(
+            &claim_pool_ix(bettor.pubkey(), &pdas, position, env.mint, recipient),
+            &[&bettor],
+        )
+        .expect("writable v1.2 pool claim");
+    assert_eq!(env.svm.token_amount(&recipient), 100);
+    let pool_data = env.svm.account(&pdas.pool).unwrap().data.clone();
+    assert_eq!(
+        u64::from_le_bytes(pool_data[1015..1023].try_into().unwrap()),
+        100
+    );
+
+    let dust_recipient = env.fund_token_account(creator.pubkey(), 0);
+    let destination = TestKey::new(90);
+    env.svm.add_system_account(destination.pubkey(), 1);
+    env.svm
+        .execute(
+            &close_pool_ix(
+                creator.pubkey(),
+                &pdas,
+                env.mint,
+                dust_recipient,
+                destination.pubkey(),
+                None,
+            ),
+            &[&creator],
+        )
+        .expect("close pool after claims");
+    assert!(env.svm.account(&pdas.vault).is_none());
+    let tombstone = env.svm.account(&pdas.pool).expect("pool tombstone exists");
+    assert_eq!(tombstone.data.len(), CLOSED_MARKET_TOMBSTONE_LEN);
+    assert_eq!(&tombstone.data[0..8], b"OBCLOSED");
+    assert_eq!(tombstone.data[8], MARKET_KIND_POOL);
 }
 
 struct LockedCore {

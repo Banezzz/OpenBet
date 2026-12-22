@@ -2150,9 +2150,13 @@ fn claim_pool(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
 
     // Track v1.2 claimed eligible stake so `ClosePool` can prove all winning
-    // (or VOID) positions have claimed. Legacy 1015-byte pools and legacy
-    // read-only `ClaimPool` transactions skip this tail update without failing.
-    if pool_info.data_len() >= PoolAccount::LEN && pool_info.is_writable {
+    // (or VOID) positions have claimed. v1.2 1023-byte pools require a writable
+    // `pool_info` so no claimant can skip tail accounting and brick `ClosePool`;
+    // legacy v1.1 1015-byte pools have no tail and still allow read-only claims.
+    if pool_info.data_len() >= PoolAccount::LEN {
+        if !pool_info.is_writable {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
         let eligible_piece = if pool.final_outcome == OUTCOME_VOID {
             position.total_stake
         } else {
