@@ -185,6 +185,11 @@ export class EvmJsonRpcClient {
     return Array.isArray(result) ? result : [];
   }
 
+  async getBlockNumber() {
+    const result = await this.request("eth_blockNumber", []);
+    return BigInt(result);
+  }
+
   async getBlockByNumber(blockTag = "latest", fullTransactions = false) {
     return this.request("eth_getBlockByNumber", [blockTag, fullTransactions]);
   }

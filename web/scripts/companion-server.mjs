@@ -490,6 +490,21 @@ CREATE TABLE IF NOT EXISTS evm_positions (
   PRIMARY KEY(chain_id, kind, contract_address, market_id, account)
 );
 
+CREATE TABLE IF NOT EXISTS evm_pool_bettors (
+  chain_id INTEGER NOT NULL,
+  contract_address TEXT NOT NULL,
+  pool_id TEXT NOT NULL,
+  bettor TEXT NOT NULL,
+  PRIMARY KEY(chain_id, contract_address, pool_id, bettor)
+);
+
+CREATE TABLE IF NOT EXISTS sync_cursors (
+  cursor_key TEXT PRIMARY KEY,
+  chain_or_cluster TEXT NOT NULL,
+  cursor_value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS solana_sync_state (
   cluster TEXT NOT NULL,
   program_id TEXT NOT NULL,
@@ -1193,6 +1208,10 @@ export function createCompanionServer(options = {}) {
         if (!members.includes(signer)) {
           throw new CompanionHttpError(403, "unauthorized_signer", "signer is not a configured witness");
         }
+        const cfg = row.resolver_config_json ? JSON.parse(row.resolver_config_json) : null;
+        if (cfg?.forbidStakedWitness && isEvmAccountStakedOnIndexedMarket(row, signer)) {
+          throw new CompanionHttpError(403, "staked_member_forbidden", "staked witness is forbidden by market config");
+        }
         return;
       }
       if (ticketKind === "evm-optimistic-arbitrate") {
@@ -1205,6 +1224,10 @@ export function createCompanionServer(options = {}) {
         }
         if (!members.includes(signer)) {
           throw new CompanionHttpError(403, "unauthorized_signer", "signer is not a configured arbiter");
+        }
+        const cfg = row.resolver_config_json ? JSON.parse(row.resolver_config_json) : null;
+        if (cfg?.forbidStakedArbiter && isEvmAccountStakedOnIndexedMarket(row, signer)) {
+          throw new CompanionHttpError(403, "staked_member_forbidden", "staked arbiter is forbidden by market config");
         }
         return;
       }
@@ -1288,6 +1311,64 @@ export function createCompanionServer(options = {}) {
     if (!members.includes(signer)) {
       throw new CompanionHttpError(403, "unauthorized_signer", "signer is not an authorized member");
     }
+    const forbidStaked =
+      ticketKind === "evm-witness-vote"
+        ? Boolean(decoded.config?.forbidStakedWitness)
+        : Boolean(decoded.config?.forbidStakedArbiter);
+    if (forbidStaked) {
+      let hasStake = false;
+      if (fetched.kind === "core") {
+        const status = Number(fetched.market.status);
+        const maker = String(fetched.market.maker).toLowerCase();
+        const taker = String(fetched.market.taker).toLowerCase();
+        hasStake =
+          (status === 1 && signer === maker) ||
+          ((status === 2 || status === 4) && (signer === maker || signer === taker));
+      } else {
+        try {
+          hasStake = Boolean(
+            await client.readContract({
+              address: marketContract,
+              abi: OPENBET_POOL_ABI,
+              functionName: "hasStake",
+              args: [BigInt(marketId), signer],
+            }),
+          );
+        } catch {
+          const stake = BigInt(
+            await client.readContract({
+              address: marketContract,
+              abi: OPENBET_POOL_ABI,
+              functionName: "userTotalStake",
+              args: [BigInt(marketId), signer],
+            }),
+          );
+          hasStake = stake > 0n;
+        }
+      }
+      if (hasStake) {
+        throw new CompanionHttpError(403, "staked_member_forbidden", "staked member is forbidden by market config");
+      }
+    }
+  }
+
+  function isEvmAccountStakedOnIndexedMarket(row, accountLower) {
+    if (row.kind === "core") {
+      const status = Number(row.status);
+      const maker = row.maker ? row.maker.toLowerCase() : "";
+      const taker = row.taker ? row.taker.toLowerCase() : "";
+      if (status === 1) return accountLower === maker;
+      if (status === 2 || status === 4) {
+        return accountLower === maker || (taker !== ZERO_EVM_ADDRESS && accountLower === taker);
+      }
+      return false;
+    }
+    const pos = db
+      .prepare(
+        "SELECT total_stake FROM evm_positions WHERE chain_id = ? AND kind = 'pool' AND contract_address = ? AND market_id = ? AND account = ?",
+      )
+      .get(row.chain_id, row.contract_address, row.market_id, accountLower);
+    return Boolean(pos && BigInt(pos.total_stake ?? "0") > 0n);
   }
 
   async function verifyAndNormalizeEvmTicket(ticket) {
@@ -1305,6 +1386,8 @@ export function createCompanionServer(options = {}) {
     let refundForIntent = null;
     let bettorCanonical = null;
 
+    const nowSec = BigInt(resolveNowSeconds());
+
     if (ticketKind === "evm-mutual-resolve") {
       const core = parseEvmTicketAddress(
         ticket.core ?? ticket.coreAddress ?? ticket.verifyingContract ?? contracts.core,
@@ -1312,7 +1395,11 @@ export function createCompanionServer(options = {}) {
       );
       const betId = canonicalTicketMarketId(ticket, ["betId", "marketId"]);
       const outcome = parseTickOutcome(ticket.outcome, "outcome", { max: 2 });
-      const deadline = parseUintValue(ticket.deadline, "deadline").toString();
+      const deadlineVal = parseUintValue(ticket.deadline, "deadline");
+      if (deadlineVal < nowSec) {
+        throw new CompanionHttpError(400, "signature_expired", "mutual resolve ticket deadline has expired");
+      }
+      const deadline = deadlineVal.toString();
       digest = hashTypedData({
         domain: { name: "OpenBetCore", version: "1", chainId, verifyingContract: getAddress(core) },
         types: {
@@ -1353,7 +1440,11 @@ export function createCompanionServer(options = {}) {
       );
       const poolId = canonicalTicketMarketId(ticket, ["poolId", "marketId"]);
       const bettor = parseEvmBettor(ticket.bettor, "bettor");
-      const deadline = parseUintValue(ticket.deadline, "deadline").toString();
+      const deadlineVal = parseUintValue(ticket.deadline, "deadline");
+      if (deadlineVal < nowSec) {
+        throw new CompanionHttpError(400, "signature_expired", "pool invite ticket deadline has expired");
+      }
+      const deadline = deadlineVal.toString();
       digest = hashTypedData({
         domain: { name: "OpenBetPool", version: "1", chainId, verifyingContract: getAddress(pool) },
         types: {
@@ -1672,6 +1763,9 @@ export function createCompanionServer(options = {}) {
         if (!members.includes(signer)) {
           throw new CompanionHttpError(403, "unauthorized_signer", "signer is not a configured witness");
         }
+        if (resolver.config?.forbidStakedWitness && isSolanaAccountStakedOnIndexedMarket(indexed, signer)) {
+          throw new CompanionHttpError(403, "staked_member_forbidden", "staked witness is forbidden by market config");
+        }
         return;
       }
       if (ticketKind === "solana-optimistic-arbitrate") {
@@ -1688,6 +1782,9 @@ export function createCompanionServer(options = {}) {
         }
         if (!members.includes(signer)) {
           throw new CompanionHttpError(403, "unauthorized_signer", "signer is not a configured arbiter");
+        }
+        if (resolver.config?.forbidStakedArbiter && isSolanaAccountStakedOnIndexedMarket(indexed, signer)) {
+          throw new CompanionHttpError(403, "staked_member_forbidden", "staked arbiter is forbidden by market config");
         }
         return;
       }
@@ -1767,6 +1864,52 @@ export function createCompanionServer(options = {}) {
     if (!members.includes(signer)) {
       throw new CompanionHttpError(403, "unauthorized_signer", "signer is not an authorized member");
     }
+    const forbidStaked =
+      ticketKind === "solana-witness-vote"
+        ? Boolean(account.resolver.config?.forbidStakedWitness)
+        : Boolean(account.resolver.config?.forbidStakedArbiter);
+    if (forbidStaked) {
+      let hasStake = false;
+      if (kind === "core") {
+        hasStake =
+          (account.status === "Open" && signer === account.maker) ||
+          ((account.status === "Locked" || account.status === "Resolved") &&
+            (signer === account.maker || (account.taker !== SYSTEM_PROGRAM_ID && signer === account.taker)));
+      } else {
+        const posPda = derivePositionPda(programId, marketAddress, signer);
+        const posInfo = await fetchSolanaAccountSafe(client, posPda);
+        if (posInfo && posInfo.owner === programId && posInfo.data.length >= 8) {
+          try {
+            hasStake = decodePoolPositionAccount(posInfo.data).totalStake > 0n;
+          } catch {
+            hasStake = false;
+          }
+        }
+      }
+      if (hasStake) {
+        throw new CompanionHttpError(403, "staked_member_forbidden", "staked member is forbidden by market config");
+      }
+    }
+  }
+
+  function isSolanaAccountStakedOnIndexedMarket(indexed, account) {
+    if (indexed.kind === "core") {
+      const status = indexed.row.status;
+      if (status === "Open") return account === indexed.row.maker;
+      if (status === "Locked" || status === "Resolved") {
+        return (
+          account === indexed.row.maker ||
+          (indexed.row.taker !== SYSTEM_PROGRAM_ID && account === indexed.row.taker)
+        );
+      }
+      return false;
+    }
+    const pos = db
+      .prepare(
+        "SELECT total_stake FROM solana_positions WHERE cluster = ? AND program_id = ? AND pool = ? AND bettor = ?",
+      )
+      .get(indexed.cluster, indexed.row.program_id, indexed.row.address, account);
+    return Boolean(pos && BigInt(pos.total_stake ?? "0") > 0n);
   }
 
   async function inferSolanaTicketKind(programId, marketPda, preferredCluster) {
@@ -2499,18 +2642,82 @@ export function createCompanionServer(options = {}) {
       }),
     );
 
-    let allLogs = [];
+    const EVM_REORG_LOOKBACK_BLOCKS = 64n;
+    const maxLogChunk = BigInt(
+      Number.isInteger(options.evmLogChunkSize) && options.evmLogChunkSize > 0
+        ? options.evmLogChunkSize
+        : 2000,
+    );
+    const cursorKey = `evm:${chainId}:${poolAddress.toLowerCase()}:bet_placed`;
+
+    let latestBlock = null;
     try {
-      allLogs = await client.getLogs({
+      latestBlock = await client.getBlockNumber();
+    } catch (error) {
+      const code = error?.code ?? error?.rpcError?.code ?? null;
+      const msg = String(error?.message ?? "");
+      if (code === -32601 || /unknown|unsupported|not found|not implemented/i.test(msg)) {
+        try {
+          const blk = await client.getBlockByNumber("latest", false);
+          if (blk && typeof blk.number === "string" && blk.number.startsWith("0x")) {
+            latestBlock = BigInt(blk.number);
+          }
+        } catch {
+          latestBlock = null;
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    const bettorsByPool = new Map();
+    const persistedBettors = db
+      .prepare(
+        "SELECT pool_id, bettor FROM evm_pool_bettors WHERE chain_id = ? AND contract_address = ?",
+      )
+      .all(chainId, poolAddress.toLowerCase());
+    for (const row of persistedBettors) {
+      if (!bettorsByPool.has(row.pool_id)) bettorsByPool.set(row.pool_id, new Map());
+      const map = bettorsByPool.get(row.pool_id);
+      if (!map.has(row.bettor)) map.set(row.bettor, new Set());
+    }
+
+    const allLogs = [];
+    if (latestBlock !== null) {
+      const cursorRow = db
+        .prepare("SELECT cursor_value FROM sync_cursors WHERE cursor_key = ?")
+        .get(cursorKey);
+      const prevCursor =
+        cursorRow && /^\d+$/.test(String(cursorRow.cursor_value))
+          ? BigInt(cursorRow.cursor_value)
+          : null;
+      const startBlock =
+        prevCursor !== null
+          ? prevCursor > EVM_REORG_LOOKBACK_BLOCKS
+            ? prevCursor - EVM_REORG_LOOKBACK_BLOCKS
+            : 0n
+          : BigInt(deployment?.startBlock ?? 0);
+      for (let fromBlock = startBlock; fromBlock <= latestBlock; fromBlock += maxLogChunk) {
+        const toBlock =
+          fromBlock + maxLogChunk - 1n < latestBlock ? fromBlock + maxLogChunk - 1n : latestBlock;
+        const chunkLogs = await client.getLogs({
+          address: poolAddress,
+          fromBlock: `0x${fromBlock.toString(16)}`,
+          toBlock: `0x${toBlock.toString(16)}`,
+          topics: [BET_PLACED_TOPIC],
+        });
+        for (const item of chunkLogs) allLogs.push(item);
+      }
+    } else {
+      const fullLogs = await client.getLogs({
         address: poolAddress,
         fromBlock: "0x0",
         toBlock: "latest",
         topics: [BET_PLACED_TOPIC],
       });
-    } catch {
-      allLogs = [];
+      for (const item of fullLogs) allLogs.push(item);
     }
-    const bettorsByPool = new Map();
+
     for (const log of allLogs) {
       if (!log || !Array.isArray(log.topics) || log.topics.length < 4) continue;
       let poolId;
@@ -2617,23 +2824,19 @@ export function createCompanionServer(options = {}) {
         { account: String(bet.maker).toLowerCase(), stake: BigInt(bet.makerStake).toString() },
       ];
       const taker = String(bet.taker).toLowerCase();
-      if (taker !== ZERO_EVM_ADDRESS) {
+      // Only include taker as a staked position once the bet has been accepted (LOCKED=2 or RESOLVED=4).
+      if (taker !== ZERO_EVM_ADDRESS && (status === 2 || status === 4)) {
         accounts.push({ account: taker, stake: BigInt(bet.takerStake).toString() });
       }
       for (const entry of accounts) {
-        let claimed = false;
-        try {
-          claimed = Boolean(
-            await client.readContract({
-              address: coreAddress,
-              abi: OPENBET_CORE_ABI,
-              functionName: "claimed",
-              args: [id, entry.account],
-            }),
-          );
-        } catch {
-          claimed = false;
-        }
+        const claimed = Boolean(
+          await client.readContract({
+            address: coreAddress,
+            abi: OPENBET_CORE_ABI,
+            functionName: "claimed",
+            args: [id, entry.account],
+          }),
+        );
         positions.push({
           chainId,
           kind: "core",
@@ -2724,19 +2927,14 @@ export function createCompanionServer(options = {}) {
           outcomeStakes.push(stake.toString());
           outcomeTotals[outcomeId - 1] += stake;
         }
-        let claimed = false;
-        try {
-          claimed = Boolean(
-            await client.readContract({
-              address: poolAddress,
-              abi: OPENBET_POOL_ABI,
-              functionName: "claimed",
-              args: [id, bettor],
-            }),
-          );
-        } catch {
-          claimed = false;
-        }
+        const claimed = Boolean(
+          await client.readContract({
+            address: poolAddress,
+            abi: OPENBET_POOL_ABI,
+            functionName: "claimed",
+            args: [id, bettor],
+          }),
+        );
         if (totalStake > 0n) {
           positions.push({
             chainId,
@@ -2864,6 +3062,27 @@ export function createCompanionServer(options = {}) {
           position.claimed ? 1 : 0,
           nowMs,
         );
+      }
+
+      db.prepare("DELETE FROM evm_pool_bettors WHERE chain_id = ? AND contract_address = ?").run(
+        chainId,
+        poolAddress.toLowerCase(),
+      );
+      const insertPoolBettor = db.prepare(
+        "INSERT OR IGNORE INTO evm_pool_bettors (chain_id, contract_address, pool_id, bettor) VALUES (?, ?, ?, ?)",
+      );
+      for (const position of positions) {
+        if (position.kind === "pool") {
+          insertPoolBettor.run(chainId, poolAddress.toLowerCase(), position.marketId, position.account);
+        }
+      }
+
+      if (latestBlock !== null) {
+        db.prepare(
+          `INSERT INTO sync_cursors (cursor_key, chain_or_cluster, cursor_value, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(cursor_key) DO UPDATE SET cursor_value=excluded.cursor_value, updated_at=excluded.updated_at`,
+        ).run(cursorKey, String(chainId), latestBlock.toString(), nowMs);
       }
     });
 
@@ -3246,6 +3465,11 @@ export function createCompanionServer(options = {}) {
          VALUES (?, ?, ?, ?)
          ON CONFLICT(cluster, program_id) DO UPDATE SET generation=excluded.generation, updated_at=excluded.updated_at`,
       ).run(cluster, programId, nextGeneration, nowMs);
+      db.prepare(
+        `INSERT INTO sync_cursors (cursor_key, chain_or_cluster, cursor_value, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(cursor_key) DO UPDATE SET cursor_value=excluded.cursor_value, updated_at=excluded.updated_at`,
+      ).run(`solana:${cluster}:${programId}`, cluster, String(nextGeneration), nowMs);
     });
 
     return {
@@ -3273,6 +3497,55 @@ export function createCompanionServer(options = {}) {
     return { actionable: false };
   }
 
+  function computeEvmOptimisticBondEntitlements(proposal, marketUnresolved, resolveDeadline, nowSec) {
+    if (!proposal) return { proposer: 0n, challenger: 0n };
+    const status = Number(proposal.status);
+    if (status === 0) return { proposer: 0n, challenger: 0n };
+    const bond = BigInt(proposal.bondAmount ?? "0");
+    const now = BigInt(nowSec);
+    const hasChallenger =
+      Boolean(proposal.challenger) && String(proposal.challenger).toLowerCase() !== ZERO_EVM_ADDRESS;
+    if (status === 1) {
+      const finalizable = now > BigInt(proposal.challengeDeadline ?? "0") || !marketUnresolved;
+      return {
+        proposer: finalizable && !Boolean(proposal.proposerClaimed) ? bond : 0n,
+        challenger: 0n,
+      };
+    }
+    if (status === 2) {
+      const refundable =
+        Boolean(proposal.refundBothBonds) ||
+        Boolean(proposal.proposerClaimed) ||
+        Boolean(proposal.challengerClaimed) ||
+        now > BigInt(resolveDeadline ?? proposal.resolveDeadline ?? "0") ||
+        !marketUnresolved;
+      if (!refundable) return { proposer: 0n, challenger: 0n };
+      return {
+        proposer: !Boolean(proposal.proposerClaimed) ? bond : 0n,
+        challenger: hasChallenger && !Boolean(proposal.challengerClaimed) ? bond : 0n,
+      };
+    }
+    if (status === 3) {
+      if (Boolean(proposal.refundBothBonds)) {
+        return {
+          proposer: !Boolean(proposal.proposerClaimed) ? bond : 0n,
+          challenger: hasChallenger && !Boolean(proposal.challengerClaimed) ? bond : 0n,
+        };
+      }
+      if (Number(proposal.finalOutcome) === Number(proposal.proposedOutcome)) {
+        return {
+          proposer: !Boolean(proposal.proposerClaimed) ? bond * 2n : 0n,
+          challenger: 0n,
+        };
+      }
+      return {
+        proposer: 0n,
+        challenger: hasChallenger && !Boolean(proposal.challengerClaimed) ? bond * 2n : 0n,
+      };
+    }
+    return { proposer: 0n, challenger: 0n };
+  }
+
   function computeEvmPortfolio({ account, chainId }) {
     const nowSec = resolveNowSeconds();
     const marketRows = chainId
@@ -3284,9 +3557,42 @@ export function createCompanionServer(options = {}) {
     const normalizedAccount = account ? account.toLowerCase() : null;
 
     const marketByKey = new Map();
+    const poolBettorsByMarket = new Map();
     for (const row of marketRows) {
       marketByKey.set(`${row.chain_id}:${row.kind}:${row.contract_address}:${row.market_id}`, row);
     }
+    for (const pos of positionRows) {
+      const mKey = `${pos.chain_id}:${pos.kind}:${pos.contract_address}:${pos.market_id}`;
+      if (!poolBettorsByMarket.has(mKey)) poolBettorsByMarket.set(mKey, new Set());
+      poolBettorsByMarket.get(mKey).add(pos.account.toLowerCase());
+    }
+
+    const isAccountInvolvedInEvmMarket = (row, proposal) => {
+      if (!normalizedAccount) return true;
+      const mKey = `${row.chain_id}:${row.kind}:${row.contract_address}:${row.market_id}`;
+      if (row.maker && row.maker.toLowerCase() === normalizedAccount) return true;
+      if (row.taker && row.taker.toLowerCase() !== ZERO_EVM_ADDRESS && row.taker.toLowerCase() === normalizedAccount) {
+        return true;
+      }
+      if (row.creator && row.creator.toLowerCase() === normalizedAccount) return true;
+      if (row.gate_signer && row.gate_signer.toLowerCase() !== ZERO_EVM_ADDRESS && row.gate_signer.toLowerCase() === normalizedAccount) {
+        return true;
+      }
+      if (poolBettorsByMarket.get(mKey)?.has(normalizedAccount)) return true;
+      const members = row.members_json ? JSON.parse(row.members_json) : [];
+      if (members.some((m) => String(m).toLowerCase() === normalizedAccount)) return true;
+      if (proposal) {
+        if (proposal.proposer && String(proposal.proposer).toLowerCase() === normalizedAccount) return true;
+        if (
+          proposal.challenger &&
+          String(proposal.challenger).toLowerCase() !== ZERO_EVM_ADDRESS &&
+          String(proposal.challenger).toLowerCase() === normalizedAccount
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     const activePositions = [];
     const pendingActions = [];
@@ -3300,12 +3606,38 @@ export function createCompanionServer(options = {}) {
       markets.push(normalized);
 
       const marketKey = normalized.marketKey;
+      const status = Number(row.status);
       const unresolved =
-        (row.kind === "core" && Number(row.status) === 2) ||
-        (row.kind === "pool" && Number(row.status) === 1);
+        (row.kind === "core" && status === 2) ||
+        (row.kind === "pool" && status === 1);
       const proposal = row.proposal_json ? JSON.parse(row.proposal_json) : null;
+      const involved = isAccountInvolvedInEvmMarket(row, proposal);
+      const now = BigInt(nowSec);
 
-      if (unresolved) {
+      // Unaccepted OPEN Core bet with a designated taker: emit acceptBet pendingAction instead of activePosition.
+      if (
+        row.kind === "core" &&
+        status === 1 &&
+        row.taker &&
+        row.taker.toLowerCase() !== ZERO_EVM_ADDRESS &&
+        now <= BigInt(row.accept_deadline ?? "0") &&
+        (!normalizedAccount || row.taker.toLowerCase() === normalizedAccount)
+      ) {
+        pendingActions.push({
+          family: "evm",
+          chainId: Number(row.chain_id),
+          kind: "core",
+          contract: row.contract_address,
+          marketId: row.market_id,
+          marketKey,
+          account: row.taker.toLowerCase(),
+          action: "acceptBet",
+          amount: row.taker_stake,
+          reason: "designated_taker",
+        });
+      }
+
+      if (unresolved && involved) {
         const optimistic = evmProposalActionable(proposal, nowSec);
         if (optimistic.actionable) {
           pendingActions.push({
@@ -3324,9 +3656,56 @@ export function createCompanionServer(options = {}) {
           });
         }
 
+        // Witness / arbiter signing duties for the queried account.
+        if (normalizedAccount) {
+          const members = (row.members_json ? JSON.parse(row.members_json) : []).map((m) =>
+            String(m).toLowerCase(),
+          );
+          const cfg = row.resolver_config_json ? JSON.parse(row.resolver_config_json) : null;
+          if (
+            row.resolver_kind === RESOLVER_KIND.SOCIAL_MULTISIG &&
+            members.includes(normalizedAccount) &&
+            now <= BigInt(row.resolve_deadline ?? "0") &&
+            (Boolean(cfg?.allowEarlyResolve) || now >= BigInt(row.expiry ?? "0")) &&
+            !(Boolean(cfg?.forbidStakedWitness) && isEvmAccountStakedOnIndexedMarket(row, normalizedAccount))
+          ) {
+            pendingActions.push({
+              family: "evm",
+              chainId: Number(row.chain_id),
+              kind: row.kind,
+              contract: row.contract_address,
+              marketId: row.market_id,
+              marketKey,
+              account: normalizedAccount,
+              action: "signWitnessVote",
+              reason: "witness_duty",
+            });
+          }
+          if (
+            row.resolver_kind === RESOLVER_KIND.OPTIMISTIC &&
+            proposal &&
+            Number(proposal.status) === 2 &&
+            members.includes(normalizedAccount) &&
+            now <= BigInt(row.resolve_deadline ?? "0") &&
+            !(Boolean(cfg?.forbidStakedArbiter) && isEvmAccountStakedOnIndexedMarket(row, normalizedAccount))
+          ) {
+            pendingActions.push({
+              family: "evm",
+              chainId: Number(row.chain_id),
+              kind: row.kind,
+              contract: row.contract_address,
+              marketId: row.market_id,
+              marketKey,
+              account: normalizedAccount,
+              action: "arbitrateDispute",
+              reason: "arbiter_duty",
+            });
+          }
+        }
+
         if (row.kind === "core") {
           const resolveDeadline = BigInt(row.resolve_deadline ?? "0");
-          if (BigInt(nowSec) > resolveDeadline) {
+          if (now > resolveDeadline) {
             pendingActions.push({
               family: "evm",
               chainId: Number(row.chain_id),
@@ -3341,7 +3720,7 @@ export function createCompanionServer(options = {}) {
         } else {
           const bettingCloseTime = BigInt(row.betting_close_time ?? "0");
           const resolveDeadline = BigInt(row.resolve_deadline ?? "0");
-          if (BigInt(nowSec) >= bettingCloseTime && Number(row.active_outcomes_count ?? 0) < 2) {
+          if (now >= bettingCloseTime && Number(row.active_outcomes_count ?? 0) < 2) {
             pendingActions.push({
               family: "evm",
               chainId: Number(row.chain_id),
@@ -3352,7 +3731,7 @@ export function createCompanionServer(options = {}) {
               action: "voidUnmatchedPool",
               reason: "unmatched_pool",
             });
-          } else if (BigInt(nowSec) > resolveDeadline) {
+          } else if (now > resolveDeadline) {
             pendingActions.push({
               family: "evm",
               chainId: Number(row.chain_id),
@@ -3364,6 +3743,63 @@ export function createCompanionServer(options = {}) {
               reason: "resolve_deadline_passed",
             });
           }
+        }
+      }
+
+      if (proposal && Number(proposal.status) !== 0) {
+        const entitlements = computeEvmOptimisticBondEntitlements(
+          proposal,
+          unresolved,
+          row.resolve_deadline,
+          nowSec,
+        );
+        const proposerAddr = proposal.proposer ? String(proposal.proposer).toLowerCase() : null;
+        const challengerAddr = proposal.challenger ? String(proposal.challenger).toLowerCase() : null;
+        if (
+          proposerAddr &&
+          proposerAddr !== ZERO_EVM_ADDRESS &&
+          entitlements.proposer > 0n &&
+          (!normalizedAccount || proposerAddr === normalizedAccount)
+        ) {
+          const bondEntry = {
+            family: "evm",
+            chainId: Number(row.chain_id),
+            kind: row.kind,
+            contract: row.contract_address,
+            marketId: row.market_id,
+            marketKey,
+            account: proposerAddr,
+            action: "claimBond",
+            amount: entitlements.proposer.toString(),
+            proposalStatus: Number(proposal.status),
+            proposalStatusName: PROPOSAL_STATUS_NAMES[Number(proposal.status)] ?? "UNKNOWN",
+            reason: "optimistic_bond",
+          };
+          claimablePayouts.push(bondEntry);
+          pendingActions.push(bondEntry);
+        }
+        if (
+          challengerAddr &&
+          challengerAddr !== ZERO_EVM_ADDRESS &&
+          entitlements.challenger > 0n &&
+          (!normalizedAccount || challengerAddr === normalizedAccount)
+        ) {
+          const bondEntry = {
+            family: "evm",
+            chainId: Number(row.chain_id),
+            kind: row.kind,
+            contract: row.contract_address,
+            marketId: row.market_id,
+            marketKey,
+            account: challengerAddr,
+            action: "claimBond",
+            amount: entitlements.challenger.toString(),
+            proposalStatus: Number(proposal.status),
+            proposalStatusName: PROPOSAL_STATUS_NAMES[Number(proposal.status)] ?? "UNKNOWN",
+            reason: "optimistic_bond",
+          };
+          claimablePayouts.push(bondEntry);
+          pendingActions.push(bondEntry);
         }
       }
     }
@@ -3409,7 +3845,7 @@ export function createCompanionServer(options = {}) {
       if (isResolved && !Boolean(position.claimed)) {
         let payout = 0n;
         if (position.kind === "core") {
-          payout = computeEvmCorePayout(marketRow, position.account);
+          payout = computeEvmCorePayout(normalizedMarket, position.account);
         } else {
           const outcomePools = marketRow.outcome_pools_json
             ? JSON.parse(marketRow.outcome_pools_json)
@@ -3570,12 +4006,46 @@ export function createCompanionServer(options = {}) {
     const betByAddress = new Map();
     const poolByAddress = new Map();
     const stateByMarket = new Map();
+    const bettorsBySolanaPool = new Map();
     for (const bet of betRows) betByAddress.set(`${bet.cluster}:${bet.program_id}:${bet.address}`, bet);
     for (const pool of poolRows) poolByAddress.set(`${pool.cluster}:${pool.program_id}:${pool.address}`, pool);
     for (const state of stateRows) {
       const key = `${state.cluster}:${state.program_id}:${state.market}`;
       if (!stateByMarket.has(key)) stateByMarket.set(key, state);
     }
+    for (const position of positionRows) {
+      if (BigInt(position.total_stake ?? "0") <= 0n) continue;
+      const key = `${position.cluster}:${position.program_id}:${position.pool}`;
+      if (!bettorsBySolanaPool.has(key)) bettorsBySolanaPool.set(key, new Set());
+      bettorsBySolanaPool.get(key).add(position.bettor);
+    }
+
+    const isAccountInvolvedInSolanaBet = (bet, state) => {
+      if (!account) return true;
+      if (bet.maker === account) return true;
+      if (bet.taker && bet.taker !== SYSTEM_PROGRAM_ID && bet.taker === account) return true;
+      const members = JSON.parse(bet.members_json || "[]");
+      if (members.includes(account)) return true;
+      if (state) {
+        if (state.proposer === account) return true;
+        if (state.challenger !== SYSTEM_PROGRAM_ID && state.challenger === account) return true;
+      }
+      return false;
+    };
+
+    const isAccountInvolvedInSolanaPool = (pool, state) => {
+      if (!account) return true;
+      if (pool.creator === account) return true;
+      if (pool.gate_signer && pool.gate_signer !== SYSTEM_PROGRAM_ID && pool.gate_signer === account) return true;
+      if (bettorsBySolanaPool.get(`${pool.cluster}:${pool.program_id}:${pool.address}`)?.has(account)) return true;
+      const members = JSON.parse(pool.members_json || "[]");
+      if (members.includes(account)) return true;
+      if (state) {
+        if (state.proposer === account) return true;
+        if (state.challenger !== SYSTEM_PROGRAM_ID && state.challenger === account) return true;
+      }
+      return false;
+    };
 
     const activePositions = [];
     const pendingActions = [];
@@ -3586,8 +4056,29 @@ export function createCompanionServer(options = {}) {
     for (const bet of betRows) {
       markets.push(normalizeSolanaBet(bet));
       const marketKey = `solana:${bet.program_id}:${bet.address}`;
-      if (bet.status === "Locked") {
-        const now = BigInt(nowSec);
+      const now = BigInt(nowSec);
+      const state = stateByMarket.get(`${bet.cluster}:${bet.program_id}:${bet.address}`);
+      if (
+        bet.status === "Open" &&
+        bet.taker &&
+        bet.taker !== SYSTEM_PROGRAM_ID &&
+        now <= BigInt(bet.accept_deadline ?? "0") &&
+        (!account || bet.taker === account)
+      ) {
+        pendingActions.push({
+          family: "solana",
+          cluster: bet.cluster,
+          programId: bet.program_id,
+          kind: "core",
+          marketId: bet.address,
+          marketKey,
+          account: bet.taker,
+          action: "AcceptBet",
+          amount: bet.taker_stake,
+          reason: "designated_taker",
+        });
+      }
+      if (bet.status === "Locked" && isAccountInvolvedInSolanaBet(bet, state)) {
         if (now > BigInt(bet.resolve_deadline)) {
           pendingActions.push({
             family: "solana",
@@ -3601,8 +4092,48 @@ export function createCompanionServer(options = {}) {
           });
         }
         const resolver = JSON.parse(bet.resolver_json || "null");
+        const members = JSON.parse(bet.members_json || "[]");
+        if (
+          account &&
+          (resolver?.kind === "SocialMultisigInline" || resolver?.kind === "SocialMultisigSet") &&
+          members.includes(account) &&
+          now <= BigInt(bet.resolve_deadline) &&
+          (Boolean(resolver.config?.allowEarlyResolve) || now >= BigInt(bet.expiry)) &&
+          !(Boolean(resolver.config?.forbidStakedWitness) && (account === bet.maker || account === bet.taker))
+        ) {
+          pendingActions.push({
+            family: "solana",
+            cluster: bet.cluster,
+            programId: bet.program_id,
+            kind: "core",
+            marketId: bet.address,
+            marketKey,
+            account,
+            action: "RecordWitnessVotes",
+            reason: "witness_duty",
+          });
+        }
         if (resolver?.kind === "OptimisticBond") {
-          const state = stateByMarket.get(`${bet.cluster}:${bet.program_id}:${bet.address}`);
+          if (
+            account &&
+            state &&
+            state.status === "Challenged" &&
+            members.includes(account) &&
+            now <= BigInt(bet.resolve_deadline) &&
+            !(Boolean(resolver.config?.forbidStakedArbiter) && (account === bet.maker || account === bet.taker))
+          ) {
+            pendingActions.push({
+              family: "solana",
+              cluster: bet.cluster,
+              programId: bet.program_id,
+              kind: "core",
+              marketId: bet.address,
+              marketKey,
+              account,
+              action: "RecordArbitrateVotes",
+              reason: "arbiter_duty",
+            });
+          }
           if (
             state &&
             ((state.status === "Proposed" && now > BigInt(state.challenge_deadline)) ||
@@ -3637,7 +4168,8 @@ export function createCompanionServer(options = {}) {
     for (const pool of poolRows) {
       markets.push(normalizeSolanaPool(pool));
       const marketKey = `solana:${pool.program_id}:${pool.address}`;
-      if (pool.status === "Open") {
+      const state = stateByMarket.get(`${pool.cluster}:${pool.program_id}:${pool.address}`);
+      if (pool.status === "Open" && isAccountInvolvedInSolanaPool(pool, state)) {
         const now = BigInt(nowSec);
         const closeTime = BigInt(pool.betting_close_time ?? "0");
         const resolveDeadline = BigInt(pool.resolve_deadline ?? "0");
@@ -3666,8 +4198,53 @@ export function createCompanionServer(options = {}) {
           });
         }
         const resolver = JSON.parse(pool.resolver_json || "null");
+        const members = JSON.parse(pool.members_json || "[]");
+        const accountHasPoolStake =
+          Boolean(account) &&
+          Boolean(bettorsBySolanaPool.get(`${pool.cluster}:${pool.program_id}:${pool.address}`)?.has(account));
+        if (
+          account &&
+          now >= closeTime &&
+          Number(pool.active_outcomes_count) >= 2 &&
+          (resolver?.kind === "SocialMultisigInline" || resolver?.kind === "SocialMultisigSet") &&
+          members.includes(account) &&
+          now <= resolveDeadline &&
+          (Boolean(resolver.config?.allowEarlyResolve) || now >= BigInt(pool.expiry ?? "0")) &&
+          !(Boolean(resolver.config?.forbidStakedWitness) && accountHasPoolStake)
+        ) {
+          pendingActions.push({
+            family: "solana",
+            cluster: pool.cluster,
+            programId: pool.program_id,
+            kind: "pool",
+            marketId: pool.address,
+            marketKey,
+            account,
+            action: "RecordWitnessVotes",
+            reason: "witness_duty",
+          });
+        }
         if (resolver?.kind === "OptimisticBond") {
-          const state = stateByMarket.get(`${pool.cluster}:${pool.program_id}:${pool.address}`);
+          if (
+            account &&
+            state &&
+            state.status === "Challenged" &&
+            members.includes(account) &&
+            now <= resolveDeadline &&
+            !(Boolean(resolver.config?.forbidStakedArbiter) && accountHasPoolStake)
+          ) {
+            pendingActions.push({
+              family: "solana",
+              cluster: pool.cluster,
+              programId: pool.program_id,
+              kind: "pool",
+              marketId: pool.address,
+              marketKey,
+              account,
+              action: "RecordArbitrateVotes",
+              reason: "arbiter_duty",
+            });
+          }
           if (
             state &&
             ((state.status === "Proposed" && now > BigInt(state.challenge_deadline)) ||
@@ -3727,6 +4304,9 @@ export function createCompanionServer(options = {}) {
           family: "solana",
           cluster: position.cluster,
           programId: position.program_id,
+          kind: "pool",
+          marketKind: "Pool",
+          marketId: position.pool,
           accountType: "pool_position",
           address: position.address,
           owner: position.bettor,
@@ -3754,7 +4334,12 @@ export function createCompanionServer(options = {}) {
       const accounts = [
         { account: bet.maker, stake: bet.maker_stake, claimed: Boolean(bet.maker_claimed) },
       ];
-      if (bet.taker && bet.taker !== SYSTEM_PROGRAM_ID) {
+      // Designated taker only holds an active staked position once accepted (Locked or Resolved).
+      if (
+        bet.taker &&
+        bet.taker !== SYSTEM_PROGRAM_ID &&
+        (bet.status === "Locked" || bet.status === "Resolved")
+      ) {
         accounts.push({ account: bet.taker, stake: bet.taker_stake, claimed: Boolean(bet.taker_claimed) });
       }
       for (const entry of accounts) {
@@ -3805,6 +4390,9 @@ export function createCompanionServer(options = {}) {
           family: "solana",
           cluster: tally.cluster,
           programId: tally.program_id,
+          kind: tally.market_kind === "Core" ? "core" : "pool",
+          marketKind: tally.market_kind,
+          marketId: tally.market,
           accountType: "vote_tally",
           address: tally.address,
           owner: tally.payer,
@@ -3819,33 +4407,83 @@ export function createCompanionServer(options = {}) {
         ? betByAddress.get(`${state.cluster}:${state.program_id}:${state.market}`)
         : poolByAddress.get(`${state.cluster}:${state.program_id}:${state.market}`);
       if (!market) continue;
+      const kind = state.market_kind === "Core" ? "core" : "pool";
+      const marketKey = `solana:${state.program_id}:${state.market}`;
       const now = BigInt(nowSec);
+      const bond = BigInt(state.bond_amount ?? "0");
       const marketUnresolved =
         state.market_kind === "Core" ? market.status === "Locked" : market.status === "Open";
+      let proposerEntitlement = 0n;
+      let challengerEntitlement = 0n;
+      if (state.status === "Proposed") {
+        if (now > BigInt(state.challenge_deadline) || !marketUnresolved) proposerEntitlement = bond;
+      } else if (state.status === "Challenged") {
+        if (now > BigInt(market.resolve_deadline) || !marketUnresolved) {
+          proposerEntitlement = bond;
+          challengerEntitlement = bond;
+        }
+      } else if (state.status === "Arbitrated") {
+        if (state.refund_both_bonds === 1 || state.refund_both_bonds === true) {
+          proposerEntitlement = bond;
+          challengerEntitlement = bond;
+        } else if (Number(state.final_outcome) === Number(state.proposed_outcome)) {
+          proposerEntitlement = bond * 2n;
+        } else {
+          challengerEntitlement = bond * 2n;
+        }
+      }
+
+      if (
+        proposerEntitlement > 0n &&
+        !Boolean(state.proposer_claimed) &&
+        (!account || state.proposer === account)
+      ) {
+        const bondItem = {
+          family: "solana",
+          cluster: state.cluster,
+          programId: state.program_id,
+          kind,
+          marketId: state.market,
+          marketKey,
+          account: state.proposer,
+          action: "ClaimOptimisticBond",
+          amount: proposerEntitlement.toString(),
+          proposalStatus: state.status,
+          reason: "optimistic_bond",
+        };
+        claimablePayouts.push(bondItem);
+        pendingActions.push(bondItem);
+      }
+      if (
+        state.challenger !== SYSTEM_PROGRAM_ID &&
+        challengerEntitlement > 0n &&
+        !Boolean(state.challenger_claimed) &&
+        (!account || state.challenger === account)
+      ) {
+        const bondItem = {
+          family: "solana",
+          cluster: state.cluster,
+          programId: state.program_id,
+          kind,
+          marketId: state.market,
+          marketKey,
+          account: state.challenger,
+          action: "ClaimOptimisticBond",
+          amount: challengerEntitlement.toString(),
+          proposalStatus: state.status,
+          reason: "optimistic_bond",
+        };
+        claimablePayouts.push(bondItem);
+        pendingActions.push(bondItem);
+      }
+
       const terminal =
         (state.market_kind === "Core" && (market.status === "Resolved" || market.status === "Cancelled")) ||
         (state.market_kind === "Pool" && market.status === "Resolved") ||
         now > BigInt(market.resolve_deadline);
       if (!terminal) continue;
-      let owedProposer = false;
-      let owedChallenger = false;
-      if (state.status === "Proposed") {
-        if (now > BigInt(state.challenge_deadline) || !marketUnresolved) owedProposer = true;
-      } else if (state.status === "Challenged") {
-        if (now > BigInt(market.resolve_deadline) || !marketUnresolved) {
-          owedProposer = true;
-          owedChallenger = true;
-        }
-      } else if (state.status === "Arbitrated") {
-        if (state.refund_both_bonds === 1 || state.refund_both_bonds === true) {
-          owedProposer = true;
-          owedChallenger = true;
-        } else if (Number(state.final_outcome) === Number(state.proposed_outcome)) {
-          owedProposer = true;
-        } else {
-          owedChallenger = true;
-        }
-      }
+      const owedProposer = proposerEntitlement > 0n;
+      const owedChallenger = challengerEntitlement > 0n;
       const allClaimed =
         (!owedProposer || Boolean(state.proposer_claimed)) &&
         (!owedChallenger ||
@@ -3856,11 +4494,14 @@ export function createCompanionServer(options = {}) {
           family: "solana",
           cluster: state.cluster,
           programId: state.program_id,
+          kind,
+          marketKind: state.market_kind,
+          marketId: state.market,
           accountType: "optimistic_state",
           address: state.address,
           owner: state.proposer,
           lamports: state.lamports,
-          marketKey: `solana:${state.program_id}:${state.market}`,
+          marketKey,
         });
       }
     }
@@ -3888,6 +4529,9 @@ export function createCompanionServer(options = {}) {
           family: "solana",
           cluster: tally.cluster,
           programId: tally.program_id,
+          kind: tally.market_kind === "Core" ? "core" : "pool",
+          marketKind: tally.market_kind,
+          marketId: tally.market,
           accountType: "optimistic_tally",
           address: tally.address,
           owner: tally.payer,
@@ -3958,7 +4602,74 @@ export function createCompanionServer(options = {}) {
       reclaimableRent: [...evmData.reclaimableRent, ...solanaData.reclaimableRent],
     };
     if (includeMarkets) {
-      result.markets = [...evmData.markets, ...solanaData.markets];
+      const statusFilter = searchParams.get("status")?.trim().toLowerCase() ?? null;
+      const participantRaw = searchParams.get("participant")?.trim() ?? null;
+      const witnessRaw = searchParams.get("witness")?.trim() ?? null;
+      const participantEvm = participantRaw && participantRaw.startsWith("0x") ? participantRaw.toLowerCase() : null;
+      const witnessEvm = witnessRaw && witnessRaw.startsWith("0x") ? witnessRaw.toLowerCase() : null;
+
+      const evmBettors = participantEvm
+        ? new Set(
+            db
+              .prepare("SELECT chain_id, contract_address, market_id FROM evm_positions WHERE kind = 'pool' AND account = ?")
+              .all(participantEvm)
+              .map((r) => `${r.chain_id}:${r.contract_address}:${r.market_id}`),
+          )
+        : null;
+      const solanaBettors =
+        participantRaw && !participantEvm
+          ? new Set(
+              db
+                .prepare("SELECT cluster, program_id, pool FROM solana_positions WHERE bettor = ? AND CAST(total_stake AS INTEGER) > 0")
+                .all(participantRaw)
+                .map((r) => `${r.cluster}:${r.program_id}:${r.pool}`),
+            )
+          : null;
+
+      let combinedMarkets = [...evmData.markets, ...solanaData.markets];
+      if (statusFilter) {
+        combinedMarkets = combinedMarkets.filter((m) => {
+          const s1 = String(m.status ?? "").toLowerCase();
+          const s2 = String(m.statusName ?? "").toLowerCase();
+          return s1 === statusFilter || s2 === statusFilter;
+        });
+      }
+      if (participantRaw) {
+        combinedMarkets = combinedMarkets.filter((m) => {
+          if (m.family === "evm") {
+            if (!participantEvm) return false;
+            if (m.maker && m.maker.toLowerCase() === participantEvm) return true;
+            if (m.taker && m.taker.toLowerCase() !== ZERO_EVM_ADDRESS && m.taker.toLowerCase() === participantEvm) {
+              return true;
+            }
+            if (m.creator && m.creator.toLowerCase() === participantEvm) return true;
+            if (m.proposal?.proposer && String(m.proposal.proposer).toLowerCase() === participantEvm) return true;
+            if (
+              m.proposal?.challenger &&
+              String(m.proposal.challenger).toLowerCase() !== ZERO_EVM_ADDRESS &&
+              String(m.proposal.challenger).toLowerCase() === participantEvm
+            ) {
+              return true;
+            }
+            return Boolean(evmBettors?.has(`${m.chainId}:${m.contract}:${m.marketId}`));
+          }
+          if (m.maker === participantRaw) return true;
+          if (m.taker && m.taker !== SYSTEM_PROGRAM_ID && m.taker === participantRaw) return true;
+          if (m.creator === participantRaw) return true;
+          return Boolean(solanaBettors?.has(`${m.cluster}:${m.programId}:${m.address}`));
+        });
+      }
+      if (witnessRaw) {
+        combinedMarkets = combinedMarkets.filter((m) => {
+          const members = Array.isArray(m.members) ? m.members : [];
+          if (m.family === "evm") {
+            if (!witnessEvm) return false;
+            return members.some((entry) => String(entry).toLowerCase() === witnessEvm);
+          }
+          return members.includes(witnessRaw);
+        });
+      }
+      result.markets = combinedMarkets;
     }
     sendJson(res, 200, result);
   }
@@ -3976,6 +4687,25 @@ export function createCompanionServer(options = {}) {
     for (const cluster of Object.keys(solanaPrograms).sort()) {
       solanaProgramRedacted[cluster] = solanaPrograms[cluster];
     }
+    const cursorRows = db
+      .prepare("SELECT cursor_key, chain_or_cluster, cursor_value, updated_at FROM sync_cursors ORDER BY cursor_key ASC")
+      .all();
+    const syncCursors = {};
+    for (const row of cursorRows) {
+      syncCursors[row.cursor_key] = {
+        target: row.chain_or_cluster,
+        cursor: row.cursor_value,
+        updatedAt: row.updated_at,
+      };
+    }
+    const counts = {
+      terms: Number(db.prepare("SELECT COUNT(*) AS n FROM terms").get()?.n ?? 0),
+      tickets: Number(db.prepare("SELECT COUNT(*) AS n FROM tickets").get()?.n ?? 0),
+      evmMarkets: Number(db.prepare("SELECT COUNT(*) AS n FROM evm_markets").get()?.n ?? 0),
+      solanaMarkets:
+        Number(db.prepare("SELECT COUNT(*) AS n FROM solana_bets").get()?.n ?? 0) +
+        Number(db.prepare("SELECT COUNT(*) AS n FROM solana_pools").get()?.n ?? 0),
+    };
     sendJson(res, 200, {
       ok: true,
       service: "openbet-companion",
@@ -3987,6 +4717,8 @@ export function createCompanionServer(options = {}) {
       solanaProgram: solanaProgramRedacted,
       evmChains: Object.keys(evmRpcs).sort((a, b) => Number(a) - Number(b)),
       solanaClusters: [...new Set([...Object.keys(solanaRpcs), ...Object.keys(solanaPrograms)])].sort(),
+      syncCursors,
+      counts,
       nowSec: resolveNowSeconds(),
     });
   }

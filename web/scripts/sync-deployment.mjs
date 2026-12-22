@@ -717,9 +717,9 @@ export function withSyncLock(lockPath, label, fn) {
       const currentStat = lstatIfExists(lockPath);
       if (currentStat !== null) {
         const currentMeta = readLockMetadata(lockPath);
-        const sameInode = handle.ino !== null && currentStat.ino === handle.ino;
-        const sameToken = currentMeta?.token === handle.token;
-        if (sameInode || sameToken) {
+        const sameInode = handle.ino === null || currentStat.ino === handle.ino;
+        const sameToken = currentMeta !== null && currentMeta.token === handle.token;
+        if (sameInode && sameToken) {
           fs.rmSync(lockPath, { force: true });
         }
       }
@@ -782,14 +782,32 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
     }
     if (parsedFile.chainId !== fileChainId) continue;
     const samples = isPlainObject(parsedFile.samples) ? parsedFile.samples : null;
-    buildDeploymentEntry({
+    const normalizedEntry = buildDeploymentEntry({
       chainId: fileChainId,
       contracts: parsedFile.contracts,
-      mockTokens: samples ? { usdc: samples.usdc, weth: samples.weth, weth9: samples.weth9 } : undefined,
+      mockTokens: samples
+        ? {
+            usdc: samples.usdc,
+            weth: samples.weth,
+            usdt: samples.usdt,
+            weth9: samples.weth9,
+          }
+        : undefined,
       mockPriceFeed: samples?.ethUsdFeed,
       updatedAt: typeof parsedFile.updatedAt === "string" ? parsedFile.updatedAt : undefined,
     });
-    reconciled[String(fileChainId)] = parsedFile;
+    reconciled[String(fileChainId)] = {
+      ...parsedFile,
+      ...normalizedEntry,
+      ...(samples
+        ? {
+            samples: {
+              ...samples,
+              ...(normalizedEntry.samples ?? {}),
+            },
+          }
+        : {}),
+    };
   }
 
   return reconciled;

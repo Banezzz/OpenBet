@@ -103,6 +103,8 @@ export interface SolanaOptimisticStudioProps {
   marketPda: string;
   marketVaultPda: string;
   marketAuthPda?: string;
+  maker?: string;
+  taker?: string;
   createdSlot: bigint;
   marketStatus: "Open" | "Locked" | "Cancelled" | "Resolved";
   mint: string;
@@ -265,6 +267,8 @@ export function SolanaOptimisticStudio({
   marketPda,
   marketVaultPda,
   marketAuthPda,
+  maker,
+  taker,
   createdSlot,
   marketStatus,
   mint,
@@ -346,6 +350,9 @@ export function SolanaOptimisticStudio({
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayNotice, setRelayNotice] = useState<string | null>(null);
   const [relayError, setRelayError] = useState<string | null>(null);
+  const [stakedArbiters, setStakedArbiters] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
 
   const [claimRecipientState, dispatchClaimRecipient] = useReducer(
     reduceSolanaRecipientAtaState,
@@ -660,6 +667,9 @@ export function SolanaOptimisticStudio({
         ) {
           return false;
         }
+        if (config.forbidStakedArbiter && stakedArbiters.has(ticket.signer)) {
+          return false;
+        }
         const index = arbiterList.indexOf(ticket.signer);
         return index >= 0 && !bitSet32(seenMask, index);
       }),
@@ -671,6 +681,8 @@ export function SolanaOptimisticStudio({
       expectedTicketKind,
       rulingOutcome,
       refundBothBonds,
+      config.forbidStakedArbiter,
+      stakedArbiters,
       arbiterList,
       seenMask,
     ],
@@ -683,9 +695,81 @@ export function SolanaOptimisticStudio({
   );
   const tallyReachedThreshold = seenCount >= threshold;
 
+  useEffect(() => {
+    if (!config.forbidStakedArbiter || arbiterList.length === 0) {
+      setStakedArbiters(new Set<string>());
+      return;
+    }
+    let cancelled = false;
+    const run = async () => {
+      const next = new Set<string>();
+      if (marketKind === "Core") {
+        let betMaker = maker ?? null;
+        let betTaker = taker ?? null;
+        if (
+          (betMaker === null || betTaker === null) &&
+          typeof clusterRpc.getBetAccount === "function"
+        ) {
+          try {
+            const bet = await clusterRpc.getBetAccount(marketPda, programId);
+            if (bet) {
+              betMaker = bet.maker;
+              betTaker = bet.taker;
+            }
+          } catch {
+            // Best-effort read; on-chain program still enforces stake exclusion.
+          }
+        }
+        if (betMaker && marketStatus !== "Cancelled") next.add(betMaker);
+        if (
+          betTaker &&
+          betTaker !== SYS_PROGRAM_ID &&
+          (marketStatus === "Locked" || marketStatus === "Resolved")
+        ) {
+          next.add(betTaker);
+        }
+      } else if (typeof clusterRpc.getPoolPositionAccount === "function") {
+        await Promise.all(
+          arbiterList.map(async (arbiter) => {
+            try {
+              const pos = await clusterRpc.getPoolPositionAccount(
+                programId,
+                marketPda,
+                arbiter,
+              );
+              if (pos && pos.totalStake > 0n) next.add(arbiter);
+            } catch {
+              // Ignore missing position PDAs.
+            }
+          }),
+        );
+      }
+      if (!cancelled) setStakedArbiters(next);
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    config.forbidStakedArbiter,
+    arbiterList,
+    marketKind,
+    maker,
+    taker,
+    marketStatus,
+    clusterRpc,
+    marketPda,
+    programId,
+    refreshKey,
+  ]);
+
   const connectedArbiterIndex =
     connected !== null ? arbiterList.indexOf(connected) : -1;
   const connectedIsArbiter = connectedArbiterIndex >= 0;
+  const connectedIsStakedForbidden =
+    config.forbidStakedArbiter &&
+    connected !== null &&
+    stakedArbiters.has(connected);
   const connectedAlreadyRecorded =
     connectedIsArbiter ? bitSet32(seenMask, connectedArbiterIndex) : false;
   const connectedTicketCollected =
@@ -732,6 +816,7 @@ export function SolanaOptimisticStudio({
     writeAllowed &&
     connected !== null &&
     connectedIsArbiter &&
+    !connectedIsStakedForbidden &&
     !connectedAlreadyRecorded &&
     !connectedTicketCollected &&
     arbiterDataReady &&
@@ -1145,6 +1230,7 @@ export function SolanaOptimisticStudio({
           ticket.refundBothBonds !== refundBothBonds ||
           signer === null ||
           !arrayIncludesArbiter(arbiterList, signer) ||
+          (config.forbidStakedArbiter && stakedArbiters.has(signer)) ||
           !verifySolanaArbitrateVoteTicket(ticket)
         ) {
           throw new Error(dict.resolvers.optimisticBond.invalidTicket);
@@ -1227,6 +1313,9 @@ export function SolanaOptimisticStudio({
               ticket.rulingOutcome !== rulingOutcome ||
               ticket.refundBothBonds !== refundBothBonds
             ) {
+              return false;
+            }
+            if (config.forbidStakedArbiter && stakedArbiters.has(ticket.signer)) {
               return false;
             }
             return arrayIncludesArbiter(arbiterList, ticket.signer);

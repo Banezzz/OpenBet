@@ -1718,6 +1718,8 @@ function SolanaCoreBetDetailContent({
           marketKind="Core"
           marketPda={market.market}
           marketVaultPda={bet.vault}
+          maker={bet.maker}
+          taker={bet.taker}
           createdSlot={bet.createdSlot}
           marketStatus={bet.status}
           mint={bet.mint}

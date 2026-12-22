@@ -106,7 +106,11 @@ function normalizeCompanionItem(
   if (!/^\d+$/.test(marketId)) return null;
   const status = readString(raw.statusName ?? raw.proposalStatusName ?? raw.status);
   const action =
-    mode === "action" ? readString(raw.action) : mode === "payout" ? "claim" : "";
+    mode === "action"
+      ? readString(raw.action)
+      : mode === "payout"
+        ? readString(raw.action) || "claim"
+        : "";
   const amount =
     mode === "payout"
       ? readString(raw.amount)
@@ -228,6 +232,7 @@ interface CoreBetRecord {
   readonly takerStake: bigint;
   readonly status: number;
   readonly finalOutcome: number;
+  readonly acceptDeadline: bigint;
   readonly resolveDeadline: bigint;
 }
 
@@ -297,6 +302,7 @@ function collectOptimisticDuties(params: {
   nowSeconds: bigint;
   optimisticResolver: Address | null;
   pendingActions: EvmPortfolioItem[];
+  claimablePayouts: EvmPortfolioItem[];
 }): void {
   const {
     proposal,
@@ -309,6 +315,7 @@ function collectOptimisticDuties(params: {
     nowSeconds,
     optimisticResolver,
     pendingActions,
+    claimablePayouts,
   } = params;
   if (!proposal || proposal.status === 0 || !optimisticResolver) return;
 
@@ -378,6 +385,16 @@ function collectOptimisticDuties(params: {
   if (claimable > 0n) {
     pendingActions.push({
       key: `action:${kind}:${marketId}:claimBond`,
+      kind,
+      contract,
+      marketId: marketId.toString(),
+      status: PROPOSAL_STATUS_NAMES[proposal.status],
+      action: "claimBond",
+      amount: claimable.toString(),
+      reason: "optimistic_bond",
+    });
+    claimablePayouts.push({
+      key: `payout:${kind}:${marketId}:claimBond`,
       kind,
       contract,
       marketId: marketId.toString(),
@@ -504,6 +521,7 @@ async function loadDirectRpcPortfolio(params: {
           takerStake: readBigInt(raw.takerStake),
           status: Number(raw.status),
           finalOutcome: Number(raw.finalOutcome),
+          acceptDeadline: readBigInt(raw.acceptDeadline),
           resolveDeadline: readBigInt(raw.resolveDeadline),
         };
         return { id, bet };
@@ -557,7 +575,7 @@ async function loadDirectRpcPortfolio(params: {
     const isResolved = bet.status === 4;
     const marketUnresolved = isLocked;
 
-    if (account && (isOpen || isLocked) && (isMaker || isTaker)) {
+    if (account && ((isOpen && isMaker) || (isLocked && (isMaker || isTaker)))) {
       const stake = isMaker ? bet.makerStake : bet.takerStake;
       activePositions.push({
         key: `position:core:${id.toString()}`,
@@ -568,6 +586,19 @@ async function loadDirectRpcPortfolio(params: {
         action: "",
         amount: stake.toString(),
         reason: "",
+      });
+    }
+
+    if (account && isOpen && isTaker && nowSeconds <= bet.acceptDeadline) {
+      pendingActions.push({
+        key: `action:core:${id.toString()}:acceptBet`,
+        kind: "core",
+        contract: contracts.core,
+        marketId: id.toString(),
+        status: statusName,
+        action: "acceptBet",
+        amount: bet.takerStake.toString(),
+        reason: "designated_taker",
       });
     }
 
@@ -636,6 +667,7 @@ async function loadDirectRpcPortfolio(params: {
         nowSeconds,
         optimisticResolver,
         pendingActions,
+        claimablePayouts,
       });
     }
   }
@@ -756,6 +788,7 @@ async function loadDirectRpcPortfolio(params: {
         nowSeconds,
         optimisticResolver,
         pendingActions,
+        claimablePayouts,
       });
     }
   }
@@ -908,6 +941,9 @@ export function PortfolioDashboard() {
     }
     if (action === "resolve" || action === "ResolveBet" || action === "ResolvePool") {
       return item.kind === "core" ? dict.core.resolve.action : dict.pool.resolve.action;
+    }
+    if (action === "acceptBet" || action === "AcceptBet") {
+      return dict.core.accept.action;
     }
     if (action === "claimBond") return dict.resolvers.optimisticBond.claimBondAction;
     if (

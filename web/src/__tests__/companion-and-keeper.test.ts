@@ -113,6 +113,8 @@ function encodeOptimisticResolverData({
   challengeWindow = 3600n,
   settlementBuffer = 3600n,
   arbiterThreshold = 1,
+  allowEarlyPropose = true,
+  forbidStakedArbiter = false,
 } = {} as any): string {
   const list = arbiters ?? [OPTIMISTIC_ACCOUNT.address];
   return encodeAbiParameters(
@@ -137,8 +139,8 @@ function encodeOptimisticResolverData({
         settlementBuffer,
         arbiters: list,
         arbiterThreshold,
-        allowEarlyPropose: true,
-        forbidStakedArbiter: false,
+        allowEarlyPropose,
+        forbidStakedArbiter,
       },
     ] as any,
   ) as string;
@@ -3075,5 +3077,325 @@ describe("keeper", () => {
       verifyTicket: (raw) => verifySolanaArbitrateVoteTicket(parseSolanaArbitrateVoteTicket(raw)),
     });
     expect(fetchedSol).toEqual([rawSolTicket]);
+  });
+
+  it("rejects prevPublishTime == 0 Pyth updates for no-touch coverage and honors live local PID locks", async () => {
+    const programKey = makeSolanaKey(58);
+    const maker = makeSolanaKey(34);
+    const taker = makeSolanaKey(35);
+    const mint = makeSolanaKey(36);
+    const programId = programKey.pubkey;
+    const feedIdHex = `0x${"79".repeat(32)}`;
+    const pythResolver = {
+      kind: "PythPrice",
+      config: {
+        feedId: feedIdHex,
+        targetPrice: 500n,
+        expectedExpo: -8,
+        maxConf: 50n,
+        mode: "TouchGte",
+        maxStaleness: 120n,
+        touchChallengeWindow: 3600n,
+      },
+    };
+    const betAddress = wire.deriveBetPda(programId, maker.pubkey, 1n);
+    const betData = encodeBetAccountForTest({
+      maker: maker.pubkey,
+      taker: taker.pubkey,
+      mint: mint.pubkey,
+      status: "Locked",
+      lockedAt: 10n,
+      expiry: 100n,
+      resolveDeadline: 9000n,
+      resolver: pythResolver,
+    });
+    const oracleAddress = wire.bytesToPubkey(new Uint8Array(32).fill(88));
+    const mock = createSolanaMock({
+      programId,
+      accounts: [solanaAccountEntry(betAddress, betData)],
+      oracleAccounts: [
+        {
+          pubkey: oracleAddress,
+          owner: wire.PYTH_RECEIVER_PROGRAM_ID,
+          data: encodePriceUpdateForTest({
+            feedIdHex,
+            price: 150n, // below targetPrice=500 -> would tempt no-touch if prevPublishTime=0 were accepted
+            publishTime: 120n,
+            prevPublishTime: 0n,
+          }),
+        },
+      ],
+      clockTimestamp: 5000n,
+    });
+    const cycle = await runKeeperCycle({
+      dryRun: true,
+      lockFile: false,
+      nowSec: 5000,
+      fetchImpl: mock.fetchImpl,
+      solana: [{ cluster: "localnet", rpcUrl: "http://mock-solana.local", programId }],
+    });
+    expect(cycle.decisions[0].status).toBe("touch_scan_truncated");
+    expect(cycle.decisions[0].outcomeOrFlag).toBeUndefined();
+
+    // A lock held by the current live local PID must not be stolen even if older than staleMs.
+    const dir = makeTempDir();
+    const lockPath = path.join(dir, "live-owner.lock");
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify({ pid: process.pid, token: "live-token", createdAt: Date.now() - 900_000 })}\n`,
+      "utf8",
+    );
+    const oldTime = new Date(Date.now() - 900_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+    expect(() => acquireKeeperLock(lockPath, { staleMs: 1_000 })).toThrow(KeeperLockError);
+    fs.rmSync(lockPath, { force: true });
+  });
+
+  it("preserves EVM snapshots on getLogs/claimed errors, computes core & optimistic payouts, filters markets, and rejects expired/staked tickets", async () => {
+    const challengerOnly = privateKeyToAccount(`0x${"55".repeat(32)}`);
+    const designatedTaker = privateKeyToAccount(`0x${"66".repeat(32)}`);
+    const stakedArbiter = OPTIMISTIC_ACCOUNT;
+
+    const resolvedCoreBet = makeBet({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      taker: OTHER_ACCOUNT.address,
+      makerStake: 100n,
+      takerStake: 150n,
+      status: 4, // RESOLVED
+      finalOutcome: 1, // MAKER_WINS -> 250
+      resolver: OPTIMISTIC,
+      resolverData: encodeOptimisticResolverData({
+        arbiters: [stakedArbiter.address, THIRD_ACCOUNT.address],
+        arbiterThreshold: 1,
+        forbidStakedArbiter: true,
+      }),
+    });
+    const openDesignatedBet = makeBet({
+      maker: THIRD_ACCOUNT.address,
+      taker: designatedTaker.address,
+      makerStake: 40n,
+      takerStake: 60n,
+      acceptDeadline: 2000n,
+      status: 1, // OPEN
+    });
+    const poolOne = makePool({ status: 2, finalOutcome: 0, totalPool: 80n });
+
+    let failLogs = false;
+    let failClaimed = false;
+    let currentBlockHex = "0x100";
+    const logRanges: Array<{ fromBlock: string; toBlock: string }> = [];
+
+    const baseMock = createEvmMock({
+      nextBetId: 3n,
+      nextPoolId: 2n,
+      bets: { "1": resolvedCoreBet, "2": openDesignatedBet },
+      pools: { "1": poolOne },
+      proposals: {
+        [`${CORE.toLowerCase()}:1`]: makeProposal({
+          status: 3, // ARBITRATED -> challenger wins 2x bond (2000)
+          proposedOutcome: 2,
+          finalOutcome: 1,
+          refundBothBonds: false,
+          proposer: OTHER_ACCOUNT.address,
+          challenger: challengerOnly.address,
+          bondAmount: 1000n,
+        }),
+      },
+      poolBettors: { "1": [{ bettor: OPTIMISTIC_ACCOUNT.address, outcomes: [1] }] },
+      poolUserStakes: {
+        "1": {
+          [OPTIMISTIC_ACCOUNT.address.toLowerCase()]: {
+            total: 80n,
+            outcomes: { 1: 80n, 2: 0n },
+          },
+        },
+      },
+    });
+
+    const wrappedFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_blockNumber") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: currentBlockHex }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (req.method === "eth_getLogs") {
+        if (failLogs) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32005, message: "range limit" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        logRanges.push({
+          fromBlock: String(req.params?.[0]?.fromBlock ?? ""),
+          toBlock: String(req.params?.[0]?.toBlock ?? ""),
+        });
+      }
+      if (req.method === "eth_call" && failClaimed) {
+        const data = String(req.params?.[0]?.data ?? "");
+        // claimed(uint256,address) selector on Core/Pool
+        if (data.startsWith("0x2e64cec1") || data.startsWith("0xc884ef83") || data.length === 138) {
+          return new Response(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "rpc down" } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+      return baseMock.fetchImpl(url, init);
+    };
+
+    const { companion, baseUrl } = await startCompanion({
+      fetch: wrappedFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: evmDeploymentRegistry(),
+      evmLogChunkSize: 100,
+      nowSec: 1500,
+    });
+
+    await companion.syncEvmOnce(31337);
+    expect(logRanges.length).toBe(3); // 0..99, 100..199, 200..256
+
+    // Incremental cursor with 64-block reorg lookback on next sync.
+    logRanges.length = 0;
+    currentBlockHex = "0x110";
+    await companion.syncEvmOnce(31337);
+    expect(logRanges).toHaveLength(1);
+    expect(BigInt(logRanges[0].fromBlock)).toBe(0x100n - 64n);
+
+    const health = await jsonRequest(`${baseUrl}/v1/health`);
+    expect(health.body.counts.evmMarkets).toBe(3);
+    expect(Object.keys(health.body.syncCursors).length).toBe(1);
+
+    // 1. Resolved Core bet claimable payout uses normalized camelCase fields (250).
+    const makerPortfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${OPTIMISTIC_ACCOUNT.address}`,
+    );
+    expect(
+      makerPortfolio.body.claimablePayouts.find((p: any) => p.kind === "core" && p.marketId === "1")?.amount,
+    ).toBe("250");
+
+    // 2. Zero-stake challenger receives OptimisticBond 2x bond entitlement (2000).
+    const challengerPortfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${challengerOnly.address}`,
+    );
+    expect(
+      challengerPortfolio.body.claimablePayouts.find(
+        (p: any) => p.action === "claimBond" && p.marketId === "1",
+      )?.amount,
+    ).toBe("2000");
+
+    // 3. Unaccepted OPEN designated taker is NOT in activePositions; gets acceptBet pendingAction.
+    const takerPortfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${designatedTaker.address}`,
+    );
+    expect(takerPortfolio.body.activePositions).toHaveLength(0);
+    expect(
+      takerPortfolio.body.pendingActions.some(
+        (a: any) => a.action === "acceptBet" && a.marketId === "2" && a.amount === "60",
+      ),
+    ).toBe(true);
+
+    // 4. GET /v1/markets supports status, participant, and witness filters.
+    const openMarkets = await jsonRequest(`${baseUrl}/v1/markets?family=evm&status=open`);
+    expect(openMarkets.body.markets.map((m: any) => `${m.kind}:${m.marketId}`)).toEqual(["core:2"]);
+    const witnessMarkets = await jsonRequest(
+      `${baseUrl}/v1/markets?family=evm&witness=${THIRD_ACCOUNT.address}`,
+    );
+    expect(witnessMarkets.body.markets.some((m: any) => m.kind === "core" && m.marketId === "1")).toBe(
+      true,
+    );
+    const participantMarkets = await jsonRequest(
+      `${baseUrl}/v1/markets?family=evm&participant=${challengerOnly.address}`,
+    );
+    expect(participantMarkets.body.markets.map((m: any) => `${m.kind}:${m.marketId}`)).toEqual([
+      "core:1",
+    ]);
+
+    // 5. eth_getLogs error aborts syncEvmOnce without wiping existing pool positions.
+    failLogs = true;
+    await expect(companion.syncEvmOnce(31337)).rejects.toThrow();
+    failLogs = false;
+    const afterFailedLogs = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${OPTIMISTIC_ACCOUNT.address}`,
+    );
+    expect(
+      afterFailedLogs.body.claimablePayouts.find((p: any) => p.kind === "pool" && p.marketId === "1")
+        ?.amount,
+    ).toBe("80");
+
+    // 6. claimed() RPC error aborts syncEvmOnce rather than flipping claimed=1 -> 0.
+    baseMock.state.claimed[`${POOL.toLowerCase()}:1:${OPTIMISTIC_ACCOUNT.address.toLowerCase()}`] = true;
+    await companion.syncEvmOnce(31337);
+    const afterClaimedTrue = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${OPTIMISTIC_ACCOUNT.address}`,
+    );
+    expect(
+      afterClaimedTrue.body.claimablePayouts.some((p: any) => p.kind === "pool" && p.marketId === "1"),
+    ).toBe(false);
+    failClaimed = true;
+    await expect(companion.syncEvmOnce(31337)).rejects.toThrow();
+    failClaimed = false;
+    const afterClaimedError = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${OPTIMISTIC_ACCOUNT.address}`,
+    );
+    expect(
+      afterClaimedError.body.claimablePayouts.some((p: any) => p.kind === "pool" && p.marketId === "1"),
+    ).toBe(false);
+
+    // 7. Expired EVM mutual-resolve ticket is rejected with 400 signature_expired.
+    const expiredDeadline = 1499n; // < nowSec=1500
+    const expiredSig = await signEvmMutual({
+      account: OPTIMISTIC_ACCOUNT,
+      chainId: 31337,
+      core: CORE,
+      betId: 1n,
+      outcome: 1,
+      deadline: expiredDeadline,
+    });
+    const expiredRes = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-mutual-resolve",
+        chainId: 31337,
+        core: CORE,
+        betId: "1",
+        outcome: 1,
+        deadline: expiredDeadline.toString(),
+        signer: OPTIMISTIC_ACCOUNT.address,
+        signature: expiredSig,
+      }),
+    });
+    expect(expiredRes.status).toBe(400);
+    expect(expiredRes.body.error).toBe("signature_expired");
+
+    // 8. Staked arbiter ticket is rejected with 403 staked_member_forbidden when forbidStakedArbiter=true.
+    const stakedArbSig = await signEvmArbitrateDispute({
+      account: stakedArbiter,
+      chainId: 31337,
+      resolver: OPTIMISTIC,
+      core: CORE,
+      marketId: 1n,
+      rulingOutcome: 1,
+      refundBothBonds: false,
+    });
+    const stakedArbRes = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-optimistic-arbitrate",
+        chainId: 31337,
+        resolver: OPTIMISTIC,
+        core: CORE,
+        marketId: "1",
+        rulingOutcome: 1,
+        refundBothBonds: false,
+        signer: stakedArbiter.address,
+        signature: stakedArbSig,
+      }),
+    });
+    expect(stakedArbRes.status).toBe(403);
+    expect(stakedArbRes.body.error).toBe("staked_member_forbidden");
   });
 });

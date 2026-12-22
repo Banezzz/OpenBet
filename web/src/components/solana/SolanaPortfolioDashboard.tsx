@@ -118,6 +118,8 @@ function inferSolanaKind(
   if (raw.kind === "core" || raw.kind === "pool") return raw.kind;
   const action = readString(raw.action);
   if (
+    action === "AcceptBet" ||
+    action === "acceptBet" ||
     action === "TriggerTimeoutVoidBet" ||
     action === "ResolveBet" ||
     action === "ClaimBet"
@@ -133,9 +135,9 @@ function inferSolanaKind(
     return "pool";
   }
   if (accountType === "pool_position") return "pool";
-  const marketKind = readString(raw.marketKind);
-  if (marketKind === "Core") return "core";
-  if (marketKind === "Pool") return "pool";
+  const marketKind = readString(raw.marketKind ?? raw.market_kind).toLowerCase();
+  if (marketKind === "core" || marketKind === "1") return "core";
+  if (marketKind === "pool" || marketKind === "2") return "pool";
   return null;
 }
 
@@ -506,7 +508,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
       const isLocked = bet.status === "Locked";
       const isResolved = bet.status === "Resolved";
 
-      if ((isOpen || isLocked) && (isMaker || isTaker)) {
+      if ((isOpen && isMaker) || (isLocked && (isMaker || isTaker))) {
         const stake = isMaker ? bet.makerStake : bet.takerStake;
         pushUnique(activePositions, {
           key: `position:core:${program}:${betAddress}:${walletPublicKey}`,
@@ -517,6 +519,21 @@ async function loadDirectRpcSolanaPortfolio(params: {
           status: bet.status,
           action: "",
           amount: stake.toString(),
+          accountType: "",
+          lamports: "",
+        });
+      }
+
+      if (isOpen && isTaker && nowSeconds <= bet.acceptDeadline) {
+        pushUnique(pendingActions, {
+          key: `action:core:${program}:${betAddress}:acceptBet`,
+          kind: "core",
+          program,
+          market: betAddress,
+          account: walletPublicKey,
+          status: bet.status,
+          action: "AcceptBet",
+          amount: bet.takerStake.toString(),
           accountType: "",
           lamports: "",
         });
@@ -711,6 +728,18 @@ async function loadDirectRpcSolanaPortfolio(params: {
           accountType: "",
           lamports: "",
         });
+        pushUnique(claimablePayouts, {
+          key: `payout:${kind}:${program}:${state.market}:claimBondProposer`,
+          kind,
+          program,
+          market: state.market,
+          account: walletPublicKey,
+          status: state.status,
+          action: "ClaimOptimisticBond",
+          amount: entitlements.proposer.toString(),
+          accountType: "",
+          lamports: "",
+        });
       }
       if (
         state.challenger !== SYSTEM_PROGRAM_ID &&
@@ -720,6 +749,18 @@ async function loadDirectRpcSolanaPortfolio(params: {
       ) {
         pushUnique(pendingActions, {
           key: `action:${kind}:${program}:${state.market}:claimBondChallenger`,
+          kind,
+          program,
+          market: state.market,
+          account: walletPublicKey,
+          status: state.status,
+          action: "ClaimOptimisticBond",
+          amount: entitlements.challenger.toString(),
+          accountType: "",
+          lamports: "",
+        });
+        pushUnique(claimablePayouts, {
+          key: `payout:${kind}:${program}:${state.market}:claimBondChallenger`,
           kind,
           program,
           market: state.market,
@@ -1014,6 +1055,9 @@ export function SolanaPortfolioDashboard() {
       return item.kind === "pool"
         ? dict.solana.poolDetail.claimAction
         : dict.solana.coreDetail.claimAction;
+    }
+    if (action === "AcceptBet" || action === "acceptBet") {
+      return dict.solana.coreDetail.acceptAction;
     }
     if (action === "ClaimOptimisticBond" || action === "claimBond") {
       return dict.resolvers.optimisticBond.claimBondAction;
