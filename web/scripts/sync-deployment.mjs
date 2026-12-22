@@ -15,9 +15,21 @@ const REQUIRED_CONTRACTS = [
   { contractName: "ChainlinkPriceResolver", key: "chainlinkPriceResolver" },
 ];
 
-// Optional v1.1 contracts: older broadcast fixtures without them remain valid.
+// Optional v1.1/v1.2 contracts: older broadcast fixtures without them remain valid.
 const OPTIONAL_CONTRACTS = [
   { contractName: "OptimisticBondResolver", key: "optimisticBondResolver" },
+  { contractName: "OpenBetOrder", key: "order" },
+  { contractName: "OpenBetNativeRouter", key: "nativeRouter" },
+];
+
+const ENV_VAR_BY_CONTRACT_KEY = [
+  ["core", "NEXT_PUBLIC_OPENBET_CORE_ADDRESS"],
+  ["pool", "NEXT_PUBLIC_OPENBET_POOL_ADDRESS"],
+  ["socialMultisigResolver", "NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS"],
+  ["chainlinkPriceResolver", "NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS"],
+  ["optimisticBondResolver", "NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS"],
+  ["order", "NEXT_PUBLIC_OPENBET_ORDER_ADDRESS"],
+  ["nativeRouter", "NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS"],
 ];
 
 const MOCK_TOKEN_CONTRACT = "LocalDevERC20";
@@ -548,6 +560,108 @@ function stageTempFile(targetPath, content, repoRoot) {
   }
 }
 
+/**
+ * Renders a deterministic `.env.local`-style file for the synced deployment.
+ */
+export function buildDeploymentEnv(chainId, contracts) {
+  const lines = [`NEXT_PUBLIC_OPENBET_CHAIN_ID=${normalizeChainId(chainId)}`];
+  if (!isPlainObject(contracts)) return `${lines.join("\n")}\n`;
+  for (const [key, envName] of ENV_VAR_BY_CONTRACT_KEY) {
+    if (contracts[key] === undefined || contracts[key] === null) continue;
+    lines.push(`${envName}=${getAddress(contracts[key])}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+function writeTextAtomic(targetPath, content, repoRoot) {
+  assertNoSymlinkChain(repoRoot, targetPath, "Env output file");
+  const tempPath = stageTempFile(targetPath, content, repoRoot);
+  try {
+    fs.renameSync(tempPath, targetPath);
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort temp cleanup; preserve the original error.
+    }
+    throw error;
+  }
+}
+
+export async function verifyDeploymentBytecode({
+  rpcUrl,
+  contracts,
+  chainId = null,
+  fetchImpl = globalThis.fetch,
+  blockTag = "latest",
+} = {}) {
+  if (typeof rpcUrl !== "string" || rpcUrl.trim().length === 0) {
+    throw new Error("verifyDeploymentBytecode requires a non-empty rpcUrl");
+  }
+  if (!isPlainObject(contracts) || Object.keys(contracts).length === 0) {
+    throw new Error("verifyDeploymentBytecode requires at least one contract address");
+  }
+  const fetchFn = fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== "function") {
+    throw new Error("No fetch implementation available for bytecode verification");
+  }
+  const verified = {};
+  let requestId = 0;
+  for (const [key, rawAddress] of Object.entries(contracts)) {
+    if (rawAddress === undefined || rawAddress === null) continue;
+    const address = normalizeAddress(rawAddress, `${key} contract address`);
+    requestId += 1;
+    let response;
+    try {
+      response = await fetchFn(rpcUrl.trim(), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestId,
+          method: "eth_getCode",
+          params: [address, blockTag],
+        }),
+      });
+    } catch (error) {
+      throw new Error(`eth_getCode transport error for ${key} (${address}): ${error.message}`);
+    }
+    if (!response.ok) {
+      throw new Error(
+        `eth_getCode HTTP ${response.status} for ${key} (${address})`,
+      );
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      throw new Error(`eth_getCode returned invalid JSON for ${key} (${address}): ${error.message}`);
+    }
+    if (payload?.error) {
+      throw new Error(
+        `eth_getCode failed for ${key} (${address}): ${payload.error.code ?? "unknown"} ${payload.error.message ?? ""}`.trim(),
+      );
+    }
+    const code = payload?.result;
+    if (
+      typeof code !== "string" ||
+      !code.startsWith("0x") ||
+      code.length <= 2 ||
+      code.length % 2 !== 0 ||
+      !/^0x[0-9a-fA-F]+$/.test(code)
+    ) {
+      throw new Error(
+        `Bytecode verification failed for ${key} (${address}): eth_getCode returned ${String(code)}`,
+      );
+    }
+    verified[key] = {
+      address,
+      bytecodeBytes: (code.length - 2) / 2,
+    };
+  }
+  return { chainId, rpcUrl: rpcUrl.trim(), blockTag, contracts: verified };
+}
+
 function writeJsonAtomic(targetPath, content, repoRoot) {
   assertNoSymlinkChain(repoRoot, targetPath, "Output file");
   const tempPath = stageTempFile(targetPath, content, repoRoot);
@@ -999,7 +1113,7 @@ function resolveBroadcastPath({ repoRoot, broadcastPath, chainId, script }) {
  *   - deployments/<chainId>.json
  *   - web/src/config/deployments.json (merged with other chains)
  */
-export function syncDeployment(options = {}) {
+export function prepareSyncDeployment(options = {}) {
   const repoRoot = path.resolve(options.repoRoot ?? DEFAULT_REPO_ROOT);
   const broadcastPath = resolveBroadcastPath({
     repoRoot,
@@ -1022,11 +1136,40 @@ export function syncDeployment(options = {}) {
       "Unable to determine chainId from broadcast JSON or path; pass --chain <chainId> explicitly",
     );
   }
-  const chainId = parsed.chainId;
+  return { repoRoot, broadcastPath, chainId: parsed.chainId, parsed };
+}
+
+export async function syncDeploymentWithVerification(options = {}) {
+  const prepared = prepareSyncDeployment(options);
+  if (options.rpcUrl || options.verifyRpcUrl) {
+    await verifyDeploymentBytecode({
+      rpcUrl: options.rpcUrl ?? options.verifyRpcUrl,
+      contracts: prepared.parsed.contracts,
+      chainId: prepared.chainId,
+      fetchImpl: options.fetchImpl,
+    });
+  }
+  return syncDeployment({ ...options, prepared });
+}
+
+export function syncDeployment(options = {}) {
+  if (!options.prepared && (options.rpcUrl || options.verifyRpcUrl)) {
+    return syncDeploymentWithVerification(options);
+  }
+  const prepared = options.prepared ?? prepareSyncDeployment(options);
+  const { repoRoot, parsed } = prepared;
+  const chainId = prepared.chainId;
 
   const deploymentsDir = path.resolve(repoRoot, options.deploymentsDir ?? "deployments");
   const registryPath = path.resolve(repoRoot, options.registryPath ?? "web/src/config/deployments.json");
   const canonicalPath = path.join(deploymentsDir, `${chainId}.json`);
+  const rawEnvOut = options.envOutPath ?? options.envOut ?? options.envOutput;
+  const envOutPath =
+    typeof rawEnvOut === "string" && rawEnvOut.trim().length > 0
+      ? path.isAbsolute(rawEnvOut)
+        ? rawEnvOut
+        : path.resolve(repoRoot, rawEnvOut)
+      : null;
 
   // Validate every output path component before creating directories or writing anything.
   assertNoSymlinkChain(repoRoot, deploymentsDir, "Deployments directory");
@@ -1123,6 +1266,9 @@ export function syncDeployment(options = {}) {
       registryContent,
       repoRoot,
     });
+    if (envOutPath) {
+      writeTextAtomic(envOutPath, buildDeploymentEnv(chainId, finalEntry.contracts), repoRoot);
+    }
     return merged;
   });
 
@@ -1132,6 +1278,7 @@ export function syncDeployment(options = {}) {
     canonicalPath,
     registryPath,
     registry: mergedRegistry,
+    envOutPath,
   };
 }
 
@@ -1148,6 +1295,8 @@ function usage() {
     "  --registry <path>              Override web/src/config/deployments.json path",
     "  --repo-root <dir>              Override repository root (defaults to this repo)",
     "  --start-block <blockNumber>    Optional deployment block height for Companion log indexing",
+    "  --env-out <path>               Write NEXT_PUBLIC_OPENBET_* addresses to an env file",
+    "  --rpc-url <url>                Verify deployed bytecode via eth_getCode before syncing",
     "  -h, --help                     Show this help",
   ].join("\n");
 }
@@ -1162,7 +1311,14 @@ function parseCliArgs(argv) {
     "--registry": "registryPath",
     "--repo-root": "repoRoot",
     "--start-block": "startBlock",
-  };
+    "--env-out": "envOutPath",
+    "--env-file": "envOutPath",
+  "--rpc-url": "rpcUrl",
+  "--rpc": "rpcUrl",
+  "--verify-rpc": "rpcUrl",
+  "--verify-rpc-url": "rpcUrl",
+  "--verify-bytecode-rpc": "rpcUrl",
+};
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1204,13 +1360,22 @@ function resolveCliBroadcastPath(cliOptions) {
   return { ...cliOptions, broadcastPath: cwdCandidate };
 }
 
-function main() {
+async function main() {
   const cliOptions = parseCliArgs(process.argv.slice(2));
   if (cliOptions.help) {
     console.log(usage());
     return;
   }
-  const result = syncDeployment(resolveCliBroadcastPath(cliOptions));
+  const resolvedOptions = resolveCliBroadcastPath(cliOptions);
+  const prepared = prepareSyncDeployment(resolvedOptions);
+  if (resolvedOptions.rpcUrl) {
+    await verifyDeploymentBytecode({
+      rpcUrl: resolvedOptions.rpcUrl,
+      contracts: prepared.parsed.contracts,
+      chainId: prepared.chainId,
+    });
+  }
+  const result = syncDeployment({ ...resolvedOptions, prepared });
   const repoRoot = path.resolve(cliOptions.repoRoot ?? DEFAULT_REPO_ROOT);
   const relativeCanonical = path.relative(repoRoot, result.canonicalPath) || result.canonicalPath;
   const relativeRegistry = path.relative(repoRoot, result.registryPath) || result.registryPath;
@@ -1222,20 +1387,27 @@ function main() {
   if (result.entry.contracts.optimisticBondResolver) {
     console.log(`  optimisticBondResolver: ${result.entry.contracts.optimisticBondResolver}`);
   }
+  if (result.entry.contracts.order) {
+    console.log(`  order: ${result.entry.contracts.order}`);
+  }
+  if (result.entry.contracts.nativeRouter) {
+    console.log(`  nativeRouter: ${result.entry.contracts.nativeRouter}`);
+  }
   if (result.entry.samples) {
     console.log(`  samples: ${JSON.stringify(result.entry.samples)}`);
   }
   console.log(`Wrote ${relativeCanonical}`);
   console.log(`Updated ${relativeRegistry}`);
+  if (result.envOutPath) {
+    console.log(`Wrote env ${result.envOutPath}`);
+  }
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : null;
 const modulePath = fileURLToPath(import.meta.url);
 if (invokedPath && (invokedPath === modulePath || (fs.existsSync(invokedPath) && fs.realpathSync(invokedPath) === fs.realpathSync(modulePath)))) {
-  try {
-    main();
-  } catch (error) {
+  main().catch((error) => {
     console.error(`sync-deployment failed: ${error.message}`);
     process.exitCode = 1;
-  }
+  });
 }

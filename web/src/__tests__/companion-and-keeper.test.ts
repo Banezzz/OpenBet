@@ -10,6 +10,7 @@ import {
   getAddress,
   hashTypedData,
   keccak256,
+  parseTransaction,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { afterEach, describe, expect, it } from "vitest";
@@ -20,8 +21,10 @@ import { createCompanionServer } from "../../scripts/companion-server.mjs";
 import {
   KeeperLockError,
   acquireKeeperLock,
+  createKeeperMetricsRegistry,
   readKeeperLockMetadata,
   runKeeperCycle,
+  startKeeperMetricsServer,
   withKeeperLock,
 // @ts-ignore -- declaration file is intentionally absent for this plain ESM script.
 } from "../../scripts/keeper.mjs";
@@ -34,6 +37,7 @@ import {
   AGGREGATOR_V3_ABI,
   IERC1271_ABI,
   OPENBET_CORE_ABI,
+  OPENBET_ORDER_ABI,
   OPENBET_POOL_ABI,
   OPTIMISTIC_BOND_RESOLVER_ABI,
 // @ts-ignore -- declaration file is intentionally absent for this plain ESM module.
@@ -48,6 +52,8 @@ const POOL = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
 const SOCIAL = "0x9fe46736679d2d9a65f0992f2272de9f3c7fa6e0";
 const CHAINLINK = "0xcf7ed3acca5a467e9e704c703e8d87f634fb0fc9";
 const OPTIMISTIC = "0x0dc913e7e2a0e4a3c0e1e2c1e7e0f3a9d1b2c3d4";
+const ORDER = "0x1234567890abcdef1234567890abcdef12345678";
+const NATIVE_ROUTER = "0xabcdef1234567890abcdef1234567890abcdef12";
 const TOKEN = "0xdc64a140aa3e981100a9beca4e685f962f0cf6c9";
 const FEED = "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853";
 const ZERO = "0x0000000000000000000000000000000000000000";
@@ -309,6 +315,55 @@ function poolTuple(pool: any) {
   ];
 }
 
+function makeOrder(overrides: Record<string, any> = {}) {
+  return {
+    maker: OPTIMISTIC_ACCOUNT.address,
+    token: TOKEN,
+    resolver: OPTIMISTIC,
+    gateSigner: OPTIMISTIC_ACCOUNT.address,
+    totalMakerStake: 300n,
+    totalTakerStake: 700n,
+    filledTakerStake: 200n,
+    matchedMakerStake: 400n,
+    minFillAmount: 50n,
+    maxFillPerUser: 250n,
+    fillCloseTime: 1100n,
+    expiry: 2000n,
+    resolveDeadline: 5000n,
+    status: 1,
+    finalOutcome: 0,
+    unmatchedWithdrawn: false,
+    fillerCount: 1,
+    termsHash: `0x${"cc".repeat(32)}`,
+    resolverData: encodeOptimisticResolverData(),
+    ...overrides,
+  };
+}
+
+function orderTuple(order: any) {
+  return [
+    order.maker,
+    order.token,
+    order.resolver,
+    order.gateSigner,
+    order.totalMakerStake,
+    order.totalTakerStake,
+    order.filledTakerStake,
+    order.matchedMakerStake,
+    order.minFillAmount,
+    order.maxFillPerUser,
+    order.fillCloseTime,
+    order.expiry,
+    order.resolveDeadline,
+    order.status,
+    order.finalOutcome,
+    order.unmatchedWithdrawn,
+    order.fillerCount,
+    order.termsHash,
+    order.resolverData,
+  ];
+}
+
 function proposalTuple(proposal: any) {
   return [
     proposal.marketKind,
@@ -332,8 +387,12 @@ function proposalTuple(proposal: any) {
 interface EvmMockOptions {
   nextBetId?: bigint;
   nextPoolId?: bigint;
+  nextOrderId?: bigint;
   bets?: Record<string, any>;
   pools?: Record<string, any>;
+  orders?: Record<string, any>;
+  orderAddress?: string;
+  orderFills?: Record<string, Record<string, { fillAmount?: bigint; matchedMaker?: bigint; claimed?: boolean }>>;
   proposals?: Record<string, any>;
   claimed?: Record<string, boolean>;
   poolBettors?: Record<string, Array<{ bettor: string; outcomes: number[] }>>;
@@ -351,8 +410,12 @@ function createEvmMock(options: EvmMockOptions = {}) {
   const state = {
     nextBetId: options.nextBetId ?? 1n,
     nextPoolId: options.nextPoolId ?? 1n,
+    nextOrderId: options.nextOrderId ?? 1n,
     bets: options.bets ?? {},
     pools: options.pools ?? {},
+    orders: options.orders ?? {},
+    orderAddress: options.orderAddress ? options.orderAddress.toLowerCase() : null,
+    orderFills: options.orderFills ?? {},
     proposals: options.proposals ?? {},
     claimed: options.claimed ?? {},
     poolBettors: options.poolBettors ?? {},
@@ -372,6 +435,7 @@ function createEvmMock(options: EvmMockOptions = {}) {
     for (const abi of [
       OPENBET_CORE_ABI,
       OPENBET_POOL_ABI,
+      OPENBET_ORDER_ABI,
       OPTIMISTIC_BOND_RESOLVER_ABI,
       AGGREGATOR_V3_ABI,
       IERC1271_ABI,
@@ -530,6 +594,83 @@ function createEvmMock(options: EvmMockOptions = {}) {
           decoded.functionName === "resolve" ||
           decoded.functionName === "triggerTimeoutVoid" ||
           decoded.functionName === "voidUnmatchedPool"
+        ) {
+          if (state.revertSimulation) return respondError(3, "execution reverted: simulation");
+          return respond("0x");
+        }
+      }
+
+      if (state.orderAddress && to === state.orderAddress) {
+        if (decoded.functionName === "nextOrderId") {
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "nextOrderId",
+              result: state.nextOrderId,
+            }),
+          );
+        }
+        if (decoded.functionName === "getOrder") {
+          const id = String((decoded.args as any[])[0]);
+          const order = state.orders[id];
+          if (!order) return respondError(-32000, "execution reverted");
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "getOrder",
+              result: orderTuple(order) as any,
+            }),
+          );
+        }
+        if (decoded.functionName === "userFill") {
+          const [id, user] = decoded.args as any[];
+          const entry = state.orderFills[String(id)]?.[String(user).toLowerCase()];
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "userFill",
+              result: entry?.fillAmount ?? 0n,
+            }),
+          );
+        }
+        if (decoded.functionName === "userMatchedMaker") {
+          const [id, user] = decoded.args as any[];
+          const entry = state.orderFills[String(id)]?.[String(user).toLowerCase()];
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "userMatchedMaker",
+              result: entry?.matchedMaker ?? 0n,
+            }),
+          );
+        }
+        if (decoded.functionName === "claimed") {
+          const [id, account] = decoded.args as any[];
+          const entry = state.orderFills[String(id)]?.[String(account).toLowerCase()];
+          const key = `${state.orderAddress}:${String(id)}:${String(account).toLowerCase()}`;
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "claimed",
+              result: Boolean(entry?.claimed ?? state.claimed[key] ?? state.claimed[`${String(id)}:${String(account).toLowerCase()}`]),
+            }),
+          );
+        }
+        if (decoded.functionName === "hasStake") {
+          const [id, account] = decoded.args as any[];
+          const entry = state.orderFills[String(id)]?.[String(account).toLowerCase()];
+          return respond(
+            encodeFunctionResult({
+              abi: OPENBET_ORDER_ABI,
+              functionName: "hasStake",
+              result: Boolean(entry && (entry.fillAmount ?? 0n) > 0n),
+            }),
+          );
+        }
+        if (
+          decoded.functionName === "voidUnmatchedOrder" ||
+          decoded.functionName === "resolve" ||
+          decoded.functionName === "triggerTimeoutVoid"
         ) {
           if (state.revertSimulation) return respondError(3, "execution reverted: simulation");
           return respond("0x");
@@ -735,6 +876,81 @@ function encodePoolPositionForTest({
     wire.pubkeyToBytes(bettor),
     wire.encodeU64LE(totalStake),
     ...stakes.map((value) => wire.encodeU64LE(value)),
+  ]);
+}
+
+function encodeOrderAccountForTest({
+  maker,
+  mint,
+  vault = SYSTEM_PROGRAM,
+  gateSigner = SYSTEM_PROGRAM,
+  status = "Open",
+  finalOutcome = "Void",
+  makerClaimed = false,
+  unmatchedWithdrawn = false,
+  fillerCount = 1,
+  orderSeed = 1n,
+  createdSlot = 100n,
+  createdAt = 1000n,
+  totalMakerStake = 300n,
+  totalTakerStake = 700n,
+  filledTakerStake = 100n,
+  matchedMakerStake = 42n,
+  claimedFillerStake = 0n,
+  minFillAmount = 50n,
+  maxFillPerUser = 250n,
+  fillCloseTime = 1100n,
+  expiry = 2000n,
+  resolveDeadline = 5000n,
+  resolver,
+}: any): Uint8Array {
+  return wire.concatBytes([
+    wire.ORDER_DISCRIMINATOR,
+    u8(255),
+    u8(254),
+    u8(253),
+    u8(wire.ORDER_STATUS_CODES[status]),
+    u8(wire.ORDER_OUTCOME_CODES[finalOutcome]),
+    boolByte(makerClaimed),
+    boolByte(unmatchedWithdrawn),
+    wire.encodeU32LE(fillerCount),
+    wire.encodeU64LE(orderSeed),
+    wire.encodeU64LE(createdSlot),
+    wire.encodeI64LE(createdAt),
+    wire.pubkeyToBytes(maker),
+    wire.pubkeyToBytes(mint),
+    wire.pubkeyToBytes(vault),
+    wire.pubkeyToBytes(gateSigner),
+    wire.encodeU64LE(totalMakerStake),
+    wire.encodeU64LE(totalTakerStake),
+    wire.encodeU64LE(filledTakerStake),
+    wire.encodeU64LE(matchedMakerStake),
+    wire.encodeU64LE(claimedFillerStake),
+    wire.encodeU64LE(minFillAmount),
+    wire.encodeU64LE(maxFillPerUser),
+    wire.encodeI64LE(fillCloseTime),
+    wire.encodeI64LE(expiry),
+    wire.encodeI64LE(resolveDeadline),
+    new Uint8Array(32).fill(0xcc),
+    wire.encodeResolverSpec(resolver),
+  ]);
+}
+
+function encodeOrderFillAccountForTest({
+  order,
+  filler,
+  claimed = false,
+  takerStake = 100n,
+  matchedMakerStake = 42n,
+}: any): Uint8Array {
+  return wire.concatBytes([
+    wire.ORDER_FILL_DISCRIMINATOR,
+    u8(255),
+    boolByte(claimed),
+    wire.pubkeyToBytes(order),
+    wire.pubkeyToBytes(filler),
+    wire.encodeU64LE(takerStake),
+    wire.encodeU64LE(matchedMakerStake),
   ]);
 }
 
@@ -1104,6 +1320,133 @@ async function signEvmArbitrateDispute({
 function solanaSignature(key: { seed: Uint8Array; pubkey: string }, message: string) {
   const bytes = ed25519.sign(utf8ToBytes(message), key.seed);
   return wire.encodeBase58(bytes);
+}
+
+async function signEvmOrderInvite({
+  account,
+  chainId,
+  order,
+  orderId,
+  filler,
+  deadline,
+}: {
+  account: any;
+  chainId: number;
+  order: string;
+  orderId: bigint;
+  filler: string;
+  deadline: bigint;
+}) {
+  const domain = {
+    name: "OpenBetOrder",
+    version: "1",
+    chainId,
+    verifyingContract: getAddress(order),
+  } as const;
+  const types = {
+    OrderInvite: [
+      { name: "orderId", type: "uint256" },
+      { name: "filler", type: "address" },
+      { name: "deadline", type: "uint256" },
+    ],
+  } as const;
+  return (await account.signTypedData({
+    domain,
+    types,
+    primaryType: "OrderInvite",
+    message: { orderId, filler: getAddress(filler), deadline },
+  } as any)) as string;
+}
+
+function parsePngChunks(bytes: Uint8Array) {
+  const chunks: Array<{ type: string; length: number; data: Uint8Array }> = [];
+  let offset = 8;
+  while (offset + 8 <= bytes.length) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 8);
+    const length = view.getUint32(0, false);
+    const type = String.fromCharCode(...bytes.subarray(offset + 4, offset + 8));
+    const data = bytes.subarray(offset + 8, offset + 8 + length);
+    chunks.push({ type, length, data });
+    offset += 12 + length;
+    if (type === "IEND") break;
+  }
+  return chunks;
+}
+
+class FakeWebSocket {
+  static instances: FakeWebSocket[] = [];
+  url: string;
+  sent: any[] = [];
+  closed = false;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: ((event: any) => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+  }
+
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close() {
+    this.closed = true;
+    if (this.onclose) this.onclose();
+  }
+
+  triggerOpen() {
+    if (this.onopen) this.onopen();
+  }
+
+  triggerMessage(payload: any) {
+    if (this.onmessage) this.onmessage({ data: JSON.stringify(payload) });
+  }
+}
+
+async function openSse(url: string, headers?: Record<string, string>) {
+  const controller = new AbortController();
+  const response = await fetch(url, { signal: controller.signal, headers });
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const readUntil = async (needle: string, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!buffer.includes(needle)) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`Timed out waiting for SSE ${needle}; buffer=${buffer}`);
+      const read = await Promise.race([
+        reader.read(),
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error(`SSE timeout for ${needle}`)), remaining),
+        ),
+      ]);
+      if (read.done) break;
+      buffer += decoder.decode(read.value, { stream: true });
+    }
+    return buffer;
+  };
+  return {
+    response,
+    get buffer() {
+      return buffer;
+    },
+    readUntil,
+    close() {
+      try {
+        controller.abort();
+      } catch {
+        // Ignore.
+      }
+      try {
+        reader.cancel().catch(() => {});
+      } catch {
+        // Ignore.
+      }
+    },
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -3898,5 +4241,1404 @@ describe("keeper", () => {
     expect(BigInt(inferredFromBlocks[0])).toBe(10n);
     const resilientMarkets = await jsonRequest(`${resilientUrl}/v1/markets?family=evm`);
     expect(resilientMarkets.body.markets.length).toBe(3);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Wave 2 v1.2 feature tests                                                  */
+/* -------------------------------------------------------------------------- */
+
+function orderEvmDeployment() {
+  return {
+    31337: {
+      chainId: 31337,
+      contracts: {
+        core: CORE,
+        pool: POOL,
+        socialMultisigResolver: SOCIAL,
+        chainlinkPriceResolver: CHAINLINK,
+        optimisticBondResolver: OPTIMISTIC,
+        order: ORDER,
+        nativeRouter: NATIVE_ROUTER,
+      },
+    },
+  };
+}
+
+describe("v1.2 companion and keeper features", () => {
+  it("fails over across EVM and Solana RPC pools on primary transport/5xx failures for companion and keeper", async () => {
+    const evmMock = createEvmMock({
+      nextBetId: 2n,
+      nextPoolId: 1n,
+      bets: { "1": makeBet() },
+    });
+    const seenUrls: string[] = [];
+    const companionFetch = async (url: string, init?: RequestInit) => {
+      seenUrls.push(url);
+      if (url.startsWith("http://primary-evm.local")) {
+        return new Response("upstream unavailable", { status: 503 });
+      }
+      if (url.startsWith("http://fallback-evm.local")) {
+        return evmMock.fetchImpl(url, init);
+      }
+      throw new Error(`unexpected url ${url}`);
+    };
+    const { companion, baseUrl } = await startCompanion({
+      fetch: companionFetch,
+      evmRpc: { 31337: "http://primary-evm.local/rpc?token=supersecretvalue" },
+      evmRpcFallbacks: { 31337: ["http://fallback-evm.local/rpc"] },
+      evmDeployment: evmDeploymentRegistry(),
+      nowSec: 1300,
+    });
+    await companion.syncEvmOnce(31337);
+    expect(seenUrls).toContain("http://primary-evm.local/rpc?token=supersecretvalue");
+    expect(seenUrls).toContain("http://fallback-evm.local/rpc");
+    const health = await jsonRequest(`${baseUrl}/v1/health`);
+    expect(health.body.rpcHealth.evm["31337"].failoversTotal).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(health.body.rpcHealth)).not.toContain("supersecretvalue");
+    const markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.body.markets.length).toBe(1);
+
+    const solProgram = makeSolanaKey(101).pubkey;
+    const solMaker = makeSolanaKey(102);
+    const solMint = makeSolanaKey(103);
+    const solBet = wire.deriveBetPda(solProgram, solMaker.pubkey, 1n);
+    const solMock = createSolanaMock({
+      programId: solProgram,
+      accounts: [
+        solanaAccountEntry(
+          solBet,
+          encodeBetAccountForTest({
+            maker: solMaker.pubkey,
+            mint: solMint.pubkey,
+            status: "Open",
+            createdSlot: 100n,
+            resolver: {
+              kind: "SocialMultisigInline",
+              config: {
+                witnesses: [solMaker.pubkey],
+                threshold: 1,
+                allowEarlyResolve: true,
+                forbidStakedWitness: false,
+              },
+            },
+          }),
+        ),
+      ],
+    });
+    const seenSolUrls: string[] = [];
+    const solFetch = async (url: string, init?: RequestInit) => {
+      seenSolUrls.push(url);
+      if (url.startsWith("http://primary-sol.local")) {
+        throw new Error("socket hang up");
+      }
+      if (url.startsWith("http://fallback-sol.local")) {
+        return solMock.fetchImpl(url, init);
+      }
+      throw new Error(`unexpected sol url ${url}`);
+    };
+    const { companion: solCompanion, baseUrl: solBaseUrl } = await startCompanion({
+      fetch: solFetch,
+      solanaRpc: { localnet: "http://primary-sol.local/rpc" },
+      solanaRpcFallbacks: { localnet: ["http://fallback-sol.local/rpc"] },
+      solanaProgram: { localnet: solProgram },
+      nowSec: 1300,
+    });
+    await solCompanion.syncSolanaOnce("localnet", solProgram);
+    expect(seenSolUrls).toContain("http://primary-sol.local/rpc");
+    expect(seenSolUrls).toContain("http://fallback-sol.local/rpc");
+    const solHealth = await jsonRequest(`${solBaseUrl}/v1/health`);
+    expect(solHealth.body.rpcHealth.solana.localnet.failoversTotal).toBeGreaterThanOrEqual(1);
+    const solMarkets = await jsonRequest(`${solBaseUrl}/v1/markets?family=solana`);
+    expect(solMarkets.body.markets.length).toBe(1);
+
+    // Keeper EVM transport failover.
+    const keeperEvmMock = createEvmMock({
+      nextBetId: 2n,
+      nextPoolId: 1n,
+      bets: { "1": makeBet({ resolveDeadline: 5000n }) },
+      proposals: {
+        [`${CORE.toLowerCase()}:1`]: makeProposal({
+          status: 1,
+          proposedOutcome: 1,
+          challengeDeadline: 1500n,
+        }),
+      },
+    });
+    const keeperFetch = async (url: string, init?: RequestInit) => {
+      if (url.startsWith("http://keeper-primary-evm.local")) {
+        throw new Error("fetch failed");
+      }
+      if (url.startsWith("http://keeper-primary-sol.local")) {
+        return new Response("bad gateway", { status: 502 });
+      }
+      if (url.startsWith("http://keeper-fallback-evm.local")) {
+        return keeperEvmMock.fetchImpl(url, init);
+      }
+      if (url.startsWith("http://keeper-fallback-sol.local")) {
+        return solMock.fetchImpl(url, init);
+      }
+      throw new Error(`unexpected keeper url ${url}`);
+    };
+    const registry = createKeeperMetricsRegistry();
+    const evmRun = await runKeeperCycle({
+      dryRun: true,
+      lockFile: false,
+      nowSec: 2000,
+      fetchImpl: keeperFetch,
+      metricsRegistry: registry,
+      evm: [
+        {
+          ...keeperEvmConfig(),
+          rpcUrl: "http://keeper-primary-evm.local/rpc",
+          rpcFallbacks: ["http://keeper-fallback-evm.local/rpc"],
+        },
+      ],
+    });
+    expect(evmRun.decisions[0].status).toBe("ready");
+    expect(evmRun.decisions[0].action).toBe("resolve");
+    expect(evmRun.evm[0].rpcHealth.failoversTotal).toBeGreaterThanOrEqual(1);
+
+    const solRun = await runKeeperCycle({
+      dryRun: true,
+      lockFile: false,
+      nowSec: 1300,
+      fetchImpl: keeperFetch,
+      metricsRegistry: registry,
+      solana: [
+        {
+          cluster: "localnet",
+          programId: solProgram,
+          rpcUrl: "http://keeper-primary-sol.local/rpc",
+          rpcFallbacks: ["http://keeper-fallback-sol.local/rpc"],
+        },
+      ],
+    });
+    expect(solRun.solana[0].rpcHealth.failoversTotal).toBeGreaterThanOrEqual(1);
+    expect(solRun.metrics.rpcFailoversTotal).toBeGreaterThanOrEqual(2);
+  });
+
+  it("rolls back EVM block-hash reorgs while ignoring lagging fallback RPCs and unsupported block tags", async () => {
+    const hexHash = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+    const mock = createEvmMock({
+      nextBetId: 3n,
+      nextPoolId: 1n,
+      bets: { "1": makeBet(), "2": makeBet({ maker: THIRD_ACCOUNT.address }) },
+    });
+    let latestBlock = 101n;
+    let rejectPinnedCalls = false;
+    const blocks = new Map<bigint, { hash: string; parentHash: string }>([
+      [100n, { hash: hexHash(0x100), parentHash: hexHash(0x0ff) }],
+      [101n, { hash: hexHash(0x101), parentHash: hexHash(0x100) }],
+    ]);
+    const jsonResponse = (req: any, result: any) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const reorgFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_blockNumber") {
+        return jsonResponse(req, `0x${latestBlock.toString(16)}`);
+      }
+      if (req.method === "eth_getBlockByNumber") {
+        const tag = String(req.params?.[0] ?? "latest");
+        const num = tag === "latest" ? latestBlock : BigInt(tag);
+        const block = blocks.get(num);
+        return jsonResponse(
+          req,
+          block
+            ? {
+                number: `0x${num.toString(16)}`,
+                hash: block.hash,
+                parentHash: block.parentHash,
+                timestamp: "0x1",
+              }
+            : null,
+        );
+      }
+      if (req.method === "eth_call" && rejectPinnedCalls && req.params?.[1] !== "latest") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32602, message: "invalid params: unsupported block tag" },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const { companion, baseUrl } = await startCompanion({
+      fetch: reorgFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: evmDeploymentRegistry(),
+      nowSec: 1300,
+    });
+    await companion.syncEvmOnce(31337);
+    let markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.body.markets).toHaveLength(2);
+    const storedBefore = companion.evmIndexer
+      .getBlockHashes(31337)
+      .map((row: any) => Number(row.block_number));
+    expect(storedBefore).toContain(100);
+    expect(storedBefore).toContain(101);
+
+    // Lagging fallback: safeTip drops to 100 with a matching hash — no rollback.
+    latestBlock = 100n;
+    mock.state.nextBetId = 2n;
+    delete mock.state.bets["2"];
+    const lagResult = await companion.syncEvmOnce(31337);
+    expect(lagResult.lagging).toBe(true);
+    markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.body.markets).toHaveLength(2);
+    const cursorAfterLag = companion.db
+      .prepare("SELECT cursor_value FROM sync_cursors")
+      .get() as any;
+    expect(cursorAfterLag.cursor_value).toBe("101");
+
+    // Confirmed reorg at block 101: hash changes and bet 2 disappears.
+    latestBlock = 101n;
+    blocks.set(101n, { hash: hexHash(0x201), parentHash: hexHash(0x100) });
+    const reorgResult = await companion.syncEvmOnce(31337);
+    expect(reorgResult.reorg).toBe(true);
+    expect(reorgResult.reorgAncestor).toBe("100");
+    markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.body.markets).toHaveLength(1);
+
+    // Pinned eth_call fails on a lightweight RPC: clean fallback to "latest".
+    mock.state.nextBetId = 3n;
+    mock.state.bets["2"] = makeBet({ maker: THIRD_ACCOUNT.address });
+    latestBlock = 101n;
+    rejectPinnedCalls = true;
+    await companion.syncEvmOnce(31337);
+    markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.body.markets).toHaveLength(2);
+  });
+
+  it("indexes EVM OpenBetOrder markets/positions and relays evm-order-invite tickets", async () => {
+    const filler = OTHER_ACCOUNT.address;
+    const orderOne = makeOrder({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      gateSigner: OPTIMISTIC_ACCOUNT.address,
+      resolver: OPTIMISTIC,
+      status: 1,
+      finalOutcome: 0,
+      filledTakerStake: 200n,
+      matchedMakerStake: 400n,
+    });
+    const orderTwo = makeOrder({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      gateSigner: OPTIMISTIC_ACCOUNT.address,
+      resolver: OPTIMISTIC,
+      status: 3,
+      finalOutcome: 2,
+      filledTakerStake: 200n,
+      matchedMakerStake: 400n,
+    });
+    const mock = createEvmMock({
+      nextBetId: 1n,
+      nextPoolId: 1n,
+      nextOrderId: 3n,
+      orderAddress: ORDER,
+      orders: { "1": orderOne, "2": orderTwo },
+      orderFills: {
+        "1": { [filler.toLowerCase()]: { fillAmount: 100n, matchedMaker: 200n } },
+        "2": { [filler.toLowerCase()]: { fillAmount: 100n, matchedMaker: 200n } },
+      },
+    });
+    const orderFilledTopic = keccak256(
+      utf8ToBytes("OrderFilled(uint256,address,uint256,uint256,uint256,uint256)"),
+    );
+    const orderFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_getLogs" && String(req.params?.[0]?.address).toLowerCase() === ORDER.toLowerCase()) {
+        const logs = ["1", "2"].map((id) => ({
+          address: ORDER,
+          topics: [
+            orderFilledTopic,
+            `0x${BigInt(id).toString(16).padStart(64, "0")}`,
+            `0x${"0".repeat(24)}${filler.slice(2).toLowerCase()}`,
+          ],
+          data: "0x",
+        }));
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: logs }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const { companion, baseUrl } = await startCompanion({
+      fetch: orderFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: orderEvmDeployment(),
+      nowSec: 1500,
+    });
+    await companion.syncEvmOnce(31337);
+
+    const markets = await jsonRequest(`${baseUrl}/v1/markets?family=evm`);
+    expect(markets.status).toBe(200);
+    const orderMarkets = markets.body.markets.filter((m: any) => m.kind === "order");
+    expect(orderMarkets.map((m: any) => `${m.marketId}:${m.statusName}`).sort()).toEqual([
+      "1:OPEN",
+      "2:RESOLVED",
+    ]);
+    const portfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=evm&account=${filler}`,
+    );
+    expect(portfolio.body.activePositions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "order",
+          marketId: "1",
+          fillAmount: "100",
+          matchedMaker: "200",
+        }),
+      ]),
+    );
+    expect(portfolio.body.claimablePayouts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "order", marketId: "2", amount: "300" }),
+      ]),
+    );
+    const inbox = await jsonRequest(`${baseUrl}/v1/resolver-inbox?family=evm`);
+    expect(inbox.status).toBe(200);
+    expect(inbox.body.markets.some((m: any) => m.kind === "order" && m.marketId === "1")).toBe(true);
+
+    const deadline = 1800000000n;
+    const validSig = await signEvmOrderInvite({
+      account: OPTIMISTIC_ACCOUNT,
+      chainId: 31337,
+      order: ORDER,
+      orderId: 1n,
+      filler,
+      deadline,
+    });
+    const validResponse = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-order-invite",
+        chainId: 31337,
+        order: ORDER,
+        orderId: "1",
+        filler,
+        deadline: deadline.toString(),
+        signer: OPTIMISTIC_ACCOUNT.address,
+        signature: validSig,
+      }),
+    });
+    expect(validResponse.status, JSON.stringify(validResponse.body)).toBe(200);
+    expect(validResponse.body.ticket.order).toBe(ORDER);
+    expect(validResponse.body.ticket.orderId).toBe("1");
+    expect(validResponse.body.ticket.filler).toBe(filler.toLowerCase());
+    expect(validResponse.body.ticket.marketKey).toBe(`evm:31337:${ORDER}:1`);
+
+    // Wrong signer (valid signature but not the order gateSigner) -> 403.
+    const outsiderSig = await signEvmOrderInvite({
+      account: OTHER_ACCOUNT,
+      chainId: 31337,
+      order: ORDER,
+      orderId: 1n,
+      filler,
+      deadline,
+    });
+    const wrongSigner = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-order-invite",
+        chainId: 31337,
+        order: ORDER,
+        orderId: "1",
+        filler,
+        deadline: deadline.toString(),
+        signer: OTHER_ACCOUNT.address,
+        signature: outsiderSig,
+      }),
+    });
+    expect(wrongSigner.status).toBe(403);
+    expect(wrongSigner.body.error).toBe("unauthorized_signer");
+
+    // Tampered filler -> signature mismatch -> 400.
+    const tampered = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-order-invite",
+        chainId: 31337,
+        order: ORDER,
+        orderId: "1",
+        filler: OPTIMISTIC_ACCOUNT.address,
+        deadline: deadline.toString(),
+        signer: OPTIMISTIC_ACCOUNT.address,
+        signature: validSig,
+      }),
+    });
+    expect(tampered.status).toBe(400);
+    expect(tampered.body.error).toBe("invalid_signature");
+
+    // Closed order -> 400 order_not_open.
+    const closedSig = await signEvmOrderInvite({
+      account: OPTIMISTIC_ACCOUNT,
+      chainId: 31337,
+      order: ORDER,
+      orderId: 2n,
+      filler,
+      deadline,
+    });
+    const closedRes = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "evm-order-invite",
+        chainId: 31337,
+        order: ORDER,
+        orderId: "2",
+        filler,
+        deadline: deadline.toString(),
+        signer: OPTIMISTIC_ACCOUNT.address,
+        signature: closedSig,
+      }),
+    });
+    expect(closedRes.status).toBe(400);
+    expect(closedRes.body.error).toBe("order_not_open");
+  });
+
+  it("indexes Solana OrderAccount/OrderFillAccount and relays solana-order-invite tickets", async () => {
+    const programKey = makeSolanaKey(71);
+    const maker = makeSolanaKey(72);
+    const filler = makeSolanaKey(73);
+    const gateSigner = makeSolanaKey(74);
+    const outsider = makeSolanaKey(75);
+    const mint = makeSolanaKey(76);
+    const programId = programKey.pubkey;
+    const orderPda = wire.deriveOrderPda(programId, maker.pubkey, 9n);
+    const fillPda = wire.deriveOrderFillPda(programId, orderPda, filler.pubkey);
+    const socialResolver = {
+      kind: "SocialMultisigInline",
+      config: {
+        witnesses: [maker.pubkey],
+        threshold: 1,
+        allowEarlyResolve: true,
+        forbidStakedWitness: false,
+      },
+    };
+    const orderBytes = encodeOrderAccountForTest({
+      maker: maker.pubkey,
+      mint: mint.pubkey,
+      gateSigner: gateSigner.pubkey,
+      status: "Open",
+      finalOutcome: "Void",
+      fillerCount: 1,
+      orderSeed: 9n,
+      createdSlot: 200n,
+      filledTakerStake: 100n,
+      matchedMakerStake: 42n,
+      resolver: socialResolver,
+    });
+    const fillBytes = encodeOrderFillAccountForTest({
+      order: orderPda,
+      filler: filler.pubkey,
+      claimed: false,
+      takerStake: 100n,
+      matchedMakerStake: 42n,
+    });
+    const solanaMock = createSolanaMock({
+      programId,
+      accounts: [
+        solanaAccountEntry(orderPda, orderBytes),
+        solanaAccountEntry(fillPda, fillBytes),
+      ],
+    });
+    const { companion, baseUrl } = await startCompanion({
+      fetch: solanaMock.fetchImpl,
+      solanaRpc: { localnet: "http://mock-solana.local" },
+      solanaProgram: { localnet: programId },
+      nowSec: 1_500_000_000,
+    });
+    await companion.syncSolanaOnce("localnet", programId);
+
+    const markets = await jsonRequest(`${baseUrl}/v1/markets?family=solana`);
+    expect(
+      markets.body.markets.some((m: any) => m.kind === "order" && m.address === orderPda),
+    ).toBe(true);
+    const portfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=solana&account=${filler.pubkey}`,
+    );
+    expect(portfolio.body.activePositions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "order",
+          address: fillPda,
+          marketId: orderPda,
+          fillAmount: "100",
+          matchedMaker: "42",
+        }),
+      ]),
+    );
+
+    const deadline = 1_800_000_000n;
+    const message = wire.formatSolanaOrderInviteMessage({
+      programId,
+      order: orderPda,
+      createdSlot: 200n,
+      filler: filler.pubkey,
+      deadline,
+    });
+    const validResponse = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-order-invite",
+        cluster: "localnet",
+        programId,
+        order: orderPda,
+        createdSlot: "200",
+        filler: filler.pubkey,
+        deadline: deadline.toString(),
+        signer: gateSigner.pubkey,
+        signature: solanaSignature(gateSigner, message),
+      }),
+    });
+    expect(validResponse.status, JSON.stringify(validResponse.body)).toBe(200);
+    expect(validResponse.body.ticket.order).toBe(orderPda);
+    expect(validResponse.body.ticket.filler).toBe(filler.pubkey);
+    expect(validResponse.body.ticket.marketKey).toBe(`solana:localnet:${programId}:${orderPda}`);
+
+    const wrongSigner = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-order-invite",
+        cluster: "localnet",
+        programId,
+        order: orderPda,
+        createdSlot: "200",
+        filler: filler.pubkey,
+        deadline: deadline.toString(),
+        signer: outsider.pubkey,
+        signature: solanaSignature(outsider, message),
+      }),
+    });
+    expect(wrongSigner.status).toBe(403);
+    expect(wrongSigner.body.error).toBe("unauthorized_signer");
+
+    const tampered = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-order-invite",
+        cluster: "localnet",
+        programId,
+        order: orderPda,
+        createdSlot: "200",
+        filler: maker.pubkey,
+        deadline: deadline.toString(),
+        signer: gateSigner.pubkey,
+        signature: solanaSignature(gateSigner, message),
+      }),
+    });
+    expect(tampered.status).toBe(400);
+    expect(tampered.body.error).toBe("invalid_signature");
+  });
+
+  it("handles Solana WebSocket program notifications, OBCLOSED tombstones, stale-slot guards, and log-triggered pruning", async () => {
+    FakeWebSocket.instances.length = 0;
+    const programKey = makeSolanaKey(81);
+    const maker = makeSolanaKey(82);
+    const filler = makeSolanaKey(83);
+    const gateSigner = makeSolanaKey(84);
+    const mint = makeSolanaKey(85);
+    const programId = programKey.pubkey;
+    const orderPda = wire.deriveOrderPda(programId, maker.pubkey, 5n);
+    const fillPda = wire.deriveOrderFillPda(programId, orderPda, filler.pubkey);
+    const resolver = {
+      kind: "SocialMultisigInline",
+      config: {
+        witnesses: [maker.pubkey],
+        threshold: 1,
+        allowEarlyResolve: true,
+        forbidStakedWitness: false,
+      },
+    };
+    const orderBytes = encodeOrderAccountForTest({
+      maker: maker.pubkey,
+      mint: mint.pubkey,
+      gateSigner: gateSigner.pubkey,
+      status: "Open",
+      finalOutcome: "Void",
+      fillerCount: 1,
+      orderSeed: 5n,
+      createdSlot: 250n,
+      filledTakerStake: 100n,
+      matchedMakerStake: 42n,
+      resolver,
+    });
+    const fillBytes = encodeOrderFillAccountForTest({
+      order: orderPda,
+      filler: filler.pubkey,
+      claimed: false,
+      takerStake: 100n,
+      matchedMakerStake: 42n,
+    });
+    const solanaMock = createSolanaMock({ programId, accounts: [] });
+    const { companion, baseUrl } = await startCompanion({
+      fetch: solanaMock.fetchImpl,
+      solanaRpc: { localnet: "http://mock-solana.local" },
+      solanaProgram: { localnet: programId },
+      solanaWsUrl: "ws://mock-solana.local/ws",
+      WebSocketImpl: FakeWebSocket,
+      nowSec: 1_500_000_000,
+    });
+    const ws = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    expect(ws).toBeTruthy();
+    expect(ws.url).toBe("ws://mock-solana.local/ws");
+    ws.triggerOpen();
+    const methods = ws.sent.map((payload) => payload.method);
+    expect(methods).toContain("programSubscribe");
+    expect(methods).toContain("logsSubscribe");
+    const programSub = ws.sent.find((payload) => payload.method === "programSubscribe");
+    expect(programSub.params[0]).toBe(programId);
+    expect(programSub.params[1]).toMatchObject({ encoding: "base64" });
+    const logsSub = ws.sent.find((payload) => payload.method === "logsSubscribe");
+    expect(logsSub.params[0].mentions).toEqual([programId]);
+
+    const accountValue = (data: Uint8Array) => ({
+      data: [Buffer.from(data).toString("base64"), "base64"],
+      owner: programId,
+      lamports: 1_000_000,
+      executable: false,
+      rentEpoch: 0,
+    });
+    const notification = (pubkey: string, data: Uint8Array, slot: number) => ({
+      jsonrpc: "2.0",
+      method: "programNotification",
+      params: {
+        result: {
+          context: { slot },
+          value: { pubkey, account: accountValue(data) },
+        },
+      },
+    });
+
+    ws.triggerMessage(notification(orderPda, orderBytes, 200));
+    let orderRow = companion.db
+      .prepare("SELECT * FROM solana_orders WHERE address = ?")
+      .get(orderPda) as any;
+    expect(orderRow.status).toBe("Open");
+    expect(orderRow.filled_taker_stake).toBe("100");
+    expect(Number(orderRow.updated_slot)).toBe(200);
+
+    ws.triggerMessage(notification(fillPda, fillBytes, 200));
+    expect(
+      companion.db.prepare("SELECT * FROM solana_order_fills WHERE address = ?").get(fillPda),
+    ).toBeTruthy();
+
+    // Stale slot regression must be rejected.
+    const staleOrderBytes = encodeOrderAccountForTest({
+      maker: maker.pubkey,
+      mint: mint.pubkey,
+      gateSigner: gateSigner.pubkey,
+      status: "Cancelled",
+      finalOutcome: "Void",
+      fillerCount: 1,
+      orderSeed: 5n,
+      createdSlot: 250n,
+      filledTakerStake: 999n,
+      matchedMakerStake: 42n,
+      resolver,
+    });
+    ws.triggerMessage(notification(orderPda, staleOrderBytes, 150));
+    orderRow = companion.db
+      .prepare("SELECT * FROM solana_orders WHERE address = ?")
+      .get(orderPda) as any;
+    expect(orderRow.status).toBe("Open");
+    expect(orderRow.filled_taker_stake).toBe("100");
+    expect(Number(orderRow.updated_slot)).toBe(200);
+
+    // 9-byte OBCLOSED tombstone marks the market closed without deleting child rows.
+    const tombstone = wire.concatBytes([wire.CLOSED_MARKET_DISCRIMINATOR, u8(3)]);
+    ws.triggerMessage(notification(orderPda, tombstone, 250));
+    orderRow = companion.db
+      .prepare("SELECT * FROM solana_orders WHERE address = ?")
+      .get(orderPda) as any;
+    expect(Number(orderRow.is_tombstoned)).toBe(1);
+    expect(Number(orderRow.rent_reclaimed)).toBe(1);
+    expect(
+      companion.db.prepare("SELECT * FROM solana_order_fills WHERE address = ?").get(fillPda),
+    ).toBeTruthy();
+    const portfolio = await jsonRequest(
+      `${baseUrl}/v1/portfolio?family=solana&account=${filler.pubkey}`,
+    );
+    expect(portfolio.body.reclaimableRent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          accountType: "order_fill",
+          action: "CloseOrderFill",
+          marketId: orderPda,
+          address: fillPda,
+        }),
+      ]),
+    );
+
+    // logsNotification mentioning a close instruction prunes closed child accounts.
+    ws.triggerMessage({
+      jsonrpc: "2.0",
+      method: "logsNotification",
+      params: {
+        result: {
+          context: { slot: 300 },
+          value: {
+            signature: "sig",
+            err: null,
+            logs: ["Program log: Instruction: CloseOrderFill"],
+          },
+        },
+      },
+    });
+    let pruned = false;
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const row = companion.db
+        .prepare("SELECT COUNT(*) AS n FROM solana_order_fills WHERE address = ?")
+        .get(fillPda) as any;
+      if (Number(row.n) === 0) {
+        pruned = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(pruned).toBe(true);
+
+    await companion.stop();
+    expect(ws.closed).toBe(true);
+  });
+
+  it("streams SSE terms.published, ticket.published, and market.updated events and enforces per-IP caps", async () => {
+    const evmMock = createEvmMock({ nextBetId: 1n, nextPoolId: 1n });
+    const { companion, baseUrl } = await startCompanion({
+      fetch: evmMock.fetchImpl,
+      evmRpc: { 31337: "http://mock-evm.local/rpc" },
+      evmDeployment: evmDeploymentRegistry(),
+      nowSec: 1500,
+      pollMs: 0,
+    });
+    const sse = await openSse(`${baseUrl}/v1/events`);
+    expect(sse.response.status).toBe(200);
+    expect(sse.response.headers.get("content-type")).toContain("text/event-stream");
+    expect(sse.response.headers.get("cache-control")).toContain("no-cache");
+    expect(sse.response.headers.get("x-accel-buffering")).toBe("no");
+    expect(sse.response.headers.get("connection")).toBe("keep-alive");
+    await sse.readUntil("event: connected");
+    const parseEvents = () =>
+      sse.buffer
+        .split("\n\n")
+        .map((frame) => {
+          const event = frame.match(/^event: (.*)$/m)?.[1];
+          const dataLine = frame.match(/^data: (.*)$/m)?.[1];
+          return { event, data: dataLine ? JSON.parse(dataLine) : null };
+        })
+        .filter((entry) => entry.event);
+
+    const encoded = encodeTermsPayload({
+      v: 1,
+      title: "SSE Terms",
+      description: "realtime terms",
+      outcomes: ["YES", "NO"],
+    });
+    const termsPut = await jsonRequest(`${baseUrl}/v1/terms/${encoded.termsHash}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ payload: encoded.payload }),
+    });
+    expect(termsPut.status).toBe(200);
+    await sse.readUntil("event: terms.published");
+    const termsEvent = parseEvents().find((entry) => entry.event === "terms.published");
+    expect(termsEvent?.data.termsHash).toBe(encoded.termsHash);
+    expect(typeof termsEvent?.data.cid).toBe("string");
+    expect(Array.isArray(termsEvent?.data.marketKeys)).toBe(true);
+
+    const ticketProgram = makeSolanaKey(111).pubkey;
+    const ticketBet = makeSolanaKey(112).pubkey;
+    const ticketSigner = makeSolanaKey(113);
+    const deadline = 5000n;
+    const ticketMessage = wire.formatSolanaMutualResolveMessage({
+      programId: ticketProgram,
+      betPda: ticketBet,
+      createdSlot: 10n,
+      outcome: 1,
+      deadline,
+    });
+    const ticketResponse = await jsonRequest(`${baseUrl}/v1/tickets`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ticketKind: "solana-mutual-resolve",
+        programId: ticketProgram,
+        betPda: ticketBet,
+        createdSlot: "10",
+        outcome: 1,
+        deadline: deadline.toString(),
+        signer: ticketSigner.pubkey,
+        signature: solanaSignature(ticketSigner, ticketMessage),
+      }),
+    });
+    expect(ticketResponse.status, JSON.stringify(ticketResponse.body)).toBe(200);
+    await sse.readUntil("event: ticket.published");
+    const ticketEvent = parseEvents().find((entry) => entry.event === "ticket.published");
+    expect(ticketEvent?.data.ticketKind).toBe("solana-mutual-resolve");
+    expect(ticketEvent?.data.marketKey).toBe(`solana:${ticketProgram}:${ticketBet}`);
+    expect(ticketEvent?.data.signer).toBe(ticketSigner.pubkey);
+
+    await companion.syncEvmOnce(31337);
+    await sse.readUntil("event: market.updated");
+    const marketEvent = parseEvents().find((entry) => entry.event === "market.updated");
+    expect(marketEvent?.data.family).toBe("evm");
+    expect(marketEvent?.data.chainId).toBe(31337);
+    sse.close();
+
+    const { companion: capped, baseUrl: cappedUrl } = await startCompanion({
+      maxSseConnectionsPerIp: 1,
+    });
+    expect(capped).toBeDefined();
+    const first = await openSse(`${cappedUrl}/v1/events`);
+    await first.readUntil("event: connected");
+    const second = await fetch(`${cappedUrl}/v1/events`);
+    expect(second.status).toBe(429);
+    const secondBody = await second.json();
+    expect(secondBody.error).toBe("too_many_sse_connections");
+    first.close();
+  });
+
+  it("renders PNG/SVG/share social cards strictly from SQLite with sanitized URLs and rate limits", async () => {
+    const rpcCalls: string[] = [];
+    const baseMock = createEvmMock({
+      nextBetId: 2n,
+      nextPoolId: 1n,
+      bets: {},
+    });
+    const countFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      rpcCalls.push(`${req.method}:${url}`);
+      return baseMock.fetchImpl(url, init);
+    };
+    const { companion, baseUrl } = await startCompanion({
+      fetch: countFetch,
+      evmRpc: { 31337: "http://mock-evm.local/rpc?key=cardsecretvalue" },
+      evmDeployment: evmDeploymentRegistry(),
+      publicUrl: "https://companion.example",
+      webUrl: "https://openbet.example/app",
+      nowSec: 1500,
+      pollMs: 0,
+    });
+    const encoded = encodeTermsPayload({
+      v: 1,
+      title: "测试 <script>alert(1)</script> Market",
+      description: "Desc & <b>bold</b>",
+      outcomes: ["YES", "NO"],
+    });
+    const termsPut = await jsonRequest(`${baseUrl}/v1/terms/${encoded.termsHash}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ payload: encoded.payload }),
+    });
+    expect(termsPut.status).toBe(200);
+    baseMock.state.bets["1"] = makeBet({
+      status: 2,
+      termsHash: encoded.termsHash,
+      expiry: 2000n,
+      resolveDeadline: 5000n,
+    });
+    await companion.syncEvmOnce(31337);
+    const query = `family=evm&chain=31337&kind=core&contract=${CORE}&id=1&inviteSig=secretSig&inviteBettor=${OPTIMISTIC_ACCOUNT.address}&inviteDeadline=999&redirect=https://evil.example`;
+
+    const pngResponse = await fetch(`${baseUrl}/v1/og.png?${query}`, {
+      headers: { Host: "evil.example" },
+    });
+    expect(pngResponse.status).toBe(200);
+    expect(pngResponse.headers.get("content-type")).toBe("image/png");
+    const pngBytes = new Uint8Array(await pngResponse.arrayBuffer());
+    expect(Array.from(pngBytes.slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const chunks = parsePngChunks(pngBytes);
+    const ihdr = chunks.find((chunk) => chunk.type === "IHDR");
+    expect(ihdr).toBeTruthy();
+    const ihdrView = new DataView(ihdr!.data.buffer, ihdr!.data.byteOffset, ihdr!.data.byteLength);
+    expect(ihdrView.getUint32(0, false)).toBe(1200);
+    expect(ihdrView.getUint32(4, false)).toBe(630);
+    const idat = chunks.find((chunk) => chunk.type === "IDAT");
+    expect(idat && idat.length).toBeGreaterThan(0);
+    expect(chunks.some((chunk) => chunk.type === "IEND")).toBe(true);
+
+    const svgResponse = await fetch(`${baseUrl}/v1/og.svg?${query}`, {
+      headers: { Host: "evil.example" },
+    });
+    expect(svgResponse.status).toBe(200);
+    expect(svgResponse.headers.get("content-type")).toContain("image/svg+xml");
+    expect(svgResponse.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'unsafe-inline'",
+    );
+    expect(svgResponse.headers.get("x-content-type-options")).toBe("nosniff");
+    const svgText = await svgResponse.text();
+    expect(svgText).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(svgText).not.toContain("<script>");
+    expect(svgText).toContain("测试");
+
+    const shareResponse = await fetch(`${baseUrl}/v1/share?${query}`, {
+      headers: { Host: "evil.example" },
+    });
+    expect(shareResponse.status).toBe(200);
+    expect(shareResponse.headers.get("content-type")).toContain("text/html");
+    const shareHtml = await shareResponse.text();
+    expect(shareHtml).toContain('property="og:image"');
+    expect(shareHtml).toContain("https://companion.example/v1/og.png?");
+    expect(shareHtml).toContain("https://openbet.example/app/?");
+    expect(shareHtml).toContain('name="twitter:card" content="summary_large_image"');
+    expect(shareHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(shareHtml).not.toContain("evil.example");
+    expect(shareHtml).not.toContain("inviteSig");
+    expect(shareHtml).not.toContain("secretSig");
+    expect(shareHtml).not.toContain("redirect=");
+    expect(shareHtml).not.toContain("cardsecretvalue");
+
+    // Unknown markets still render from SQLite without any upstream RPC calls.
+    const callsBefore = rpcCalls.length;
+    const unknownQuery = "family=evm&chain=31337&kind=order&contract=0x2222222222222222222222222222222222222222&id=999";
+    const unknownShare = await fetch(`${baseUrl}/v1/share?${unknownQuery}`, {
+      headers: { Host: "attacker.example" },
+    });
+    expect(unknownShare.status).toBe(200);
+    const unknownShareHtml = await unknownShare.text();
+    expect(unknownShareHtml).not.toContain("attacker.example");
+    expect(unknownShareHtml).not.toContain("evil.example");
+    const unknownPng = await fetch(`${baseUrl}/v1/og.png?${unknownQuery}`);
+    expect(unknownPng.status).toBe(200);
+    expect(Array.from(new Uint8Array(await unknownPng.arrayBuffer()).slice(0, 8))).toEqual([
+      137, 80, 78, 71, 13, 10, 26, 10,
+    ]);
+    expect(rpcCalls.length).toBe(callsBefore);
+
+    const { companion: limited, baseUrl: limitedUrl } = await startCompanion({
+      maxShareRequestsPerMinute: 2,
+    });
+    expect(limited).toBeDefined();
+    const first = await fetch(`${limitedUrl}/v1/og.svg?${unknownQuery}`);
+    const second = await fetch(`${limitedUrl}/v1/og.svg?${unknownQuery}`);
+    const third = await fetch(`${limitedUrl}/v1/og.svg?${unknownQuery}`);
+    expect([first.status, second.status, third.status]).toEqual([200, 200, 429]);
+    const thirdBody = await third.json();
+    expect(thirdBody.error).toBe("rate_limited");
+  });
+
+  it("enforces keeper EIP-1559 gas ceilings, urgent priority multipliers, and serves /health and /metrics", async () => {
+    const urgentBet = makeBet({
+      maker: OPTIMISTIC_ACCOUNT.address,
+      status: 2,
+      resolveDeadline: 3000n,
+      resolver: OPTIMISTIC,
+      resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address] }),
+    });
+    const normalBet = makeBet({
+      maker: OTHER_ACCOUNT.address,
+      status: 2,
+      resolveDeadline: 8000n,
+      resolver: OPTIMISTIC,
+      resolverData: encodeOptimisticResolverData({ arbiters: [THIRD_ACCOUNT.address] }),
+    });
+    const mock = createEvmMock({
+      nextBetId: 3n,
+      nextPoolId: 1n,
+      bets: { "1": urgentBet, "2": normalBet },
+      proposals: {
+        [`${CORE.toLowerCase()}:1`]: makeProposal({
+          status: 1,
+          proposedOutcome: 1,
+          challengeDeadline: 1500n,
+          resolveDeadline: 3000n,
+        }),
+        [`${CORE.toLowerCase()}:2`]: makeProposal({
+          status: 1,
+          proposedOutcome: 2,
+          challengeDeadline: 1500n,
+          resolveDeadline: 8000n,
+        }),
+      },
+    });
+    const rawTransactions: string[] = [];
+    const jsonResponse = (req: any, result: any) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const gasFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "eth_gasPrice") {
+        return jsonResponse(req, `0x${(60n * 10n ** 9n).toString(16)}`);
+      }
+      if (req.method === "eth_sendRawTransaction") {
+        rawTransactions.push(String(req.params?.[0]));
+        return jsonResponse(req, `0x${"ab".repeat(32)}`);
+      }
+      return mock.fetchImpl(url, init);
+    };
+    const registry = createKeeperMetricsRegistry();
+    const result = await runKeeperCycle({
+      dryRun: false,
+      lockFile: false,
+      nowSec: 2000,
+      fetchImpl: gasFetch,
+      metricsRegistry: registry,
+      privateKey: `0x${"59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"}`,
+      maxFeeGwei: 50,
+      urgentMaxFeeGwei: 150,
+      urgentWindowSeconds: 1800,
+      urgentPriorityMultiplier: 2,
+      evm: [keeperEvmConfig()],
+    });
+    const urgentDecision = result.decisions.find(
+      (decision: any) => decision.kind === "core" && decision.marketId === "1",
+    );
+    const normalDecision = result.decisions.find(
+      (decision: any) => decision.kind === "core" && decision.marketId === "2",
+    );
+    expect(urgentDecision.status).toBe("ready");
+    expect(urgentDecision.executed).toBe(true);
+    expect(urgentDecision.urgent).toBe(true);
+    expect(urgentDecision.maxPriorityFeePerGas).toBe(String(2n * 10n ** 9n));
+    expect(urgentDecision.maxFeePerGas).toBe(String(62n * 10n ** 9n));
+    expect(normalDecision.status).toBe("skipped_gas_ceiling");
+    expect(normalDecision.reason).toBe("gas_ceiling_exceeded");
+    expect(normalDecision.executed).toBe(false);
+    expect(normalDecision.urgent).toBe(false);
+    expect(rawTransactions).toHaveLength(1);
+    const parsedTx = parseTransaction(rawTransactions[0] as `0x${string}`);
+    expect(String(parsedTx.type)).toMatch(/eip1559|0x2/);
+    expect(BigInt(parsedTx.maxFeePerGas as any)).toBe(62n * 10n ** 9n);
+    expect(BigInt(parsedTx.maxPriorityFeePerGas as any)).toBe(2n * 10n ** 9n);
+
+    expect(registry.cyclesTotal).toBe(1);
+    expect(registry.actionsExecutedTotal).toBe(1);
+    expect(registry.actionsSkippedGasTotal).toBe(1);
+    expect(registry.rpcFailoversTotal).toBe(0);
+    expect(typeof registry.lastCycleAt).toBe("number");
+
+    const metricsServer = await startKeeperMetricsServer({ port: 0, registry });
+    try {
+      const health = await jsonRequest(`${metricsServer.url}/health`);
+      expect(health.status).toBe(200);
+      expect(health.body).toMatchObject({
+        ok: true,
+        cyclesTotal: 1,
+        actionsExecutedTotal: 1,
+        actionsSkippedGasTotal: 1,
+        rpcFailoversTotal: 0,
+        errorsTotal: 0,
+      });
+      expect(typeof health.body.lastCycleAt).toBe("number");
+      const metricsResponse = await fetch(`${metricsServer.url}/metrics`);
+      expect(metricsResponse.status).toBe(200);
+      expect(metricsResponse.headers.get("content-type")).toContain("text/plain; version=0.0.4");
+      const metricsText = await metricsResponse.text();
+      expect(metricsText).toContain("openbet_keeper_cycles_total 1");
+      expect(metricsText).toContain("openbet_keeper_actions_executed_total 1");
+      expect(metricsText).toContain("openbet_keeper_actions_skipped_gas_total 1");
+      expect(metricsText).toContain("openbet_keeper_rpc_failovers_total 0");
+      expect(metricsText).toContain("openbet_keeper_errors_total 0");
+      expect(metricsText).toMatch(/openbet_keeper_last_cycle_timestamp_seconds \d+/);
+    } finally {
+      await metricsServer.close();
+    }
+  });
+
+  it("settles EVM OpenBetOrder and Solana OrderAccount via keeper with dynamic ComputeBudget fees", async () => {
+    // EVM OpenBetOrder settlement.
+    const evmMock = createEvmMock({
+      nextBetId: 1n,
+      nextPoolId: 1n,
+      nextOrderId: 4n,
+      orderAddress: ORDER,
+      orders: {
+        "1": makeOrder({
+          status: 1,
+          filledTakerStake: 0n,
+          fillCloseTime: 1100n,
+          resolveDeadline: 9000n,
+          finalOutcome: 0,
+        }),
+        "2": makeOrder({
+          status: 1,
+          filledTakerStake: 200n,
+          fillCloseTime: 1100n,
+          resolveDeadline: 2500n,
+          finalOutcome: 0,
+        }),
+        "3": makeOrder({
+          status: 1,
+          filledTakerStake: 200n,
+          fillCloseTime: 1100n,
+          resolveDeadline: 1500n,
+          finalOutcome: 0,
+        }),
+      },
+      proposals: {
+        [`${ORDER.toLowerCase()}:2`]: makeProposal({
+          status: 1,
+          proposedOutcome: 1,
+          challengeDeadline: 1500n,
+          resolveDeadline: 2500n,
+        }),
+      },
+    });
+    const evmResult = await runKeeperCycle({
+      dryRun: true,
+      lockFile: false,
+      nowSec: 2000,
+      fetchImpl: evmMock.fetchImpl,
+      evm: [
+        {
+          ...keeperEvmConfig(),
+          contracts: { ...keeperEvmConfig().contracts, order: ORDER },
+        },
+      ],
+    });
+    const evmOrders = evmResult.decisions.filter((decision: any) => decision.kind === "order");
+    const voidDecision = evmOrders.find((decision: any) => decision.marketId === "1");
+    const resolveDecision = evmOrders.find((decision: any) => decision.marketId === "2");
+    const timeoutDecision = evmOrders.find((decision: any) => decision.marketId === "3");
+    expect(voidDecision.action).toBe("voidUnmatchedOrder");
+    expect(voidDecision.status).toBe("ready");
+    expect(voidDecision.reason).toBe("unmatched_order");
+    expect(resolveDecision.action).toBe("resolve");
+    expect(resolveDecision.status).toBe("ready");
+    expect(resolveDecision.outcome).toBe(1);
+    expect(resolveDecision.reason).toBe("challenge_window_elapsed");
+    expect(timeoutDecision.action).toBe("triggerTimeoutVoid");
+    expect(timeoutDecision.status).toBe("ready");
+    expect(timeoutDecision.reason).toBe("resolve_deadline_passed");
+    expect(
+      evmMock.state.calls.some(
+        (call) => call.functionName === "voidUnmatchedOrder" || call.functionName === "triggerTimeoutVoid",
+      ),
+    ).toBe(true);
+
+    // Solana OrderAccount settlement + ComputeBudget priority fees.
+    const programKey = makeSolanaKey(91);
+    const maker = makeSolanaKey(92);
+    const mint = makeSolanaKey(93);
+    const programId = programKey.pubkey;
+    const socialResolver = {
+      kind: "SocialMultisigInline",
+      config: {
+        witnesses: [maker.pubkey],
+        threshold: 1,
+        allowEarlyResolve: true,
+        forbidStakedWitness: false,
+      },
+    };
+    const optimisticResolver = {
+      kind: "OptimisticBond",
+      config: {
+        bondAmount: 500n,
+        challengeWindow: 3600n,
+        settlementBuffer: 3600n,
+        arbiters: { kind: "Inline", witnesses: [maker.pubkey] },
+        arbiterThreshold: 1,
+        allowEarlyPropose: true,
+        forbidStakedArbiter: false,
+      },
+    };
+    const order1Pda = wire.deriveOrderPda(programId, maker.pubkey, 1n);
+    const order2Pda = wire.deriveOrderPda(programId, maker.pubkey, 2n);
+    const order3Pda = wire.deriveOrderPda(programId, maker.pubkey, 3n);
+    const optimisticStatePda = wire.deriveOptimisticStatePda(programId, order2Pda);
+    const tombstoneAddress = makeSolanaKey(94).pubkey;
+    const solanaMock = createSolanaMock({
+      programId,
+      clockTimestamp: 2000n,
+      accounts: [
+        solanaAccountEntry(
+          order1Pda,
+          encodeOrderAccountForTest({
+            maker: maker.pubkey,
+            mint: mint.pubkey,
+            status: "Open",
+            orderSeed: 1n,
+            createdSlot: 101n,
+            filledTakerStake: 0n,
+            fillCloseTime: 1100n,
+            expiry: 2000n,
+            resolveDeadline: 9000n,
+            resolver: socialResolver,
+          }),
+        ),
+        solanaAccountEntry(
+          order2Pda,
+          encodeOrderAccountForTest({
+            maker: maker.pubkey,
+            mint: mint.pubkey,
+            status: "Open",
+            orderSeed: 2n,
+            createdSlot: 102n,
+            filledTakerStake: 100n,
+            fillCloseTime: 1100n,
+            expiry: 2000n,
+            resolveDeadline: 2500n,
+            resolver: optimisticResolver,
+          }),
+        ),
+        solanaAccountEntry(
+          order3Pda,
+          encodeOrderAccountForTest({
+            maker: maker.pubkey,
+            mint: mint.pubkey,
+            status: "Open",
+            orderSeed: 3n,
+            createdSlot: 103n,
+            filledTakerStake: 100n,
+            fillCloseTime: 1100n,
+            expiry: 2000n,
+            resolveDeadline: 1500n,
+            resolver: socialResolver,
+          }),
+        ),
+        solanaAccountEntry(
+          optimisticStatePda,
+          encodeOptimisticStateForTest({
+            marketKind: "Order",
+            status: "Proposed",
+            proposedOutcome: 2,
+            market: order2Pda,
+            proposer: maker.pubkey,
+            challengeDeadline: 1500n,
+          }),
+        ),
+        solanaAccountEntry(
+          tombstoneAddress,
+          wire.concatBytes([wire.CLOSED_MARKET_DISCRIMINATOR, u8(3)]),
+        ),
+      ],
+    });
+    const sentPackets: string[] = [];
+    const jsonResponse = (req: any, result: any) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const solFetch = async (url: string, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}"));
+      if (req.method === "getRecentPrioritizationFees") {
+        return jsonResponse(req, [
+          { slot: 1, prioritizationFee: 1000 },
+          { slot: 2, prioritizationFee: 3000 },
+          { slot: 3, prioritizationFee: 0 },
+          { slot: 4, prioritizationFee: 5000 },
+        ]);
+      }
+      if (req.method === "sendTransaction") {
+        sentPackets.push(String(req.params?.[0]));
+        return jsonResponse(req, wire.encodeBase58(new Uint8Array(64).fill(7)));
+      }
+      return solanaMock.fetchImpl(url, init);
+    };
+    const solanaSecretKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
+    const solResult = await runKeeperCycle({
+      dryRun: false,
+      lockFile: false,
+      nowSec: 2000,
+      solanaSecretKey,
+      fetchImpl: solFetch,
+      solana: [
+        {
+          cluster: "localnet",
+          rpcUrl: "http://mock-solana.local",
+          programId,
+          defaultMicroLamports: 500,
+          minPriorityMicroLamports: 100,
+          maxPriorityMicroLamports: 100_000,
+          computeUnitLimit: 400_000,
+          urgentPriorityMultiplier: 2,
+          urgentWindowSeconds: 1800,
+        },
+      ],
+    });
+    const orderDecisions = solResult.decisions.filter(
+      (decision: any) => decision.kind === "order",
+    );
+    const voidOrder = orderDecisions.find((decision: any) => decision.marketId === order1Pda);
+    const resolveOrder = orderDecisions.find((decision: any) => decision.marketId === order2Pda);
+    const timeoutOrder = orderDecisions.find((decision: any) => decision.marketId === order3Pda);
+    expect(voidOrder.action).toBe("VoidUnmatchedOrder");
+    expect(voidOrder.status).toBe("ready");
+    expect(voidOrder.executed).toBe(true);
+    expect(voidOrder.instructionDataHex).toBe("20");
+    expect(voidOrder.priorityFeeMicroLamports).toBe("3000");
+    expect(voidOrder.computeBudget.prependedInstructions).toBe(2);
+    expect(resolveOrder.action).toBe("ResolveOrder");
+    expect(resolveOrder.status).toBe("ready");
+    expect(resolveOrder.outcomeOrFlag).toBe(2);
+    expect(resolveOrder.executed).toBe(true);
+    expect(resolveOrder.instructionDataHex).toBe("2202");
+    expect(resolveOrder.priorityFeeMicroLamports).toBe("6000");
+    expect(resolveOrder.urgent).toBe(true);
+    expect(timeoutOrder.action).toBe("TriggerTimeoutVoidOrder");
+    expect(timeoutOrder.status).toBe("ready");
+    expect(timeoutOrder.instructionDataHex).toBe("23");
+    expect(sentPackets).toHaveLength(3);
+
+    const readShortVec = (bytes: Uint8Array, start: number): [number, number] => {
+      let value = 0;
+      let shift = 0;
+      let pos = start;
+      for (;;) {
+        const byte = bytes[pos];
+        pos += 1;
+        value |= (byte & 0x7f) << shift;
+        if ((byte & 0x80) === 0) break;
+        shift += 7;
+      }
+      return [value, pos];
+    };
+    const decodeComputeBudget = (packetBase64: string) => {
+      const bytes = Uint8Array.from(Buffer.from(packetBase64, "base64"));
+      let [sigCount, offset] = readShortVec(bytes, 0);
+      offset += sigCount * 64;
+      const message = bytes.subarray(offset);
+      let cursor = 3;
+      let keyCount;
+      [keyCount, cursor] = readShortVec(message, cursor);
+      const keys: Uint8Array[] = [];
+      for (let i = 0; i < keyCount; i += 1) {
+        keys.push(message.subarray(cursor, cursor + 32));
+        cursor += 32;
+      }
+      cursor += 32; // recent blockhash
+      let ixCount;
+      [ixCount, cursor] = readShortVec(message, cursor);
+      const cbIndex = keys.findIndex(
+        (key) => wire.bytesToPubkey(key) === wire.COMPUTE_BUDGET_PROGRAM_ID,
+      );
+      const limits: number[] = [];
+      const prices: bigint[] = [];
+      for (let i = 0; i < ixCount; i += 1) {
+        const programIndex = message[cursor];
+        cursor += 1;
+        let accountCount;
+        [accountCount, cursor] = readShortVec(message, cursor);
+        cursor += accountCount;
+        let dataLen;
+        [dataLen, cursor] = readShortVec(message, cursor);
+        const data = message.subarray(cursor, cursor + dataLen);
+        cursor += dataLen;
+        if (programIndex !== cbIndex) continue;
+        if (data[0] === 2) limits.push(wire.readU32LE(data, 1));
+        if (data[0] === 3) prices.push(wire.readU64LE(data, 1));
+      }
+      return { limits, prices };
+    };
+    const decodedPackets = sentPackets.map(decodeComputeBudget);
+    expect(decodedPackets.every((packet) => packet.limits.includes(400_000))).toBe(true);
+    const allPrices = decodedPackets.flatMap((packet) => packet.prices.map(String));
+    expect(allPrices).toContain("3000");
+    expect(allPrices).toContain("6000");
   });
 });
