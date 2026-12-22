@@ -5,7 +5,7 @@
 **Document status:** Engineering audit specification and exhaustive formal verification report for Wave 1C (coupled Core/Pool escrow, `OptimisticBondResolver`, and Solana optimistic-vault dust/close semantics).
 **Verification gate:** `node formal/verify-statechart.mjs --check` (zero npm dependencies, Node.js 22+).
 
-<!-- formal-verify-counts: states=52178 transitions=119360 -->
+<!-- formal-verify-counts: states=78578 transitions=186680 -->
 
 ---
 
@@ -20,17 +20,17 @@ There are no owner roles, no upgrade proxies, no pause switches, no protocol fee
 
 ### 1.1 Exhaustive Formal Verification Result
 
-The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker verifies `.tla`/`.cfg` syntax and constant/invariant parity, enumerates 100% of reachable states and transitions, checks all safety invariants on every state, runs five intentional negative bug mutations, and proves `AG EF TerminalQuiescent` by reverse reachability:
+The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker parses `OptimisticEscrow.tla` and `OptimisticEscrow.cfg` into a full AST, validates lexical scope across all operators (including `Spec`), directly evaluates the parsed TLA+ `Init`/`Next`/invariant AST 1-for-1 against 100% of reachable states and transitions, runs five intentional negative bug mutations, and proves `AG EF TerminalQuiescent` by reverse reachability:
 
 | Metric | Verified value |
 | --- | --- |
 | Model bounds | `Outcomes = {0,1,2}`, `ExpiryEpoch = 2`, `ChallengeDuration = 1`, `SettlementBuffer = 1`, `ResolveDeadlineEpoch = 5`, `clock = 0..6`, `allowEarlyPropose ∈ {false, true}` |
 | Accounting bounds | `MarketDeposited = 10`, `RoundingDust = 1`, `WinnerCount = 2`, `ProposerBond = 2`, `ChallengerBond = 2`, `MaxVaultDust = 1` |
-| Reachable states | **52,178** |
-| Reachable transitions (including terminal stutter self-loops) | **119,360** |
-| Non-stutter transitions (`119,360 - 3,872`) | **115,488** |
-| Terminal stutter self-loops | **3,872** |
-| Quiescent terminal states | **3,872** |
+| Reachable states | **78,578** |
+| Reachable transitions (including terminal stutter self-loops) | **186,680** |
+| Non-stutter transitions (`186,680 - 5,192`) | **181,488** |
+| Terminal stutter self-loops | **5,192** |
+| Quiescent terminal states | **5,192** |
 | Deadlocked states (`NoDeadlock`) | **0** |
 | Unrecoverable states (`AG EF TerminalQuiescent`) | **0** |
 | Safety invariants (`MarketSolvency`, `BondVaultSolvency`, `NoPrematureProposal`, `ChallengeWindowIntegrity`, `UnchallengedProposalResolvability`) | **5 / 5 PASS** |
@@ -38,7 +38,7 @@ The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ 
 
 Machine-readable count marker (verified by `--check` against the generated model):
 
-`states=52178 transitions=119360`
+`states=78578 transitions=186680`
 
 ### 1.2 Key Conclusions
 
@@ -46,7 +46,7 @@ Machine-readable count marker (verified by `--check` against the generated model
 2. **Every unchallenged proposal has a non-empty settlement window.** `Propose` requires `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch`, so every reachable `PROPOSED` state in `LOCKED_ACTIVE` satisfies `challengeDeadline < ResolveDeadlineEpoch` and `ResolveDeadlineEpoch - challengeDeadline >= SettlementBuffer`. Mutation B (`SettlementBuffer = 0`) is caught by `UnchallengedProposalResolvability` at `clock = 4`, `challengeDeadline = ResolveDeadlineEpoch = 5`.
 3. **Bond and market-locked funds are conserved and cannot be double-claimed.** `bondClaimed <= bondDeposited` and per-party payouts never exceed deposited bonds. Mutation C (omitting `proposerClaimed = true` on a `TIMEOUT_VOID` refund) is caught by `BondVaultSolvency` after a second `ClaimProposerBond` (`bondClaimed = 4 > bondDeposited = 2`).
 4. **Adversarial Solana vault dust cannot strand funds or brick account closure.** `CloseOptimisticState` / `SweepDustAndCloseOptimisticVault` atomically sweeps all unsolicited SPL token dust and closes the vault after owed bonds are settled, rather than requiring the token balance to already be zero. Mutation D (gating close on `vaultDust == 0` without sweeping) is caught by `UniversalFundRecovery` (`AG EF TerminalQuiescent`) with shortest trace `[DonateUnsolicitedVaultDust]`.
-5. **Every reachable state can eventually reach a fully settled quiescent state.** Reverse BFS over the complete 52,178-state graph reaches 100% of states from the 3,872 quiescent terminal states (`unrecoverableStates = 0`), and no state is deadlocked (`deadlockedStates = 0`).
+5. **Every reachable state can eventually reach a fully settled quiescent state.** Reverse BFS over the complete 78,578-state graph reaches 100% of states from the 5,192 quiescent terminal states (`unrecoverableStates = 0`), and no state is deadlocked (`deadlockedStates = 0`).
 
 ---
 
@@ -177,7 +177,7 @@ Settlement rules modelled and verified:
 | `CHALLENGED` (unarbitrated) with `clock > ResolveDeadlineEpoch` or terminal market (`MutualResolve` / `TriggerTimeoutVoid`) | own `proposerBond` | own `challengerBond` |
 | `ARBITRATED` after `ArbitrateWinner(o)` with `o == propOutcome` (claimable immediately; invariant across subsequent `ResolveViaOptimistic`, `MutualResolve`, or `TriggerTimeoutVoid`) | `proposerBond + challengerBond` (winner takes both) | `0` (bond settled by proposer claim) |
 | `ARBITRATED` after `ArbitrateWinner(o)` with `o != propOutcome` (claimable immediately; invariant across subsequent `ResolveViaOptimistic`, `MutualResolve`, or `TriggerTimeoutVoid`) | `0` (bond settled by challenger claim) | `proposerBond + challengerBond` (winner takes both) |
-| `ARBITRATED` after `ArbitrateSplit` (claimable immediately; invariant across subsequent market resolution paths) | own `proposerBond` | own `challengerBond` |
+| `ARBITRATED` after `ArbitrateSplit(o)` (`o ∈ Outcomes`; claimable immediately; invariant across subsequent market resolution paths) | own `proposerBond` | own `challengerBond` |
 
 Required invariants (proven on every reachable state):
 
@@ -209,7 +209,7 @@ Required invariants (proven on every reachable state):
 | --- | --- |
 | `formal/OptimisticEscrow.tla` | Standard TLA+ coupled state machine (`EXTENDS Naturals, FiniteSets`): market phases, optimistic resolver lifecycle, pull claims, bond entitlements, unsolicited vault dust donation, sweep-and-close, and terminal stutter |
 | `formal/OptimisticEscrow.cfg` | TLC configuration matching all JS model bounds and safety invariants |
-| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing `.tla`/`.cfg` syntax & parity validation, the exact transition relation, exhaustive forward BFS, all five safety invariants, five negative mutation self-tests, reverse BFS for `AG EF TerminalQuiescent`, and deterministic `formal/statechart.mmd` generation/checking |
+| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing full `.tla`/`.cfg` AST parsing, scope checking, direct 1-for-1 TLA+ transition & invariant evaluation against the JS transition relation, exhaustive forward BFS, all five safety invariants, five negative mutation self-tests, reverse BFS for `AG EF TerminalQuiescent`, and deterministic `formal/statechart.mmd` generation/checking |
 | `formal/statechart.mmd` | Generated business-readable grouped Mermaid `stateDiagram-v2` with verified counts |
 
 ### 4.2 Model State and Bounds
@@ -260,7 +260,7 @@ All transitions in `formal/OptimisticEscrow.tla` and `formal/verify-statechart.m
 | `Propose(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = NONE`, `(allowEarlyPropose \/ clock >= ExpiryEpoch)`, `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch` | `optStatus' = PROPOSED`, `propOutcome' = o`, `proposedAt' = clock`, `challengeDeadline' = clock + ChallengeDuration` |
 | `Challenge` | `marketPhase = LOCKED_ACTIVE`, `optStatus = PROPOSED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= challengeDeadline` | `optStatus' = CHALLENGED` |
 | `ArbitrateWinner(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = o`, `arbMode' = WINNER` |
-| `ArbitrateSplit` | `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = 0`, `arbMode' = SPLIT` |
+| `ArbitrateSplit(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE`, `optStatus = CHALLENGED`, `~proposerClaimed`, `~challengerClaimed`, `clock <= ResolveDeadlineEpoch` | `optStatus' = ARBITRATED`, `arbOutcome' = o`, `arbMode' = SPLIT` |
 | `ResolveViaOptimistic` | `marketPhase = LOCKED_ACTIVE`, `clock <= ResolveDeadlineEpoch`, `((optStatus = PROPOSED /\ clock > challengeDeadline) \/ optStatus = ARBITRATED)` | `marketPhase' = RESOLVED`, `marketPath' = RESOLVER`, `resolvedAt' = clock`, `marketOutcome' = optimisticOutcome`, `marketRoundingDust' = (outcome == 0 ? 0 : RoundingDust)` |
 | `MutualResolve(o)` | `o ∈ Outcomes`, `marketPhase = LOCKED_ACTIVE` (any `clock`) | `marketPhase' = RESOLVED`, `marketPath' = MUTUAL`, `resolvedAt' = clock`, `marketOutcome' = o`, `marketRoundingDust' = (o == 0 ? 0 : RoundingDust)` |
 | `TriggerTimeoutVoid` | `marketPhase = LOCKED_ACTIVE`, `clock > ResolveDeadlineEpoch` | `marketPhase' = RESOLVED`, `marketPath' = TIMEOUT_VOID`, `resolvedAt' = clock`, `marketOutcome' = 0`, `marketRoundingDust' = 0` |
@@ -318,7 +318,7 @@ TerminalQuiescent ==
    ```
    Guaranteed by the `Propose` guard `clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch`; verified on every reachable state.
 6. **`UniversalFundRecovery` (`CTL: AG EF TerminalQuiescent`)**
-   Reverse BFS from all reachable `TerminalQuiescent` states over the complete transition graph marks every reachable state as recoverable. Verified result: 3,872 quiescent states, 52,178 reachable states, `unrecoverableStates = 0`, `deadlockedStates = 0`.
+   Reverse BFS from all reachable `TerminalQuiescent` states over the complete transition graph marks every reachable state as recoverable. Verified result: 5,192 quiescent states, 78,578 reachable states, `unrecoverableStates = 0`, `deadlockedStates = 0`.
 
 In TLA+, `TerminalQuiescent` is the target predicate and the CTL branching-time property is checked by the reverse-reachability algorithm in `formal/verify-statechart.mjs` (standard TLA+ LTL cannot directly express `AG EF`). TLC can consume `formal/OptimisticEscrow.tla` + `formal/OptimisticEscrow.cfg` for independent safety-invariant checking.
 
@@ -343,9 +343,9 @@ The diagram below is embedded byte-for-byte from `formal/statechart.mmd` and is 
 %% Generated by formal/verify-statechart.mjs; edit the model or template, never this file.
 %% Bounds: Outcomes={0,1,2}, ExpiryEpoch=2, ChallengeDuration=1, SettlementBuffer=1, ResolveDeadlineEpoch=5, clock=0..6
 %% allowEarlyPropose={false,true}; MarketDeposited=10; WinnerCount=2; RoundingDust=1; MaxVaultDust=1
-%% Reachable states: 52178
-%% Reachable transitions (including terminal stutter): 119360
-%% Terminal stutter self-loops: 3872
+%% Reachable states: 78578
+%% Reachable transitions (including terminal stutter): 186680
+%% Terminal stutter self-loops: 5192
 %% Deadlocked states: 0
 %% Unrecoverable states (AG EF TerminalQuiescent): 0
 stateDiagram-v2
@@ -380,7 +380,7 @@ stateDiagram-v2
 
         OPT_NONE --> OPT_PROPOSED : Propose(outcome) only in LOCKED_ACTIVE + buffer check
         OPT_PROPOSED --> OPT_CHALLENGED : Challenge (clock <= challengeDeadline)
-        OPT_CHALLENGED --> OPT_ARBITRATED : ArbitrateWinner(outcome) / ArbitrateSplit
+        OPT_CHALLENGED --> OPT_ARBITRATED : ArbitrateWinner(outcome) / ArbitrateSplit(outcome)
         OPT_PROPOSED --> RESOLVED : unchallenged finality (clock > challengeDeadline)
         OPT_ARBITRATED --> RESOLVED : ResolveViaOptimistic (clock <= ResolveDeadlineEpoch)
     }
@@ -400,8 +400,8 @@ stateDiagram-v2
         Therefore challengeDeadline < ResolveDeadlineEpoch always holds.
     end note
     note right of RESOLVED
-        Verified reachable states: 52178
-        Verified reachable transitions (incl. TerminalStutter): 119360
+        Verified reachable states: 78578
+        Verified reachable transitions (incl. TerminalStutter): 186680
         Invariants: MarketSolvency, BondVaultSolvency, NoPrematureProposal,
         ChallengeWindowIntegrity, UnchallengedProposalResolvability.
         Graph: deadlockedStates=0, unrecoverableStates=0.
@@ -462,7 +462,7 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 
 | Protocol requirement | Formal element | Verification result |
 | --- | --- | --- |
-| Market escrow solvency including pari-mutuel rounding dust | `MarketSolvency` + `ClaimMarketEscrow` + `RoundingDust` accounting | PASS on 52,178 states |
+| Market escrow solvency including pari-mutuel rounding dust | `MarketSolvency` + `ClaimMarketEscrow` + `RoundingDust` accounting | PASS on 78,578 states |
 | Bond vault solvency, non-monotonic `FakeCore` latch, and per-party bounds | `BondVaultSolvency` + `ClaimProposerBond`/`ClaimChallengerBond` + claimed-flag latch | PASS; Mutations C and E caught |
 | No optimistic proposal before lock/observation | `NoPrematureProposal` + `AcceptOrCloseBetting` setting `observationStart` | PASS; Mutation A caught |
 | Challenge window and resolution path integrity | `ChallengeWindowIntegrity` + `ResolveViaOptimistic` guards | PASS |
@@ -498,7 +498,7 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 2. **Economic security.** Bond sizing, arbitrator incentives, and cost-of-attack are deployment/parameter choices, not formally proven here. Operators must choose `ProposerBond`/`ChallengerBond` and arbitration response times appropriate to the chain and market values.
 3. **Oracle and witness trust.** Chainlink/Pyth feed correctness, sequencer uptime feed behavior, and witness/arbitrator threshold honesty are trusted assumptions. Oracle outages are handled by deadlines and `triggerTimeoutVoid` refunds, but prolonged outage cannot be disproven by the protocol.
 4. **Token behavior.** EVM exact-deposit checks reject fee-on-transfer/rebasing tokens, and Solana rejects Token-2022. Tokens with external transfer restrictions or blacklists can still prevent a specific user from transferring to a recipient; pull-payment supports arbitrary non-zero recipients to mitigate recipient-side blacklists, but cannot override issuer-level freeze of the user's own accounts.
-5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `.cfg` are provided as a standard TLA+ specification matching the executable JS model. Because Java/TLC (`tla2tools.jar`) is not preinstalled in the default developer/CI runtime, the CI gate executes `node formal/verify-statechart.mjs --check`, which both parses and validates `formal/OptimisticEscrow.tla` and `formal/OptimisticEscrow.cfg` (module syntax, comments, constants, operators, named actions, and `INVARIANT` entries) and exhaustively model-checks the identical finite state space (`52,178` states, `119,360` transitions, `5/5` negative mutations caught). Reviewers with Java 11+ and `tla2tools.jar` can also run `tlc2.TLC` directly on `formal/OptimisticEscrow.tla`.
+5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `.cfg` are provided as a standard TLA+ specification matching the executable JS model. Because Java/TLC (`tla2tools.jar`) is not preinstalled in the default developer/CI runtime, the CI gate executes `node formal/verify-statechart.mjs --check`, which parses `formal/OptimisticEscrow.tla` and `formal/OptimisticEscrow.cfg` into a full AST, checks lexical scope on every operator (including `Spec`), directly evaluates the parsed TLA+ `Init`, `Next`, and `INVARIANT` formulas 1-for-1 across 100% of reachable states against the executable state space (`78,578` states, `186,680` transitions, `5/5` negative mutations caught), and proves `AG EF TerminalQuiescent` via reverse BFS. Reviewers with Java 11+ and `tla2tools.jar` can also run `tlc2.TLC` directly on `formal/OptimisticEscrow.tla`.
 6. **v1.1 implementation parity.** The formal model reflects the shipped coupled semantics of `OpenBetCore`/`OpenBetPool`, `OptimisticBondResolver` (EVM), and `openbet-solana` (`Tags 20..=26`), including immediate post-window bond claims before market resolution, path-independent `ARBITRATED` bond distribution across `RESOLVER`/`MUTUAL`/`TIMEOUT_VOID`, and proposer-signed `CloseOptimisticState` dust sweep + rent recovery.
 7. **Unmodeled liveness under adversarial scheduling.** The model proves every reachable state has a finite path to `TerminalQuiescent` and no deadlocks; it does not prove that an adversary cannot delay termination indefinitely (standard fairness is not assumed). Users can always permissionlessly advance time, resolve/void, pull-claim their own stakes and bonds, and reclaim rent on accounts they funded.
 8. **Deployment and operational security.** Contract/program immutability, RPC integrity, key management, and upgrade-authority finalization depend on operational discipline and deployment receipt checks documented in `DEPLOYMENT.md`.
@@ -509,9 +509,9 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 
 - [x] `formal/OptimisticEscrow.tla` models Core/Pool escrow, `OptimisticBondResolver`, Solana vault dust/close, and terminal stutter with bounded constants.
 - [x] `formal/OptimisticEscrow.cfg` matches the executable model bounds and lists all safety invariants.
-- [x] Forward BFS checks 5 safety invariants on 100% of 52,178 reachable states (119,360 transitions including 3,872 terminal stutter self-loops, 115,488 non-stutter transitions).
-- [x] Reverse BFS proves `AG EF TerminalQuiescent` over the complete reachable graph: 3,872 quiescent terminal states, 0 deadlocks, 0 unrecoverable states.
+- [x] Forward BFS and direct TLA+ AST evaluation check 5 safety invariants (+ `TypeOK`) on 100% of 78,578 reachable states (186,680 transitions including 5,192 terminal stutter self-loops, 181,488 non-stutter transitions).
+- [x] Reverse BFS proves `AG EF TerminalQuiescent` over the complete reachable graph: 5,192 quiescent terminal states, 0 deadlocks, 0 unrecoverable states.
 - [x] Five negative mutation self-tests (A premature proposal, B zero settlement buffer, C double-claim on timeout refund, D dust-stranding close, E non-monotonic `FakeCore` reopen after early refund) each fail with a shortest concrete counterexample trace.
 - [x] `formal/statechart.mmd` is generated deterministically and matches the embedded Mermaid diagram in this document byte-for-byte.
-- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=52178 transitions=119360`), `verify-statechart.mjs --check` validates `.tla`/`.cfg` syntax and parity, and `node formal/verify-statechart.mjs --check` exits `0`.
+- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=78578 transitions=186680`), `verify-statechart.mjs --check` parses and evaluates `.tla`/`.cfg` AST parity, and `node formal/verify-statechart.mjs --check` exits `0`.
 - [x] Cross-layer threat matrix covers token hooks/fees, cross-contract/cross-cluster replay, ERC-1271/Ed25519 offset attacks, Chainlink cross-phase/sequencer checks, Pyth Full verification/crossing anchor, 1-lamport PDA pre-funding, Companion/Relay untrusted server re-verification, EIP-5792/wSOL atomic safety, and optimistic resolver/vault risks.

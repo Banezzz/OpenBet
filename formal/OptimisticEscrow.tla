@@ -7,7 +7,7 @@
  *
  * The exact executable mirror of this transition relation is
  * formal/verify-statechart.mjs. The JS checker enumerates 100% of reachable
- * states, checks the five safety invariants below, performs four negative
+ * states, checks the five safety invariants below, performs five negative
  * mutation self-tests, and verifies the branching-time property
  * AG EF TerminalQuiescent by reverse reachability (CTL AG EF is not directly
  * expressible in TLA+ LTL; TerminalQuiescent is the target state predicate).
@@ -263,14 +263,15 @@ ArbitrateWinner(o) ==
                     challengerClaimed, proposerPaid, challengerPaid,
                     vaultDust, vaultOpen>>
 
-ArbitrateSplit ==
+ArbitrateSplit(o) ==
+    /\ o \in Outcomes
     /\ marketPhase = "LOCKED_ACTIVE"
     /\ optStatus = "CHALLENGED"
     /\ ~proposerClaimed
     /\ ~challengerClaimed
     /\ clock <= ResolveDeadlineEpoch
     /\ optStatus' = "ARBITRATED"
-    /\ arbOutcome' = 0
+    /\ arbOutcome' = o
     /\ arbMode' = "SPLIT"
     /\ UNCHANGED <<clock, allowEarlyPropose, marketPhase, marketPath,
                     observationStart, propOutcome, proposedAt,
@@ -345,7 +346,7 @@ ClaimProposerBond ==
     /\ proposerEntitlement > 0
     /\ proposerPaid' = proposerPaid + proposerEntitlement
     /\ proposerClaimed' = TRUE
-    /\ challengerClaimed' = challengerClaimed \/ proposerWinsArbitration
+    /\ challengerClaimed' = (challengerClaimed \/ proposerWinsArbitration)
     /\ UNCHANGED <<clock, allowEarlyPropose, marketPhase, marketPath,
                     observationStart, optStatus, propOutcome, arbOutcome,
                     arbMode, proposedAt, challengeDeadline, resolvedAt,
@@ -359,7 +360,7 @@ ClaimChallengerBond ==
     /\ challengerEntitlement > 0
     /\ challengerPaid' = challengerPaid + challengerEntitlement
     /\ challengerClaimed' = TRUE
-    /\ proposerClaimed' = proposerClaimed \/ challengerWinsArbitration
+    /\ proposerClaimed' = (proposerClaimed \/ challengerWinsArbitration)
     /\ UNCHANGED <<clock, allowEarlyPropose, marketPhase, marketPath,
                     observationStart, optStatus, propOutcome, arbOutcome,
                     arbMode, proposedAt, challengeDeadline, resolvedAt,
@@ -397,7 +398,7 @@ Next ==
     \/ (\E o \in Outcomes : Propose(o))
     \/ Challenge
     \/ (\E o \in Outcomes : ArbitrateWinner(o))
-    \/ ArbitrateSplit
+    \/ (\E o \in Outcomes : ArbitrateSplit(o))
     \/ ResolveViaOptimistic
     \/ (\E o \in Outcomes : MutualResolve(o))
     \/ TriggerTimeoutVoid

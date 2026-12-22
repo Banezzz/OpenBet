@@ -363,12 +363,12 @@ function generateTransitions(s, params) {
         arbOutcome: outcome,
         arbMode: "WINNER",
       });
+      push(`ArbitrateSplit(${outcome})`, {
+        optStatus: "ARBITRATED",
+        arbOutcome: outcome,
+        arbMode: "SPLIT",
+      });
     }
-    push("ArbitrateSplit", {
-      optStatus: "ARBITRATED",
-      arbOutcome: 0,
-      arbMode: "SPLIT",
-    });
   }
 
   // Mutation E models a malicious FakeCore reopening RESOLVED -> LOCKED_ACTIVE
@@ -647,6 +647,7 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
   }
 
   return {
+    stateList,
     statesCount: stateCount,
     transitionsCount,
     stutterTransitions,
@@ -765,7 +766,7 @@ stateDiagram-v2
 
         OPT_NONE --> OPT_PROPOSED : Propose(outcome) only in LOCKED_ACTIVE + buffer check
         OPT_PROPOSED --> OPT_CHALLENGED : Challenge (clock <= challengeDeadline)
-        OPT_CHALLENGED --> OPT_ARBITRATED : ArbitrateWinner(outcome) / ArbitrateSplit
+        OPT_CHALLENGED --> OPT_ARBITRATED : ArbitrateWinner(outcome) / ArbitrateSplit(outcome)
         OPT_PROPOSED --> RESOLVED : unchallenged finality (clock > challengeDeadline)
         OPT_ARBITRATED --> RESOLVED : ResolveViaOptimistic (clock <= ResolveDeadlineEpoch)
     }
@@ -830,7 +831,477 @@ function verifyAuditDocument(generated) {
   return problems;
 }
 
-function verifyTlaAndCfgParity() {
+function tokenizeTla(source) {
+  // Replace block comments (* ... *) and line comments \* ... with spaces preserving line/column coordinates.
+  let cleaned = "";
+  let i = 0;
+  let blockDepth = 0;
+  while (i < source.length) {
+    if (blockDepth > 0) {
+      if (source[i] === "(" && source[i + 1] === "*") {
+        blockDepth += 1;
+        cleaned += "  ";
+        i += 2;
+      } else if (source[i] === "*" && source[i + 1] === ")") {
+        blockDepth -= 1;
+        cleaned += "  ";
+        i += 2;
+      } else {
+        cleaned += source[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (source[i] === "(" && source[i + 1] === "*") {
+      blockDepth += 1;
+      cleaned += "  ";
+      i += 2;
+      continue;
+    }
+    if (source[i] === "\\" && source[i + 1] === "*") {
+      while (i < source.length && source[i] !== "\n") {
+        cleaned += " ";
+        i += 1;
+      }
+      continue;
+    }
+    cleaned += source[i];
+    i += 1;
+  }
+  if (blockDepth !== 0) {
+    throw new Error("Unclosed (* ... *) block comment in OptimisticEscrow.tla");
+  }
+
+  const lines = cleaned.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (/^-{4,}\s*MODULE\b/.test(trimmed) || /^-{4,}$/.test(trimmed) || /^={4,}$/.test(trimmed)) {
+      return " ".repeat(line.length);
+    }
+    return line;
+  });
+
+  const tokens = [];
+  const multiSymbols = ["==", "/\\", "\\/", "=>", "/=", "<=", ">=", "..", "<<", ">>"];
+  const singleSymbols = new Set(["=", "<", ">", "+", "-", "~", "'", "(", ")", "{", "}", "[", "]", ",", ":", "_"]);
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+    let col = 0;
+    while (col < line.length) {
+      const ch = line[col];
+      if (/\s/.test(ch)) {
+        col += 1;
+        continue;
+      }
+      if (ch === '"') {
+        let end = col + 1;
+        while (end < line.length && line[end] !== '"') end += 1;
+        if (end >= line.length) {
+          throw new Error(`Unterminated string literal at OptimisticEscrow.tla:${lineIdx + 1}`);
+        }
+        tokens.push({ type: "string", value: line.slice(col + 1, end), line: lineIdx + 1, col: col + 1 });
+        col = end + 1;
+        continue;
+      }
+      if (/\d/.test(ch)) {
+        let end = col;
+        while (end < line.length && /\d/.test(line[end])) end += 1;
+        tokens.push({ type: "number", value: Number(line.slice(col, end)), line: lineIdx + 1, col: col + 1 });
+        col = end;
+        continue;
+      }
+      if (ch === "\\") {
+        const rest = line.slice(col);
+        const bsMatch = /^\\(in|E|A)\b/.exec(rest);
+        if (bsMatch) {
+          tokens.push({ type: "sym", value: `\\${bsMatch[1]}`, line: lineIdx + 1, col: col + 1 });
+          col += bsMatch[0].length;
+          continue;
+        }
+      }
+      const two = line.slice(col, col + 2);
+      if (multiSymbols.includes(two)) {
+        tokens.push({ type: "sym", value: two, line: lineIdx + 1, col: col + 1 });
+        col += 2;
+        continue;
+      }
+      if (singleSymbols.has(ch)) {
+        tokens.push({ type: "sym", value: ch, line: lineIdx + 1, col: col + 1 });
+        col += 1;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let end = col;
+        while (end < line.length && /[A-Za-z0-9_]/.test(line[end])) end += 1;
+        tokens.push({ type: "ident", value: line.slice(col, end), line: lineIdx + 1, col: col + 1 });
+        col = end;
+        continue;
+      }
+      throw new Error(`Unexpected character '${ch}' at OptimisticEscrow.tla:${lineIdx + 1}:${col + 1}`);
+    }
+  }
+  return tokens;
+}
+
+function parseTlaModule(source) {
+  const tokens = tokenizeTla(source);
+  let pos = 0;
+  const peek = (offset = 0) => tokens[pos + offset] ?? null;
+  const consume = () => tokens[pos++] ?? null;
+  const expectSym = (val) => {
+    const tok = consume();
+    if (!tok || tok.type !== "sym" || tok.value !== val) {
+      throw new Error(`Expected '${val}' at line ${tok?.line ?? "EOF"}, got '${tok?.value ?? "EOF"}'`);
+    }
+    return tok;
+  };
+  const expectIdent = (val) => {
+    const tok = consume();
+    if (!tok || tok.type !== "ident" || (val !== undefined && tok.value !== val)) {
+      throw new Error(`Expected identifier ${val ?? ""} at line ${tok?.line ?? "EOF"}, got '${tok?.value ?? "EOF"}'`);
+    }
+    return tok;
+  };
+
+  const isTopDefStart = (idx = pos) => {
+    const t0 = tokens[idx];
+    if (!t0 || t0.type !== "ident") return false;
+    if (["EXTENDS", "CONSTANTS", "CONSTANT", "VARIABLES", "VARIABLE", "IF", "THEN", "ELSE", "UNCHANGED", "TRUE", "FALSE", "BOOLEAN"].includes(t0.value)) {
+      return false;
+    }
+    const t1 = tokens[idx + 1];
+    if (t1 && t1.type === "sym" && t1.value === "==") return true;
+    if (t1 && t1.type === "sym" && t1.value === "(") {
+      let k = idx + 2;
+      while (k < tokens.length && !(tokens[k].type === "sym" && tokens[k].value === ")")) k += 1;
+      return Boolean(tokens[k + 1] && tokens[k + 1].type === "sym" && tokens[k + 1].value === "==");
+    }
+    return false;
+  };
+
+  const constants = [];
+  const variables = [];
+  const operators = new Map();
+
+  while (peek()) {
+    const tok = peek();
+    if (tok.type === "ident" && tok.value === "EXTENDS") {
+      consume();
+      expectIdent();
+      while (peek()?.type === "sym" && peek().value === ",") {
+        consume();
+        expectIdent();
+      }
+      continue;
+    }
+    if (tok.type === "ident" && (tok.value === "CONSTANTS" || tok.value === "CONSTANT")) {
+      consume();
+      constants.push(expectIdent().value);
+      while (peek()?.type === "sym" && peek().value === ",") {
+        consume();
+        constants.push(expectIdent().value);
+      }
+      continue;
+    }
+    if (tok.type === "ident" && (tok.value === "VARIABLES" || tok.value === "VARIABLE")) {
+      consume();
+      variables.push(expectIdent().value);
+      while (peek()?.type === "sym" && peek().value === ",") {
+        consume();
+        variables.push(expectIdent().value);
+      }
+      continue;
+    }
+    if (isTopDefStart()) {
+      const nameTok = expectIdent();
+      const params = [];
+      if (peek()?.type === "sym" && peek().value === "(") {
+        consume();
+        if (!(peek()?.type === "sym" && peek().value === ")")) {
+          params.push(expectIdent().value);
+          while (peek()?.type === "sym" && peek().value === ",") {
+            consume();
+            params.push(expectIdent().value);
+          }
+        }
+        expectSym(")");
+      }
+      expectSym("==");
+      const body = parseExpr(1);
+      if (operators.has(nameTok.value)) {
+        throw new Error(`Duplicate operator definition '${nameTok.value}' at line ${nameTok.line}`);
+      }
+      operators.set(nameTok.value, { name: nameTok.value, params, body, line: nameTok.line });
+      continue;
+    }
+    throw new Error(`Unexpected top-level token '${tok.value}' at OptimisticEscrow.tla:${tok.line}:${tok.col}`);
+  }
+
+  function canContinue(minCol) {
+    const t = peek();
+    if (!t) return false;
+    if (minCol > 0 && isTopDefStart()) return false;
+    if (minCol > 0 && t.col < minCol) return false;
+    return true;
+  }
+
+  function parseExpr(minCol) {
+    const t = peek();
+    if (t && t.type === "sym" && (t.value === "/\\" || t.value === "\\/") && t.col >= minCol) {
+      const bulletOp = t.value;
+      const bulletCol = t.col;
+      const items = [];
+      while (
+        peek() &&
+        !isTopDefStart() &&
+        peek().type === "sym" &&
+        peek().value === bulletOp &&
+        peek().col === bulletCol
+      ) {
+        consume();
+        items.push(parseExpr(bulletCol + 1));
+      }
+      return { kind: bulletOp === "/\\" ? "and" : "or", items };
+    }
+    return parseImplies(minCol);
+  }
+
+  function parseImplies(minCol) {
+    const left = parseOr(minCol);
+    if (canContinue(minCol) && peek()?.type === "sym" && peek().value === "=>") {
+      consume();
+      const right = parseExpr(minCol);
+      return { kind: "implies", left, right };
+    }
+    return left;
+  }
+
+  function parseOr(minCol) {
+    const items = [parseAnd(minCol)];
+    while (canContinue(minCol) && peek()?.type === "sym" && peek().value === "\\/") {
+      consume();
+      items.push(parseAnd(minCol));
+    }
+    return items.length === 1 ? items[0] : { kind: "or", items };
+  }
+
+  function parseAnd(minCol) {
+    const items = [parsePrefix(minCol)];
+    while (canContinue(minCol) && peek()?.type === "sym" && peek().value === "/\\") {
+      consume();
+      items.push(parsePrefix(minCol));
+    }
+    return items.length === 1 ? items[0] : { kind: "and", items };
+  }
+
+  function parsePrefix(minCol) {
+    const t = peek();
+    if (!t) throw new Error("Unexpected EOF in TLA+ expression");
+    if (t.type === "sym" && t.value === "~") {
+      consume();
+      return { kind: "not", expr: parsePrefix(minCol) };
+    }
+    if (t.type === "ident" && t.value === "UNCHANGED") {
+      consume();
+      return { kind: "unchanged", target: parsePrimary(minCol) };
+    }
+    if (t.type === "sym" && (t.value === "\\E" || t.value === "\\A")) {
+      const quant = consume().value;
+      const param = expectIdent().value;
+      expectSym("\\in");
+      const domain = parseRange(0);
+      expectSym(":");
+      const body = parseExpr(minCol);
+      return { kind: quant === "\\E" ? "exists" : "forall", param, domain, body };
+    }
+    return parseRel(minCol);
+  }
+
+  function parseRel(minCol) {
+    const left = parseRange(minCol);
+    const relOps = new Set(["=", "/=", "<", "<=", ">", ">=", "\\in"]);
+    if (canContinue(minCol) && peek()?.type === "sym" && relOps.has(peek().value)) {
+      const op = consume().value;
+      const right = parseRange(minCol);
+      return { kind: "rel", op, left, right };
+    }
+    return left;
+  }
+
+  function parseRange(minCol) {
+    const left = parseAdd(minCol);
+    if (canContinue(minCol) && peek()?.type === "sym" && peek().value === "..") {
+      consume();
+      const right = parseAdd(minCol);
+      return { kind: "range", left, right };
+    }
+    return left;
+  }
+
+  function parseAdd(minCol) {
+    let node = parsePrimary(minCol);
+    while (canContinue(minCol) && peek()?.type === "sym" && (peek().value === "+" || peek().value === "-")) {
+      const op = consume().value;
+      const right = parsePrimary(minCol);
+      node = { kind: "bin", op, left: node, right };
+    }
+    return node;
+  }
+
+  function parsePrimary(minCol) {
+    const t = peek();
+    if (!t) throw new Error("Unexpected EOF in TLA+ primary expression");
+    if (t.type === "number") {
+      consume();
+      return { kind: "lit", value: t.value };
+    }
+    if (t.type === "string") {
+      consume();
+      return { kind: "lit", value: t.value };
+    }
+    if (t.type === "sym" && t.value === "[") {
+      // Temporal [][Action]_vars
+      consume();
+      expectSym("]");
+      expectSym("[");
+      const action = expectIdent().value;
+      expectSym("]");
+      expectSym("_");
+      const varsName = expectIdent().value;
+      return { kind: "boxAction", action, varsName };
+    }
+    if (t.type === "sym" && t.value === "(") {
+      consume();
+      const inner = parseExpr(0);
+      expectSym(")");
+      return inner;
+    }
+    if (t.type === "sym" && t.value === "{") {
+      consume();
+      const items = [];
+      if (!(peek()?.type === "sym" && peek().value === "}")) {
+        items.push(parseExpr(0));
+        while (peek()?.type === "sym" && peek().value === ",") {
+          consume();
+          items.push(parseExpr(0));
+        }
+      }
+      expectSym("}");
+      return { kind: "set", items };
+    }
+    if (t.type === "sym" && t.value === "<<") {
+      consume();
+      const items = [];
+      if (!(peek()?.type === "sym" && peek().value === ">>")) {
+        items.push(parseExpr(0));
+        while (peek()?.type === "sym" && peek().value === ",") {
+          consume();
+          items.push(parseExpr(0));
+        }
+      }
+      expectSym(">>");
+      return { kind: "tuple", items };
+    }
+    if (t.type === "ident") {
+      if (t.value === "IF") {
+        consume();
+        const cond = parseExpr(0);
+        expectIdent("THEN");
+        const thenBranch = parseExpr(0);
+        expectIdent("ELSE");
+        const elseBranch = parseExpr(minCol);
+        return { kind: "if", cond, thenBranch, elseBranch };
+      }
+      consume();
+      if (t.value === "TRUE") return { kind: "lit", value: true };
+      if (t.value === "FALSE") return { kind: "lit", value: false };
+      if (t.value === "BOOLEAN") return { kind: "lit", value: [false, true] };
+      if (peek()?.type === "sym" && peek().value === "'") {
+        consume();
+        return { kind: "prime", name: t.value, line: t.line };
+      }
+      if (canContinue(minCol) && peek()?.type === "sym" && peek().value === "(") {
+        consume();
+        const args = [];
+        if (!(peek()?.type === "sym" && peek().value === ")")) {
+          args.push(parseExpr(0));
+          while (peek()?.type === "sym" && peek().value === ",") {
+            consume();
+            args.push(parseExpr(0));
+          }
+        }
+        expectSym(")");
+        return { kind: "call", name: t.value, args, line: t.line };
+      }
+      return { kind: "ident", name: t.value, line: t.line };
+    }
+    throw new Error(`Unexpected token '${t.value}' at OptimisticEscrow.tla:${t.line}:${t.col}`);
+  }
+
+  return { constants, variables, operators };
+}
+
+function parseCfgFile(cfgText) {
+  let specName = null;
+  const constants = new Map();
+  const invariants = [];
+  let section = null;
+  for (const rawLine of cfgText.split(/\r?\n/)) {
+    const line = rawLine.replace(/\\\*.*$/, "").trim();
+    if (!line) continue;
+    const specMatch = /^SPECIFICATION\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(line);
+    if (specMatch) {
+      specName = specMatch[1];
+      section = null;
+      continue;
+    }
+    if (/^CONSTANTS?$/.test(line)) {
+      section = "constants";
+      continue;
+    }
+    if (/^INVARIANTS?$/.test(line)) {
+      section = "invariants";
+      continue;
+    }
+    const invMatch = /^INVARIANTS?\s+([A-Za-z_][A-Za-z0-9_]*)$/.exec(line);
+    if (invMatch) {
+      invariants.push(invMatch[1]);
+      section = null;
+      continue;
+    }
+    if (section === "invariants") {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(line)) {
+        throw new Error(`Invalid INVARIANT entry in OptimisticEscrow.cfg: '${line}'`);
+      }
+      invariants.push(line);
+      continue;
+    }
+    if (section === "constants") {
+      const assignMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/.exec(line);
+      if (!assignMatch) {
+        throw new Error(`Invalid CONSTANT assignment in OptimisticEscrow.cfg: '${line}'`);
+      }
+      const [, key, rhs] = assignMatch;
+      const trimmedRhs = rhs.trim();
+      if (trimmedRhs.startsWith("{") && trimmedRhs.endsWith("}")) {
+        const inner = trimmedRhs.slice(1, -1).trim();
+        constants.set(
+          key,
+          inner === "" ? [] : inner.split(",").map((part) => Number(part.trim())),
+        );
+      } else if (/^-?\d+$/.test(trimmedRhs)) {
+        constants.set(key, Number(trimmedRhs));
+      } else {
+        throw new Error(`Unsupported CONSTANT literal '${trimmedRhs}' for ${key}`);
+      }
+      continue;
+    }
+    throw new Error(`Unrecognized line in OptimisticEscrow.cfg: '${line}'`);
+  }
+  return { specName, constants, invariants };
+}
+
+function verifyTlaAndCfgParity(bfsResult) {
   const problems = [];
   if (!fs.existsSync(TLA_PATH)) {
     return ["formal/OptimisticEscrow.tla is missing"];
@@ -849,7 +1320,6 @@ function verifyTlaAndCfgParity() {
     problems.push("OptimisticEscrow.tla is missing closing ==== module delimiter");
   }
 
-  // Detect invalid Ada/SQL-style `--` comments outside `(* ... *)` block comments.
   let inBlockComment = false;
   const tlaLines = tla.split(/\r?\n/);
   for (let idx = 0; idx < tlaLines.length; idx += 1) {
@@ -869,81 +1339,465 @@ function verifyTlaAndCfgParity() {
     }
     if (line.includes("*)")) inBlockComment = false;
   }
+  if (problems.length > 0) return problems;
 
-  for (const constantName of Object.keys(C)) {
-    if (!new RegExp(`\\b${constantName}\\b`).test(tla)) {
-      problems.push(`OptimisticEscrow.tla is missing CONSTANT ${constantName}`);
-    }
+  let parsedTla;
+  let parsedCfg;
+  try {
+    parsedTla = parseTlaModule(tla);
+    parsedCfg = parseCfgFile(cfg);
+  } catch (err) {
+    return [err instanceof Error ? err.message : String(err)];
   }
 
-  for (const varName of Object.keys(initialState(false))) {
-    if (!new RegExp(`\\b${varName}\\b`).test(tla)) {
+  const constSet = new Set(parsedTla.constants);
+  const varSet = new Set(parsedTla.variables);
+  const jsVars = Object.keys(initialState(false));
+  for (const constantName of Object.keys(C)) {
+    if (!constSet.has(constantName)) {
+      problems.push(`OptimisticEscrow.tla is missing CONSTANT ${constantName}`);
+    }
+    if (!parsedCfg.constants.has(constantName)) {
+      problems.push(`OptimisticEscrow.cfg is missing CONSTANT ${constantName}`);
+    } else if (JSON.stringify(parsedCfg.constants.get(constantName)) !== JSON.stringify(C[constantName])) {
+      problems.push(
+        `OptimisticEscrow.cfg CONSTANT ${constantName} (${JSON.stringify(parsedCfg.constants.get(constantName))}) does not match JS model (${JSON.stringify(C[constantName])})`,
+      );
+    }
+  }
+  for (const varName of jsVars) {
+    if (!varSet.has(varName)) {
       problems.push(`OptimisticEscrow.tla is missing VARIABLE ${varName}`);
     }
   }
+  if (parsedTla.variables.length !== jsVars.length) {
+    problems.push(`OptimisticEscrow.tla declares ${parsedTla.variables.length} VARIABLES, expected ${jsVars.length}`);
+  }
 
-  const expectedActions = [
-    "TickClock",
-    "AcceptOrCloseBetting",
-    "CancelOpenBet",
-    "VoidUnmatchedPool",
-    "DonateUnsolicitedVaultDust",
-    "Propose",
-    "Challenge",
-    "ArbitrateWinner",
-    "ArbitrateSplit",
-    "ResolveViaOptimistic",
-    "MutualResolve",
-    "TriggerTimeoutVoid",
-    "ClaimMarketEscrow",
-    "ClaimProposerBond",
-    "ClaimChallengerBond",
-    "SweepDustAndCloseOptimisticVault",
-    "TerminalStutter",
-  ];
-  for (const action of expectedActions) {
-    if (!new RegExp(`^${action}(?:\\([^)]*\\))?\\s*==`, "m").test(tla)) {
-      problems.push(`OptimisticEscrow.tla is missing operator definition ${action}`);
+  // Static identifier & arity validation across every operator body in OptimisticEscrow.tla.
+  const checkScope = (node, localScope, opName) => {
+    if (!node) return;
+    switch (node.kind) {
+      case "lit":
+        return;
+      case "ident":
+        if (
+          !localScope.has(node.name) &&
+          !constSet.has(node.name) &&
+          !varSet.has(node.name) &&
+          !(parsedTla.operators.has(node.name) && parsedTla.operators.get(node.name).params.length === 0)
+        ) {
+          problems.push(`Undefined identifier '${node.name}' in operator '${opName}' (line ${node.line ?? "?"})`);
+        }
+        return;
+      case "prime":
+        if (!varSet.has(node.name)) {
+          problems.push(`Primed non-variable '${node.name}' in operator '${opName}' (line ${node.line ?? "?"})`);
+        }
+        return;
+      case "call": {
+        const target = parsedTla.operators.get(node.name);
+        if (!target) {
+          problems.push(`Undefined operator '${node.name}' called in '${opName}' (line ${node.line ?? "?"})`);
+        } else if (target.params.length !== node.args.length) {
+          problems.push(
+            `Arity mismatch calling '${node.name}' in '${opName}': expected ${target.params.length}, got ${node.args.length}`,
+          );
+        }
+        for (const arg of node.args) checkScope(arg, localScope, opName);
+        return;
+      }
+      case "boxAction":
+        if (!parsedTla.operators.has(node.action)) {
+          problems.push(`Undefined action operator '${node.action}' in '${opName}'`);
+        }
+        if (!parsedTla.operators.has(node.varsName) && !varSet.has(node.varsName)) {
+          problems.push(`Undefined vars tuple '${node.varsName}' in '${opName}'`);
+        }
+        return;
+      case "and":
+      case "or":
+      case "set":
+      case "tuple":
+        for (const item of node.items) checkScope(item, localScope, opName);
+        return;
+      case "not":
+        checkScope(node.expr, localScope, opName);
+        return;
+      case "unchanged":
+        checkScope(node.target, localScope, opName);
+        return;
+      case "if":
+        checkScope(node.cond, localScope, opName);
+        checkScope(node.thenBranch, localScope, opName);
+        checkScope(node.elseBranch, localScope, opName);
+        return;
+      case "implies":
+      case "rel":
+      case "range":
+      case "bin":
+        checkScope(node.left, localScope, opName);
+        checkScope(node.right, localScope, opName);
+        return;
+      case "exists":
+      case "forall": {
+        checkScope(node.domain, localScope, opName);
+        const nextScope = new Set(localScope);
+        nextScope.add(node.param);
+        checkScope(node.body, nextScope, opName);
+        return;
+      }
+      default:
+        problems.push(`Unsupported AST node kind '${node.kind}' in '${opName}'`);
     }
+  };
+
+  for (const [opName, opDef] of parsedTla.operators.entries()) {
+    checkScope(opDef.body, new Set(opDef.params), opName);
   }
 
-  if (!/^bondClaimable\s*==/m.test(tla)) {
-    problems.push("OptimisticEscrow.tla is missing bondClaimable operator");
+  if (!parsedCfg.specName || !parsedTla.operators.has(parsedCfg.specName)) {
+    problems.push(`OptimisticEscrow.cfg SPECIFICATION '${parsedCfg.specName ?? ""}' is not defined in OptimisticEscrow.tla`);
+    return problems;
   }
-  if (/proposerWinsArbitration[\s\S]{0,120}marketPath\s*=\s*"RESOLVER"/.test(tla)) {
-    problems.push(
-      "OptimisticEscrow.tla proposerWinsArbitration must not depend on marketPath = \"RESOLVER\"",
-    );
+  const specBody = parsedTla.operators.get(parsedCfg.specName).body;
+  let initOpName = null;
+  let nextOpName = null;
+  if (
+    specBody.kind === "and" &&
+    specBody.items.length === 2 &&
+    specBody.items[0].kind === "ident" &&
+    specBody.items[1].kind === "boxAction"
+  ) {
+    initOpName = specBody.items[0].name;
+    nextOpName = specBody.items[1].action;
+  } else {
+    problems.push(`SPECIFICATION '${parsedCfg.specName}' must have canonical form 'Init /\\ [][Next]_vars'`);
   }
 
   const expectedInvariants = ["TypeOK", ...INVARIANTS.map((i) => i.name)];
   for (const invName of expectedInvariants) {
-    if (!new RegExp(`^${invName}\\s*==`, "m").test(tla)) {
-      problems.push(`OptimisticEscrow.tla is missing invariant ${invName}`);
-    }
-  }
-
-  if (!/^SPECIFICATION\s+Spec\s*$/m.test(cfg)) {
-    problems.push("OptimisticEscrow.cfg is missing 'SPECIFICATION Spec'");
-  }
-
-  for (const [key, value] of Object.entries(C)) {
-    const expectedLiteral = Array.isArray(value)
-      ? `{${value.join(", ")}}`
-      : String(value);
-    const escaped = expectedLiteral.replace(/[{}]/g, "\\$&").replace(/,\s*/g, ",\\s*");
-    const re = new RegExp(`^\\s*${key}\\s*=\\s*${escaped}\\s*$`, "m");
-    if (!re.test(cfg)) {
-      problems.push(
-        `OptimisticEscrow.cfg CONSTANT ${key} does not match expected '${expectedLiteral}'`,
-      );
-    }
-  }
-
-  for (const invName of expectedInvariants) {
-    if (!new RegExp(`^\\s*${invName}\\s*$`, "m").test(cfg)) {
+    if (!parsedCfg.invariants.includes(invName)) {
       problems.push(`OptimisticEscrow.cfg is missing INVARIANT ${invName}`);
     }
+    if (!parsedTla.operators.has(invName)) {
+      problems.push(`OptimisticEscrow.tla is missing invariant operator ${invName}`);
+    }
+  }
+  if (problems.length > 0) return problems;
+
+  // Execute parsed OptimisticEscrow.tla + OptimisticEscrow.cfg directly across 100% of reachable states!
+  const constEnv = Object.fromEntries(parsedCfg.constants.entries());
+  const tlaEquals = (a, b) =>
+    Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a) === JSON.stringify(b) : a === b;
+  const tlaIn = (elem, setVal) => Array.isArray(setVal) && setVal.some((item) => tlaEquals(elem, item));
+
+  const evalValue = (node, state, env) => {
+    switch (node.kind) {
+      case "lit":
+        return node.value;
+      case "ident": {
+        if (Object.prototype.hasOwnProperty.call(env, node.name)) return env[node.name];
+        if (Object.prototype.hasOwnProperty.call(constEnv, node.name)) return constEnv[node.name];
+        if (state && Object.prototype.hasOwnProperty.call(state, node.name)) return state[node.name];
+        const op = parsedTla.operators.get(node.name);
+        if (op && op.params.length === 0) return evalValue(op.body, state, env);
+        throw new Error(`Unbound identifier '${node.name}' during TLA+ evaluation`);
+      }
+      case "call": {
+        const op = parsedTla.operators.get(node.name);
+        const callEnv = { ...env };
+        for (let idx = 0; idx < op.params.length; idx += 1) {
+          callEnv[op.params[idx]] = evalValue(node.args[idx], state, env);
+        }
+        return evalValue(op.body, state, callEnv);
+      }
+      case "set":
+      case "tuple":
+        return node.items.map((item) => evalValue(item, state, env));
+      case "range": {
+        const lo = evalValue(node.left, state, env);
+        const hi = evalValue(node.right, state, env);
+        const out = [];
+        for (let v = lo; v <= hi; v += 1) out.push(v);
+        return out;
+      }
+      case "bin": {
+        const l = evalValue(node.left, state, env);
+        const r = evalValue(node.right, state, env);
+        return node.op === "+" ? l + r : l - r;
+      }
+      case "not":
+        return !evalValue(node.expr, state, env);
+      case "and":
+        return node.items.every((item) => Boolean(evalValue(item, state, env)));
+      case "or":
+        return node.items.some((item) => Boolean(evalValue(item, state, env)));
+      case "implies":
+        return !evalValue(node.left, state, env) || Boolean(evalValue(node.right, state, env));
+      case "if":
+        return evalValue(node.cond, state, env)
+          ? evalValue(node.thenBranch, state, env)
+          : evalValue(node.elseBranch, state, env);
+      case "exists": {
+        const dom = evalValue(node.domain, state, env);
+        return dom.some((val) => Boolean(evalValue(node.body, state, { ...env, [node.param]: val })));
+      }
+      case "forall": {
+        const dom = evalValue(node.domain, state, env);
+        return dom.every((val) => Boolean(evalValue(node.body, state, { ...env, [node.param]: val })));
+      }
+      case "rel": {
+        const l = evalValue(node.left, state, env);
+        const r = evalValue(node.right, state, env);
+        if (node.op === "=") return tlaEquals(l, r);
+        if (node.op === "/=") return !tlaEquals(l, r);
+        if (node.op === "<") return l < r;
+        if (node.op === "<=") return l <= r;
+        if (node.op === ">") return l > r;
+        if (node.op === ">=") return l >= r;
+        if (node.op === "\\in") return tlaIn(l, r);
+        throw new Error(`Unsupported relational op '${node.op}'`);
+      }
+      default:
+        throw new Error(`Cannot evaluate action node '${node.kind}' as pure value`);
+    }
+  };
+
+  const resolveUnchangedVars = (targetNode) => {
+    if (targetNode.kind === "tuple") {
+      return targetNode.items.map((item) => {
+        if (item.kind !== "ident") throw new Error("UNCHANGED tuple item must be variable identifier");
+        return item.name;
+      });
+    }
+    if (targetNode.kind === "ident") {
+      if (varSet.has(targetNode.name)) return [targetNode.name];
+      const op = parsedTla.operators.get(targetNode.name);
+      if (op) return resolveUnchangedVars(op.body);
+    }
+    throw new Error("Unsupported UNCHANGED target in OptimisticEscrow.tla");
+  };
+
+  const bindNextVar = (partialNext, varName, value) => {
+    if (Object.prototype.hasOwnProperty.call(partialNext, varName)) {
+      return tlaEquals(partialNext[varName], value) ? partialNext : null;
+    }
+    return { ...partialNext, [varName]: value };
+  };
+
+  const opBindsNextMemo = new Map();
+  const nodeBindsNext = (node) => {
+    if (!node || typeof node !== "object") return false;
+    if (node.kind === "prime" || node.kind === "unchanged") return true;
+    if (node.kind === "ident" && parsedTla.operators.has(node.name)) {
+      if (opBindsNextMemo.has(node.name)) return opBindsNextMemo.get(node.name);
+      opBindsNextMemo.set(node.name, false);
+      const res = nodeBindsNext(parsedTla.operators.get(node.name).body);
+      opBindsNextMemo.set(node.name, res);
+      return res;
+    }
+    if (node.kind === "call" && parsedTla.operators.has(node.name)) {
+      const opRes = opBindsNextMemo.has(node.name)
+        ? opBindsNextMemo.get(node.name)
+        : nodeBindsNext(parsedTla.operators.get(node.name).body);
+      opBindsNextMemo.set(node.name, opRes);
+      return opRes || node.args.some(nodeBindsNext);
+    }
+    for (const val of Object.values(node)) {
+      if (Array.isArray(val) && val.some(nodeBindsNext)) return true;
+      if (val && typeof val === "object" && nodeBindsNext(val)) return true;
+    }
+    return false;
+  };
+
+  const evalAction = (node, state, partialNext, env) => {
+    if (state !== null && !nodeBindsNext(node)) {
+      return evalValue(node, state, env) ? [partialNext] : [];
+    }
+    if (node.kind === "and") {
+      let branches = [partialNext];
+      for (const item of node.items) {
+        const nextBranches = [];
+        for (const branch of branches) {
+          for (const out of evalAction(item, state, branch, env)) {
+            nextBranches.push(out);
+          }
+        }
+        branches = nextBranches;
+        if (branches.length === 0) break;
+      }
+      return branches;
+    }
+    if (node.kind === "or") {
+      const out = [];
+      for (const item of node.items) {
+        for (const branch of evalAction(item, state, partialNext, env)) out.push(branch);
+      }
+      return out;
+    }
+    if (node.kind === "exists") {
+      const dom = evalValue(node.domain, state ?? partialNext, env);
+      const out = [];
+      for (const val of dom) {
+        for (const branch of evalAction(node.body, state, partialNext, { ...env, [node.param]: val })) {
+          out.push(branch);
+        }
+      }
+      return out;
+    }
+    if (node.kind === "unchanged") {
+      const names = resolveUnchangedVars(node.target);
+      let next = partialNext;
+      for (const v of names) {
+        next = bindNextVar(next, v, state[v]);
+        if (!next) return [];
+      }
+      return [next];
+    }
+    if (node.kind === "ident" && parsedTla.operators.has(node.name)) {
+      const op = parsedTla.operators.get(node.name);
+      return evalAction(op.body, state, partialNext, env);
+    }
+    if (node.kind === "call") {
+      const op = parsedTla.operators.get(node.name);
+      const callEnv = { ...env };
+      for (let idx = 0; idx < op.params.length; idx += 1) {
+        callEnv[op.params[idx]] = evalValue(node.args[idx], state ?? partialNext, env);
+      }
+      return evalAction(op.body, state, partialNext, callEnv);
+    }
+    if (node.kind === "rel") {
+      if (state === null && node.left.kind === "ident" && varSet.has(node.left.name)) {
+        if (node.op === "=") {
+          const val = evalValue(node.right, partialNext, env);
+          const next = bindNextVar(partialNext, node.left.name, val);
+          return next ? [next] : [];
+        }
+        if (node.op === "\\in") {
+          const dom = evalValue(node.right, partialNext, env);
+          const out = [];
+          for (const val of dom) {
+            const next = bindNextVar(partialNext, node.left.name, val);
+            if (next) out.push(next);
+          }
+          return out;
+        }
+      }
+      if (state !== null && node.left.kind === "prime") {
+        if (node.op === "=") {
+          const val = evalValue(node.right, state, env);
+          const next = bindNextVar(partialNext, node.left.name, val);
+          return next ? [next] : [];
+        }
+        if (node.op === "\\in") {
+          const dom = evalValue(node.right, state, env);
+          const out = [];
+          for (const val of dom) {
+            const next = bindNextVar(partialNext, node.left.name, val);
+            if (next) out.push(next);
+          }
+          return out;
+        }
+      }
+    }
+    return evalValue(node, state ?? partialNext, env) ? [partialNext] : [];
+  };
+
+  const finalizeNextState = (partial) => {
+    const ordered = {};
+    for (const v of jsVars) {
+      if (!Object.prototype.hasOwnProperty.call(partial, v)) {
+        throw new Error(`TLA+ transition left state variable '${v}' unassigned`);
+      }
+      ordered[v] = partial[v];
+    }
+    return ordered;
+  };
+
+  try {
+    const tlaInitStates = evalAction(parsedTla.operators.get(initOpName).body, null, {}, {}).map(
+      (s) => stateKey(finalizeNextState(s)),
+    );
+    const jsInitStates = [initialState(false), initialState(true)].map((s) => stateKey(s));
+    if (JSON.stringify([...tlaInitStates].sort()) !== JSON.stringify([...jsInitStates].sort())) {
+      problems.push("OptimisticEscrow.tla Init states diverge from verify-statechart.mjs initialState()");
+      return problems;
+    }
+
+    const nextBody = parsedTla.operators.get(nextOpName).body;
+    const syntheticAdversarialStates = [
+      {
+        ...initialState(true),
+        clock: 0,
+        marketPhase: "LOCKED_ACTIVE",
+        observationStart: 0,
+        optStatus: "PROPOSED",
+        challengeDeadline: 1,
+        proposerClaimed: true,
+        proposerPaid: C.ProposerBond,
+      },
+      {
+        ...initialState(true),
+        clock: 0,
+        marketPhase: "LOCKED_ACTIVE",
+        observationStart: 0,
+        optStatus: "CHALLENGED",
+        challengeDeadline: 1,
+        proposerClaimed: true,
+        proposerPaid: C.ProposerBond,
+      },
+      {
+        ...initialState(true),
+        clock: 0,
+        marketPhase: "LOCKED_ACTIVE",
+        observationStart: 0,
+        optStatus: "CHALLENGED",
+        challengeDeadline: 1,
+        challengerClaimed: true,
+        challengerPaid: C.ChallengerBond,
+      },
+    ];
+    const statesToVerify = bfsResult?.stateList ?? [];
+    for (const state of statesToVerify) {
+      for (const invName of parsedCfg.invariants) {
+        const holds = Boolean(evalValue(parsedTla.operators.get(invName).body, state, {}));
+        if (!holds) {
+          problems.push(
+            `OptimisticEscrow.tla INVARIANT ${invName} failed on state ${stateKey(state)}`,
+          );
+          return problems;
+        }
+      }
+      const tlaSuccs = evalAction(nextBody, state, {}, {})
+        .map((nextPartial) => stateKey(finalizeNextState(nextPartial)))
+        .sort();
+      const jsSuccs = generateTransitions(state, DEFAULT_PARAMS)
+        .map((edge) => stateKey(edge.next))
+        .sort();
+      if (tlaSuccs.length !== jsSuccs.length || tlaSuccs.some((val, idx) => val !== jsSuccs[idx])) {
+        problems.push(
+          `OptimisticEscrow.tla Next transition relation diverges from verify-statechart.mjs at state ${stateKey(state)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
+        );
+        return problems;
+      }
+    }
+    for (const advState of syntheticAdversarialStates) {
+      const tlaSuccs = evalAction(nextBody, advState, {}, {})
+        .map((nextPartial) => stateKey(finalizeNextState(nextPartial)))
+        .sort();
+      const jsSuccs = generateTransitions(advState, DEFAULT_PARAMS)
+        .map((edge) => stateKey(edge.next))
+        .sort();
+      if (tlaSuccs.length !== jsSuccs.length || tlaSuccs.some((val, idx) => val !== jsSuccs[idx])) {
+        problems.push(
+          `OptimisticEscrow.tla claimed-latch guard diverges from verify-statechart.mjs on adversarial reopened state ${stateKey(advState)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
+        );
+        return problems;
+      }
+    }
+  } catch (err) {
+    problems.push(`TLA+ evaluation error: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   return problems;
@@ -1040,7 +1894,7 @@ function main() {
     statechartStatus = "written";
   }
 
-  const tlaCfgProblems = verifyTlaAndCfgParity();
+  const tlaCfgProblems = verifyTlaAndCfgParity(mainResult);
   const auditProblems = verifyAuditCounts(mainResult);
   const auditDiagramProblems = verifyAuditDocument(generated);
   failures.push(...tlaCfgProblems, ...auditProblems, ...auditDiagramProblems);
@@ -1082,7 +1936,9 @@ function main() {
   }
   console.log(`  formal/statechart.mmd: ${statechartStatus}`);
   if (tlaCfgProblems.length === 0) {
-    console.log("  formal/OptimisticEscrow.{tla,cfg}: syntax, constants, actions, and invariants verified");
+    console.log(
+      `  formal/OptimisticEscrow.{tla,cfg}: AST parsed, scope-checked, and directly evaluated across all ${mainResult.statesCount} states (100% transition & invariant parity)`,
+    );
   } else {
     for (const problem of tlaCfgProblems) {
       console.log(`  formal/OptimisticEscrow.{tla,cfg}: ${problem}`);
