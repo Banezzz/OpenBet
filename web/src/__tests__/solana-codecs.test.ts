@@ -850,6 +850,14 @@ describe("Pyth PriceUpdateV2 decoding", () => {
     ).toBe(false);
     expect(
       isValidExpiryCrossingAnchor({
+        prevPublishTime: 0n,
+        publishTime: expiry,
+        expiry,
+        maxStaleness: 120n,
+      }),
+    ).toBe(false);
+    expect(
+      isValidExpiryCrossingAnchor({
         prevPublishTime: expiry - 5n,
         publishTime: expiry + 121n,
         expiry,
@@ -1480,6 +1488,69 @@ describe("instruction account-meta builders", () => {
       SYSVAR_RENT_ID,
       deriveWitnessSetPda(PROGRAM_ID, MAKER, 1n),
     ]);
+
+    const optimisticWitnessSet = deriveWitnessSetPda(PROGRAM_ID, MAKER, 7n);
+    const optimisticSetResolver = {
+      kind: "OptimisticBond" as const,
+      config: {
+        bondAmount: 1_000_000n,
+        challengeWindow: 3600n,
+        settlementBuffer: 3600n,
+        arbiters: {
+          kind: "Set" as const,
+          witnessSet: optimisticWitnessSet,
+          witnessCount: 3,
+        },
+        arbiterThreshold: 2,
+        allowEarlyPropose: false,
+        forbidStakedArbiter: true,
+      },
+    };
+    const optimisticCreateBet = buildCreateBetInstruction({
+      programId: PROGRAM_ID,
+      maker: MAKER,
+      betPda,
+      vaultAuthPda: deriveBetAuthPda(PROGRAM_ID, betPda),
+      vaultPda,
+      mint: MINT,
+      makerTokenAccount: recipient,
+      args: {
+        betSeed: 7n,
+        designatedTaker: SYS_PROGRAM_ID,
+        makerStake: 100n,
+        takerStake: 100n,
+        acceptDeadline: 100n,
+        expiry: 200n,
+        resolveDeadline: 10_000n,
+        termsHash: TERMS_HASH,
+        resolver: optimisticSetResolver,
+      },
+    });
+    expect(optimisticCreateBet.keys).toHaveLength(10);
+    expect(optimisticCreateBet.keys[9].pubkey).toBe(optimisticWitnessSet);
+
+    const optimisticCreatePool = buildCreatePoolInstruction({
+      programId: PROGRAM_ID,
+      creator: MAKER,
+      poolPda,
+      vaultAuthPda: derivePoolAuthPda(PROGRAM_ID, poolPda),
+      vaultPda: derivePoolVaultPda(PROGRAM_ID, poolPda),
+      mint: MINT,
+      witnessSetAccount: optimisticWitnessSet,
+      args: {
+        poolSeed: 7n,
+        gateSigner: SYS_PROGRAM_ID,
+        bettingCloseTime: 100n,
+        expiry: 200n,
+        resolveDeadline: 10_000n,
+        numOutcomes: 2,
+        maxStakePerUser: 0n,
+        termsHash: TERMS_HASH,
+        resolver: optimisticSetResolver,
+      },
+    });
+    expect(optimisticCreatePool.keys).toHaveLength(9);
+    expect(optimisticCreatePool.keys[8].pubkey).toBe(optimisticWitnessSet);
 
     const placeBet = buildPlaceBetInstruction({
       programId: PROGRAM_ID,
@@ -2992,7 +3063,7 @@ describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
       hints: [MAKER],
     });
     expect(multipleCalls).toHaveLength(1);
-    expect(programCalls).toBe(0);
+    expect(programCalls).toBe(1);
     expect(multipleCalls[0][0]).toBe(MAKER);
     expect(multipleCalls[0]).toHaveLength(6);
     expect(multipleCalls[0].slice(1)).toEqual(
@@ -3005,7 +3076,8 @@ describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
     expect(result.accounts[0].decoded.price).toBe(3_050_00000000n);
     expect(result.accounts[0].decoded.feedId).toBe(ETH_USD_FEED);
 
-    // Push Oracle shard accounts are also accepted when owned by the push program.
+    // Accounts owned by PYTH_PUSH_ORACLE_PROGRAM_ID (rather than PYTH_RECEIVER_PROGRAM_ID)
+    // are rejected to match on-chain pyth.rs::is_trusted_oracle_owner.
     const pushOwned: PythDiscoveryRpcClient = {
       getMultipleAccountsInfo: async (pubkeys) =>
         pubkeys.map((pubkey) =>
@@ -3016,8 +3088,48 @@ describe("Pyth Hermes v2 client and on-chain PriceUpdateV2 discovery", () => {
     const pushResult = await discoverOnChainPythPriceUpdates(pushOwned, ETH_USD_FEED, {
       shardIds: [2],
     });
-    expect(pushResult.accounts).toHaveLength(1);
-    expect(pushResult.accounts[0].owner).toBe(PYTH_PUSH_ORACLE_PROGRAM_ID);
+    expect(pushResult.accounts).toHaveLength(0);
+
+    // A stale shard account never masks a fresher PriceUpdateV2 account returned by getProgramAccounts.
+    const staleShardBuf = buildPriceUpdateV2Buffer({
+      publishTime: 10n,
+      prevPublishTime: 5n,
+    });
+    const freshAccountBuf = buildPriceUpdateV2Buffer({
+      publishTime: 99n,
+      prevPublishTime: 95n,
+    });
+    const mergedClient: PythDiscoveryRpcClient = {
+      getMultipleAccountsInfo: async (pubkeys) =>
+        pubkeys.map((pubkey) =>
+          pubkey === shard2 ? accountInfo(staleShardBuf, PYTH_RECEIVER_PROGRAM_ID) : null,
+        ),
+      request: async <T,>(): Promise<T> =>
+        [
+          {
+            pubkey: TAKER,
+            account: {
+              data: [bytesToBase64(freshAccountBuf), "base64"],
+              owner: PYTH_RECEIVER_PROGRAM_ID,
+              lamports: 1,
+              executable: false,
+              rentEpoch: 0,
+            },
+          },
+        ] as unknown as T,
+    };
+    const merged = await discoverOnChainPythPriceUpdates(mergedClient, ETH_USD_FEED, {
+      shardIds: [2],
+    });
+    expect(merged.accounts.map((item) => item.address)).toEqual([shard2, TAKER]);
+    expect(
+      selectBestPythAccountForMarket(merged.accounts, {
+        purpose: "creation",
+        feedId: ETH_USD_FEED,
+        now: 100n,
+        maxStaleness: 5n,
+      })?.address,
+    ).toBe(TAKER);
   });
 
   it("falls back to filtered getProgramAccounts and degrades to rpcLimited on rate limits", async () => {

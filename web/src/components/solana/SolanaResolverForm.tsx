@@ -1205,10 +1205,24 @@ export function SolanaResolverForm({
         return;
       }
       const decoded = decodePriceUpdateV2(info.data);
-      const expectedFeed = normalizeFeedId(latestValueRef.current.feedId);
+      const current = latestValueRef.current;
+      const expectedFeed = normalizeFeedId(current.feedId);
+      const configuredMaxConf = parseUintBigInt(current.maxConf);
+      const configuredMaxStaleness = parseUintBigInt(current.maxStaleness);
+      const nowUnix =
+        solana.solanaClockNow ?? BigInt(Math.floor(Date.now() / 1000));
       if (
         expectedFeed === null ||
-        decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase()
+        decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase() ||
+        decoded.price <= 0n ||
+        decoded.prevPublishTime <= 0n ||
+        (configuredMaxConf !== null &&
+          configuredMaxConf > 0n &&
+          decoded.conf > configuredMaxConf) ||
+        (configuredMaxStaleness !== null &&
+          configuredMaxStaleness > 0n &&
+          configuredMaxStaleness <= MAX_INT64 &&
+          decoded.publishTime < nowUnix - configuredMaxStaleness)
       ) {
         setPythInspectError(dict.solana.pyth.preflightError);
         return;
@@ -1242,14 +1256,45 @@ export function SolanaResolverForm({
     }
     setDiscoveringPyth(true);
     try {
+      const current = latestValueRef.current;
+      const hints = current.pythPriceAccount.trim()
+        ? [current.pythPriceAccount]
+        : [];
       const discovered = await discoverOnChainPythPriceUpdates(
         clusterRpc,
         targetFeedId,
+        { hints },
       );
-      const best = selectBestPythAccountForMarket(discovered.accounts, {
-        purpose: "creation",
+      const configuredMaxConf = parseUintBigInt(current.maxConf);
+      const configuredMaxStaleness = parseUintBigInt(current.maxStaleness);
+      const configuredExpo = parseSignedInteger(current.expectedExpo);
+      const nowUnix =
+        solana.solanaClockNow ?? BigInt(Math.floor(Date.now() / 1000));
+      const baseCriteria = {
+        purpose: "creation" as const,
         feedId: targetFeedId,
-      });
+        ...(configuredMaxConf !== null && configuredMaxConf > 0n
+          ? { maxConf: configuredMaxConf }
+          : {}),
+        ...(configuredMaxStaleness !== null &&
+        configuredMaxStaleness > 0n &&
+        configuredMaxStaleness <= MAX_INT64
+          ? { now: nowUnix, maxStaleness: configuredMaxStaleness }
+          : {}),
+      };
+      let best =
+        configuredExpo !== null
+          ? selectBestPythAccountForMarket(discovered.accounts, {
+              ...baseCriteria,
+              expectedExpo: configuredExpo,
+            })
+          : null;
+      if (best === null) {
+        best = selectBestPythAccountForMarket(
+          discovered.accounts,
+          baseCriteria,
+        );
+      }
       if (best === null) {
         setPythInspectError(dict.v11.noMatchingOnChainPyth);
         return;

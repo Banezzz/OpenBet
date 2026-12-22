@@ -44,9 +44,8 @@ export class HermesError extends Error {
   }
 }
 
-const TRUSTED_PYTH_ORDER_PROGRAMS = new Set<string>([
+const TRUSTED_PYTH_OWNER_PROGRAMS = new Set<string>([
   PYTH_RECEIVER_PROGRAM_ID,
-  PYTH_PUSH_ORACLE_PROGRAM_ID,
 ]);
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
@@ -335,6 +334,10 @@ export interface DiscoverOnChainPythOptions {
   readonly shardIds?: readonly number[];
   /** Highest shard id derived when `shardIds` is omitted (default 4 => 0..=4). */
   readonly maxShardId?: number;
+  /** Optional override of trusted oracle account owner program IDs (defaults strictly to PYTH_RECEIVER_PROGRAM_ID). */
+  readonly trustedOwners?: readonly string[];
+  /** Set true only when callers intentionally want hint/shard probes without getProgramAccounts. */
+  readonly skipProgramAccounts?: boolean;
 }
 
 export interface DiscoveredPythPriceUpdatesResult {
@@ -352,9 +355,10 @@ function toDiscoveredAccount(
   address: string,
   info: SolanaRpcAccountInfo | null,
   expectedFeedId: string,
+  trustedOwners: ReadonlySet<string>,
 ): DiscoveredPythPriceUpdate | null {
   if (info === null) return null;
-  if (!TRUSTED_PYTH_ORDER_PROGRAMS.has(info.owner)) return null;
+  if (!trustedOwners.has(info.owner)) return null;
   if (info.data.length < 133) return null;
   let decoded: PriceUpdateV2Data;
   try {
@@ -363,6 +367,7 @@ function toDiscoveredAccount(
     return null;
   }
   if (decoded.feedId !== expectedFeedId) return null;
+  if (decoded.price <= 0n || decoded.prevPublishTime <= 0n) return null;
   return { address, owner: info.owner, data: info.data, decoded };
 }
 
@@ -453,17 +458,28 @@ export async function discoverOnChainPythPriceUpdates(
 
   let rpcLimited = false;
   const accounts: DiscoveredPythPriceUpdate[] = [];
+  const seenDiscoveredAddresses = new Set<string>();
+  const trustedOwners =
+    options.trustedOwners !== undefined && options.trustedOwners.length > 0
+      ? new Set<string>(options.trustedOwners)
+      : TRUSTED_PYTH_OWNER_PROGRAMS;
 
   if (candidateAddresses.length > 0) {
     try {
       const infos = await rpcClient.getMultipleAccountsInfo(candidateAddresses);
       for (let i = 0; i < candidateAddresses.length; i += 1) {
+        const address = candidateAddresses[i];
+        if (seenDiscoveredAddresses.has(address)) continue;
         const discovered = toDiscoveredAccount(
-          candidateAddresses[i],
+          address,
           infos[i] ?? null,
           normalizedFeedId,
+          trustedOwners,
         );
-        if (discovered !== null) accounts.push(discovered);
+        if (discovered !== null) {
+          seenDiscoveredAddresses.add(address);
+          accounts.push(discovered);
+        }
       }
     } catch {
       // Candidate batch failed (for example rate limited); fall through to
@@ -471,51 +487,60 @@ export async function discoverOnChainPythPriceUpdates(
     }
   }
 
-  if (accounts.length === 0) {
+  if (!options.skipProgramAccounts) {
     try {
-      const rawResult = await rpcClient.request<
-        | Array<{ pubkey: string; account: unknown }>
-        | { value?: Array<{ pubkey: string; account: unknown }> }
-      >("getProgramAccounts", [
-        PYTH_RECEIVER_PROGRAM_ID,
-        {
-          encoding: "base64",
-          filters: [
-            {
-              memcmp: {
-                offset: 0,
-                bytes: encodeBase58(PRICE_UPDATE_V2_DISCRIMINATOR),
+      const ownerPrograms = [...trustedOwners];
+      for (const ownerProgram of ownerPrograms) {
+        const rawResult = await rpcClient.request<
+          | Array<{ pubkey: string; account: unknown }>
+          | { value?: Array<{ pubkey: string; account: unknown }> }
+        >("getProgramAccounts", [
+          ownerProgram,
+          {
+            encoding: "base64",
+            filters: [
+              {
+                memcmp: {
+                  offset: 0,
+                  bytes: encodeBase58(PRICE_UPDATE_V2_DISCRIMINATOR),
+                },
               },
-            },
-            {
-              memcmp: {
-                offset: 40,
-                bytes: encodeBase58(new Uint8Array([1])),
+              {
+                memcmp: {
+                  offset: 40,
+                  bytes: encodeBase58(new Uint8Array([1])),
+                },
               },
-            },
-            {
-              memcmp: {
-                offset: 41,
-                bytes: encodeBase58(feedIdBytes),
+              {
+                memcmp: {
+                  offset: 41,
+                  bytes: encodeBase58(feedIdBytes),
+                },
               },
-            },
-          ],
-        },
-      ]);
-      const entries = Array.isArray(rawResult)
-        ? rawResult
-        : Array.isArray(rawResult?.value)
-          ? rawResult.value
-          : [];
-      const seenAddresses = new Set<string>();
-      for (const entry of entries) {
-        if (typeof entry?.pubkey !== "string") continue;
-        const address = parseSolanaPubkey(entry.pubkey, { allowDefault: true });
-        if (address === null || seenAddresses.has(address)) continue;
-        seenAddresses.add(address);
-        const info = decodeRawRpcAccount(entry.account);
-        const discovered = toDiscoveredAccount(address, info, normalizedFeedId);
-        if (discovered !== null) accounts.push(discovered);
+            ],
+          },
+        ]);
+        const entries = Array.isArray(rawResult)
+          ? rawResult
+          : Array.isArray(rawResult?.value)
+            ? rawResult.value
+            : [];
+        for (const entry of entries) {
+          if (typeof entry?.pubkey !== "string") continue;
+          const address = parseSolanaPubkey(entry.pubkey, { allowDefault: true });
+          if (address === null || seenDiscoveredAddresses.has(address)) continue;
+          const info = decodeRawRpcAccount(entry.account);
+          const discovered = toDiscoveredAccount(
+            address,
+            info,
+            normalizedFeedId,
+            trustedOwners,
+          );
+          if (discovered !== null) {
+            seenDiscoveredAddresses.add(address);
+            accounts.push(discovered);
+          }
+        }
       }
     } catch {
       rpcLimited = true;
@@ -597,7 +622,7 @@ export function selectBestPythAccountForMarket(
       return false;
     }
     if (criteria.maxConf !== undefined && update.conf > criteria.maxConf) return false;
-    if (update.price <= 0n) return false;
+    if (update.price <= 0n || update.prevPublishTime <= 0n) return false;
 
     if (purpose === "creation") {
       if (now !== null && maxStaleness !== null) {

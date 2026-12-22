@@ -391,6 +391,9 @@ export function SolanaPythStudio({
           feedId: config.feedId,
           expectedExpo: config.expectedExpo,
           maxConf: config.maxConf,
+          ...(solanaClockNow !== null
+            ? { now: solanaClockNow, maxStaleness: config.maxStaleness }
+            : {}),
         });
       }
       if (best === null) {

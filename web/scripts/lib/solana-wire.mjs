@@ -1189,7 +1189,14 @@ export function decodePriceUpdateV2(data) {
 }
 
 export function isValidExpiryCrossingAnchor({ prevPublishTime, publishTime, expiry, maxStaleness }) {
-  if (maxStaleness < 0n || maxStaleness > I64_MAX || expiry + maxStaleness > I64_MAX) return false;
+  if (
+    prevPublishTime <= 0n ||
+    maxStaleness < 0n ||
+    maxStaleness > I64_MAX ||
+    expiry + maxStaleness > I64_MAX
+  ) {
+    return false;
+  }
   return (
     prevPublishTime < expiry &&
     expiry <= publishTime &&

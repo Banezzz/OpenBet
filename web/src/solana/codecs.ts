@@ -1449,6 +1449,7 @@ export function isValidExpiryCrossingAnchor(params: {
   maxStaleness: bigint;
 }): boolean {
   if (
+    params.prevPublishTime <= 0n ||
     params.maxStaleness < 0n ||
     params.maxStaleness > MAX_INT64 ||
     params.expiry + params.maxStaleness > MAX_INT64
@@ -1788,7 +1789,7 @@ function marketKindCode(marketKind: MarketKind): number {
 /* Account-meta instruction builders (SPEC §5)                                */
 /* -------------------------------------------------------------------------- */
 
-/** Optional [9] proof account: `witness_set_account` OR `pyth_price_account`. */
+/** Optional creation proof account: `witness_set_account` OR `pyth_price_account`. */
 function resolverProofAccount(
   resolver: ResolverSpec,
   witnessSetAccount: string | undefined,
@@ -1801,6 +1802,25 @@ function resolverProofAccount(
       );
     }
     return witnessSetAccount;
+  }
+  if (
+    resolver.kind === "OptimisticBond" &&
+    resolver.config.arbiters.kind === "Set"
+  ) {
+    const configSet = requirePubkey(
+      resolver.config.arbiters.witnessSet,
+      "OptimisticBond.arbiters.witnessSet",
+    );
+    if (witnessSetAccount !== undefined) {
+      const explicitSet = requirePubkey(witnessSetAccount, "witnessSetAccount");
+      if (explicitSet !== configSet) {
+        throw new SolanaCodecError(
+          "witnessSetAccount must match OptimisticBond.config.arbiters.witnessSet",
+        );
+      }
+      return explicitSet;
+    }
+    return configSet;
   }
   if (resolver.kind === "PythPrice") {
     if (pythPriceAccount === undefined) {

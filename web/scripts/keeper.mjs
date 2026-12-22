@@ -90,6 +90,7 @@ export function readKeeperLockMetadata(lockPath) {
     if (!Number.isInteger(parsed.pid) || parsed.pid <= 0) return null;
     return {
       pid: parsed.pid,
+      ...(typeof parsed.host === "string" && parsed.host.length > 0 ? { host: parsed.host } : {}),
       token: typeof parsed.token === "string" && parsed.token.length > 0 ? parsed.token : null,
       createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : null,
     };
@@ -114,7 +115,7 @@ export function acquireKeeperLock(lockPath, options = {}) {
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const token = crypto.randomUUID();
-    const content = `${JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })}\n`;
+    const content = `${JSON.stringify({ pid: process.pid, host: os.hostname(), token, createdAt: Date.now() })}\n`;
     const tempPath = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
     let acquired = false;
     try {
@@ -175,9 +176,9 @@ export function acquireKeeperLock(lockPath, options = {}) {
           try {
             const stat = fs.lstatSync(resolved);
             const metadata = readKeeperLockMetadata(resolved);
-            const sameToken = metadata?.token === token;
-            const sameInode = ino !== null && stat.ino === ino;
-            if (sameToken || sameInode) {
+            const sameToken = metadata !== null && metadata.token === token;
+            const sameInode = ino === null || stat.ino === ino;
+            if (sameToken && sameInode) {
               fs.rmSync(resolved, { force: true });
             }
           } catch {
@@ -199,10 +200,19 @@ export function acquireKeeperLock(lockPath, options = {}) {
         ? Date.now() - Math.min(metadata?.createdAt ?? stat.mtimeMs, stat.mtimeMs)
         : Number.POSITIVE_INFINITY;
     const stale = stat !== null && stat.isFile() && ageMs > staleMs;
-    const deadOwner = metadata !== null && metadata.pid !== process.pid && isPidMissing(metadata.pid);
-    // Only reclaim a lock left by a dead process after a short grace period so
-    // a freshly-written foreign lock is always honored as held.
-    if (attempt === 0 && (stale || (deadOwner && ageMs > 5000))) {
+    const sameHost = !metadata?.host || metadata.host === os.hostname();
+    const ownerAliveLocally =
+      metadata !== null &&
+      sameHost &&
+      (metadata.pid === process.pid || !isPidMissing(metadata.pid));
+    const deadOwner =
+      metadata !== null &&
+      sameHost &&
+      metadata.pid !== process.pid &&
+      isPidMissing(metadata.pid);
+    // Only reclaim a lock when no live local owner holds it and either it has
+    // exceeded staleMs or its dead owner process exited >5s ago.
+    if (attempt === 0 && !ownerAliveLocally && (stale || (deadOwner && ageMs > 5000))) {
       try {
         fs.rmSync(resolved, { force: true });
       } catch {
@@ -1237,6 +1247,7 @@ function decodePythUpdates(entries) {
         if (entry.data[i] !== PRICE_UPDATE_V2_DISCRIMINATOR[i]) throw new Error("bad discriminator");
       }
       const decoded = decodePriceUpdateV2(entry.data);
+      if (decoded.price <= 0n || decoded.prevPublishTime <= 0n) continue;
       updates.push({ address: entry.pubkey, ...decoded });
     } catch {
       // Partial or malformed oracle accounts are skipped.
@@ -1255,7 +1266,7 @@ function pythUpdatesCoverWindow(updates, observationStart, expiry) {
   );
   let covered = observationStart;
   for (const update of sorted) {
-    if (update.publishTime <= observationStart) continue;
+    if (update.prevPublishTime <= 0n || update.publishTime <= observationStart) continue;
     if (update.prevPublishTime <= covered && update.publishTime > covered) {
       covered = update.publishTime;
       if (covered >= expiry) return true;
@@ -1328,6 +1339,7 @@ async function evaluatePythMarket({
       update.feedId.toLowerCase() === String(cfg.feedId).toLowerCase() &&
       update.expo === Number(cfg.expectedExpo) &&
       update.price > 0n &&
+      update.prevPublishTime > 0n &&
       update.conf <= BigInt(cfg.maxConf),
   );
 
