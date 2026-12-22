@@ -17,6 +17,11 @@ export const OpenBetPoolABI = [
         "name": "usdt",
         "type": "address",
         "internalType": "address"
+      },
+      {
+        "name": "trustedRouter",
+        "type": "address",
+        "internalType": "address"
       }
     ],
     "stateMutability": "nonpayable"
@@ -43,6 +48,19 @@ export const OpenBetPoolABI = [
         "name": "",
         "type": "bytes32",
         "internalType": "bytes32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "TRUSTED_ROUTER",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
       }
     ],
     "stateMutability": "view"
@@ -90,6 +108,29 @@ export const OpenBetPoolABI = [
     "type": "function",
     "name": "claim",
     "inputs": [
+      {
+        "name": "poolId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "recipient",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "claimFromRouter",
+    "inputs": [
+      {
+        "name": "account",
+        "type": "address",
+        "internalType": "address"
+      },
       {
         "name": "poolId",
         "type": "uint256",
@@ -451,6 +492,44 @@ export const OpenBetPoolABI = [
     "type": "function",
     "name": "placeBet",
     "inputs": [
+      {
+        "name": "poolId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "outcomeId",
+        "type": "uint8",
+        "internalType": "uint8"
+      },
+      {
+        "name": "amount",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "gateDeadline",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "gateSig",
+        "type": "bytes",
+        "internalType": "bytes"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "placeBetFromRouter",
+    "inputs": [
+      {
+        "name": "bettor",
+        "type": "address",
+        "internalType": "address"
+      },
       {
         "name": "poolId",
         "type": "uint256",
@@ -873,6 +952,11 @@ export const OpenBetPoolABI = [
         "internalType": "string"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "UnauthorizedCaller",
+    "inputs": []
   },
   {
     "type": "error",
