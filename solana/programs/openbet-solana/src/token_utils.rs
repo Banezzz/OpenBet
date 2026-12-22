@@ -45,6 +45,8 @@ const TOKEN_STATE_INITIALIZED: u8 = 1;
 const SPL_IX_INITIALIZE_ACCOUNT3: u8 = 18;
 /// SPL Token instruction tag: `TransferChecked`.
 const SPL_IX_TRANSFER_CHECKED: u8 = 12;
+/// SPL Token instruction tag: `CloseAccount`.
+const SPL_IX_CLOSE_ACCOUNT: u8 = 9;
 
 /// Parsed Classic SPL Token mint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +263,45 @@ pub fn deposit_exact_checked<'a>(
         return Err(OpenBetSolanaError::UnsupportedTokenTransfer.into());
     }
     Ok(())
+}
+
+/// Close a program-owned Classic SPL Token vault account, sending all vault
+/// lamports (rent) to `destination_info`, signed by the vault authority PDA.
+#[allow(clippy::too_many_arguments)]
+pub fn close_vault_token_account<'a>(
+    token_program_info: &AccountInfo<'a>,
+    vault_info: &AccountInfo<'a>,
+    destination_info: &AccountInfo<'a>,
+    vault_authority_info: &AccountInfo<'a>,
+    expected_vault_authority: &Pubkey,
+    vault_signer_seeds: &[&[u8]],
+) -> ProgramResult {
+    require_classic_token_program(token_program_info)?;
+    if vault_authority_info.key != expected_vault_authority {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if destination_info.key == vault_info.key {
+        return Err(OpenBetSolanaError::InvalidTokenAccount.into());
+    }
+    let instruction = Instruction {
+        program_id: SPL_TOKEN_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(*vault_info.key, false),
+            AccountMeta::new(*destination_info.key, false),
+            AccountMeta::new_readonly(*vault_authority_info.key, true),
+        ],
+        data: vec![SPL_IX_CLOSE_ACCOUNT],
+    };
+    invoke_signed(
+        &instruction,
+        &[
+            vault_info.clone(),
+            destination_info.clone(),
+            vault_authority_info.clone(),
+            token_program_info.clone(),
+        ],
+        &[vault_signer_seeds],
+    )
 }
 
 /// Transfer `amount` tokens from the program-owned `vault` to

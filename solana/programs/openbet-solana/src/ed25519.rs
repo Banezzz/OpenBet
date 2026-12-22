@@ -62,6 +62,29 @@ pub fn format_witness_vote_message(
     )
 }
 
+/// Format the canonical `ArbitrateVote` message (no trailing newline).
+///
+/// Binds `program_id`, `market_kind`, `market_pda`, `created_slot`,
+/// `ruling_outcome` and `refund_both_bonds` into every arbiter signature.
+pub fn format_arbitrate_vote_message(
+    program_id: &Pubkey,
+    market_kind: u8,
+    market_pda: &Pubkey,
+    created_slot: u64,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+) -> Result<String, ProgramError> {
+    let kind = match market_kind {
+        1 => "core",
+        2 => "pool",
+        _ => return Err(ProgramError::InvalidInstructionData),
+    };
+    Ok(format!(
+        "OpenBetSolanaArbitrateVote v1\nprogram: {program_id}\nkind: {kind}\nmarket: {market_pda}\nslot: {created_slot}\nruling: {ruling_outcome}\nrefund_both_bonds: {}",
+        u8::from(refund_both_bonds)
+    ))
+}
+
 /// Extract signer pubkeys from an `Ed25519SigVerify` precompile instruction in
 /// the same transaction, requiring every signature entry to be self-contained
 /// (all instruction indices `u16::MAX`) and to cover exactly `expected_message`.

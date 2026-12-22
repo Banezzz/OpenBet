@@ -23,8 +23,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use openbet_solana::{
     instruction::OpenBetInstruction,
     state::{
-        MultisigInlineConfig, MultisigSetConfig, PriceMode, PythConfig, ResolverSpec,
-        MAX_POOL_OUTCOMES, MAX_WITNESSES,
+        MultisigInlineConfig, MultisigSetConfig, OptimisticArbiterSpec, OptimisticConfig,
+        PriceMode, PythConfig, ResolverSpec, MAX_POOL_OUTCOMES, MAX_WITNESSES,
     },
     token_utils::SPL_TOKEN_PROGRAM_ID,
 };
@@ -356,6 +356,8 @@ fn emulate_system(
 }
 
 /// SPL Token instruction tags.
+const SPL_IX_TRANSFER: u8 = 3;
+const SPL_IX_CLOSE_ACCOUNT: u8 = 9;
 const SPL_IX_TRANSFER_CHECKED: u8 = 12;
 const SPL_IX_INITIALIZE_ACCOUNT3: u8 = 18;
 
@@ -378,6 +380,88 @@ fn emulate_spl_token(
         .ok_or(ProgramError::InvalidInstructionData)?;
     let metas = &instruction.accounts;
     match tag {
+        SPL_IX_TRANSFER => {
+            if metas.len() < 3 || instruction.data.len() < 9 {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let amount = read_u64_le(&instruction.data, 1)?;
+            let source = find_account(account_infos, &metas[0].pubkey)?;
+            let destination = find_account(account_infos, &metas[1].pubkey)?;
+            let authority = find_account(account_infos, &metas[2].pubkey)?;
+            require_cpi_signer(authority, derived)?;
+            if source.owner != &SPL_TOKEN_PROGRAM_ID || destination.owner != &SPL_TOKEN_PROGRAM_ID {
+                return Err(spl_error(0));
+            }
+            let mut source_data = source.try_borrow_mut_data()?;
+            let mut destination_data = destination.try_borrow_mut_data()?;
+            if source_data.len() != 165 || destination_data.len() != 165 {
+                return Err(spl_error(1));
+            }
+            if source_data[0..32] != destination_data[0..32] {
+                return Err(spl_error(1));
+            }
+            if source_data[108] != TOKEN_STATE_INITIALIZED
+                || destination_data[108] != TOKEN_STATE_INITIALIZED
+            {
+                return Err(spl_error(1));
+            }
+            if &source_data[32..64] != authority.key.as_ref() {
+                return Err(spl_error(1));
+            }
+            let source_amount = u64::from_le_bytes(source_data[64..72].try_into().unwrap());
+            if source_amount < amount {
+                return Err(spl_error(2));
+            }
+            let destination_amount =
+                u64::from_le_bytes(destination_data[64..72].try_into().unwrap());
+            let new_destination = destination_amount
+                .checked_add(amount)
+                .ok_or_else(|| spl_error(3))?;
+            source_data[64..72].copy_from_slice(&(source_amount - amount).to_le_bytes());
+            destination_data[64..72].copy_from_slice(&new_destination.to_le_bytes());
+            Ok(())
+        }
+        SPL_IX_CLOSE_ACCOUNT => {
+            if metas.len() < 3 || instruction.data.len() != 1 {
+                return Err(ProgramError::InvalidInstructionData);
+            }
+            let account = find_account(account_infos, &metas[0].pubkey)?;
+            let destination = find_account(account_infos, &metas[1].pubkey)?;
+            let authority = find_account(account_infos, &metas[2].pubkey)?;
+            require_cpi_signer(authority, derived)?;
+            if account.owner != &SPL_TOKEN_PROGRAM_ID {
+                return Err(spl_error(0));
+            }
+            let mut account_data = account.try_borrow_mut_data()?;
+            if account_data.len() != 165 {
+                return Err(spl_error(1));
+            }
+            if account_data[108] != TOKEN_STATE_INITIALIZED {
+                return Err(spl_error(1));
+            }
+            if &account_data[32..64] != authority.key.as_ref() {
+                return Err(spl_error(1));
+            }
+            let amount = u64::from_le_bytes(account_data[64..72].try_into().unwrap());
+            if amount != 0 {
+                return Err(spl_error(11)); // NonNativeHasBalance
+            }
+            account_data.fill(0);
+            drop(account_data);
+            let lamports = account.lamports();
+            {
+                let mut source_lamports = account.try_borrow_mut_lamports()?;
+                **source_lamports = 0;
+            }
+            {
+                let mut destination_lamports = destination.try_borrow_mut_lamports()?;
+                let new_lamports = (**destination_lamports)
+                    .checked_add(lamports)
+                    .ok_or(ProgramError::ArithmeticOverflow)?;
+                **destination_lamports = new_lamports;
+            }
+            Ok(())
+        }
         SPL_IX_INITIALIZE_ACCOUNT3 => {
             if metas.len() < 2 || instruction.data.len() < 33 {
                 return Err(ProgramError::InvalidInstructionData);
@@ -1044,6 +1128,8 @@ fn run_one(
         } else if program_id == openbet_solana::id() {
             CURRENT_PROGRAM.with(|c| c.set(program_id));
             openbet_solana::process_instruction(&program_id, &infos, &instruction.data)
+        } else if program_id == SPL_TOKEN_PROGRAM_ID {
+            emulate_spl_token(instruction, &infos, &[])
         } else {
             Err(ProgramError::IncorrectProgramId)
         };
@@ -1203,6 +1289,28 @@ pub fn set_config(
         threshold,
         allow_early_resolve,
         forbid_staked_witness,
+    })
+}
+
+/// Build an `OptimisticConfig` wrapped in `ResolverSpec::OptimisticBond`.
+#[allow(clippy::too_many_arguments)]
+pub fn optimistic_config(
+    bond_amount: u64,
+    challenge_window: u64,
+    settlement_buffer: u64,
+    arbiters: OptimisticArbiterSpec,
+    arbiter_threshold: u8,
+    allow_early_propose: bool,
+    forbid_staked_arbiter: bool,
+) -> ResolverSpec {
+    ResolverSpec::OptimisticBond(OptimisticConfig {
+        bond_amount,
+        challenge_window,
+        settlement_buffer,
+        arbiters,
+        arbiter_threshold,
+        allow_early_propose,
+        forbid_staked_arbiter,
     })
 }
 
@@ -1765,4 +1873,252 @@ pub fn freeze_witness_set_ix(creator: Pubkey, witness_set: Pubkey) -> Instructio
         OpenBetInstruction::FreezeWitnessSet,
         vec![signer(creator), writable(witness_set)],
     )
+}
+
+// ---------------------------------------------------------------------------
+// OptimisticBond resolver helpers & instruction builders
+// ---------------------------------------------------------------------------
+
+/// Derived PDAs for an `OptimisticBond` market.
+pub struct OptimisticPdas {
+    pub state: Pubkey,
+    pub state_bump: u8,
+    pub auth: Pubkey,
+    pub auth_bump: u8,
+    pub vault: Pubkey,
+    pub vault_bump: u8,
+}
+
+/// Derive the optimistic state, authority and vault PDAs for `market`.
+pub fn optimistic_pdas(market: &Pubkey) -> OptimisticPdas {
+    let program_id = openbet_solana::id();
+    let (state, state_bump) = openbet_solana::pda::derive_optimistic_state_pda(&program_id, market);
+    let (auth, auth_bump) = openbet_solana::pda::derive_optimistic_auth_pda(&program_id, market);
+    let (vault, vault_bump) = openbet_solana::pda::derive_optimistic_vault_pda(&program_id, market);
+    OptimisticPdas {
+        state,
+        state_bump,
+        auth,
+        auth_bump,
+        vault,
+        vault_bump,
+    }
+}
+
+/// Derive the optimistic tally PDA for `(market, ruling_outcome, refund_both_bonds)`.
+pub fn optimistic_tally_pda(
+    market: &Pubkey,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+) -> (Pubkey, u8) {
+    let program_id = openbet_solana::id();
+    openbet_solana::pda::derive_optimistic_tally_pda(
+        &program_id,
+        market,
+        ruling_outcome,
+        refund_both_bonds,
+    )
+}
+
+/// Build `ProposeOptimisticOutcome`.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_optimistic_outcome_ix(
+    proposer: Pubkey,
+    market: Pubkey,
+    pdas: &OptimisticPdas,
+    mint: Pubkey,
+    proposer_token_account: Pubkey,
+    market_kind: u8,
+    outcome: u8,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::ProposeOptimisticOutcome {
+            market_kind,
+            outcome,
+        },
+        vec![
+            signer_writable(proposer),
+            readonly(market),
+            writable(pdas.state),
+            readonly(pdas.auth),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(proposer_token_account),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+            system_meta(),
+            readonly(solana_program::sysvar::rent::ID),
+        ],
+    )
+}
+
+/// Build `ChallengeOptimisticOutcome`.
+#[allow(clippy::too_many_arguments)]
+pub fn challenge_optimistic_outcome_ix(
+    challenger: Pubkey,
+    market: Pubkey,
+    pdas: &OptimisticPdas,
+    mint: Pubkey,
+    challenger_token_account: Pubkey,
+    market_kind: u8,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::ChallengeOptimisticOutcome { market_kind },
+        vec![
+            signer_writable(challenger),
+            readonly(market),
+            writable(pdas.state),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(challenger_token_account),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+    )
+}
+
+/// Build `RecordArbitrateVotes`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_arbitrate_votes_ix(
+    payer: Pubkey,
+    market: Pubkey,
+    state: Pubkey,
+    tally: Pubkey,
+    market_kind: u8,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+    ed25519_ix_index: Option<u8>,
+    remaining: Vec<AccountMeta>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer_writable(payer),
+        readonly(market),
+        readonly(state),
+        writable(tally),
+        system_meta(),
+    ];
+    accounts.extend(remaining);
+    ix(
+        OpenBetInstruction::RecordArbitrateVotes {
+            market_kind,
+            ruling_outcome,
+            refund_both_bonds,
+            ed25519_ix_index,
+        },
+        accounts,
+    )
+}
+
+/// Build `ArbitrateOptimisticOutcome`.
+pub fn arbitrate_optimistic_outcome_ix(
+    market: Pubkey,
+    state: Pubkey,
+    tally: Pubkey,
+    market_kind: u8,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::ArbitrateOptimisticOutcome {
+            market_kind,
+            ruling_outcome,
+            refund_both_bonds,
+        },
+        vec![readonly(market), writable(state), readonly(tally)],
+    )
+}
+
+/// Build `ClaimOptimisticBond`.
+#[allow(clippy::too_many_arguments)]
+pub fn claim_optimistic_bond_ix(
+    claimant: Pubkey,
+    market: Pubkey,
+    pdas: &OptimisticPdas,
+    mint: Pubkey,
+    recipient: Pubkey,
+    market_kind: u8,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::ClaimOptimisticBond { market_kind },
+        vec![
+            signer(claimant),
+            readonly(market),
+            writable(pdas.state),
+            readonly(pdas.auth),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(recipient),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+    )
+}
+
+/// Build `CloseOptimisticState`.
+#[allow(clippy::too_many_arguments)]
+pub fn close_optimistic_state_ix(
+    proposer: Pubkey,
+    market: Pubkey,
+    pdas: &OptimisticPdas,
+    mint: Pubkey,
+    dust_recipient: Pubkey,
+    destination: Pubkey,
+    market_kind: u8,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::CloseOptimisticState { market_kind },
+        vec![
+            signer(proposer),
+            readonly(market),
+            writable(pdas.state),
+            readonly(pdas.auth),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(dust_recipient),
+            writable(destination),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+    )
+}
+
+/// Build `CloseOptimisticTally`.
+#[allow(clippy::too_many_arguments)]
+pub fn close_optimistic_tally_ix(
+    payer: Pubkey,
+    market: Pubkey,
+    state: Pubkey,
+    tally: Pubkey,
+    destination: Pubkey,
+    market_kind: u8,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::CloseOptimisticTally {
+            market_kind,
+            ruling_outcome,
+            refund_both_bonds,
+        },
+        vec![
+            signer(payer),
+            readonly(market),
+            readonly(state),
+            writable(tally),
+            writable(destination),
+        ],
+    )
+}
+
+/// Build a raw Classic SPL Token `Transfer` (tag 3) instruction.
+pub fn spl_transfer_ix(
+    source: Pubkey,
+    destination: Pubkey,
+    authority: Pubkey,
+    amount: u64,
+) -> Instruction {
+    let mut data = Vec::with_capacity(9);
+    data.push(3u8);
+    data.extend_from_slice(&amount.to_le_bytes());
+    Instruction {
+        program_id: SPL_TOKEN_PROGRAM_ID,
+        accounts: vec![writable(source), writable(destination), signer(authority)],
+        data,
+    }
 }

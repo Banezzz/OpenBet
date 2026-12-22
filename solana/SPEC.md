@@ -18,6 +18,13 @@ OpenBet Solana v1 (`solana/programs/openbet-solana`) brings the adminless, immut
    - Supports inline `witnesses` (`1..=16` unique non-default pubkeys in `ResolverSpec::SocialMultisigInline`) **and** reusable `WitnessSetAccount` (`1..=32` unique non-default pubkeys in `ResolverSpec::SocialMultisigSet`, built via `InitWitnessSet` + `AppendWitnesses` + `FreezeWitnessSet`) so even 32-witness configs never exceed Solana's `1232`-byte packet limit.
    - Supports multi-transaction and smart-wallet witness voting via `VoteTallyAccount` (`PDA ["tally", market_pda, &[outcome]]` with `seen_mask: u32`): `RecordWitnessVotes` accepts **both** direct on-chain transaction signers (`account.is_signer == true`, natively supporting Squads multisig PDAs and hardware wallets) **and** off-chain `Ed25519SigVerify` precompile signatures (1..5 per batch tx). Small thresholds (`<= 4`) can settle in a single atomic transaction (`Ed25519SigVerify` + `RecordWitnessVotes` + `ResolveBet`/`ResolvePool`).
    - Similarly, `ApproveMutualResolveBet` records on-chain maker/taker consent on `BetAccount` so two Squads PDAs or hardware wallets can settle sequentially, alongside single-tx `MutualResolveBet` (via co-signers or `Ed25519SigVerify`).
+5. **Bonded Optimistic Escalation (`OptimisticBond`) & Dust-Proof Closure**:
+   - `ResolverSpec::OptimisticBond(OptimisticConfig)` (variant `3`) lets anyone propose an outcome by posting a Classic SPL bond (`0 < bond_amount <= u64::MAX / 2`) into a per-market optimistic vault (`["optimistic_vault", market_pda]`, authority `["optimistic_auth", market_pda]`), with `challenge_window >= 3600`, `settlement_buffer >= 3600`, and `expiry + challenge_window + settlement_buffer <= resolve_deadline`.
+   - Proposal always enforces `observation_start` (`bet.locked_at` for Core, `pool.betting_close_time` for Pool, plus `pool.active_outcomes_count >= 2`) even when `allow_early_propose == true`, and `clock + challenge_window + settlement_buffer <= resolve_deadline`.
+   - A non-proposer may challenge during the window (`clock <= challenge_deadline`) while the market is still unresolved by posting a matching bond; self-challenge and challenges on already-resolved markets are rejected. Unchallenged proposals resolve only after `clock > challenge_deadline`.
+   - Challenged proposals escalate to an M-of-N arbiter set (`Inline` `1..=12` or frozen `WitnessSetAccount` `1..=32`, including 20-of-32 multi-transaction batching): `RecordArbitrateVotes` + `ArbitrateOptimisticOutcome` bind `ruling_outcome` and `refund_both_bonds` into both the `OptimisticTallyAccount` PDA seeds and the canonical `ArbitrateVote` Ed25519 message. `ResolveBet`/`ResolvePool` require `outcome_or_flag == resolved_outcome`.
+   - Bond settlement: unchallenged proposer reclaims `1 * bond_amount`; arbitrated winner takes `2 * bond_amount` (or both sides reclaim `1 * bond_amount` when `refund_both_bonds == true`); a challenged deadlock past `resolve_deadline` or early mutual resolution refunds both sides `1 * bond_amount`. `CloseOptimisticState` requires all owed bonds to be claimed, sweeps any residual SPL balance (defeating 1-unit unsolicited dust donation griefing) to `dust_recipient_token_account`, then closes both the SPL vault and `OptimisticStateAccount`.
+   - All optimistic PDA creations use `create_pda_account_safe` / `initialize_vault_token_account`, preserving 1-lamport pre-funding immunity on `OptimisticStateAccount`, `OptimisticVault`, and `OptimisticTallyAccount`.
 
 ---
 
@@ -32,8 +39,11 @@ All program accounts start with an **8-byte ASCII magic discriminator**:
 | `PoolAccount` | `*b"OBPOOLv1"` | `["pool", creator, &pool_seed_le_u64]` | Never (permanent tombstone prevents seed replay) |
 | `PoolPositionAccount` | `*b"OBPOS1v1"` | `["position", pool_pda, bettor]` | Yes, via `CloseClaimedPosition` ONLY when `pool.status == Resolved` and either `position.claimed` or `compute_pool_payout(pool, position) == 0` |
 | `VoteTallyAccount` | `*b"OBTALYv1"` | `["tally", market_pda, &[outcome]]` | Yes, via `CloseVoteTally` ONLY when market is `Resolved` or `Cancelled` |
+| `OptimisticStateAccount` | `*b"OBOPTIv1"` | `["optimistic", market_pda]` | Yes, via `CloseOptimisticState` ONLY when market is terminal (`Resolved`/`Cancelled` or `clock > resolve_deadline`) and all owed bond entitlements are claimed |
+| `OptimisticTallyAccount` | `*b"OBOTALv1"` | `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]` | Yes, via `CloseOptimisticTally` ONLY when market is `Resolved`/`Cancelled` or `clock > resolve_deadline`, or `OptimisticStateAccount` is `Arbitrated`/already closed |
 | `BetVault` (SPL Token Account) | SPL `165B` | `["bet_vault", bet_pda]`, authority PDA `["bet_auth", bet_pda]` | Managed by program |
 | `PoolVault` (SPL Token Account) | SPL `165B` | `["pool_vault", pool_pda]`, authority PDA `["pool_auth", pool_pda]` | Managed by program |
+| `OptimisticVault` (SPL Token Account) | SPL `165B` | `["optimistic_vault", market_pda]`, authority PDA `["optimistic_auth", market_pda]` | Closed by `CloseOptimisticState` after dust sweep |
 
 ### 2.1 `ResolverSpec` & Supporting Structs
 
@@ -76,12 +86,35 @@ pub struct PythConfig {
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub enum OptimisticArbiterSpec {
+    Inline(Vec<Pubkey>),               // variant 0: 1..=12 unique non-default pubkeys
+    Set {                              // variant 1: frozen WitnessSetAccount (1..=32 unique non-default pubkeys)
+        witness_set: Pubkey,
+        witness_count: u8,
+    },
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OptimisticConfig {
+    pub bond_amount: u64,              // 0 < bond_amount <= u64::MAX / 2
+    pub challenge_window: u64,         // >= 3600 and <= i64::MAX as u64
+    pub settlement_buffer: u64,        // >= 3600 and <= i64::MAX as u64
+    pub arbiters: OptimisticArbiterSpec,
+    pub arbiter_threshold: u8,         // 1..=arbiter_count
+    pub allow_early_propose: bool,     // Still requires clock >= observation_start
+    pub forbid_staked_arbiter: bool,   // Checked only on signing arbiters
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ResolverSpec {
     SocialMultisigInline(MultisigInlineConfig), // variant 0
     SocialMultisigSet(MultisigSetConfig),       // variant 1
     PythPrice(PythConfig),                      // variant 2
+    OptimisticBond(OptimisticConfig),           // variant 3
 }
 ```
+
+`OptimisticBond` creation-time validation (`CreateBet`/`CreatePool`): `0 < bond_amount <= u64::MAX / 2`, `challenge_window >= MIN_OPTIMISTIC_CHALLENGE_WINDOW (3600)`, `settlement_buffer >= MIN_OPTIMISTIC_SETTLEMENT_BUFFER (3600)`, checked `u64 -> i64` conversion and `expiry.checked_add(challenge_window).and_then(|v| v.checked_add(settlement_buffer)) <= resolve_deadline` (else `InvalidOptimisticConfig`); `Inline` requires `1..=MAX_INLINE_ARBITERS (12)` unique non-default pubkeys (`InvalidWitnessList`) and `1..=len` threshold (`InvalidThreshold`); `Set` requires the optional trailing frozen `WitnessSetAccount` owned by the program with `witnesses.len() == witness_count` (`1..=32`) and threshold `1..=witness_count`. The worst-case inline `OptimisticConfig` serializes to `416` bytes (`417` including the `ResolverSpec` tag), so `RESOLVER_SPEC_MAX_LEN` remains `519` and `BetAccount`/`PoolAccount` sizes do not grow.
 
 ### 2.2 Fixed Header Fields for Efficient RPC `getProgramAccounts` Explorer Slices
 
@@ -167,6 +200,36 @@ Both `BetAccount` and `PoolAccount` place fixed-width metadata before variable-l
   6. `market: Pubkey`
   7. `seen_mask: u32`
 
+- **`OptimisticStateAccount`** (`139` bytes):
+  1. `discriminator: [u8; 8]` (`*b"OBOPTIv1"`)
+  2. `bump: u8`
+  3. `auth_bump: u8`
+  4. `vault_bump: u8`
+  5. `market_kind: u8` (`1 = Core, 2 = Pool`)
+  6. `status: u8` (`1 = Proposed, 2 = Challenged, 3 = Arbitrated`)
+  7. `proposed_outcome: u8` (`0..=num_outcomes`)
+  8. `final_outcome: u8` (`0..=num_outcomes`)
+  9. `refund_both_bonds: bool`
+  10. `proposer_claimed: bool`
+  11. `challenger_claimed: bool`
+  12. `reserved: u8` (`0`)
+  13. `market: Pubkey`
+  14. `proposer: Pubkey`
+  15. `challenger: Pubkey` (`Pubkey::default()` while `Proposed`)
+  16. `bond_amount: u64`
+  17. `proposed_at: i64`
+  18. `challenge_deadline: i64` (`proposed_at + challenge_window`)
+
+- **`OptimisticTallyAccount`** (`80` bytes):
+  1. `discriminator: [u8; 8]` (`*b"OBOTALv1"`)
+  2. `bump: u8`
+  3. `market_kind: u8` (`1 = Core, 2 = Pool`)
+  4. `ruling_outcome: u8` (`0..=num_outcomes`)
+  5. `refund_both_bonds: bool`
+  6. `payer: Pubkey`
+  7. `market: Pubkey`
+  8. `seen_mask: u32` (bit `i` = `arbiters[i]` signed this ruling/refund pair)
+
 ---
 
 ## 3. Canonical Human-Readable UTF-8 Off-Chain Signature Envelopes & Ed25519 Introspection
@@ -200,6 +263,17 @@ All off-chain Ed25519 messages are **strictly printable ASCII UTF-8** (no `\x00`
    slot: <decimal_created_slot>
    outcome: <decimal_outcome>
    ```
+4. **`ArbitrateVote` (OptimisticBond Arbitration)**:
+   ```text
+   OpenBetSolanaArbitrateVote v1
+   program: <base58_program_id>
+   kind: <core|pool>
+   market: <base58_market_pda>
+   slot: <decimal_created_slot>
+   ruling: <decimal_ruling_outcome>
+   refund_both_bonds: <0|1>
+   ```
+   Exact 7 lines joined by `\n`, no trailing newline, binding `program_id`, `market_kind`, `market_pda`, `created_slot`, `ruling_outcome`, and `refund_both_bonds` into every arbiter signature.
 
 ### Ed25519 Sysvar Introspection Rules
 When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1nstructions1111111111111111111111111`):
@@ -244,9 +318,9 @@ When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1
 
 ---
 
-## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=19`)
+## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=26`)
 
-All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=19` followed by Borsh payload fields in exact declaration order):
+All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=26` followed by Borsh payload fields in exact declaration order):
 
 ```rust
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -455,8 +529,94 @@ pub enum OpenBetInstruction {
     /// Tag 19 — Close Settled VoteTallyAccount to Reclaim Rent (market `status == Resolved | Cancelled`)
     /// Accounts: [0] payer (signer, matches `tally.payer`), [1] market_pda, [2] tally_pda (writable), [3] destination_lamports (writable)
     CloseVoteTally,
+
+    /// Tag 20 — Propose an outcome for an `OptimisticBond` market (pulls `bond_amount` into the optimistic vault).
+    /// Accounts: [0] proposer (signer, writable), [1] market_pda, [2] optimistic_state_pda (writable),
+    ///   [3] optimistic_auth_pda, [4] optimistic_vault_pda (writable), [5] mint, [6] proposer_token_account (writable),
+    ///   [7] token_program, [8] system_program, [9] rent_sysvar.
+    /// Gates: Core `status == Locked && clock >= locked_at && outcome <= 2`; Pool `status == Open && clock >= betting_close_time
+    ///   && active_outcomes_count >= 2 && outcome <= num_outcomes`; `allow_early_propose || clock >= expiry`;
+    ///   `clock + challenge_window + settlement_buffer <= resolve_deadline` (`ProposalWindowClosed`);
+    ///   `optimistic_state_pda` must be uninitialized (`ProposalAlreadyExists` otherwise). Uses pre-fund-safe PDA init.
+    ProposeOptimisticOutcome {
+        market_kind: u8, // 1 = Core, 2 = Pool
+        outcome: u8,
+    },
+
+    /// Tag 21 — Challenge an unchallenged optimistic proposal (pulls matching `bond_amount` into the vault).
+    /// Accounts: [0] challenger (signer, writable), [1] market_pda, [2] optimistic_state_pda (writable),
+    ///   [3] optimistic_vault_pda (writable), [4] mint, [5] challenger_token_account (writable), [6] token_program.
+    /// Requires `state.status == Proposed`, `clock <= state.challenge_deadline` (else `ChallengeWindowActive`),
+    /// `challenger != state.proposer` (`SelfChallengeForbidden`), and market still unresolved (`Core: Locked`, `Pool: Open`).
+    ChallengeOptimisticOutcome { market_kind: u8 },
+
+    /// Tag 22 — Record arbiter votes into `OptimisticTallyAccount` (`["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]`).
+    /// Accounts: [0] payer (signer, writable), [1] market_pda, [2] optimistic_state_pda, [3] opt_tally_pda (writable),
+    ///   [4] system_program; remaining accounts: optional `witness_set_pda` (if `OptimisticArbiterSpec::Set`), optional
+    ///   `instructions_sysvar` (if `ed25519_ix_index.is_some()`), direct arbiter signer accounts, and for Pool with
+    ///   `forbid_staked_arbiter == true` each signing arbiter's `["position", pool_pda, arbiter]` PDA proof.
+    /// Requires `state.status == Challenged`, `clock <= resolve_deadline`, market unresolved, `ruling_outcome <= num_outcomes`,
+    /// arbiter membership / uniqueness, Ed25519 signatures over `ArbitrateVote` (bound to `refund_both_bonds`) and/or direct
+    /// signers; `forbid_staked_arbiter` is enforced ONLY on signing arbiters (`StakedWitnessForbidden`).
+    RecordArbitrateVotes {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+        ed25519_ix_index: Option<u8>,
+    },
+
+    /// Tag 23 — Finalize arbitration once the tally reaches `arbiter_threshold`.
+    /// Accounts: [0] market_pda, [1] optimistic_state_pda (writable), [2] opt_tally_pda.
+    /// Requires `state.status == Challenged`, `clock <= resolve_deadline`, market unresolved, `ruling_outcome <= num_outcomes`,
+    /// tally PDA/fields match `(market, ruling_outcome, refund_both_bonds)`, and `seen_mask.count_ones() >= arbiter_threshold`
+    /// (`InsufficientSignatures`). Sets `status = Arbitrated`, `final_outcome = ruling_outcome`, `refund_both_bonds`.
+    ArbitrateOptimisticOutcome {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+    },
+
+    /// Tag 24 — Claim a proposer or challenger bond entitlement.
+    /// Accounts: [0] claimant (signer), [1] market_pda, [2] optimistic_state_pda (writable), [3] optimistic_auth_pda,
+    ///   [4] optimistic_vault_pda (writable), [5] mint, [6] recipient_token_account (writable), [7] token_program.
+    /// Entitlements: `Proposed` -> `(bond, 0)` if `clock > challenge_deadline || !market_unresolved` else `ChallengeWindowActive`;
+    /// `Arbitrated` -> `(bond, bond)` if `refund_both_bonds`, else `(2 * bond, 0)` if `final_outcome == proposed_outcome`
+    /// else `(0, 2 * bond)`; `Challenged` -> `(bond, bond)` if `clock > resolve_deadline || !market_unresolved` else
+    /// `OptimisticNotFinalized`. Persists claimed flag BEFORE `TransferChecked`.
+    ClaimOptimisticBond { market_kind: u8 },
+
+    /// Tag 25 — Close a settled `OptimisticStateAccount` and its vault (dust-proof rent reclamation).
+    /// Accounts: [0] proposer (signer, matches `state.proposer`), [1] market_pda, [2] optimistic_state_pda (writable),
+    ///   [3] optimistic_auth_pda, [4] optimistic_vault_pda (writable), [5] mint, [6] dust_recipient_token_account (writable,
+    ///   Classic SPL account of market mint, `!= optimistic_vault_pda`), [7] destination (writable lamport recipient),
+    ///   [8] token_program.
+    /// Requires market terminal (`Core: Resolved | Cancelled`, `Pool: Resolved`, OR `clock > resolve_deadline`) and all
+    /// non-zero bond entitlements claimed (`OptimisticBondsUnclaimed`). Sweeps any residual vault SPL balance (e.g. unsolicited
+    /// dust donation) to `dust_recipient_token_account` FIRST, then closes `optimistic_vault_pda` via SPL `CloseAccount` and
+    /// `optimistic_state_pda` via `close_pda_account`, sending both rents to `destination`.
+    CloseOptimisticState { market_kind: u8 },
+
+    /// Tag 26 — Close a settled `OptimisticTallyAccount` to reclaim rent.
+    /// Accounts: [0] payer (signer, matches `tally.payer`), [1] market_pda, [2] optimistic_state_pda,
+    ///   [3] opt_tally_pda (writable), [4] destination (writable). `[2] optimistic_state_pda` may be omitted when
+    ///   gating solely via market terminal status or `clock > resolve_deadline`.
+    /// Allowed when market is `Resolved`/`Cancelled`, OR `clock > resolve_deadline`, OR `optimistic_state_pda` is `Arbitrated`
+    /// or already closed.
+    CloseOptimisticTally {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+    },
 }
 ```
+
+**`OptimisticBond` resolution (`ResolveBet` Tag 7 / `ResolvePool` Tag 15):**
+
+- `proof_account` MUST be `["optimistic", market_pda]`, owned by the program, discriminator `*b"OBOPTIv1"`, with `state.market == market_pda`.
+- If `state.status == Proposed`: requires `clock > state.challenge_deadline` (else `ChallengeWindowActive`), `resolved_outcome = state.proposed_outcome`.
+- If `state.status == Arbitrated`: `resolved_outcome = state.final_outcome`.
+- If `state.status == Challenged` (unarbitrated) or the state account is missing/empty: `OptimisticNotFinalized`.
+- MUST require `outcome_or_flag == resolved_outcome` (`InvalidOutcome` otherwise); `ResolvePool` preserves empty-winner auto-downgrade to `VOID`.
 
 ---
 
@@ -503,3 +663,10 @@ pub enum OpenBetInstruction {
 | `36` | `ExpiryNotReached` | `clock < expiry` |
 | `37` | `TouchChallengeWindowActive` | `clock < expiry + touch_challenge_window` |
 | `38` | `PythPublishTimeInvalid` | `Expiry*` failed unique crossing `prev_publish_time < expiry <= publish_time <= expiry + max_staleness`, or `Touch*` outside `[observation_start, expiry]` / touch condition not met |
+| `39` | `InvalidOptimisticConfig` | Invalid `OptimisticBond` config (`bond_amount == 0`, `bond_amount > u64::MAX / 2`, windows `< 3600`, `u64 -> i64` / `checked_add` overflow, or `expiry + challenge_window + settlement_buffer > resolve_deadline`) |
+| `40` | `ProposalWindowClosed` | `clock + challenge_window + settlement_buffer > resolve_deadline` |
+| `41` | `ProposalAlreadyExists` | `OptimisticStateAccount` PDA is already initialized |
+| `42` | `ChallengeWindowActive` | `clock <= challenge_deadline` when resolving/claiming unchallenged, or `clock > challenge_deadline` when challenging |
+| `43` | `SelfChallengeForbidden` | Challenger equals the proposer |
+| `44` | `OptimisticNotFinalized` | `ResolveBet`/`ResolvePool` while `Challenged` and unarbitrated, or credit/claim while challenged before deadline, or `OptimisticStateAccount` missing |
+| `45` | `OptimisticBondsUnclaimed` | `CloseOptimisticState` attempted before all owed bond entitlements are claimed |

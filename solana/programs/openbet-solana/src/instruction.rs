@@ -130,6 +130,56 @@ pub enum OpenBetInstruction {
     /// Tag 19 — Close a settled `VoteTallyAccount` to reclaim rent.
     /// Accounts: payer (signer), market_pda, tally_pda (writable), destination (writable).
     CloseVoteTally,
+
+    /// Tag 20 — Propose an outcome for an `OptimisticBond` market (pulls `bond_amount` into the optimistic vault).
+    /// Accounts: proposer (signer, writable), market_pda, optimistic_state_pda (writable),
+    /// optimistic_auth_pda, optimistic_vault_pda (writable), mint, proposer_token_account (writable),
+    /// token_program, system_program, rent_sysvar.
+    ProposeOptimisticOutcome { market_kind: u8, outcome: u8 },
+
+    /// Tag 21 — Challenge an unchallenged optimistic proposal (pulls matching bond into the vault).
+    /// Accounts: challenger (signer, writable), market_pda, optimistic_state_pda (writable),
+    /// optimistic_vault_pda (writable), mint, challenger_token_account (writable), token_program.
+    ChallengeOptimisticOutcome { market_kind: u8 },
+
+    /// Tag 22 — Record arbiter votes into the `OptimisticTallyAccount` for one ruling.
+    /// Accounts: payer (signer, writable), market_pda, optimistic_state_pda, opt_tally_pda (writable),
+    /// system_program, then remaining accounts (witness_set if Set, instructions_sysvar if Ed25519,
+    /// direct arbiter signers, and PoolPosition proofs for staked-arbiter checks).
+    RecordArbitrateVotes {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+        ed25519_ix_index: Option<u8>,
+    },
+
+    /// Tag 23 — Finalize arbitration once the tally has reached `arbiter_threshold`.
+    /// Accounts: market_pda, optimistic_state_pda (writable), opt_tally_pda.
+    ArbitrateOptimisticOutcome {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+    },
+
+    /// Tag 24 — Claim a proposer or challenger bond entitlement.
+    /// Accounts: claimant (signer), market_pda, optimistic_state_pda (writable), optimistic_auth_pda,
+    /// optimistic_vault_pda (writable), mint, recipient_token_account (writable), token_program.
+    ClaimOptimisticBond { market_kind: u8 },
+
+    /// Tag 25 — Close a settled `OptimisticStateAccount` and its vault (sweeping unsolicited dust first).
+    /// Accounts: proposer (signer), market_pda, optimistic_state_pda (writable), optimistic_auth_pda,
+    /// optimistic_vault_pda (writable), mint, dust_recipient_token_account (writable),
+    /// destination (writable), token_program.
+    CloseOptimisticState { market_kind: u8 },
+
+    /// Tag 26 — Close a settled `OptimisticTallyAccount` to reclaim rent.
+    /// Accounts: payer (signer, matches `tally.payer`), market_pda, [optimistic_state_pda],
+    /// opt_tally_pda (writable), destination (writable).
+    CloseOptimisticTally {
+        market_kind: u8,
+        ruling_outcome: u8,
+        refund_both_bonds: bool,
+    },
 }
 
 impl OpenBetInstruction {

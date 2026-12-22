@@ -127,6 +127,27 @@ pub enum OpenBetSolanaError {
     /// `Expiry*` failed the unique crossing anchor, or `Touch*` publish time / condition invalid.
     #[error("invalid pyth publish time")]
     PythPublishTimeInvalid = 38,
+    /// Invalid `OptimisticBond` config (`bond_amount`, windows, overflow, or deadline fit).
+    #[error("invalid optimistic config")]
+    InvalidOptimisticConfig = 39,
+    /// `clock + challenge_window + settlement_buffer > resolve_deadline`.
+    #[error("proposal window closed")]
+    ProposalWindowClosed = 40,
+    /// `OptimisticStateAccount` PDA is already initialized.
+    #[error("proposal already exists")]
+    ProposalAlreadyExists = 41,
+    /// Challenge window is still active (resolve/claim) or already closed (challenge).
+    #[error("challenge window active")]
+    ChallengeWindowActive = 42,
+    /// Challenger cannot equal the proposer.
+    #[error("self challenge forbidden")]
+    SelfChallengeForbidden = 43,
+    /// Optimistic proposal is challenged but not yet arbitrated, or state is missing.
+    #[error("optimistic proposal not finalized")]
+    OptimisticNotFinalized = 44,
+    /// Owed optimistic bond entitlements have not all been claimed.
+    #[error("optimistic bonds unclaimed")]
+    OptimisticBondsUnclaimed = 45,
 }
 
 impl From<OpenBetSolanaError> for ProgramError {

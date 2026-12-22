@@ -22,6 +22,10 @@ pub const POOL_DISCRIMINATOR: [u8; 8] = *b"OBPOOLv1";
 pub const POOL_POSITION_DISCRIMINATOR: [u8; 8] = *b"OBPOS1v1";
 /// `VoteTallyAccount` discriminator.
 pub const VOTE_TALLY_DISCRIMINATOR: [u8; 8] = *b"OBTALYv1";
+/// `OptimisticStateAccount` discriminator.
+pub const OPTIMISTIC_STATE_DISCRIMINATOR: [u8; 8] = *b"OBOPTIv1";
+/// `OptimisticTallyAccount` discriminator.
+pub const OPTIMISTIC_TALLY_DISCRIMINATOR: [u8; 8] = *b"OBOTALv1";
 
 /// Maximum number of outcomes in a pool (`2..=32`).
 pub const MAX_POOL_OUTCOMES: usize = 32;
@@ -29,6 +33,12 @@ pub const MAX_POOL_OUTCOMES: usize = 32;
 pub const MAX_WITNESSES: usize = 32;
 /// Maximum number of inline witnesses in `MultisigInlineConfig`.
 pub const MAX_INLINE_WITNESSES: usize = 16;
+/// Maximum number of inline arbiters in `OptimisticArbiterSpec::Inline`.
+pub const MAX_INLINE_ARBITERS: usize = 12;
+/// Minimum `challenge_window` for `OptimisticBond` (seconds).
+pub const MIN_OPTIMISTIC_CHALLENGE_WINDOW: u64 = 3600;
+/// Minimum `settlement_buffer` for `OptimisticBond` (seconds).
+pub const MIN_OPTIMISTIC_SETTLEMENT_BUFFER: u64 = 3600;
 /// Minimum `touch_challenge_window` for `Touch*` price modes (seconds).
 pub const MIN_TOUCH_CHALLENGE_WINDOW: u64 = 3600;
 /// Minimum `max_staleness` for `PythConfig` (seconds).
@@ -58,6 +68,13 @@ pub const MUTUAL_NONE: u8 = 255;
 pub const MARKET_KIND_CORE: u8 = 1;
 /// `VoteTallyAccount.market_kind`: multi-outcome Pool.
 pub const MARKET_KIND_POOL: u8 = 2;
+
+/// `OptimisticStateAccount.status`: outcome proposed, challenge window active.
+pub const OPTIMISTIC_STATUS_PROPOSED: u8 = 1;
+/// `OptimisticStateAccount.status`: challenged, awaiting arbitration.
+pub const OPTIMISTIC_STATUS_CHALLENGED: u8 = 2;
+/// `OptimisticStateAccount.status`: arbitrated by the arbiter threshold.
+pub const OPTIMISTIC_STATUS_ARBITRATED: u8 = 3;
 
 /// Fixed prefix length of `BetAccount` before the variable-length `resolver`.
 pub const BET_ACCOUNT_FIXED_LEN: usize = 8 // discriminator
@@ -116,6 +133,18 @@ pub const VOTE_TALLY_ACCOUNT_LEN: usize = 8 // discriminator
     + 1 // outcome
     + 32 // payer
     + 32 // market
+    + 4; // seen_mask
+
+/// Serialized length of `OptimisticStateAccount`.
+pub const OPTIMISTIC_STATE_ACCOUNT_LEN: usize = 8 // discriminator
+    + 11 // bump, auth_bump, vault_bump, market_kind, status, proposed_outcome, final_outcome, refund_both_bonds, proposer_claimed, challenger_claimed, reserved
+    + 32 * 3 // market, proposer, challenger
+    + 8 * 3; // bond_amount, proposed_at, challenge_deadline
+
+/// Serialized length of `OptimisticTallyAccount`.
+pub const OPTIMISTIC_TALLY_ACCOUNT_LEN: usize = 8 // discriminator
+    + 4 // bump, market_kind, ruling_outcome, refund_both_bonds
+    + 32 * 2 // payer, market
     + 4; // seen_mask
 
 /// Maximum serialized length of `ResolverSpec` (`SocialMultisigInline` with 16 witnesses).
@@ -181,6 +210,39 @@ pub struct MultisigSetConfig {
     pub forbid_staked_witness: bool,
 }
 
+/// Arbiter set for `OptimisticBond` escalation arbitration.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub enum OptimisticArbiterSpec {
+    /// Variant 0: Inline arbiter pubkeys (`1..=12` unique non-default pubkeys).
+    Inline(Vec<Pubkey>),
+    /// Variant 1: Reusable frozen `WitnessSetAccount` (`1..=32` unique non-default pubkeys).
+    Set {
+        witness_set: Pubkey,
+        witness_count: u8,
+    },
+}
+
+/// Bonded optimistic-proposal resolution configuration.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OptimisticConfig {
+    /// Bond amount in the market's Classic SPL `mint` (`0 < bond_amount <= u64::MAX / 2`).
+    pub bond_amount: u64,
+    /// Challenge window in seconds (`>= 3600`).
+    pub challenge_window: u64,
+    /// Mandatory settlement/arbitration buffer after `challenge_window` before
+    /// `resolve_deadline` (`>= 3600`).
+    pub settlement_buffer: u64,
+    /// Escalation M-of-N arbiter set (`Inline` `1..=12` or frozen `WitnessSetAccount` `1..=32`).
+    pub arbiters: OptimisticArbiterSpec,
+    /// Required distinct arbiter signatures (`1..=arbiter_count`).
+    pub arbiter_threshold: u8,
+    /// Whether proposals may be submitted before `expiry` (still ALWAYS requires
+    /// `clock >= observation_start`).
+    pub allow_early_propose: bool,
+    /// Whether arbiters holding stake in the market are forbidden from signing rulings.
+    pub forbid_staked_arbiter: bool,
+}
+
 /// Pyth `PriceUpdateV2` resolution configuration.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PythConfig {
@@ -209,6 +271,8 @@ pub enum ResolverSpec {
     SocialMultisigSet(MultisigSetConfig),
     /// Pyth `PriceUpdateV2` oracle (variant 2).
     PythPrice(PythConfig),
+    /// Bonded optimistic proposal with challenge window and arbiter escalation (variant 3).
+    OptimisticBond(OptimisticConfig),
 }
 
 /// 1v1 fixed-odds bet account (`["bet", maker, &bet_seed_le_u64]`).
@@ -481,6 +545,114 @@ impl VoteTallyAccount {
     ) -> Result<Box<Self>, ProgramError> {
         let account = decode_account_boxed::<Self>(account_info, program_id)?;
         if account.discriminator != VOTE_TALLY_DISCRIMINATOR {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        Ok(account)
+    }
+
+    /// Serialize the account back into its on-chain data buffer.
+    pub fn save(&self, account_info: &AccountInfo) -> ProgramResult {
+        save_account(self, account_info)
+    }
+}
+
+/// Bonded optimistic proposal state (`["optimistic", market_pda]`).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OptimisticStateAccount {
+    /// `*b"OBOPTIv1"`.
+    pub discriminator: [u8; 8],
+    /// Canonical bump of the optimistic state PDA.
+    pub bump: u8,
+    /// Canonical bump of the optimistic vault authority PDA.
+    pub auth_bump: u8,
+    /// Canonical bump of the optimistic vault token account PDA.
+    pub vault_bump: u8,
+    /// `1 = Core, 2 = Pool`.
+    pub market_kind: u8,
+    /// `1 = Proposed, 2 = Challenged, 3 = Arbitrated`.
+    pub status: u8,
+    /// Outcome proposed by the proposer (`0..=num_outcomes`).
+    pub proposed_outcome: u8,
+    /// Final arbitrated ruling outcome (`0..=num_outcomes`).
+    pub final_outcome: u8,
+    /// Whether arbitration refunds both bonds instead of paying the winner.
+    pub refund_both_bonds: bool,
+    /// Whether the proposer already claimed their bond entitlement.
+    pub proposer_claimed: bool,
+    /// Whether the challenger already claimed their bond entitlement.
+    pub challenger_claimed: bool,
+    /// Reserved byte (always `0`).
+    pub reserved: u8,
+    /// Market PDA.
+    pub market: Pubkey,
+    /// Proposal bond payer.
+    pub proposer: Pubkey,
+    /// Challenger pubkey (`Pubkey::default()` while `Proposed`).
+    pub challenger: Pubkey,
+    /// Bond amount (cached from `OptimisticConfig`).
+    pub bond_amount: u64,
+    /// Proposal timestamp.
+    pub proposed_at: i64,
+    /// Inclusive challenge deadline (`proposed_at + challenge_window`).
+    pub challenge_deadline: i64,
+}
+
+impl OptimisticStateAccount {
+    /// Serialized account size reserved for an `OptimisticStateAccount`.
+    pub const LEN: usize = OPTIMISTIC_STATE_ACCOUNT_LEN;
+
+    /// Decode a program-owned `OptimisticStateAccount` onto the heap, verifying owner + discriminator.
+    #[inline(never)]
+    pub fn try_from_account_box(
+        account_info: &AccountInfo,
+        program_id: &Pubkey,
+    ) -> Result<Box<Self>, ProgramError> {
+        let account = decode_account_boxed::<Self>(account_info, program_id)?;
+        if account.discriminator != OPTIMISTIC_STATE_DISCRIMINATOR {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        Ok(account)
+    }
+
+    /// Serialize the account back into its on-chain data buffer.
+    pub fn save(&self, account_info: &AccountInfo) -> ProgramResult {
+        save_account(self, account_info)
+    }
+}
+
+/// Accumulated arbiter votes for one optimistic ruling (`["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]`).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OptimisticTallyAccount {
+    /// `*b"OBOTALv1"`.
+    pub discriminator: [u8; 8],
+    /// Canonical bump of the optimistic tally PDA.
+    pub bump: u8,
+    /// `1 = Core, 2 = Pool`.
+    pub market_kind: u8,
+    /// Ruling outcome this tally counts votes for (`0..=num_outcomes`).
+    pub ruling_outcome: u8,
+    /// Whether this tally is for a both-bonds refund ruling.
+    pub refund_both_bonds: bool,
+    /// Rent payer recorded at creation (only this signer may close the tally).
+    pub payer: Pubkey,
+    /// Market PDA.
+    pub market: Pubkey,
+    /// Bit `i` is set once `arbiters[i]` voted for this ruling.
+    pub seen_mask: u32,
+}
+
+impl OptimisticTallyAccount {
+    /// Serialized account size reserved for an `OptimisticTallyAccount`.
+    pub const LEN: usize = OPTIMISTIC_TALLY_ACCOUNT_LEN;
+
+    /// Decode a program-owned `OptimisticTallyAccount` onto the heap, verifying owner + discriminator.
+    #[inline(never)]
+    pub fn try_from_account_box(
+        account_info: &AccountInfo,
+        program_id: &Pubkey,
+    ) -> Result<Box<Self>, ProgramError> {
+        let account = decode_account_boxed::<Self>(account_info, program_id)?;
+        if account.discriminator != OPTIMISTIC_TALLY_DISCRIMINATOR {
             return Err(OpenBetSolanaError::InvalidPda.into());
         }
         Ok(account)
