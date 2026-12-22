@@ -37,6 +37,7 @@ interface IOpenBetPool is IMarketStakeQuery {
     error UnsupportedTokenTransfer();
     error AlreadyClaimed();
     error NothingToClaim();
+    error UnauthorizedCaller();
 
     // --- Events ---
     event PoolCreated(
@@ -72,16 +73,26 @@ interface IOpenBetPool is IMarketStakeQuery {
     function createPool(CreatePoolParams calldata params) external returns (uint256 poolId);
     function placeBet(uint256 poolId, uint8 outcomeId, uint256 amount, uint256 gateDeadline, bytes calldata gateSig)
         external;
+    function placeBetFromRouter(
+        address bettor,
+        uint256 poolId,
+        uint8 outcomeId,
+        uint256 amount,
+        uint256 gateDeadline,
+        bytes calldata gateSig
+    ) external;
     function voidUnmatchedPool(uint256 poolId) external;
     function resolve(uint256 poolId, bytes calldata proof) external;
     function triggerTimeoutVoid(uint256 poolId) external;
     function claim(uint256 poolId, address recipient) external;
+    function claimFromRouter(address account, uint256 poolId, address recipient) external;
 
     function getPool(uint256 poolId) external view returns (BetTypes.Pool memory);
     function outcomePool(uint256 poolId, uint8 outcomeId) external view returns (uint256);
     function userOutcomeStake(uint256 poolId, uint8 outcomeId, address user) external view returns (uint256);
     function userTotalStake(uint256 poolId, address user) external view returns (uint256);
     function nextPoolId() external view returns (uint256);
+    function TRUSTED_ROUTER() external view returns (address);
     function WETH() external view returns (address);
     function USDC() external view returns (address);
     function USDT() external view returns (address);

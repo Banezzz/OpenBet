@@ -50,7 +50,7 @@ contract OpenBetPoolTest is Test {
         wethToken = new MockERC20("Mock WETH", "WETH");
         token = new MockERC20("Mock Token", "MOCK");
         usdtToken = new MockERC20("Mock USDT", "USDT");
-        pool = new OpenBetPool(address(wethToken), address(token), address(usdtToken));
+        pool = new OpenBetPool(address(wethToken), address(token), address(usdtToken), address(0));
         resolver = new MockResolver();
 
         creator = makeAddr("creator");
@@ -906,7 +906,7 @@ contract OpenBetPoolTest is Test {
 
     function test_PlaceBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 100);
-        OpenBetPool feePool = new OpenBetPool(address(wethToken), address(token), address(feeToken));
+        OpenBetPool feePool = new OpenBetPool(address(wethToken), address(token), address(feeToken), address(0));
         IOpenBetPool.CreatePoolParams memory params = _defaultParams();
         params.token = address(feeToken);
         vm.prank(creator);
@@ -1181,7 +1181,7 @@ contract OpenBetPoolTest is Test {
 
     function test_CollateralAllowlist_EnforcesEthUsdcUsdtAndRejectsUnlistedTokens() public {
         vm.expectRevert(IOpenBetPool.ZeroAddress.selector);
-        new OpenBetPool(address(0), address(0), address(0));
+        new OpenBetPool(address(0), address(0), address(0), address(0));
 
         assertEq(pool.WETH(), address(wethToken));
         assertEq(pool.USDC(), address(token));
@@ -1191,7 +1191,7 @@ contract OpenBetPoolTest is Test {
         assertTrue(pool.isSupportedToken(address(usdtToken)));
         assertFalse(pool.isSupportedToken(address(0)));
 
-        OpenBetPool partialPool = new OpenBetPool(address(wethToken), address(token), address(0));
+        OpenBetPool partialPool = new OpenBetPool(address(wethToken), address(token), address(0), address(0));
         assertFalse(partialPool.isSupportedToken(address(0)));
 
         MockERC20 unlisted = new MockERC20("Unlisted", "UNL");

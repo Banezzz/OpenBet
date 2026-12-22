@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {AggregatorV3Interface} from "../src/interfaces/AggregatorV3Interface.sol";
 
 /// @notice Minimal WETH9 implementation for local Anvil playgrounds.
@@ -28,21 +29,72 @@ contract LocalDevWETH9 is ERC20 {
     }
 }
 
-/// @notice Mintable ERC20 with configurable decimals for local Anvil playgrounds.
+/// @notice Mintable ERC20 with configurable decimals and EIP-2612 permit for local Anvil playgrounds.
 contract LocalDevERC20 is ERC20 {
+    bytes32 public constant PERMIT_TYPEHASH =
+        keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
+    bytes32 private constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+
     uint8 private immutable _tokenDecimals;
+    bytes32 private immutable _nameHash;
+    uint256 private immutable _cachedChainId;
+    bytes32 private immutable _cachedDomainSeparator;
+    mapping(address => uint256) private _nonces;
 
     constructor(string memory name_, string memory symbol_, uint8 decimals_) ERC20(name_, symbol_) {
         _tokenDecimals = decimals_;
+        _nameHash = keccak256(bytes(name_));
+        _cachedChainId = block.chainid;
+        _cachedDomainSeparator = _computeDomainSeparator();
     }
 
     function decimals() public view override returns (uint8) {
         return _tokenDecimals;
     }
 
+    function version() external pure returns (string memory) {
+        return "2";
+    }
+
+    function nonces(address owner) external view returns (uint256) {
+        return _nonces[owner];
+    }
+
+    function DOMAIN_SEPARATOR() external view returns (bytes32) {
+        return _domainSeparator();
+    }
+
+    function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)
+        external
+    {
+        require(block.timestamp <= deadline, "PERMIT_DEADLINE_EXPIRED");
+        uint256 nonce = _nonces[owner];
+        _nonces[owner] = nonce + 1;
+
+        bytes32 structHash = keccak256(abi.encode(PERMIT_TYPEHASH, owner, spender, value, nonce, deadline));
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash));
+        address signer = ECDSA.recover(digest, v, r, s);
+        require(signer != address(0) && signer == owner, "INVALID_SIGNER");
+
+        _approve(owner, spender, value);
+    }
+
     /// @notice Open mint so any local Anvil account can fund test wallets from the UI or cast.
     function mint(address to, uint256 amount) public {
         _mint(to, amount);
+    }
+
+    function _domainSeparator() private view returns (bytes32) {
+        if (block.chainid == _cachedChainId) return _cachedDomainSeparator;
+        return _computeDomainSeparator();
+    }
+
+    function _computeDomainSeparator() private view returns (bytes32) {
+        return
+            keccak256(
+                abi.encode(EIP712_DOMAIN_TYPEHASH, _nameHash, keccak256(bytes("2")), block.chainid, address(this))
+            );
     }
 }
 

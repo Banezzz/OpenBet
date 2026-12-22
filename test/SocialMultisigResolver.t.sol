@@ -47,8 +47,8 @@ contract SocialMultisigResolverTest is Test {
 
         resolver = new SocialMultisigResolver();
         token = new MockERC20("Test Token", "TST");
-        core = new OpenBetCore(address(0), address(token), address(0));
-        pool = new OpenBetPool(address(0), address(token), address(0));
+        core = new OpenBetCore(address(0), address(token), address(0), address(0));
+        pool = new OpenBetPool(address(0), address(token), address(0), address(0));
 
         w1 = vm.addr(PK1);
         w2 = vm.addr(PK2);

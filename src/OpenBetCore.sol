@@ -20,6 +20,7 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
     bytes32 public constant MUTUAL_RESOLVE_TYPEHASH =
         keccak256("MutualResolve(uint256 betId,uint8 outcome,uint256 deadline)");
 
+    address public immutable override TRUSTED_ROUTER;
     address public immutable override WETH;
     address public immutable override USDC;
     address public immutable override USDT;
@@ -29,8 +30,9 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
 
     uint256 public override nextBetId = 1;
 
-    constructor(address weth, address usdc, address usdt) EIP712("OpenBetCore", "1") {
+    constructor(address weth, address usdc, address usdt, address trustedRouter) EIP712("OpenBetCore", "1") {
         if (weth == address(0) && usdc == address(0) && usdt == address(0)) revert ZeroAddress();
+        TRUSTED_ROUTER = trustedRouter;
         WETH = weth;
         USDC = usdc;
         USDT = usdt;
@@ -53,7 +55,30 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
     // -------------------------------------------------------------------------
 
     function createBet(CreateBetParams calldata params) external override nonReentrant returns (uint256 betId) {
-        if (params.token == address(0) || params.resolver == address(0)) revert ZeroAddress();
+        return _createBet(msg.sender, params);
+    }
+
+    function createBetFromRouter(address maker, CreateBetParams calldata params)
+        external
+        override
+        nonReentrant
+        returns (uint256 betId)
+    {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        return _createBet(maker, params);
+    }
+
+    function acceptBet(uint256 betId) external override nonReentrant {
+        _acceptBet(msg.sender, betId);
+    }
+
+    function acceptBetFromRouter(address taker, uint256 betId) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _acceptBet(taker, betId);
+    }
+
+    function _createBet(address maker, CreateBetParams calldata params) private returns (uint256 betId) {
+        if (maker == address(0) || params.token == address(0) || params.resolver == address(0)) revert ZeroAddress();
         if (!isSupportedToken(params.token)) revert UnsupportedToken();
         if (params.makerStake == 0 || params.takerStake == 0) revert ZeroAmount();
         if (
@@ -67,7 +92,7 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
 
         betId = nextBetId++;
         BetTypes.Bet storage bet = _bets[betId];
-        bet.maker = msg.sender;
+        bet.maker = maker;
         bet.taker = params.taker;
         bet.token = params.token;
         bet.resolver = params.resolver;
@@ -82,7 +107,7 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
 
         emit BetCreated(
             betId,
-            msg.sender,
+            maker,
             params.taker,
             params.token,
             params.makerStake,
@@ -95,29 +120,39 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
         );
     }
 
-    function acceptBet(uint256 betId) external override nonReentrant {
+    function _acceptBet(address taker, uint256 betId) private {
+        if (taker == address(0)) revert ZeroAddress();
         BetTypes.Bet storage bet = _bets[betId];
         if (bet.status != BetTypes.BetStatus.OPEN) revert InvalidStatus(BetTypes.BetStatus.OPEN, bet.status);
-        if (msg.sender == bet.maker) revert SelfBetForbidden();
-        if (bet.taker != address(0) && msg.sender != bet.taker) revert UnauthorizedCaller();
+        if (taker == bet.maker) revert SelfBetForbidden();
+        if (bet.taker != address(0) && taker != bet.taker) revert UnauthorizedCaller();
         if (block.timestamp > bet.acceptDeadline) revert AcceptDeadlinePassed();
 
         _pullExactTokens(bet.token, msg.sender, bet.takerStake);
 
         // Casting to uint64 is safe: the timeline requires block.timestamp <= acceptDeadline (uint64).
         uint64 lockedAt = uint64(block.timestamp);
-        bet.taker = msg.sender;
+        bet.taker = taker;
         bet.lockedAt = lockedAt;
         bet.status = BetTypes.BetStatus.LOCKED;
 
-        emit BetAccepted(betId, msg.sender, lockedAt);
+        emit BetAccepted(betId, taker, lockedAt);
     }
 
     function cancelBet(uint256 betId, address recipient) external override nonReentrant {
+        _cancelBet(msg.sender, betId, recipient);
+    }
+
+    function cancelBetFromRouter(address maker, uint256 betId, address recipient) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _cancelBet(maker, betId, recipient);
+    }
+
+    function _cancelBet(address maker, uint256 betId, address recipient) private {
+        if (maker == address(0) || recipient == address(0)) revert ZeroAddress();
         BetTypes.Bet storage bet = _bets[betId];
         if (bet.status != BetTypes.BetStatus.OPEN) revert InvalidStatus(BetTypes.BetStatus.OPEN, bet.status);
-        if (msg.sender != bet.maker) revert UnauthorizedCaller();
-        if (recipient == address(0)) revert ZeroAddress();
+        if (maker != bet.maker) revert UnauthorizedCaller();
 
         bet.status = BetTypes.BetStatus.CANCELLED;
         IERC20(bet.token).safeTransfer(recipient, bet.makerStake);
@@ -181,20 +216,29 @@ contract OpenBetCore is IOpenBetCore, EIP712, ReentrancyGuard {
     }
 
     function claim(uint256 betId, address recipient) external override nonReentrant {
+        _claim(msg.sender, betId, recipient);
+    }
+
+    function claimFromRouter(address account, uint256 betId, address recipient) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _claim(account, betId, recipient);
+    }
+
+    function _claim(address account, uint256 betId, address recipient) private {
+        if (account == address(0) || recipient == address(0)) revert ZeroAddress();
         BetTypes.Bet storage bet = _bets[betId];
         if (bet.status != BetTypes.BetStatus.RESOLVED) {
             revert InvalidStatus(BetTypes.BetStatus.RESOLVED, bet.status);
         }
-        if (recipient == address(0)) revert ZeroAddress();
-        if (claimed[betId][msg.sender]) revert AlreadyClaimed();
+        if (claimed[betId][account]) revert AlreadyClaimed();
 
-        uint256 payout = _computePayout(bet, msg.sender);
+        uint256 payout = _computePayout(bet, account);
         if (payout == 0) revert NothingToClaim();
 
-        claimed[betId][msg.sender] = true;
+        claimed[betId][account] = true;
         IERC20(bet.token).safeTransfer(recipient, payout);
 
-        emit BetClaimed(betId, msg.sender, recipient, payout);
+        emit BetClaimed(betId, account, recipient, payout);
     }
 
     // -------------------------------------------------------------------------

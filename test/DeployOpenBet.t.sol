@@ -8,6 +8,9 @@ import {IOpenBetCore} from "../src/interfaces/IOpenBetCore.sol";
 import {IOpenBetPool} from "../src/interfaces/IOpenBetPool.sol";
 import {OpenBetCore} from "../src/OpenBetCore.sol";
 import {OpenBetPool} from "../src/OpenBetPool.sol";
+import {OpenBetOrder} from "../src/OpenBetOrder.sol";
+import {OpenBetNativeRouter} from "../src/OpenBetNativeRouter.sol";
+import {IOpenBetOrder} from "../src/interfaces/IOpenBetOrder.sol";
 import {SocialMultisigResolver} from "../src/resolvers/SocialMultisigResolver.sol";
 import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
 import {OptimisticBondResolver} from "../src/resolvers/OptimisticBondResolver.sol";
@@ -344,19 +347,37 @@ contract DeployOpenBetTest is Test {
 
         assertTrue(res.core != address(0));
         assertTrue(res.pool != address(0));
+        assertTrue(res.order != address(0));
+        assertTrue(res.nativeRouter != address(0));
         assertTrue(res.socialMultisigResolver != address(0));
         assertTrue(res.chainlinkPriceResolver != address(0));
         assertTrue(res.optimisticBondResolver != address(0));
 
         assertGt(res.core.code.length, 0);
         assertGt(res.pool.code.length, 0);
+        assertGt(res.order.code.length, 0);
+        assertGt(res.nativeRouter.code.length, 0);
         assertGt(res.socialMultisigResolver.code.length, 0);
         assertGt(res.chainlinkPriceResolver.code.length, 0);
         assertGt(res.optimisticBondResolver.code.length, 0);
 
         assertEq(OpenBetCore(res.core).nextBetId(), 1);
         assertEq(OpenBetPool(res.pool).nextPoolId(), 1);
+        assertEq(OpenBetOrder(res.order).nextOrderId(), 1);
         assertTrue(SocialMultisigResolver(res.socialMultisigResolver).DOMAIN_SEPARATOR() != bytes32(0));
+
+        // Bidirectional immutable router bindings.
+        OpenBetNativeRouter nativeRouter = OpenBetNativeRouter(payable(res.nativeRouter));
+        assertEq(nativeRouter.WETH(), res.weth);
+        assertEq(nativeRouter.CORE(), res.core);
+        assertEq(nativeRouter.POOL(), res.pool);
+        assertEq(nativeRouter.ORDER(), res.order);
+        assertEq(nativeRouter.OPTIMISTIC_RESOLVER(), res.optimisticBondResolver);
+        assertEq(OpenBetCore(res.core).TRUSTED_ROUTER(), res.nativeRouter);
+        assertEq(OpenBetPool(res.pool).TRUSTED_ROUTER(), res.nativeRouter);
+        assertEq(OpenBetOrder(res.order).TRUSTED_ROUTER(), res.nativeRouter);
+        assertEq(OptimisticBondResolver(res.optimisticBondResolver).TRUSTED_ROUTER(), res.nativeRouter);
+        assertEq(OptimisticBondResolver(res.optimisticBondResolver).MARKET_KIND_ORDER(), 3);
 
         OptimisticBondResolver optimisticResolver = OptimisticBondResolver(res.optimisticBondResolver);
         bytes32 expectedOptimisticDomain = keccak256(
@@ -422,6 +443,49 @@ contract DeployOpenBetTest is Test {
 
         _exerciseBetFlow(res, usdc, resolverData, nowTs);
         _exercisePoolFlow(res, usdc, resolverData, nowTs);
+        _exerciseOrderFlow(res, usdc, resolverData, nowTs);
+    }
+
+    function _exerciseOrderFlow(
+        DeployOpenBet.DeploymentResult memory res,
+        LocalDevERC20 usdc,
+        bytes memory resolverData,
+        uint64 nowTs
+    ) internal {
+        address filler = makeAddr("orderFiller");
+        usdc.mint(filler, 1_000_000e6);
+        usdc.approve(res.order, type(uint256).max);
+
+        IOpenBetOrder orderContract = IOpenBetOrder(res.order);
+        uint256 orderId = orderContract.createOrder(
+            IOpenBetOrder.CreateOrderParams({
+                token: address(usdc),
+                resolver: res.socialMultisigResolver,
+                gateSigner: address(0),
+                totalMakerStake: 100e6,
+                totalTakerStake: 40e6,
+                minFillAmount: 0,
+                maxFillPerUser: 0,
+                fillCloseTime: nowTs + 1 hours,
+                expiry: nowTs + 2 hours,
+                resolveDeadline: nowTs + 3 hours,
+                termsHash: keccak256("local-dev-order"),
+                resolverData: resolverData
+            })
+        );
+        assertEq(orderId, 1);
+        assertEq(orderContract.getOrder(orderId).maker, address(this));
+        assertEq(usdc.balanceOf(res.order), 100e6);
+
+        vm.prank(filler);
+        usdc.approve(res.order, type(uint256).max);
+        vm.prank(filler);
+        orderContract.fillOrder(orderId, 20e6, 0, "");
+
+        BetTypes.Order memory order = orderContract.getOrder(orderId);
+        assertEq(order.filledTakerStake, 20e6);
+        assertEq(order.matchedMakerStake, 50e6);
+        assertEq(usdc.balanceOf(res.order), 120e6);
     }
 
     function _fundAndApproveLocalDevActors(LocalDevERC20 usdc, address core, address pool) internal {
