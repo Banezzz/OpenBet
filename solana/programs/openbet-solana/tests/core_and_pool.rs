@@ -2495,3 +2495,115 @@ fn account_size_constants_match_serialized_layouts() {
     };
     let _ = AccountMeta::new_readonly(system_program::ID, false);
 }
+
+#[test]
+fn collateral_allowlist_enforces_sol_usdc_usdt_and_rejects_unlisted_mints() {
+    use openbet_solana::token_utils::{
+        USDC_DEVNET_MINT, USDC_MAINNET_MINT, USDT_DEVNET_MINT, USDT_MAINNET_MINT, WSOL_MINT,
+    };
+
+    let mut env = Env::new();
+    let maker = TestKey::new(21);
+    let creator = TestKey::new(22);
+    let witness = TestKey::new(23);
+    let auth = Pubkey::new_from_array([0xAB; 32]);
+
+    #[cfg(not(feature = "devnet-mints"))]
+    let (allowed_usdc, allowed_usdt, disallowed_other) =
+        (USDC_MAINNET_MINT, USDT_MAINNET_MINT, USDC_DEVNET_MINT);
+    #[cfg(feature = "devnet-mints")]
+    let (allowed_usdc, allowed_usdt, disallowed_other) = (
+        USDC_DEVNET_MINT,
+        USDT_DEVNET_MINT,
+        Pubkey::new_from_array([0xDD; 32]),
+    );
+    let _ = (USDC_MAINNET_MINT, USDT_DEVNET_MINT, USDT_MAINNET_MINT);
+
+    env.svm.add_mint(WSOL_MINT, 9, auth);
+    env.svm.add_mint(allowed_usdt, 6, auth);
+    env.svm.add_mint(disallowed_other, 6, auth);
+    let random_unlisted = Pubkey::new_from_array([0xEE; 32]);
+    env.svm.add_mint(random_unlisted, 6, auth);
+
+    let resolver = inline_config(vec![witness.pubkey()], 1, true, false);
+    let now = env.svm.unix_timestamp;
+    let bet_params = BetParams {
+        bet_seed: 1,
+        designated_taker: Pubkey::default(),
+        maker_stake: 1_000,
+        taker_stake: 1_000,
+        accept_deadline: now + 100,
+        expiry: now + 200,
+        resolve_deadline: now + 300,
+        terms_hash: [0x11; 32],
+        resolver: resolver.clone(),
+    };
+    let pool_params = PoolParams {
+        pool_seed: 1,
+        gate_signer: Pubkey::default(),
+        betting_close_time: now + 100,
+        expiry: now + 200,
+        resolve_deadline: now + 300,
+        num_outcomes: 2,
+        max_stake_per_user: 0,
+        terms_hash: [0x22; 32],
+        resolver,
+    };
+
+    // Unlisted random Classic SPL mint is rejected on both CreateBet and CreatePool.
+    for (idx, bad_mint) in [random_unlisted, disallowed_other].into_iter().enumerate() {
+        let bad_ata = env.fresh_key();
+        env.svm
+            .add_token_account(bad_ata, bad_mint, maker.pubkey(), 10_000);
+        let mut p = bet_params.clone();
+        p.bet_seed = 900 + idx as u64;
+        let b_pdas = bet_pdas(&maker.pubkey(), p.bet_seed);
+        assert_eq!(
+            env.svm.execute(
+                &create_bet_ix(bad_mint, maker.pubkey(), &b_pdas, bad_ata, &p, None),
+                &[&maker],
+            ),
+            Err(err_code(OpenBetSolanaError::UnsupportedMint))
+        );
+
+        let mut pp = pool_params.clone();
+        pp.pool_seed = 900 + idx as u64;
+        let p_pdas = pool_pdas(&creator.pubkey(), pp.pool_seed);
+        assert_eq!(
+            env.svm.execute(
+                &create_pool_ix(bad_mint, creator.pubkey(), &p_pdas, &pp, None),
+                &[&creator],
+            ),
+            Err(err_code(OpenBetSolanaError::UnsupportedMint))
+        );
+    }
+
+    // All three supported collateral mints (SOL/wSOL, USDC, USDT) succeed.
+    for (idx, good_mint) in [WSOL_MINT, allowed_usdc, allowed_usdt]
+        .into_iter()
+        .enumerate()
+    {
+        let good_ata = env.fresh_key();
+        env.svm
+            .add_token_account(good_ata, good_mint, maker.pubkey(), 10_000);
+        let mut p = bet_params.clone();
+        p.bet_seed = 100 + idx as u64;
+        let b_pdas = bet_pdas(&maker.pubkey(), p.bet_seed);
+        env.svm
+            .execute(
+                &create_bet_ix(good_mint, maker.pubkey(), &b_pdas, good_ata, &p, None),
+                &[&maker],
+            )
+            .expect("supported mint accepted for CreateBet");
+
+        let mut pp = pool_params.clone();
+        pp.pool_seed = 100 + idx as u64;
+        let p_pdas = pool_pdas(&creator.pubkey(), pp.pool_seed);
+        env.svm
+            .execute(
+                &create_pool_ix(good_mint, creator.pubkey(), &p_pdas, &pp, None),
+                &[&creator],
+            )
+            .expect("supported mint accepted for CreatePool");
+    }
+}

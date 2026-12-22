@@ -115,7 +115,7 @@ describe("i18n dictionaries", () => {
   });
 
   it("localizes every OpenBetSolanaError variant across all five languages", () => {
-    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(39);
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(47);
     for (const [locale, dict] of ALL_DICTIONARIES) {
       for (const name of OPENBET_SOLANA_ERROR_NAMES) {
         const message = dict.errors.solana[name];

@@ -22,7 +22,9 @@ contract OpenBetPoolTest is Test {
         keccak256("PoolInvite(uint256 poolId,address bettor,uint256 deadline)");
 
     OpenBetPool internal pool;
+    MockERC20 internal wethToken;
     MockERC20 internal token;
+    MockERC20 internal usdtToken;
     MockResolver internal resolver;
 
     address internal creator;
@@ -45,8 +47,10 @@ contract OpenBetPoolTest is Test {
     }
 
     function setUp() public {
-        pool = new OpenBetPool();
+        wethToken = new MockERC20("Mock WETH", "WETH");
         token = new MockERC20("Mock Token", "MOCK");
+        usdtToken = new MockERC20("Mock USDT", "USDT");
+        pool = new OpenBetPool(address(wethToken), address(token), address(usdtToken));
         resolver = new MockResolver();
 
         creator = makeAddr("creator");
@@ -902,23 +906,25 @@ contract OpenBetPoolTest is Test {
 
     function test_PlaceBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 100);
+        OpenBetPool feePool = new OpenBetPool(address(wethToken), address(token), address(feeToken));
         IOpenBetPool.CreatePoolParams memory params = _defaultParams();
         params.token = address(feeToken);
-        uint256 poolId = _createPool(params);
+        vm.prank(creator);
+        uint256 poolId = feePool.createPool(params);
 
         feeToken.mint(alice, 100e18);
         vm.prank(alice);
-        feeToken.approve(address(pool), type(uint256).max);
+        feeToken.approve(address(feePool), type(uint256).max);
 
         vm.prank(alice);
         vm.expectRevert(IOpenBetPool.UnsupportedTokenTransfer.selector);
-        pool.placeBet(poolId, 1, 100e18, 0, "");
+        feePool.placeBet(poolId, 1, 100e18, 0, "");
 
-        assertEq(pool.getPool(poolId).totalPool, 0);
-        assertEq(pool.getPool(poolId).activeOutcomesCount, 0);
-        assertEq(pool.userTotalStake(poolId, alice), 0);
+        assertEq(feePool.getPool(poolId).totalPool, 0);
+        assertEq(feePool.getPool(poolId).activeOutcomesCount, 0);
+        assertEq(feePool.userTotalStake(poolId, alice), 0);
         assertEq(feeToken.balanceOf(alice), 100e18);
-        assertEq(feeToken.balanceOf(address(pool)), 0);
+        assertEq(feeToken.balanceOf(address(feePool)), 0);
     }
 
     function test_Claim_RoundingDustLeavesLastWinnerSolvent() public {
@@ -1171,6 +1177,39 @@ contract OpenBetPoolTest is Test {
         }
 
         assertEq(pool.getPool(poolId).totalPool, totalPool);
+    }
+
+    function test_CollateralAllowlist_EnforcesEthUsdcUsdtAndRejectsUnlistedTokens() public {
+        vm.expectRevert(IOpenBetPool.ZeroAddress.selector);
+        new OpenBetPool(address(0), address(0), address(0));
+
+        assertEq(pool.WETH(), address(wethToken));
+        assertEq(pool.USDC(), address(token));
+        assertEq(pool.USDT(), address(usdtToken));
+        assertTrue(pool.isSupportedToken(address(wethToken)));
+        assertTrue(pool.isSupportedToken(address(token)));
+        assertTrue(pool.isSupportedToken(address(usdtToken)));
+        assertFalse(pool.isSupportedToken(address(0)));
+
+        OpenBetPool partialPool = new OpenBetPool(address(wethToken), address(token), address(0));
+        assertFalse(partialPool.isSupportedToken(address(0)));
+
+        MockERC20 unlisted = new MockERC20("Unlisted", "UNL");
+        IOpenBetPool.CreatePoolParams memory unlistedParams = _defaultParams();
+        unlistedParams.token = address(unlisted);
+        vm.prank(creator);
+        vm.expectRevert(IOpenBetPool.UnsupportedToken.selector);
+        pool.createPool(unlistedParams);
+
+        IOpenBetPool.CreatePoolParams memory wethParams = _defaultParams();
+        wethParams.token = address(wethToken);
+        uint256 wethPoolId = _createPool(wethParams);
+        assertEq(pool.getPool(wethPoolId).token, address(wethToken));
+
+        IOpenBetPool.CreatePoolParams memory usdtParams = _defaultParams();
+        usdtParams.token = address(usdtToken);
+        uint256 usdtPoolId = _createPool(usdtParams);
+        assertEq(pool.getPool(usdtPoolId).token, address(usdtToken));
     }
 }
 

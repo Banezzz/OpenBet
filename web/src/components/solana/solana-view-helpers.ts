@@ -5,17 +5,21 @@ import { useCallback, useEffect, useState } from "react";
 import {
   classifyPythFeed,
   getSolanaRpcUrl,
+  isLegacySolanaProgram,
+  type ResolvedSolanaDeployment,
   type SolanaCluster,
   type SolanaProgramVerification,
 } from "../../config/solana";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import { derivePythOutcomeLabels, sanitizeDisplayText } from "../../lib/links";
 import {
+  bytesToPubkey,
   decodeBase58,
   parseSolanaPubkey,
+  SPL_TOKEN_PROGRAM_ID,
   SYS_PROGRAM_ID,
 } from "../../solana/base58";
-import { bytesToHex, hexToBytes } from "../../solana/bytes";
+import { bytesToHex, hexToBytes, readU64LE } from "../../solana/bytes";
 import {
   formatSolanaPoolInviteMessage,
   verifySolanaOffchainSignature,
@@ -23,8 +27,15 @@ import {
 } from "../../solana/codecs";
 import { deriveAssociatedTokenAddress } from "../../solana/pda";
 import { SolanaRpcClient, type SplTokenAccountBalance } from "../../solana/rpc";
+import {
+  isNativeSolMint,
+  WSOL_DECIMALS,
+  WSOL_MINT,
+} from "../../solana/wsol";
 import { shortenAddress } from "../guards";
 import { useSolana, type SolanaProgramImmutabilityStatus } from "./SolanaProvider";
+
+export { WSOL_DECIMALS, WSOL_MINT } from "../../solana/wsol";
 
 const MAX_UINT64 = (1n << 64n) - 1n;
 
@@ -123,6 +134,20 @@ export function requiresUnverifiedProgramAck(
   verification: SolanaProgramVerification,
 ): boolean {
   return verification === "unverified-program";
+}
+
+/**
+ * Returns true when a market's program id is a finalized legacy v1.0
+ * deployment rather than the active v1.1 program. Legacy programs do not
+ * implement the v1.1 `OptimisticBond` instruction set (tags 20..=26), so UI
+ * desks use this helper to disable those actions gracefully.
+ */
+export function isLegacyMarketProgram(
+  programId: string | null | undefined,
+  resolvedDeployment: ResolvedSolanaDeployment | null | undefined,
+): boolean {
+  if (resolvedDeployment === null || resolvedDeployment === undefined) return false;
+  return isLegacySolanaProgram(programId, resolvedDeployment);
 }
 
 /**
@@ -259,6 +284,9 @@ export function buildSolanaOutcomeLabels(params: {
       : 0;
   const fallbackLabel = (index: number): string =>
     formatTemplate(params.dict.pool.outcomeLabel, { index });
+  // OptimisticBond and SocialMultisig markets share creator-supplied terms
+  // labels (verified against the committed termsHash); only PythPrice derives
+  // labels from on-chain oracle config to prevent direction spoofing.
   const isPyth = params.resolver.kind === "PythPrice";
 
   const labels = Array.from({ length: count }, (_, index) => {
@@ -585,6 +613,9 @@ export function useSplMintState(
     void (async () => {
       try {
         if (owner !== null) {
+          if (typeof clusterRpc?.getSplMintAndBalance !== "function") {
+            throw new Error("Solana RPC getSplMintAndBalance is unavailable");
+          }
           const result = await clusterRpc.getSplMintAndBalance(mint, owner);
           if (cancelled) return;
           let derivedAta: string | null = null;
@@ -608,7 +639,13 @@ export function useSplMintState(
           }
           setState({
             mint: result.mint,
-            decimals: result.decimals,
+            decimals:
+              typeof result.decimals === "number" &&
+              Number.isInteger(result.decimals)
+                ? result.decimals
+                : isNativeSolMint(mint)
+                  ? WSOL_DECIMALS
+                  : result.decimals,
             totalAmount: result.totalAmount,
             primaryTokenAccount:
               derivedEntry?.tokenAccount ??
@@ -620,11 +657,19 @@ export function useSplMintState(
             error: null,
           });
         } else {
+          if (typeof clusterRpc?.getSplMint !== "function") {
+            throw new Error("Solana RPC getSplMint is unavailable");
+          }
           const info = await clusterRpc.getSplMint(mint);
           if (cancelled) return;
           setState({
             mint: info.mint,
-            decimals: info.decimals,
+            decimals:
+              typeof info.decimals === "number" && Number.isInteger(info.decimals)
+                ? info.decimals
+                : isNativeSolMint(mint)
+                  ? WSOL_DECIMALS
+                  : info.decimals,
             totalAmount: null,
             primaryTokenAccount: null,
             accounts: EMPTY_ACCOUNTS,
@@ -634,6 +679,20 @@ export function useSplMintState(
         }
       } catch (error) {
         if (cancelled) return;
+        // wSOL is a real 9-decimal Classic SPL Token mint on every cluster;
+        // localnet and rate-limited public RPCs may fail to serve its metadata.
+        if (isNativeSolMint(mint)) {
+          setState({
+            mint: WSOL_MINT,
+            decimals: WSOL_DECIMALS,
+            totalAmount: null,
+            primaryTokenAccount: null,
+            accounts: EMPTY_ACCOUNTS,
+            isLoading: false,
+            error: null,
+          });
+          return;
+        }
         setState({
           ...EMPTY_SPL_MINT_STATE,
           error: error instanceof Error ? error.message : String(error),
@@ -646,10 +705,11 @@ export function useSplMintState(
     };
   }, [mintInput, ownerPubkey, activeCluster, cluster, refreshKey]);
 
+  const wsolMint = parsedMint !== null && isNativeSolMint(parsedMint);
   return {
     parsedMint,
-    mint: state.mint,
-    decimals: state.decimals,
+    mint: state.mint ?? (wsolMint ? WSOL_MINT : null),
+    decimals: state.decimals ?? (wsolMint ? WSOL_DECIMALS : null),
     totalAmount: state.totalAmount,
     primaryTokenAccount: state.primaryTokenAccount,
     accounts: state.accounts,
@@ -657,4 +717,178 @@ export function useSplMintState(
     error: state.error,
     refresh,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Native SOL (wSOL) balance helpers                                          */
+/* -------------------------------------------------------------------------- */
+
+export interface WsolFundingContext {
+  readonly owner: string;
+  readonly ata: string;
+  readonly nativeLamportsBalance: bigint;
+  readonly existingAtaBalance: bigint;
+  readonly ataExists: boolean;
+}
+
+function decodeTokenAccountAmount(info: {
+  readonly owner: string;
+  readonly data: Uint8Array;
+}): bigint | null {
+  if (info.owner !== SPL_TOKEN_PROGRAM_ID || info.data.length < 72) return null;
+  try {
+    const mint = bytesToPubkey(info.data.subarray(0, 32));
+    const owner = bytesToPubkey(info.data.subarray(32, 64));
+    if (mint !== WSOL_MINT) return null;
+    if (parseSolanaPubkey(owner) === null) return null;
+    return readU64LE(info.data, 64);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Imperatively reads the connected owner's native SOL lamport balance and
+ * existing wSOL ATA balance so callers can build an atomic wrap prefix via
+ * `planWsolFundingInstructions`. Returns `null` when the owner is malformed or
+ * the native balance cannot be read.
+ */
+export async function readWsolFundingContext(
+  rpc:
+    | Partial<
+        Pick<
+          SolanaRpcClient,
+          "getBalance" | "getAccountInfo" | "getSplMintAndBalance"
+        >
+      >
+    | null
+    | undefined,
+  ownerPubkey: string,
+  options: { existingAccounts?: readonly SplTokenAccountBalance[] } = {},
+): Promise<WsolFundingContext | null> {
+  const owner = parseSolanaPubkey(ownerPubkey);
+  if (owner === null) return null;
+  let ata: string;
+  try {
+    ata = deriveAssociatedTokenAddress(owner, WSOL_MINT);
+  } catch {
+    return null;
+  }
+
+  let accounts: readonly SplTokenAccountBalance[] = options.existingAccounts ?? [];
+  if (
+    accounts.length === 0 &&
+    typeof rpc?.getSplMintAndBalance === "function"
+  ) {
+    try {
+      const result = await rpc.getSplMintAndBalance(WSOL_MINT, owner);
+      accounts = Array.isArray(result?.accounts) ? result.accounts : [];
+    } catch {
+      // Fall back to a direct ATA read below.
+    }
+  }
+
+  const knownEntry = accounts.find((entry) => entry.tokenAccount === ata);
+  let existingAtaBalance = knownEntry?.amount ?? 0n;
+  let ataExists = knownEntry !== undefined;
+
+  if (!ataExists && typeof rpc?.getAccountInfo === "function") {
+    try {
+      const info = await rpc.getAccountInfo(ata);
+      if (info !== null && info !== undefined) {
+        ataExists = true;
+        if (existingAtaBalance === 0n) {
+          const decoded = decodeTokenAccountAmount(info);
+          if (decoded !== null) existingAtaBalance = decoded;
+        }
+      }
+    } catch {
+      // Treat an unreadable ATA as nonexistent; the plan still includes rent.
+    }
+  }
+
+  if (typeof rpc?.getBalance !== "function") return null;
+  let nativeLamportsBalance: bigint;
+  try {
+    nativeLamportsBalance = await rpc.getBalance(owner);
+  } catch {
+    return null;
+  }
+
+  return {
+    owner,
+    ata,
+    nativeLamportsBalance,
+    existingAtaBalance,
+    ataExists,
+  };
+}
+
+export interface SolanaNativeSolBalanceState {
+  readonly balance: bigint | null;
+  readonly isLoading: boolean;
+  readonly error: string | null;
+  readonly refresh: () => void;
+}
+
+/**
+ * Reads the owner's native SOL lamport balance without mutating SPL state.
+ * Callers that render this hook alongside positional useState mocks must call
+ * it after any existing positional state hooks.
+ */
+export function useNativeSolBalance(
+  ownerPubkey: string | null,
+  targetCluster?: SolanaCluster,
+): SolanaNativeSolBalanceState {
+  const solana = useSolana();
+  const { rpc, activeCluster } = solana;
+  const cluster = targetCluster ?? activeCluster;
+  const clusterRpc =
+    typeof solana.getRpcForCluster === "function"
+      ? solana.getRpcForCluster(cluster)
+      : cluster === activeCluster
+        ? rpc
+        : new SolanaRpcClient({ url: getSolanaRpcUrl(cluster) });
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [state, setState] = useState<{
+    balance: bigint | null;
+    isLoading: boolean;
+    error: string | null;
+  }>({ balance: null, isLoading: false, error: null });
+  const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const owner =
+      typeof ownerPubkey === "string" ? parseSolanaPubkey(ownerPubkey) : null;
+    if (owner === null) {
+      setState({ balance: null, isLoading: false, error: null });
+      return () => {
+        cancelled = true;
+      };
+    }
+    setState({ balance: null, isLoading: true, error: null });
+    void (async () => {
+      try {
+        if (typeof clusterRpc?.getBalance !== "function") {
+          throw new Error("Solana RPC getBalance is unavailable");
+        }
+        const balance = await clusterRpc.getBalance(owner);
+        if (cancelled) return;
+        setState({ balance, isLoading: false, error: null });
+      } catch (error) {
+        if (cancelled) return;
+        setState({
+          balance: null,
+          isLoading: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ownerPubkey, activeCluster, cluster, refreshKey]);
+
+  return { balance: state.balance, isLoading: state.isLoading, error: state.error, refresh };
 }

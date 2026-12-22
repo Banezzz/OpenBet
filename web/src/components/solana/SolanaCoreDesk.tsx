@@ -8,22 +8,34 @@ import {
   resolveSolanaDeployment,
   verifySolanaProgram,
 } from "../../config/solana";
+import { getSupportedSolanaMints, isSupportedSolanaMint } from "../../config/tokens";
 import { formatTemplate } from "../../i18n";
 import {
   buildSolanaMarketQuery,
+  encodeCanonicalTermsBytes,
   encodeTermsPayload,
   solanaMarketStorageKey,
 } from "../../lib/links";
 import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
 import {
+  cacheVerifiedTermsPayload,
+  computeIpfsRawCidV1,
+  publishTermsToCompanion,
+} from "../../lib/terms-store";
+import {
   SYS_PROGRAM_ID,
+  WSOL_DECIMALS,
+  WSOL_MINT,
   buildCreateBetInstruction,
   decodeSolanaOpenBetError,
   deriveAssociatedTokenAddress,
   deriveBetAuthPda,
   deriveBetPda,
   deriveBetVaultPda,
+  isNativeSolMint,
   parseSolanaPubkey,
+  planWsolFundingInstructions,
+  type SolanaInstruction,
 } from "../../solana/index";
 import {
   parseDateTimeLocalToTimestamp,
@@ -31,6 +43,7 @@ import {
   validateMarketTimeline,
 } from "../guards";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   buildShareUrl,
   Card,
@@ -55,6 +68,8 @@ import {
 import { useSolana } from "./SolanaProvider";
 import {
   canWriteAgainstSolanaMarket,
+  isLegacyMarketProgram,
+  readWsolFundingContext,
   selectSplFundingTokenAccount,
   useSplMintState,
 } from "./solana-view-helpers";
@@ -105,12 +120,14 @@ export function SolanaCoreDesk() {
   const navigateQuery = useNavigateQuery();
   const {
     activeCluster,
+    rpc,
     resolvedSolanaDeployment,
     solanaClockNow,
     solanaWallet,
     programImmutability,
     submitInstructions,
   } = useSolana();
+  const { companionUrl } = useRuntimeEndpoints();
 
   const clockNow = solanaClockNow ?? null;
   const marketDeployment =
@@ -142,6 +159,11 @@ export function SolanaCoreDesk() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedCoreBet | null>(null);
+  const [useNativeSol, setUseNativeSol] = useState(true);
+  const [publishingTerms, setPublishingTerms] = useState(false);
+  const [termsPublishNotice, setTermsPublishNotice] = useState<string | null>(
+    null,
+  );
   const deadlinesInitialized = useRef(false);
 
   const mintState = useSplMintState(mintInput, solanaPublicKey);
@@ -172,6 +194,10 @@ export function SolanaCoreDesk() {
   }, [resolverState.feedId]);
 
   const parsedMint = mintState.parsedMint ?? parseSolanaPubkey(mintInput);
+  const supportedMints = getSupportedSolanaMints(activeCluster);
+  const mintSupported = parsedMint ? isSupportedSolanaMint(activeCluster, parsedMint) : true;
+  const nativeSolSelected = isNativeSolMint(parsedMint);
+  const useNativeSolForFunding = nativeSolSelected && useNativeSol;
   const liveDecimals =
     !mintState.isLoading &&
     typeof mintState.decimals === "number" &&
@@ -236,6 +262,7 @@ export function SolanaCoreDesk() {
       ? selectSplFundingTokenAccount(mintState.accounts, derivedMakerAta, makerStake)
       : null;
   const makerFundingInsufficient =
+    !useNativeSolForFunding &&
     liveDecimals !== null &&
     makerStake !== null &&
     makerStake > 0n &&
@@ -282,8 +309,9 @@ export function SolanaCoreDesk() {
         numOutcomes: 2,
         expiry: expiryTs,
         resolveDeadline: resolveDeadlineTs,
+        mintDecimals: liveDecimals,
       }),
-    [resolverState, expiryTs, resolveDeadlineTs],
+    [resolverState, expiryTs, resolveDeadlineTs, liveDecimals],
   );
   const resolverResolution = computedResolverResolution;
   const pythResolverConfig =
@@ -299,6 +327,10 @@ export function SolanaCoreDesk() {
     programId,
     marketDeployment,
   );
+  const legacyProgram =
+    isLegacyMarketProgram(programId, marketDeployment) ||
+    (programId !== null &&
+      (marketDeployment.legacyProgramIds ?? []).includes(programId));
   const writeAllowed = canWriteAgainstSolanaMarket({
     cluster: activeCluster,
     programVerification,
@@ -320,12 +352,16 @@ export function SolanaCoreDesk() {
     const trimmedOutcomes = [outcome1.trim(), outcome2.trim()];
     const hasOutcomes = trimmedOutcomes.some((item) => item.length > 0);
     try {
-      return encodeTermsPayload({
+      const encoded = encodeTermsPayload({
         v: 1,
         title,
         ...(description.trim() ? { description } : {}),
         ...(hasOutcomes ? { outcomes: trimmedOutcomes } : {}),
       });
+      return {
+        ...encoded,
+        cid: computeIpfsRawCidV1(encodeCanonicalTermsBytes(encoded.envelope)),
+      };
     } catch {
       return null;
     }
@@ -363,6 +399,7 @@ export function SolanaCoreDesk() {
     programId &&
       makerPubkey &&
       parsedMint &&
+      mintSupported &&
       !mintState.isLoading &&
       liveDecimals !== null &&
       mintMatchesInput &&
@@ -373,11 +410,14 @@ export function SolanaCoreDesk() {
       makerStakeValid &&
       takerStakeValid &&
       !combinedStakeOverflow &&
-      (mintState.totalAmount === null || makerFundingAccount !== null) &&
+      (useNativeSolForFunding ||
+        mintState.totalAmount === null ||
+        makerFundingAccount !== null) &&
       timeline.valid &&
       termsPayload &&
       resolverResolution.ok &&
       resolverResolution.resolver &&
+      !(resolverResolution.resolver.kind === "OptimisticBond" && legacyProgram) &&
       writeAllowed &&
       !pending,
   );
@@ -401,7 +441,9 @@ export function SolanaCoreDesk() {
       designatedTakerAddress === null ||
       makerStake === null ||
       takerStake === null ||
-      (mintState.totalAmount !== null && makerFundingAccount === null) ||
+      (!useNativeSolForFunding &&
+        mintState.totalAmount !== null &&
+        makerFundingAccount === null) ||
       acceptDeadlineTs === null ||
       expiryTs === null ||
       resolveDeadlineTs === null ||
@@ -414,11 +456,45 @@ export function SolanaCoreDesk() {
 
     setPending(true);
     try {
-      const makerTokenAccount =
-        mintState.totalAmount !== null
-          ? makerFundingAccount
-          : makerFundingAccount ?? derivedMakerAta;
-      if (makerTokenAccount === null) return;
+      let makerTokenAccount: string | null = null;
+      let prefixInstructions: SolanaInstruction[] = [];
+      if (useNativeSolForFunding) {
+        const context = await readWsolFundingContext(rpc, makerPubkey, {
+          existingAccounts: mintState.accounts,
+        });
+        if (context === null) {
+          setError(dict.common.rpcError);
+          return;
+        }
+        const plan = planWsolFundingInstructions({
+          owner: makerPubkey,
+          requiredAmount: makerStake,
+          existingAtaBalance: context.existingAtaBalance,
+          nativeLamportsBalance: context.nativeLamportsBalance,
+          ataExists: context.ataExists,
+        });
+        if (!plan.ok) {
+          setError(
+            formatTemplate(dict.errors.ERC20InsufficientBalance, {
+              sender: makerPubkey,
+              balance: formatTokenAmount(
+                context.nativeLamportsBalance,
+                WSOL_DECIMALS,
+              ),
+              needed: formatTokenAmount(plan.neededLamports, WSOL_DECIMALS),
+            }),
+          );
+          return;
+        }
+        makerTokenAccount = plan.ata;
+        prefixInstructions = [...plan.instructions];
+      } else {
+        makerTokenAccount =
+          mintState.totalAmount !== null
+            ? makerFundingAccount
+            : makerFundingAccount ?? derivedMakerAta;
+        if (makerTokenAccount === null) return;
+      }
       const betPda = deriveBetPda(programId, makerPubkey, parsedSeed);
       const vaultAuthPda = deriveBetAuthPda(programId, betPda);
       const vaultPda = deriveBetVaultPda(programId, betPda);
@@ -448,20 +524,29 @@ export function SolanaCoreDesk() {
           resolver: resolverResolution.resolver,
         },
       });
-      await submitInstructions([instruction]);
-      const storageKey = `openbet.terms.${solanaMarketStorageKey({
-        family: "solana",
+      await submitInstructions([...prefixInstructions, instruction]);
+      const storageRef = {
+        family: "solana" as const,
         cluster: activeCluster,
-        kind: "core",
+        kind: "core" as const,
         program: programId,
         market: betPda,
-      })}`;
-      try {
-        if (typeof window !== "undefined") {
-          window.localStorage.setItem(storageKey, termsPayload.payload);
-        }
-      } catch {
-        // Local storage is a best-effort cache; the deep link carries the payload too.
+      };
+      cacheVerifiedTermsPayload(
+        termsPayload.payload,
+        termsPayload.termsHash,
+        solanaMarketStorageKey(storageRef),
+      );
+      if (companionUrl) {
+        void publishTermsToCompanion({
+          companionUrl,
+          payload: termsPayload.payload,
+          termsHash: termsPayload.termsHash,
+        })
+          .then((ok) => {
+            if (ok) setTermsPublishNotice(dict.solana.tx.success);
+          })
+          .catch(() => {});
       }
       const query = buildSolanaMarketQuery({
         cluster: activeCluster,
@@ -469,6 +554,7 @@ export function SolanaCoreDesk() {
         program: programId,
         market: betPda,
         payload: termsPayload.payload,
+        cid: termsPayload.cid,
       });
       setCreated({
         betPda,
@@ -482,6 +568,28 @@ export function SolanaCoreDesk() {
       setError(decodeSolanaOpenBetError(err, dict, programId ?? undefined));
     } finally {
       setPending(false);
+    }
+  };
+
+  const handlePublishTerms = async (payload: string, termsHash: string) => {
+    if (!companionUrl) return;
+    setPublishingTerms(true);
+    setTermsPublishNotice(null);
+    try {
+      const ok = await publishTermsToCompanion({
+        companionUrl,
+        payload,
+        termsHash,
+      });
+      setTermsPublishNotice(
+        ok ? dict.solana.tx.success : dict.common.rpcError,
+      );
+    } catch (error) {
+      setTermsPublishNotice(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setPublishingTerms(false);
     }
   };
 
@@ -515,19 +623,53 @@ export function SolanaCoreDesk() {
             label={dict.solana.desks.common.mintLabel}
             hint={dict.solana.desks.common.mintHint}
             error={
-              mintInput.trim() !== "" && parsedMint === null
-                ? dict.solana.tx.invalidPubkey
-                : undefined
+              mintInput.trim() === ""
+                ? undefined
+                : parsedMint === null
+                  ? dict.solana.tx.invalidPubkey
+                  : !mintSupported
+                    ? dict.errors.solana.UnsupportedMint
+                    : undefined
             }
           >
-            <input
-              type="text"
-              value={mintInput}
-              onChange={(event) => setMintInput(event.target.value)}
-              spellCheck={false}
-              autoComplete="off"
-              className={`${INPUT_CLASS} font-mono-tabular`}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={mintInput}
+                onChange={(event) => setMintInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  setMintInput(supportedMints.sol);
+                  setUseNativeSol(true);
+                }}
+                title={supportedMints.sol}
+                aria-label={dict.v11.useNativeSolLabel}
+                className={SMALL_BUTTON_CLASS}
+              >
+                Native SOL (wSOL)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdc)}
+                title={supportedMints.usdc}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDC
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdt)}
+                title={supportedMints.usdt}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDT
+              </button>
+            </div>
           </Field>
 
           {mintState.isLoading ? (
@@ -546,6 +688,17 @@ export function SolanaCoreDesk() {
                 }`}
               </p>
             </div>
+          ) : null}
+          {nativeSolSelected ? (
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={useNativeSol}
+                onChange={(event) => setUseNativeSol(event.target.checked)}
+                className="mt-0.5 accent-[var(--accent)]"
+              />
+              <span>{dict.v11.useNativeSolLabel}</span>
+            </label>
           ) : null}
           {mintState.error ? <InlineAlert tone="plain">{mintState.error}</InlineAlert> : null}
 
@@ -730,6 +883,31 @@ export function SolanaCoreDesk() {
                 {dict.solana.desks.common.termsPayloadLabel}
               </p>
               <p className="break-all font-mono-tabular">{termsPayload.payload}</p>
+              <p className="font-medium uppercase tracking-wide text-[var(--muted)]">
+                {dict.v11.cidLabel}
+              </p>
+              <p className="break-all font-mono-tabular">{termsPayload.cid}</p>
+              {companionUrl ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handlePublishTerms(
+                        termsPayload.payload,
+                        termsPayload.termsHash,
+                      )
+                    }
+                    disabled={publishingTerms}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {publishingTerms ? <Spinner /> : null}
+                    {dict.v11.publishTermsAction}
+                  </button>
+                  {termsPublishNotice ? (
+                    <span className="text-xs">{termsPublishNotice}</span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -742,6 +920,7 @@ export function SolanaCoreDesk() {
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
         writeAllowed={writeAllowed}
+        mintDecimals={liveDecimals}
         onResolutionChange={setResolverResolutionFromForm}
       />
 

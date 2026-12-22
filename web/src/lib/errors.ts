@@ -4,6 +4,7 @@ import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
 import { IERC20ErrorsABI } from "../abi/IERC20Errors";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
@@ -13,6 +14,7 @@ type TargetKind = "core" | "pool";
 const SHARED_ERROR_ABI = [
   ...SocialMultisigResolverABI,
   ...ChainlinkPriceResolverABI,
+  ...OptimisticBondResolverABI,
   ...IERC20ErrorsABI,
 ] as const;
 
@@ -153,6 +155,10 @@ function formatDecodedError(
     case "DuplicateSigner":
     case "StakedWitnessForbidden":
     case "InvalidWitnessSignature":
+    case "NotAnArbiter":
+    case "DuplicateArbiter":
+    case "StakedArbiterForbidden":
+    case "InvalidArbiterSignature":
       return formatTemplate(template, { signer: stringifyArg(args[0]) });
     case "ERC20InsufficientAllowance":
       return formatTemplate(template, {

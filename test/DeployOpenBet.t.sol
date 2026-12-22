@@ -10,9 +10,10 @@ import {OpenBetCore} from "../src/OpenBetCore.sol";
 import {OpenBetPool} from "../src/OpenBetPool.sol";
 import {SocialMultisigResolver} from "../src/resolvers/SocialMultisigResolver.sol";
 import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
+import {OptimisticBondResolver} from "../src/resolvers/OptimisticBondResolver.sol";
 import {DeployOpenBet} from "../script/DeployOpenBet.s.sol";
 import {DeployLocalDev} from "../script/DeployLocalDev.s.sol";
-import {LocalDevAggregatorV3, LocalDevERC20} from "../script/LocalDevMocks.sol";
+import {LocalDevAggregatorV3, LocalDevERC20, LocalDevWETH9} from "../script/LocalDevMocks.sol";
 import {MockSequencerUptimeFeed} from "./mocks/MockSequencerUptimeFeed.sol";
 
 /// @notice Sequencer feed whose `latestRoundData()` always reverts.
@@ -39,6 +40,9 @@ contract DeployOpenBetTest is Test {
     uint256 internal constant LOCAL_ANVIL_CHAIN_ID = 31_337;
     uint256 internal constant UNKNOWN_SCROLL_CHAIN_ID = 534_352;
 
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+
     address internal constant BASE_MAINNET_FEED = 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433;
     address internal constant ARBITRUM_ONE_FEED = 0xFdB631F5EE196F0ed6FAa767959853A9F217697D;
     address internal constant OP_MAINNET_FEED = 0x371EAD81c9102C9BF4874A9075FFFf170F2Ee389;
@@ -53,6 +57,9 @@ contract DeployOpenBetTest is Test {
         vm.setEnv("SEQUENCER_UPTIME_FEED", "");
         vm.setEnv("ALLOW_ZERO_SEQUENCER_FEED", "false");
         vm.setEnv("SKIP_SEQUENCER_PREFLIGHT", "false");
+        vm.setEnv("OPENBET_WETH_TOKEN", "");
+        vm.setEnv("OPENBET_USDC_TOKEN", "");
+        vm.setEnv("OPENBET_USDT_TOKEN", "");
     }
 
     // -------------------------------------------------------------------------
@@ -68,6 +75,7 @@ contract DeployOpenBetTest is Test {
         _checkEmptyStringOverrideSafety();
         _checkExplicitOverrideAndHealthyPreflight();
         _checkPreflightRejectionsAndSkip();
+        _checkSupportedTokenResolution();
         _checkDeployOpenBetRuns();
     }
 
@@ -203,6 +211,44 @@ contract DeployOpenBetTest is Test {
         assertEq(address(ChainlinkPriceResolver(res.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()), eoa);
     }
 
+    function _checkSupportedTokenResolution() internal {
+        _resetEnv();
+
+        DeployOpenBet.SupportedTokens memory baseTokens = deployer.resolveSupportedTokens(BASE_MAINNET_CHAIN_ID);
+        assertEq(baseTokens.weth, 0x4200000000000000000000000000000000000006);
+        assertEq(baseTokens.usdc, 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913);
+        assertEq(baseTokens.usdt, 0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2);
+
+        DeployOpenBet.SupportedTokens memory ethTokens = deployer.resolveSupportedTokens(ETHEREUM_MAINNET_CHAIN_ID);
+        assertEq(ethTokens.weth, 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2);
+        assertEq(ethTokens.usdc, 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48);
+        assertEq(ethTokens.usdt, 0xdAC17F958D2ee523a2206206994597C13D831ec7);
+
+        DeployOpenBet.SupportedTokens memory arbTokens = deployer.resolveSupportedTokens(ARBITRUM_ONE_CHAIN_ID);
+        assertEq(arbTokens.weth, 0x82aF49447D8a07e3bd95BD0d56f35241523fBab1);
+        assertEq(arbTokens.usdc, 0xaf88d065e77c8cC2239327C5EDb3A432268e5831);
+        assertEq(arbTokens.usdt, 0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9);
+
+        DeployOpenBet.SupportedTokens memory opTokens = deployer.resolveSupportedTokens(OP_MAINNET_CHAIN_ID);
+        assertEq(opTokens.weth, 0x4200000000000000000000000000000000000006);
+        assertEq(opTokens.usdc, 0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85);
+        assertEq(opTokens.usdt, 0x94b008aA00579c1307B0EF2c499aD98a8ce58e58);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DeployOpenBet.UnknownChainRequiresExplicitTokenConfig.selector, UNKNOWN_SCROLL_CHAIN_ID
+            )
+        );
+        deployer.resolveSupportedTokens(UNKNOWN_SCROLL_CHAIN_ID);
+
+        address customUsdc = address(0x123456);
+        vm.setEnv("OPENBET_USDC_TOKEN", vm.toString(customUsdc));
+        DeployOpenBet.SupportedTokens memory scrollTokens = deployer.resolveSupportedTokens(UNKNOWN_SCROLL_CHAIN_ID);
+        assertEq(scrollTokens.weth, address(0));
+        assertEq(scrollTokens.usdc, customUsdc);
+        assertEq(scrollTokens.usdt, address(0));
+    }
+
     function _checkDeployOpenBetRuns() internal {
         _resetEnv();
         DeployOpenBet defaultDeployer = new DeployOpenBet();
@@ -228,12 +274,21 @@ contract DeployOpenBetTest is Test {
         _assertDeployed(res, address(0));
 
         LocalDevERC20 usdc = _assertLocalDevMocks(localDev);
+        assertEq(OpenBetCore(res.core).WETH(), localDev.mockWeth9());
+        assertEq(OpenBetCore(res.core).USDC(), localDev.mockUsdc());
+        assertEq(OpenBetCore(res.core).USDT(), localDev.mockUsdt());
+        assertEq(OpenBetPool(res.pool).WETH(), localDev.mockWeth9());
+        assertEq(OpenBetPool(res.pool).USDC(), localDev.mockUsdc());
+        assertEq(OpenBetPool(res.pool).USDT(), localDev.mockUsdt());
+        assertFalse(OpenBetCore(res.core).isSupportedToken(localDev.mockWeth()));
+        assertFalse(OpenBetPool(res.pool).isSupportedToken(localDev.mockWeth()));
         _exerciseDeployedMarkets(res, usdc, LocalDevAggregatorV3(localDev.ethUsdFeed()));
     }
 
     function _assertLocalDevMocks(DeployLocalDev localDev) internal returns (LocalDevERC20 usdc) {
         usdc = LocalDevERC20(localDev.mockUsdc());
         LocalDevERC20 weth = LocalDevERC20(localDev.mockWeth());
+        LocalDevERC20 usdt = LocalDevERC20(localDev.mockUsdt());
         LocalDevAggregatorV3 feed = LocalDevAggregatorV3(localDev.ethUsdFeed());
 
         assertEq(usdc.name(), "Mock USD Coin");
@@ -241,10 +296,17 @@ contract DeployOpenBetTest is Test {
         assertEq(usdc.decimals(), 6);
         assertEq(usdc.balanceOf(address(this)), 100_000e6);
 
+        assertEq(usdt.name(), "Mock Tether USD");
+        assertEq(usdt.symbol(), "mUSDT");
+        assertEq(usdt.decimals(), 6);
+        assertEq(usdt.balanceOf(address(this)), 100_000e6);
+
         assertEq(weth.name(), "Mock Wrapped Ether");
         assertEq(weth.symbol(), "mWETH");
         assertEq(weth.decimals(), 18);
         assertEq(weth.balanceOf(address(this)), 100e18);
+
+        _assertLocalDevWeth9(localDev.mockWeth9());
 
         assertEq(feed.decimals(), 8);
         assertEq(feed.description(), "ETH / USD");
@@ -284,19 +346,65 @@ contract DeployOpenBetTest is Test {
         assertTrue(res.pool != address(0));
         assertTrue(res.socialMultisigResolver != address(0));
         assertTrue(res.chainlinkPriceResolver != address(0));
+        assertTrue(res.optimisticBondResolver != address(0));
 
         assertGt(res.core.code.length, 0);
         assertGt(res.pool.code.length, 0);
         assertGt(res.socialMultisigResolver.code.length, 0);
         assertGt(res.chainlinkPriceResolver.code.length, 0);
+        assertGt(res.optimisticBondResolver.code.length, 0);
 
         assertEq(OpenBetCore(res.core).nextBetId(), 1);
         assertEq(OpenBetPool(res.pool).nextPoolId(), 1);
         assertTrue(SocialMultisigResolver(res.socialMultisigResolver).DOMAIN_SEPARATOR() != bytes32(0));
 
+        OptimisticBondResolver optimisticResolver = OptimisticBondResolver(res.optimisticBondResolver);
+        bytes32 expectedOptimisticDomain = keccak256(
+            abi.encode(
+                EIP712_DOMAIN_TYPEHASH,
+                keccak256(bytes("OpenBetOptimisticBondResolver")),
+                keccak256(bytes("1")),
+                block.chainid,
+                res.optimisticBondResolver
+            )
+        );
+        assertEq(optimisticResolver.DOMAIN_SEPARATOR(), expectedOptimisticDomain);
+        assertEq(optimisticResolver.MIN_CHALLENGE_WINDOW(), 1 hours);
+        assertEq(optimisticResolver.MIN_SETTLEMENT_BUFFER(), 1 hours);
+
         assertEq(
             address(ChainlinkPriceResolver(res.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()), expectedSequencerFeed
         );
+    }
+
+    function _assertLocalDevWeth9(address weth9Addr) internal {
+        assertTrue(weth9Addr != address(0));
+        assertGt(weth9Addr.code.length, 0);
+
+        LocalDevWETH9 weth9 = LocalDevWETH9(payable(weth9Addr));
+        assertEq(weth9.name(), "Wrapped Ether");
+        assertEq(weth9.symbol(), "WETH");
+        assertEq(weth9.decimals(), 18);
+
+        address wethUser = makeAddr("wethUser");
+        vm.deal(wethUser, 10 ether);
+
+        vm.prank(wethUser);
+        weth9.deposit{value: 1 ether}();
+        assertEq(weth9.balanceOf(wethUser), 1 ether);
+        assertEq(address(weth9).balance, 1 ether);
+
+        vm.prank(wethUser);
+        weth9.withdraw(0.4 ether);
+        assertEq(weth9.balanceOf(wethUser), 0.6 ether);
+        assertEq(address(weth9).balance, 0.6 ether);
+        assertEq(wethUser.balance, 9.4 ether);
+
+        vm.prank(wethUser);
+        (bool ok,) = address(weth9).call{value: 0.1 ether}("");
+        assertTrue(ok);
+        assertEq(weth9.balanceOf(wethUser), 0.7 ether);
+        assertEq(address(weth9).balance, 0.7 ether);
     }
 
     function _exerciseDeployedMarkets(

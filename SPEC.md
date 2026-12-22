@@ -13,6 +13,7 @@ OpenBet 是一套无管理员权限、不可升级、零外部协议依赖的熟
 * **编译器与框架**：Solidity `^0.8.24`（开启 `via_ir = false` 优先保证编译速度与审计清晰度），Foundry (`forge`)，OpenZeppelin Contracts `v5.x`。
 * **目标部署网络**：EVM L2（Base / Arbitrum / Optimism 主网及测试网）。
 * **无管理员原则**：核心托管合约严禁引入 `Ownable`、`AccessControl`、暂停开关、手续费抽水或资金紧急提取后门，合约部署即不可变。
+* **白名单抵押代币与币本位记账（Coin-Margined）**：EVM 核心合约（`OpenBetCore`、`OpenBetPool`）在构造器中通过不可变常量（`immutable WETH / USDC / USDT`）严格限定仅支持 **ETH（`WETH9` 1:1 包装）**、**USDC** 与 **USDT** 三类资产（其余任意 ERC-20 调用 `createBet` / `createPool` 立即 revert `UnsupportedToken()`）；所有仓位与结算严格按所选抵押代币的原生数量记账（例如以 `1 ETH` 对赌 `1 ETH` 时，无论到期时 ETH/USD 涨跌如何，奖池恒为 `2 ETH`，不做美元法币重估）。
 * **代币兼容边界**：使用 `SafeERC20`，所有入金操作强制校验 `balanceAfter - balanceBefore == amount`，显式拒绝通缩税（fee-on-transfer）与弹性供应（rebasing）代币。
 * **拉取式提款（Pull Payment）**：严禁在 `resolve`、`triggerTimeoutVoid`、`voidUnmatchedPool` 中向第三方批量推送转账，所有赔付和退款统一由受益人调用 `claim(marketId, recipient)` 拉取，支持指定任意非零 `recipient` 规避稳定币黑名单或钱包损坏风险。
 * **智能合约钱包兼容**：所有离线签名验证统一使用 OpenZeppelin `SignatureChecker.isValidSignatureNow`，原生兼容 EOA、Safe 多签及 Base Smart Wallet（ERC-1271）。
@@ -548,4 +549,91 @@ Coding Agent 完成编码后，必须执行 `forge test -vvv` 并确保以下全
 4. 编写 `SPEC.md` 第 7 节要求的全部 Mock 合约、单元测试、跨合约重放测试以及 Handler 驱动的 Foundry Invariant 测试。
 5. 运行 `forge build --sizes` 检查合约体积（确保每个合约远小于 24KB EIP-170 上限），并运行 `forge test -vvv` 直到所有 Unit、Fuzz（runs=1000）与 Invariant（runs=256, depth=64）测试 100% 通过。
 6. 最后输出一份简明的实现摘要，列出：每个合约的部署字节码大小、测试通过统计，以及是否存在任何与 `SPEC.md` 的偏差或值得人工复审的边界点。
+
+---
+
+## 9. v1.1 扩展：`OptimisticBondResolver`（乐观保证金裁决器）
+
+> 本节仅新增 v1.1 扩展内容，不改变第 1–8 节已定义的 v1.0 核心合约、接口与不变量。
+
+### 9.1 概览与配置（`OptimisticConfig`）
+
+`OptimisticBondResolver` 同时实现 `IResolver` 与 `IOptimisticBondResolver`，为 `OpenBetCore`（`marketKind = 1`）与 `OpenBetPool`（`marketKind = 2`）提供乐观公告 + 挑战 + M-of-N 仲裁的裁决流程。保证金代币固定为市场自身 `token`（`bet.token` / `pool.token`），不接受额外 `bondToken` 参数，从结构上消除恶意 ERC-20 保证金攻击。
+
+`resolverData = abi.encode(OptimisticConfig)`，其中：
+
+| 字段 | 约束 |
+| --- | --- |
+| `bondAmount` | `0 < bondAmount <= type(uint128).max`（`InvalidBondAmount`），保证 `2 * bondAmount` 永不溢出 |
+| `challengeWindow` | `>= MIN_CHALLENGE_WINDOW = 1 hours`（`InvalidChallengeWindow`） |
+| `settlementBuffer` | `>= MIN_SETTLEMENT_BUFFER = 1 hours`（`InvalidSettlementBuffer`） |
+| `expiry / resolveDeadline` | 创建时要求 `expiry + challengeWindow + settlementBuffer <= resolveDeadline`（`InvalidSettlementBuffer`） |
+| `arbiters` | 1..=32 个非零、互不重复地址（`InvalidArbiterList`） |
+| `arbiterThreshold` | `1..=arbiters.length`（`InvalidArbiterThreshold`） |
+| `allowEarlyPropose` | 为 `false` 时 `proposeOutcome` 要求 `block.timestamp >= expiry`（`EarlyProposeNotAllowed`） |
+| `forbidStakedArbiter` | 为 `true` 时仅对实际签名的 `signers[i]` 检查 `IMarketStakeQuery(core).hasStake(marketId, signer)` |
+
+`MIN_CHALLENGE_WINDOW()`、`MIN_SETTLEMENT_BUFFER()`、`MARKET_KIND_CORE()`、`MARKET_KIND_POOL()` 对外公开。
+
+### 9.2 市场读取与 `observationStart` 门控
+
+`proposeOutcome(address core, uint8 marketKind, uint256 marketId, uint8 proposedOutcome)` 必须从权威核心合约读取实时市场状态：
+
+- `core == address(0) || core.code.length == 0` -> `InvalidCoreContract()`；`marketKind` 非 1/2 -> `InvalidMarketKind()`。
+- Core（`marketKind == 1`）：读取 `IOpenBetCore(core).getBet(marketId)`，要求 `bet.resolver == address(this)`（`MarketResolverMismatch`）、`bet.status == LOCKED`（`MarketNotOpenForProposal`，禁止 `OPEN`/`CANCELLED`/`RESOLVED` 公告）、`block.timestamp >= bet.lockedAt`（否则 `ObservationNotStarted`）；`observationStart = bet.lockedAt`，`numOutcomes = 2`。
+- Pool（`marketKind == 2`）：读取 `IOpenBetPool(core).getPool(marketId)`，要求 `pool.resolver == address(this)`、`pool.status == OPEN`（`MarketNotOpenForProposal`）、`block.timestamp >= pool.bettingCloseTime`（`BettingNotClosed`）、`pool.activeOutcomesCount >= 2`（`PoolUnmatched`，禁止单边池锁定保证金）；`observationStart = pool.bettingCloseTime`，`numOutcomes = pool.numOutcomes`。
+- 要求 `proposedOutcome <= numOutcomes`（`InvalidOutcome`）；每个 `(core, marketId)` 仅允许一次公告（`computeProposalKey = keccak256(abi.encode(core, marketId))`），重复公告 `ProposalAlreadyExists`。
+- 提案窗口：`block.timestamp + challengeWindow + settlementBuffer <= resolveDeadline`（否则 `ProposalWindowClosed`）；即使最新合法公告时刻也至少保留 `settlementBuffer >= 1 hours` 的无人挑战结算/仲裁窗口。
+- 入金使用 `SafeERC20` 且要求 `balanceAfter - balanceBefore == bondAmount`，否则 `UnsupportedTokenTransfer`（拒绝 fee-on-transfer / rebasing 代币）；先写存储后转账。
+
+### 9.3 状态机
+
+`ProposalStatus`: `NONE -> PROPOSED -> CHALLENGED -> ARBITRATED`。
+
+| 状态 | 入口 | 前置条件 | 说明 |
+| --- | --- | --- | --- |
+| `NONE` | `proposeOutcome` | 见 9.2 | 记录 `proposer`、`token`、`bondAmount`、`observationStart`、`proposedAt`、`challengeDeadline = proposedAt + challengeWindow`、`resolveDeadline` |
+| `PROPOSED` | `challengeOutcome(core, marketId)` | `block.timestamp <= challengeDeadline`（`ChallengeWindowClosed`）、`msg.sender != proposer`（`SelfChallengeForbidden`）、市场仍未结算（`MarketAlreadySettled`） | 挑战者缴纳同额保证金，状态变为 `CHALLENGED` |
+| `CHALLENGED` | `arbitrateDispute(...)` | `block.timestamp <= resolveDeadline`（`ResolveDeadlinePassed`）、市场仍未结算（`MarketAlreadySettled`）、从核心重读 `resolverData` 与 `numOutcomes`、`rulingOutcome <= numOutcomes`（`InvalidOutcome`） | 验签后写入 `ARBITRATED`、`finalOutcome`、`refundBothBonds` |
+
+`challengeOutcome` 与 `arbitrateDispute` 均拒绝已通过 `OpenBetCore.mutualResolve` 或超时/流局提前结算的市场，防止对已结算市场发起无意义挑战或仲裁。
+
+### 9.4 EIP-712 仲裁签名
+
+- Domain：`EIP712("OpenBetOptimisticBondResolver", "1")`，对外暴露 `DOMAIN_SEPARATOR()`。
+- 类型字符串：`ArbitrateDispute(address core,uint256 marketId,uint8 rulingOutcome,bool refundBothBonds)`，对应 `ARBITRATE_DISPUTE_TYPEHASH` 与 `hashArbitrateDispute(...)`。
+- 验签要求：`signers.length == signatures.length && signers.length >= arbiterThreshold`（`InsufficientSignatures`）；每位 `signers[i]` 必须属于 `cfg.arbiters`（`NotAnArbiter`）且不重复（`DuplicateArbiter`，使用 `seenMask` 位图）；`forbidStakedArbiter` 为真时仅对实际签名者检查质押暴露（`StakedArbiterForbidden`）；使用 `SignatureChecker.isValidSignatureNow` 同时兼容 EOA 与 ERC-1271 智能合约钱包（`InvalidArbiterSignature`）。
+- 签名消息包含 `core` 与 `marketId`，`OpenBetCore #N` 的仲裁签名不可重放到 `OpenBetPool #N`。
+
+### 9.5 裁决读取（`verifyResolution`）
+
+- 解码并校验 `resolverData`；读取 `proposal = _proposals[computeProposalKey(ctx.core, ctx.marketId)]`。
+- 要求 `proposal.status != NONE` 且 `proposal.proposedAt >= ctx.observationStart`（`ProposalNotFinalized`）。
+- `PROPOSED`：必须满足 `block.timestamp > challengeDeadline`（否则 `ChallengeWindowActive`），返回 `proposedOutcome`。
+- `ARBITRATED`：返回 `finalOutcome`（立即可结算）。
+- `CHALLENGED`：尚未仲裁时返回 `ProposalChallengedNotArbitrated`。
+
+### 9.6 保证金提取与守恒规则
+
+`previewClaimableBond(core, marketId, account)` 为只读估算；`claimBond(core, marketId, recipient)` 要求 `recipient != address(0)`（`ZeroAddress`），采用 `nonReentrant` 与严格 CEI（先置位 `proposerClaimed` / `challengerClaimed` 再 `safeTransfer`），重复领取 `AlreadyClaimed`，无权利或未到期 `NothingToClaim`。
+
+| Proposal 状态与条件 | Proposer | Challenger |
+| --- | --- | --- |
+| `PROPOSED` 且未过 `challengeDeadline` 且市场未提前结算 | 0 | 0 |
+| `PROPOSED` 且（`block.timestamp > challengeDeadline` 或市场已提前结算） | `1 * bondAmount` | — |
+| `CHALLENGED` 且未过 `resolveDeadline` 且市场未提前结算 | 0 | 0 |
+| `CHALLENGED` 且（`block.timestamp > resolveDeadline` 或市场已提前结算） | `1 * bondAmount` | `1 * bondAmount` |
+| `ARBITRATED` 且 `refundBothBonds == true` | `1 * bondAmount` | `1 * bondAmount` |
+| `ARBITRATED` 且 `refundBothBonds == false` 且 `finalOutcome == proposedOutcome` | `2 * bondAmount` | 0 |
+| `ARBITRATED` 且 `refundBothBonds == false` 且 `finalOutcome != proposedOutcome` | 0 | `2 * bondAmount` |
+
+- 无论市场通过 `resolve`、`mutualResolve` 还是 `triggerTimeoutVoid` 结束，每个市场的两笔保证金（`2 * bondAmount`）最终均可被 proposer / challenger 全额领回，不产生永久锁死资金。
+- 合约持有的市场代币余额恒等于所有市场未领取保证金负债之和；不同市场共享同一代币时的交错领取不会发生双花。
+- 所有外部写入（`proposeOutcome`、`challengeOutcome`、`arbitrateDispute`、`claimBond`）均受 `ReentrancyGuard` 保护，并发射事件：`OutcomeProposed`、`OutcomeChallenged`、`DisputeArbitrated`、`OptimisticBondClaimed`。
+
+### 9.7 部署与本地开发配套
+
+- `DeployOpenBet.deployWithFeed` 额外部署 `OptimisticBondResolver` 并在 `DeploymentResult.optimisticBondResolver` 返回。
+- `script/LocalDevMocks.sol` 新增 `LocalDevWETH9`（`"Wrapped Ether"` / `"WETH"`，支持 `deposit()`、`withdraw(uint256)` 与 `receive()` 自动包装），`DeployLocalDev` 保持 `usdc`、`mWeth`、`ethUsdFeed` 原有创建顺序并新增部署 `LocalDevWETH9`（`mockWeth9`）。
+- 测试覆盖见 `test/OptimisticBondResolver.t.sol`、`test/invariants/OptimisticBondInvariant.t.sol` 与更新后的 `test/DeployOpenBet.t.sol`。
 ```

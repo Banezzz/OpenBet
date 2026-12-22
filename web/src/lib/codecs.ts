@@ -15,9 +15,12 @@ import { formatTokenAmount } from "./math";
 export const MAX_MULTISIG_WITNESSES = 32;
 export const MIN_MAX_STALENESS = 60n;
 export const MIN_TOUCH_CHALLENGE_WINDOW = 3600n;
+export const MIN_OPTIMISTIC_CHALLENGE_WINDOW = 3600n;
+export const MIN_OPTIMISTIC_SETTLEMENT_BUFFER = 3600n;
 export const MAX_UINT8 = 255;
 export const MAX_UINT64 = (1n << 64n) - 1n;
 export const MAX_UINT80 = (1n << 80n) - 1n;
+export const MAX_UINT128 = (1n << 128n) - 1n;
 export const MIN_INT256 = -(1n << 255n);
 export const MAX_INT256 = (1n << 255n) - 1n;
 
@@ -67,6 +70,16 @@ export interface ChainlinkProof {
   nextRoundId: bigint;
 }
 
+export interface OptimisticConfig {
+  bondAmount: bigint;
+  challengeWindow: bigint;
+  settlementBuffer: bigint;
+  arbiters: Address[];
+  arbiterThreshold: number;
+  allowEarlyPropose: boolean;
+  forbidStakedArbiter: boolean;
+}
+
 const MULTISIG_CONFIG_PARAM = {
   type: "tuple",
   components: [
@@ -103,6 +116,19 @@ const CHAINLINK_PROOF_PARAM = {
     { name: "isTouchClaim", type: "bool" },
     { name: "roundId", type: "uint80" },
     { name: "nextRoundId", type: "uint80" },
+  ],
+} as const;
+
+const OPTIMISTIC_CONFIG_PARAM = {
+  type: "tuple",
+  components: [
+    { name: "bondAmount", type: "uint256" },
+    { name: "challengeWindow", type: "uint64" },
+    { name: "settlementBuffer", type: "uint64" },
+    { name: "arbiters", type: "address[]" },
+    { name: "arbiterThreshold", type: "uint8" },
+    { name: "allowEarlyPropose", type: "bool" },
+    { name: "forbidStakedArbiter", type: "bool" },
   ],
 } as const;
 
@@ -235,6 +261,55 @@ export function validateChainlinkConfig(config: ChainlinkConfig): ChainlinkConfi
   };
 }
 
+export function validateOptimisticConfig(config: OptimisticConfig): OptimisticConfig {
+  if (typeof config.bondAmount !== "bigint") {
+    throw new Error("bondAmount must be a bigint");
+  }
+  if (config.bondAmount <= 0n || config.bondAmount > MAX_UINT128) {
+    throw new Error("bondAmount must be greater than 0 and at most uint128 max");
+  }
+  if (typeof config.challengeWindow !== "bigint") {
+    throw new Error("challengeWindow must be a bigint");
+  }
+  assertUint(config.challengeWindow, 64, "challengeWindow");
+  if (config.challengeWindow < MIN_OPTIMISTIC_CHALLENGE_WINDOW) {
+    throw new Error(
+      `challengeWindow must be at least ${MIN_OPTIMISTIC_CHALLENGE_WINDOW.toString()} seconds`,
+    );
+  }
+  if (typeof config.settlementBuffer !== "bigint") {
+    throw new Error("settlementBuffer must be a bigint");
+  }
+  assertUint(config.settlementBuffer, 64, "settlementBuffer");
+  if (config.settlementBuffer < MIN_OPTIMISTIC_SETTLEMENT_BUFFER) {
+    throw new Error(
+      `settlementBuffer must be at least ${MIN_OPTIMISTIC_SETTLEMENT_BUFFER.toString()} seconds`,
+    );
+  }
+  const arbiters = validateWitnesses(config.arbiters);
+  if (
+    !Number.isInteger(config.arbiterThreshold) ||
+    config.arbiterThreshold < 1 ||
+    config.arbiterThreshold > arbiters.length
+  ) {
+    throw new Error(
+      `arbiterThreshold must be between 1 and arbiters.length (${arbiters.length})`,
+    );
+  }
+  if (typeof config.allowEarlyPropose !== "boolean" || typeof config.forbidStakedArbiter !== "boolean") {
+    throw new Error("allowEarlyPropose and forbidStakedArbiter must be booleans");
+  }
+  return {
+    bondAmount: config.bondAmount,
+    challengeWindow: config.challengeWindow,
+    settlementBuffer: config.settlementBuffer,
+    arbiters,
+    arbiterThreshold: config.arbiterThreshold,
+    allowEarlyPropose: config.allowEarlyPropose,
+    forbidStakedArbiter: config.forbidStakedArbiter,
+  };
+}
+
 export function validateChainlinkProof(proof: ChainlinkProof): ChainlinkProof {
   if (typeof proof.isTouchClaim !== "boolean") {
     throw new Error("isTouchClaim must be a boolean");
@@ -343,6 +418,33 @@ export function decodeChainlinkProof(data: Hex): ChainlinkProof {
     isTouchClaim: decoded.isTouchClaim,
     roundId: decoded.roundId,
     nextRoundId: decoded.nextRoundId,
+  });
+}
+
+/**
+ * Encodes a single dynamic tuple argument `(IOptimisticBondResolver.OptimisticConfig)`
+ * exactly like Solidity `abi.encode(config)`. The dynamic `arbiters` array makes
+ * the struct dynamic, so the outer tuple starts with the 0x20 offset word expected
+ * by `abi.decode(resolverData, (OptimisticConfig))`.
+ */
+export function encodeOptimisticConfig(config: OptimisticConfig): Hex {
+  const valid = validateOptimisticConfig(config);
+  return encodeAbiParameters([OPTIMISTIC_CONFIG_PARAM], [valid]);
+}
+
+export function decodeOptimisticConfig(data: Hex): OptimisticConfig {
+  if (typeof data !== "string" || !isHex(data)) {
+    throw new Error("OptimisticConfig data must be a hex string");
+  }
+  const [decoded] = decodeAbiParameters([OPTIMISTIC_CONFIG_PARAM], data);
+  return validateOptimisticConfig({
+    bondAmount: decoded.bondAmount,
+    challengeWindow: decoded.challengeWindow,
+    settlementBuffer: decoded.settlementBuffer,
+    arbiters: [...decoded.arbiters],
+    arbiterThreshold: Number(decoded.arbiterThreshold),
+    allowEarlyPropose: decoded.allowEarlyPropose,
+    forbidStakedArbiter: decoded.forbidStakedArbiter,
   });
 }
 

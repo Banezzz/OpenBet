@@ -119,10 +119,14 @@ function seedU64(value: bigint | number): Uint8Array {
 }
 
 function seedOutcome(outcome: number): Uint8Array {
+  return new Uint8Array([requireOutcomeSeed(outcome, "Outcome")]);
+}
+
+function requireOutcomeSeed(outcome: number, label: string): number {
   if (!Number.isInteger(outcome) || outcome < 0 || outcome > 255) {
-    throw new SolanaPdaError(`Outcome seed must be a u8, got: ${String(outcome)}`);
+    throw new SolanaPdaError(`${label} seed must be a u8, got: ${String(outcome)}`);
   }
-  return new Uint8Array([outcome]);
+  return outcome;
 }
 
 /** `["witness_set", creator, &set_seed_le_u64]` -> `WitnessSetAccount`. */
@@ -192,6 +196,50 @@ export function derivePositionPda(programId: string, poolPda: string, bettor: st
 export function deriveTallyPda(programId: string, marketPda: string, outcome: number): string {
   return findProgramAddressSync(
     [utf8ToBytes("tally"), pubkeyToBytes(marketPda), seedOutcome(outcome)],
+    programId,
+  ).address;
+}
+
+/** `["optimistic", market_pda]` -> `OptimisticStateAccount`. */
+export function deriveOptimisticStatePda(programId: string, marketPda: string): string {
+  return findProgramAddressSync(
+    [utf8ToBytes("optimistic"), pubkeyToBytes(marketPda)],
+    programId,
+  ).address;
+}
+
+/** `["optimistic_auth", market_pda]` -> optimistic vault authority PDA. */
+export function deriveOptimisticAuthPda(programId: string, marketPda: string): string {
+  return findProgramAddressSync(
+    [utf8ToBytes("optimistic_auth"), pubkeyToBytes(marketPda)],
+    programId,
+  ).address;
+}
+
+/** `["optimistic_vault", market_pda]` -> optimistic vault SPL Token account. */
+export function deriveOptimisticVaultPda(programId: string, marketPda: string): string {
+  return findProgramAddressSync(
+    [utf8ToBytes("optimistic_vault"), pubkeyToBytes(marketPda)],
+    programId,
+  ).address;
+}
+
+/**
+ * `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]`
+ * -> `OptimisticTallyAccount`.
+ */
+export function deriveOptimisticTallyPda(
+  programId: string,
+  marketPda: string,
+  rulingOutcome: number,
+  refundBothBonds: boolean,
+): string {
+  const suffix = new Uint8Array([
+    requireOutcomeSeed(rulingOutcome, "Ruling outcome"),
+    refundBothBonds ? 1 : 0,
+  ]);
+  return findProgramAddressSync(
+    [utf8ToBytes("opt_tally"), pubkeyToBytes(marketPda), suffix],
     programId,
   ).address;
 }

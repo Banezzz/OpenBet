@@ -7,6 +7,9 @@ import {BetTypes} from "../src/libraries/BetTypes.sol";
 import {IOpenBetCore} from "../src/interfaces/IOpenBetCore.sol";
 import {IResolver} from "../src/interfaces/IResolver.sol";
 import {OpenBetCore} from "../src/OpenBetCore.sol";
+import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
+import {LocalDevWETH9} from "../script/LocalDevMocks.sol";
+import {MockAggregatorV3} from "./mocks/MockAggregatorV3.sol";
 import {MockERC1271Wallet} from "./mocks/MockERC1271Wallet.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
 import {MockFeeOnTransferERC20} from "./mocks/MockFeeOnTransferERC20.sol";
@@ -25,7 +28,9 @@ contract OpenBetCoreTest is Test {
         keccak256("MutualResolve(uint256 betId,uint8 outcome,uint256 deadline)");
 
     OpenBetCore internal core;
+    LocalDevWETH9 internal wethToken;
     MockERC20 internal token;
+    MockERC20 internal usdtToken;
     MockResolver internal resolver;
 
     address internal maker;
@@ -39,8 +44,10 @@ contract OpenBetCoreTest is Test {
     uint64 internal resolveDeadline;
 
     function setUp() public {
-        core = new OpenBetCore();
+        wethToken = new LocalDevWETH9();
         token = new MockERC20("Mock Token", "MOCK");
+        usdtToken = new MockERC20("Mock USDT", "USDT");
+        core = new OpenBetCore(address(wethToken), address(token), address(usdtToken));
         resolver = new MockResolver();
 
         maker = vm.addr(MAKER_PK);
@@ -831,42 +838,45 @@ contract OpenBetCoreTest is Test {
 
     function test_CreateBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 100);
+        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken));
         feeToken.mint(maker, MAKER_STAKE);
         vm.prank(maker);
-        feeToken.approve(address(core), type(uint256).max);
+        feeToken.approve(address(feeCore), type(uint256).max);
 
         IOpenBetCore.CreateBetParams memory params = _defaultParams();
         params.token = address(feeToken);
 
         vm.prank(maker);
         vm.expectRevert(IOpenBetCore.UnsupportedTokenTransfer.selector);
-        core.createBet(params);
+        feeCore.createBet(params);
 
-        assertEq(core.nextBetId(), 1);
+        assertEq(feeCore.nextBetId(), 1);
         assertEq(feeToken.balanceOf(maker), MAKER_STAKE);
-        assertEq(feeToken.balanceOf(address(core)), 0);
+        assertEq(feeToken.balanceOf(address(feeCore)), 0);
     }
 
     function test_AcceptBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 0);
+        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken));
         feeToken.mint(maker, MAKER_STAKE);
         feeToken.mint(taker, TAKER_STAKE);
         vm.prank(maker);
-        feeToken.approve(address(core), type(uint256).max);
+        feeToken.approve(address(feeCore), type(uint256).max);
         vm.prank(taker);
-        feeToken.approve(address(core), type(uint256).max);
+        feeToken.approve(address(feeCore), type(uint256).max);
 
         IOpenBetCore.CreateBetParams memory params = _defaultParams();
         params.token = address(feeToken);
-        uint256 betId = _createBet(params);
+        vm.prank(maker);
+        uint256 betId = feeCore.createBet(params);
 
         feeToken.setFeeBps(100);
         vm.prank(taker);
         vm.expectRevert(IOpenBetCore.UnsupportedTokenTransfer.selector);
-        core.acceptBet(betId);
+        feeCore.acceptBet(betId);
 
-        assertEq(uint8(core.getBet(betId).status), uint8(BetTypes.BetStatus.OPEN));
-        assertEq(feeToken.balanceOf(address(core)), MAKER_STAKE);
+        assertEq(uint8(feeCore.getBet(betId).status), uint8(BetTypes.BetStatus.OPEN));
+        assertEq(feeToken.balanceOf(address(feeCore)), MAKER_STAKE);
         assertEq(feeToken.balanceOf(taker), TAKER_STAKE);
     }
 
@@ -1077,6 +1087,115 @@ contract OpenBetCoreTest is Test {
 
         assertEq(token.balanceOf(payMaker) + token.balanceOf(payTaker), total);
         assertEq(token.balanceOf(address(core)), 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collateral allowlist ({ETH/WETH9, USDC, USDT}) & coin-margined accounting
+    // -------------------------------------------------------------------------
+
+    function test_CollateralAllowlist_EnforcesEthUsdcUsdtAndRejectsUnlistedTokens() public {
+        vm.expectRevert(IOpenBetCore.ZeroAddress.selector);
+        new OpenBetCore(address(0), address(0), address(0));
+
+        assertEq(core.WETH(), address(wethToken));
+        assertEq(core.USDC(), address(token));
+        assertEq(core.USDT(), address(usdtToken));
+        assertTrue(core.isSupportedToken(address(wethToken)));
+        assertTrue(core.isSupportedToken(address(token)));
+        assertTrue(core.isSupportedToken(address(usdtToken)));
+        assertFalse(core.isSupportedToken(address(0)));
+
+        // Even when a testnet omits USDT (address(0)), address(0) is never considered supported.
+        OpenBetCore partialCore = new OpenBetCore(address(wethToken), address(token), address(0));
+        assertFalse(partialCore.isSupportedToken(address(0)));
+
+        // Unlisted ERC-20 token is rejected at creation time with UnsupportedToken().
+        MockERC20 unlisted = new MockERC20("Random Meme", "MEME");
+        unlisted.mint(maker, MAKER_STAKE);
+        vm.prank(maker);
+        unlisted.approve(address(core), type(uint256).max);
+
+        IOpenBetCore.CreateBetParams memory unlistedParams = _defaultParams();
+        unlistedParams.token = address(unlisted);
+        vm.prank(maker);
+        vm.expectRevert(IOpenBetCore.UnsupportedToken.selector);
+        core.createBet(unlistedParams);
+
+        // USDT slot is accepted.
+        usdtToken.mint(maker, 500e6);
+        vm.prank(maker);
+        usdtToken.approve(address(core), type(uint256).max);
+        IOpenBetCore.CreateBetParams memory usdtParams = _defaultParams();
+        usdtParams.token = address(usdtToken);
+        usdtParams.makerStake = 500e6;
+        usdtParams.takerStake = 500e6;
+        uint256 usdtBetId = _createBet(usdtParams);
+        assertEq(core.getBet(usdtBetId).token, address(usdtToken));
+    }
+
+    function test_CoinMarginedEthBet_PayoutQuantityUnchangedWhenEthDrops2000To1000() public {
+        // Maker and Taker each lock 1 ETH (wrapped 1:1 into WETH9) when ETH/USD is $2,000.
+        // ETH/USD drops to $1,000 at expiry; payout remains strictly 2 ETH in coin-margined units.
+        MockAggregatorV3 ethUsdFeed = new MockAggregatorV3();
+        ChainlinkPriceResolver priceResolver = new ChainlinkPriceResolver(address(0));
+
+        uint64 nowTs = uint64(block.timestamp);
+        uint80 round0 = (uint80(1) << 64) | 1;
+        ethUsdFeed.setRoundData(round0, 2000e8, nowTs, nowTs, round0);
+        ethUsdFeed.setLatestRoundId(round0);
+
+        vm.deal(maker, 1 ether);
+        vm.deal(taker, 1 ether);
+        vm.startPrank(maker);
+        wethToken.deposit{value: 1 ether}();
+        wethToken.approve(address(core), 1 ether);
+        vm.stopPrank();
+        vm.startPrank(taker);
+        wethToken.deposit{value: 1 ether}();
+        wethToken.approve(address(core), 1 ether);
+        vm.stopPrank();
+
+        BetTypes.ChainlinkConfig memory cfg = BetTypes.ChainlinkConfig({
+            priceFeed: address(ethUsdFeed),
+            targetPrice: 1500e8,
+            mode: BetTypes.PriceMode.EXPIRY_LTE,
+            maxStaleness: 3600,
+            touchChallengeWindow: 0
+        });
+        IOpenBetCore.CreateBetParams memory params = IOpenBetCore.CreateBetParams({
+            taker: taker,
+            token: address(wethToken),
+            resolver: address(priceResolver),
+            makerStake: 1 ether,
+            takerStake: 1 ether,
+            acceptDeadline: acceptDeadline,
+            expiry: expiry,
+            resolveDeadline: resolveDeadline,
+            termsHash: keccak256("eth-coin-margined"),
+            resolverData: abi.encode(cfg)
+        });
+        uint256 betId = _createBet(params);
+        vm.prank(taker);
+        core.acceptBet(betId);
+
+        // ETH price drops from $2,000 to $1,000 right at expiry.
+        uint80 expiryRound = (uint80(1) << 64) | 2;
+        ethUsdFeed.setRoundData(expiryRound, 1000e8, expiry, expiry, expiryRound);
+        ethUsdFeed.setLatestRoundId(expiryRound);
+        vm.warp(uint256(expiry) + 1);
+
+        bytes memory proof =
+            abi.encode(BetTypes.ChainlinkProof({isTouchClaim: false, roundId: expiryRound, nextRoundId: 0}));
+        core.resolve(betId, proof);
+
+        // Maker wins (EXPIRY_LTE 1500 satisfied at $1,000) and unwraps exact 2 ETH (unchanged quantity).
+        assertEq(maker.balance, 0);
+        vm.startPrank(maker);
+        core.claim(betId, maker);
+        assertEq(wethToken.balanceOf(maker), 2 ether);
+        wethToken.withdraw(2 ether);
+        vm.stopPrank();
+        assertEq(maker.balance, 2 ether);
     }
 }
 

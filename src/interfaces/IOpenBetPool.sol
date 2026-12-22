@@ -33,6 +33,7 @@ interface IOpenBetPool is IMarketStakeQuery {
     error InvalidInviteSignature();
     error ResolveDeadlinePassed();
     error ResolveDeadlineNotReached();
+    error UnsupportedToken();
     error UnsupportedTokenTransfer();
     error AlreadyClaimed();
     error NothingToClaim();
@@ -81,4 +82,8 @@ interface IOpenBetPool is IMarketStakeQuery {
     function userOutcomeStake(uint256 poolId, uint8 outcomeId, address user) external view returns (uint256);
     function userTotalStake(uint256 poolId, address user) external view returns (uint256);
     function nextPoolId() external view returns (uint256);
+    function WETH() external view returns (address);
+    function USDC() external view returns (address);
+    function USDT() external view returns (address);
+    function isSupportedToken(address token) external view returns (bool);
 }

@@ -1,18 +1,19 @@
 # OpenBet Deployment & Integration Guide
 
-This guide covers the full deployment handoff for OpenBet v1: deploying the four immutable contracts with Foundry, syncing confirmed on-chain addresses into `deployments/<chainId>.json` and the frontend registry, running a local Anvil playground, and hosting the static-export frontend.
+This guide covers the full deployment handoff for OpenBet v1/v1.1: deploying the immutable contracts with Foundry, syncing confirmed on-chain addresses into `deployments/<chainId>.json` and the frontend registry, running a local Anvil playground, running the dual-stack companion server and keeper, and hosting the static-export frontend.
 
 ## 1. Architecture & Contract-to-Frontend Handoff
 
 OpenBet has no admin, no proxy, and no privileged deployment script writes. All deploy scripts are deterministic broadcast scripts:
 
-- `script/DeployOpenBet.s.sol` resolves the chain's L2 sequencer uptime feed and deploys:
-  - `OpenBetCore`
-  - `OpenBetPool`
+- `script/DeployOpenBet.s.sol` resolves the chain's L2 sequencer uptime feed and canonical `{ WETH9, USDC, USDT }` collateral addresses (overridable via `OPENBET_WETH_TOKEN`, `OPENBET_USDC_TOKEN`, `OPENBET_USDT_TOKEN`) and deploys:
+  - `OpenBetCore(weth, usdc, usdt)`
+  - `OpenBetPool(weth, usdc, usdt)`
   - `SocialMultisigResolver`
   - `ChainlinkPriceResolver` (constructed with the resolved sequencer uptime feed)
-- `script/LocalDevMocks.sol` contains `LocalDevERC20` and `LocalDevAggregatorV3`.
-- `script/DeployLocalDev.s.sol` deploys the four OpenBet contracts (with `sequencerFeed = address(0)`) plus `mUSDC`, `mWETH`, and a local `ETH / USD` price feed for one-command Anvil testing.
+  - `OptimisticBondResolver` (optional v1.1 contract recorded as `contracts.optimisticBondResolver`; legacy v1.0 broadcasts without it remain valid)
+- `script/LocalDevMocks.sol` contains `LocalDevERC20`, `LocalDevWETH9`, and `LocalDevAggregatorV3`.
+- `script/DeployLocalDev.s.sol` deploys `LocalDevWETH9` (`samples.weth9`), `mUSDC` (`samples.usdc`), `mUSDT` (`samples.usdt`), an unlisted `mWETH` sample (`samples.weth`), a local `ETH / USD` price feed, and the OpenBet contracts wired to `{ WETH9, mUSDC, mUSDT }` for one-command Anvil testing.
 - The Solidity scripts **never** call `vm.writeFile` or `vm.writeJson`. Foundry has no `fs_permissions`; simulations and tests cannot mutate committed manifests.
 
 Address handoff flow:
@@ -98,8 +99,10 @@ What `DeployLocalDev` deploys:
 | `OpenBetPool` | Multi-party pari-mutuel pool, `nextPoolId() == 1` |
 | `SocialMultisigResolver` | Stateless M-of-N EIP-712 witness resolver |
 | `ChainlinkPriceResolver` | Stateless price resolver with `SEQUENCER_UPTIME_FEED == address(0)` on local Anvil |
+| `OptimisticBondResolver` | Bonded optimistic proposal/challenge/arbitration resolver (optional `contracts.optimisticBondResolver` field in synced manifests) |
 | `LocalDevERC20("Mock USD Coin", "mUSDC", 6)` | `100,000 mUSDC` minted to `msg.sender` (the broadcasting account); open `mint(address,uint256)` |
 | `LocalDevERC20("Mock Wrapped Ether", "mWETH", 18)` | `100 mWETH` minted to `msg.sender`; open `mint(address,uint256)` |
+| `LocalDevWETH9()` | Local wrapped-ether sample recorded as `samples.weth9` |
 | `LocalDevAggregatorV3("ETH / USD", 8, 3000e8)` | 8 decimals, initial round `(1 << 64) | 1`, answer `3000e8`, `updatedAt = block.timestamp` |
 
 When deploying with the Anvil account #0 private key above, `mUSDC` and `mWETH` are minted to `0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`. Any Anvil account can mint more locally through `cast send`:
@@ -133,7 +136,7 @@ npm --prefix web run sync-deployment -- --chain 31337 --script DeployLocalDev.s.
 
 This validates `broadcast/DeployLocalDev.s.sol/31337/run-latest.json`, then writes:
 
-- `deployments/31337.json` — canonical per-chain manifest including `contracts` and local `samples` (`usdc`, `weth`, `ethUsdFeed`).
+- `deployments/31337.json` — canonical per-chain manifest including `contracts` (including optional `optimisticBondResolver`) and local `samples` (`usdc`, `weth`, `weth9`, `ethUsdFeed`).
 - `web/src/config/deployments.json` — multi-chain registry keyed by chain id, preserving entries for other chains.
 
 The local Anvil `31337` entry is disposable. Re-running `DeployLocalDev` produces new addresses, so re-run the sync command after each fresh deployment. Do not commit throwaway local addresses unless you intentionally need a shared fixture.
@@ -573,3 +576,266 @@ Security gates applied before a Solana transaction is built:
 | `Script too large` / `SolanaPacketTooLargeError` | The transaction exceeds `1232` bytes. Reduce witness votes per batch (`MAX_WITNESSES_PER_BATCH_TX = 4`, `chunkWitnessVotes`), split consensus into multiple `RecordWitnessVotes` transactions, or free `PoolPositionAccount` / `VoteTallyAccount` rent with `CloseClaimedPosition` / `CloseVoteTally`. |
 | `PriceUpdateV2 verification level is Partial` | The oracle account was not fully verified. Submit a fresh Pyth `PriceUpdateV2` with verification level `Full` (`data[40] == 1`). |
 | `Blockhash expired before confirmation` | Do not blindly re-sign `PlaceBet`. Re-read `PoolPositionAccount.total_stake` with `getPoolPositionTotalStake`, rebuild `expected_user_total_before`, and re-submit. |
+
+---
+
+## 7. v1.1 OptimisticBondResolver, Companion Server & Permissionless Keeper
+
+OpenBet v1.1 keeps the adminless, immutable v1 contracts and adds the optional
+`OptimisticBondResolver` plus two Node 22 operational services that run
+directly from `web/scripts/` (no TypeScript bundler required):
+
+- `web/scripts/sync-deployment.mjs` — backward-compatible manifest sync that
+  optionally records `contracts.optimisticBondResolver` and `samples.weth9`.
+- `web/scripts/companion-server.mjs` — SQLite indexer, canonical terms store,
+  and fully verified ticket relay.
+- `web/scripts/keeper.mjs` — permissionless dual-stack settlement and timeout
+  keeper.
+- `web/scripts/lib/` — pure-ESM shared helpers (`cid.mjs`, `solana-wire.mjs`,
+  `evm-abis.mjs`, `evm-resolvers.mjs`, `chainlink.mjs`, `rpc.mjs`).
+
+Both services require Node 22 LTS with the built-in `node:sqlite` module
+(`export PATH="/opt/homebrew/opt/node@22/bin:$PATH"`). Native scripts never
+import TypeScript files from `web/src/`.
+
+### 7.1 OptimisticBondResolver & manifest v1.1 fields
+
+`OptimisticBondResolver` (`src/resolvers/OptimisticBondResolver.sol`) lets
+anyone propose an outcome by posting an ERC-20 bond, opens a mandatory
+challenge window, and escalates challenged proposals to an M-of-N arbiter
+multisig (EOA or ERC-1271). EIP-712 typed data is bound to:
+
+- domain `name: "OpenBetOptimisticBondResolver"`, `version: "1"`, `chainId`,
+  `verifyingContract: <OptimisticBondResolver>`;
+- primary type
+  `ArbitrateDispute(address core,uint256 marketId,uint8 rulingOutcome,bool refundBothBonds)`.
+
+`sync-deployment.mjs` remains compatible with v1.0 broadcasts. The four base
+contracts (`OpenBetCore`, `OpenBetPool`, `SocialMultisigResolver`,
+`ChainlinkPriceResolver`) are still required; when a confirmed
+`CREATE`/`CREATE2` transaction for `OptimisticBondResolver` exists it is
+validated with the same receipt/status/EIP-55 checks and written as
+`contracts.optimisticBondResolver` in both `deployments/<chainId>.json` and
+`web/src/config/deployments.json` (and preserved during registry
+reconciliation). Local dev runs may also include `LocalDevWETH9`, recorded as
+`samples.weth9`; malformed, zero, mismatched, or unconfirmed optional receipts
+are rejected without writing manifests.
+
+### 7.2 Companion server (`web/scripts/companion-server.mjs`)
+
+Start a local companion bound to loopback by default:
+
+```bash
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+node web/scripts/companion-server.mjs \
+  --host 127.0.0.1 \
+  --port 8787 \
+  --db ./companion.sqlite \
+  --evm-rpc 8453=https://mainnet.base.org \
+  --evm-deployment web/src/config/deployments.json \
+  --solana-rpc mainnet-beta=https://api.mainnet-beta.solana.com \
+  --solana-program mainnet-beta=<PROGRAM_ID> \
+  --poll-ms 15000
+```
+
+Programmatic embedding (used by tests and the web E2E harness):
+
+```js
+const companion = createCompanionServer({
+  port: 0,
+  host: "127.0.0.1",
+  dbPath: ":memory:",
+  evmRpc: { 8453: "https://mainnet.base.org" },
+  evmDeployment: { 8453: { contracts: { core, pool, optimisticBondResolver } } },
+  solanaRpc: { "mainnet-beta": "https://api.mainnet-beta.solana.com" },
+  solanaProgram: { "mainnet-beta": programId },
+  pollMs: 0,
+});
+const port = await companion.start();
+// companion.getPort(), companion.syncEvmOnce(chainId), companion.syncSolanaOnce(cluster, programId)
+await companion.stop();
+```
+
+#### Security and reliability invariants
+
+- **Loopback default**: binds `127.0.0.1` unless `--host` explicitly overrides.
+- **SQLite durability**: opens `node:sqlite` `DatabaseSync` with
+  `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and
+  `PRAGMA foreign_keys = ON`.
+- **Credential redaction**: `GET /v1/health` and logs redact URL userinfo,
+  query values, and token-like path segments via `redactRpcUrl`.
+- **Write rate limiting & CORS**: per-IP token bucket (default 60 writes/min,
+  configurable) returns `429`; `OPTIONS` preflight and CORS headers are
+  returned for all API routes.
+- **Hard body caps**: `PUT /v1/terms/:termsHash` streams at most `32,768` bytes
+  (`413` above); `POST /v1/tickets` caps at `16,384` bytes (`413` above).
+- **Never insert unverified tickets**: signature and membership checks run
+  before the SQLite insert, so a bogus ERC-1271/Ed25519 ticket cannot squat a
+  deduplication slot.
+
+#### Endpoints
+
+| Method & path | Behavior |
+| --- | --- |
+| `GET /v1/health` | Liveness, configured chain/cluster summaries, and redacted RPC URLs. |
+| `PUT /v1/terms/:termsHash` | Accepts raw canonical JSON bytes or `{ "payload": "<base64url>" }`; sanitizes `TermsEnvelopeV1` (`v`, `title`, optional `description`, optional `outcomes[]`), re-serializes canonical JSON, verifies `keccak256(canonicalBytes).toLowerCase() === termsHash`, computes deterministic IPFS CIDv1 (`raw` + `sha2-256`, `bafkrei...`), stores the unpadded base64url payload/CID/raw JSON, returns `200 { ok: true, termsHash, payload, cidV1 }`. Mismatch/malformed input returns `400`. |
+| `GET /v1/terms/:termsHash` | Returns `200 { ok: true, termsHash, payload, cidV1 }` or `404 { ok: false, error: "not_found" }`. |
+| `POST /v1/tickets` | Verifies and stores any of the 8 ticket kinds below; returns `200 { ok: true, updated, replaced, ticket }`. Invalid/unverifiable tickets return `400`, unauthorized signers `403`, stale deadlines `409`, per-market overflow or rate limiting `429`. |
+| `GET /v1/tickets` | Lists stored tickets (filters: `marketKey`, `ticketKind`, `signer`). |
+| `GET /v1/markets` | Returns `{ ok, family, account, activePositions, pendingActions, claimablePayouts, reclaimableRent, markets }`. |
+| `GET /v1/portfolio` | Returns `{ ok, family, account, activePositions, pendingActions, claimablePayouts, reclaimableRent }`. |
+
+Supported ticket kinds:
+
+- EVM: `evm-mutual-resolve`, `evm-pool-invite`, `evm-witness-vote`,
+  `evm-optimistic-arbitrate`.
+- Solana: `solana-mutual-resolve`, `solana-pool-invite`,
+  `solana-witness-vote`, `solana-optimistic-arbitrate`.
+
+Verification rules:
+
+- **Case preservation**: EVM `0x...` addresses are validated and stored in
+  canonical lowercase; Solana Base58 public keys are validated as exact 32-byte
+  Base58 and never lowercased.
+- **EVM**: recomputes the exact EIP-712 digest (`OpenBetCore`
+  `MutualResolve`, `OpenBetPool` `PoolInvite`,
+  `OpenBetSocialMultisigResolver` `WitnessVote`,
+  `OpenBetOptimisticBondResolver` `ArbitrateDispute` including
+  `refundBothBonds`). EOAs must produce a low-`s` 65-byte signature matching
+  OpenZeppelin `ECDSA`; otherwise the signer must have bytecode and an
+  `eth_call` to `IERC1271.isValidSignature(digest, sig)` must return exactly the
+  32-byte raw magic value `0x1626ba7e` padded with 28 zero bytes (requires a
+  configured EVM RPC).
+- **Solana**: reconstructs the canonical printable UTF-8 message
+  (`MutualResolve`, `PoolInvite`, `WitnessVote`, or the 7-line
+  `OpenBetSolanaArbitrateVote v1`) and verifies Ed25519 over the exact bytes.
+  `deadline`-bearing tickets reject expired deadlines against the wall clock.
+- **Membership**: when a market is indexed or RPC is configured, signer
+  membership is enforced (`maker`/`taker` for mutual resolution, `gateSigner`
+  for pool invites, configured witnesses for witness votes, configured arbiters
+  for optimistic arbitration) with `403 unauthorized_signer`.
+- **Deduplication & renewal**: rows are unique on
+  `(market_key, ticket_kind, signer_canonical, intent_key)` where `intent_key`
+  is `${outcome ?? ""}:${refundBothBonds === undefined ? "" : refundBothBonds ? "1" : "0"}:${bettorCanonical ?? ""}`.
+  A conflicting ticket replaces the stored one only when its deadline is `>=`
+  the stored deadline (newer renewals replace; older tickets return `409
+  stale_ticket`). Each `marketKey` is capped at 128 stored tickets; an existing
+  signer/intent slot can still be renewed at the cap, while a new slot returns
+  `429 market_ticket_cap_reached`.
+
+#### Indexer semantics
+
+- `syncEvmOnce(chainId)` reads live `nextBetId()`/`nextPoolId()`, replaces the
+  chain snapshot atomically (pruning rows at or above the live next id after
+  reorgs), reads authoritative `getBet`/`getPool`/`claimed`/
+  `OptimisticBondResolver.getProposal` state and `BetPlaced` bettor addresses
+  with `userTotalStake`/`userOutcomeStake`, and always overwrites position
+  totals rather than accumulating event deltas (idempotent across repeated
+  lookbacks).
+- `syncSolanaOnce(cluster, programId)` fetches program accounts, decodes
+  `BetAccount`, `PoolAccount`, `PoolPositionAccount`, `WitnessSetAccount`,
+  `VoteTallyAccount`, `OptimisticStateAccount`, and `OptimisticTallyAccount`,
+  and commits the full cluster/program snapshot in a single
+  `BEGIN IMMEDIATE ... COMMIT` transaction. Rows missing from a successful full
+  snapshot (closed positions, tallies, optimistic state/tally accounts) are
+  deleted immediately so they disappear from `reclaimableRent`; a failed RPC
+  scan aborts without deleting existing rows.
+- `pendingActions` for both families includes markets whose
+  `OptimisticBond`/`OptimisticBondResolver` proposal is either
+  `(PROPOSED && now > challengeDeadline)` or `ARBITRATED` while the core/pool
+  market is unresolved.
+
+### 7.3 Permissionless keeper (`web/scripts/keeper.mjs`)
+
+Run one simulated cycle (no key required; `--dry-run` guarantees no broadcast):
+
+```bash
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
+node web/scripts/keeper.mjs --once --dry-run \
+  --lock-file "$TMPDIR/openbet-keeper.lock" \
+  --evm-rpc 8453=https://mainnet.base.org \
+  --evm-deployment web/src/config/deployments.json \
+  --solana-rpc mainnet-beta=https://api.mainnet-beta.solana.com \
+  --solana-program mainnet-beta=<PROGRAM_ID>
+```
+
+Loop mode for a cron/systemd worker:
+
+```bash
+node web/scripts/keeper.mjs --loop --interval-ms 15000 \
+  --lock-file /var/run/openbet-keeper.lock ...
+```
+
+Programmatic entry point: `await runKeeperCycle(config)` where `config` accepts
+`dryRun`, `lockFile`, `nowSec`/`now`, `maxRoundScan`, `evm`/`solana` chain
+clusters (or `evmRpc`/`evmDeployment`/`solanaRpc`/`solanaProgram` maps),
+`privateKey`/`solanaSecretKey`, and `fetchImpl`. `dryRun` is forced when no
+private key is configured. Every decision has a deterministic `status` of
+`ready`, `touch_scan_truncated`, `rpc_error`, or `not_ready`.
+
+Keeper invariants:
+
+- **Single-instance lockfile**: an atomic PID + token lock (default in the OS
+  temporary directory; override with `--lock-file`) prevents overlapping runs
+  from colliding on nonces. Release is token/inode compare-and-delete so a
+  successor lock is never removed.
+- **EVM simulation**: every ready action is simulated with `eth_call` before
+  any broadcast; reverts return `not_ready` (`simulation_reverted`) and
+  transport failures return `rpc_error`.
+- **EVM actions**:
+  - `OpenBetCore`: `triggerTimeoutVoid` when `LOCKED && now > resolveDeadline`;
+    `resolve` for `ChainlinkPriceResolver` and `OptimisticBondResolver` while
+    `now <= resolveDeadline`.
+  - `OpenBetPool`: `voidUnmatchedPool` when `OPEN && now >= bettingCloseTime &&
+    activeOutcomesCount < 2`; `triggerTimeoutVoid` when `OPEN && now >
+    resolveDeadline`; `resolve` for Chainlink and optimistic proposals.
+  - Optimistic settlement runs for both unchallenged `PROPOSED` proposals past
+    `challengeDeadline` and `ARBITRATED` proposals (passing the resolved
+    outcome).
+  - Chainlink `EXPIRY_*` finds the unique crossing anchor and adjacent
+    successor round (including cross-phase `(phase+1, 1)` successors).
+    Chainlink `TOUCH_*` settles an immediate touch proof when a round in
+    `[observationStart, expiry]` meets the condition; a `no-touch` proof is
+    emitted **only** after a complete round scan from latest back past
+    `observationStart` proves no touch. Truncated scans
+    (`touch_scan_truncated`) and RPC errors (`rpc_error`) never broadcast
+    `no-touch`.
+- **Solana actions**:
+  - `VoidUnmatchedPool`, `TriggerTimeoutVoidBet`, `TriggerTimeoutVoidPool`.
+  - `OptimisticBond`: settles `ResolveBet`/`ResolvePool` with
+    `outcome_or_flag` equal to `proposed_outcome` (past
+    `challenge_deadline`) or `final_outcome` (`Arbitrated`).
+  - `PythPrice`: discovers matching `Full` `PriceUpdateV2` accounts
+    (discriminator + `data[40] == 1` + feed id/expo/conf bounds). Expiry modes
+    submit the unique crossing anchor; touch modes submit an immediate touch
+    proof (`outcome_or_flag = 1`), and for `Touch*` no-touch after
+    `expiry + touch_challenge_window` submit `outcome_or_flag = 0` only when
+    explicit historical coverage over `[observation_start, expiry]` confirms
+    not-found (incomplete coverage returns `touch_scan_truncated`; failed scans
+    return `rpc_error`). When no on-chain expiry anchor matches and Hermes is
+    configured, the keeper reports `hermes_update_available_needs_post` so an
+    operator/relayer can post the fresh update.
+  - Keeper instructions are compiled as legacy Solana packets
+    (`<= 1232` bytes) and sent through standard JSON-RPC when a fee-payer key is
+    configured.
+
+### 7.4 Environment variables
+
+Operator scripts accept CLI flags with environment fallbacks; secrets should
+never be committed to `deployments/*.json` or `web/src/config/*.json`.
+
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `OPENBET_COMPANION_PORT` | `companion-server.mjs` | Default listen port (CLI default `8787`; programmatic factory defaults to port `0`). |
+| `OPENBET_COMPANION_HOST` | `companion-server.mjs` | Default bind host (default `127.0.0.1`). |
+| `OPENBET_COMPANION_DB` | `companion-server.mjs` | Default SQLite path (default `:memory:`). |
+| `OPENBET_COMPANION_POLL_MS` | `companion-server.mjs` | Default indexer poll interval in ms (default `15000`, `0` disables). |
+| `OPENBET_COMPANION_WRITE_RATE_LIMIT` | `companion-server.mjs` | Per-IP write budget per minute (default `60`). |
+| `OPENBET_COMPANION_MAX_TICKETS_PER_MARKET` | `companion-server.mjs` | Per-market stored ticket cap (default `128`). |
+| `KEEPER_DRY_RUN` | `keeper.mjs` | Set `true`/`1` to force simulation-only cycles. |
+| `KEEPER_INTERVAL_MS` | `keeper.mjs` | Default `--loop` interval in ms (default `15000`). |
+| `KEEPER_LOCK_FILE` | `keeper.mjs` | Default single-instance lockfile path. |
+| `KEEPER_PRIVATE_KEY` | `keeper.mjs` | EVM fee-payer/broadcast key (omit to remain dry-run). |
+| `KEEPER_SOLANA_SECRET_KEY` | `keeper.mjs` | Solana fee-payer key (32-byte seed or 64-byte keypair; omit to remain dry-run). |
+| `PYTH_HERMES_URL` | `keeper.mjs` | Optional Pyth Hermes v2 base URL used to report `hermes_update_available_needs_post` when no on-chain `PriceUpdateV2` matches. |
+| `NEXT_PUBLIC_*` | web frontend only | Build-time frontend configuration (see Sections 4 and 6.6); companion/keeper read RPC/deployment config from CLI flags, config files, or programmatic options instead. |

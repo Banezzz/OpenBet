@@ -31,6 +31,7 @@ interface IOpenBetCore is IMarketStakeQuery {
     error ResolveDeadlineNotReached();
     error SignatureExpired();
     error InvalidSignature();
+    error UnsupportedToken();
     error UnsupportedTokenTransfer();
     error AlreadyClaimed();
     error NothingToClaim();
@@ -71,4 +72,8 @@ interface IOpenBetCore is IMarketStakeQuery {
 
     function getBet(uint256 betId) external view returns (BetTypes.Bet memory);
     function nextBetId() external view returns (uint256);
+    function WETH() external view returns (address);
+    function USDC() external view returns (address);
+    function USDT() external view returns (address);
+    function isSupportedToken(address token) external view returns (bool);
 }

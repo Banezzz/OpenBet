@@ -21,6 +21,17 @@ use crate::{error::OpenBetSolanaError, pda::create_pda_account_safe};
 /// Classic SPL Token program ID.
 pub const SPL_TOKEN_PROGRAM_ID: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 
+/// Native SOL wrapper (`wSOL`, 9 decimals — all Solana clusters).
+pub const WSOL_MINT: Pubkey = pubkey!("So11111111111111111111111111111111111111112");
+/// Circle USD Coin on Solana Mainnet-Beta (`USDC`, 6 decimals).
+pub const USDC_MAINNET_MINT: Pubkey = pubkey!("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+/// Tether USD on Solana Mainnet-Beta (`USDT`, 6 decimals).
+pub const USDT_MAINNET_MINT: Pubkey = pubkey!("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB");
+/// Circle USD Coin on Solana Devnet (`USDC`, 6 decimals — enabled only under `devnet-mints`).
+pub const USDC_DEVNET_MINT: Pubkey = pubkey!("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+/// Tether USD on Solana Devnet (`USDT`, 6 decimals — enabled only under `devnet-mints`).
+pub const USDT_DEVNET_MINT: Pubkey = pubkey!("EJwZgeZrdC8TXTQbQBoL6bfuAnFUUy1PVCMB4DYPzVaS");
+
 /// Serialized size of a Classic SPL Token mint.
 pub const MINT_ACCOUNT_LEN: usize = 82;
 /// Serialized size of a Classic SPL Token token account.
@@ -45,6 +56,8 @@ const TOKEN_STATE_INITIALIZED: u8 = 1;
 const SPL_IX_INITIALIZE_ACCOUNT3: u8 = 18;
 /// SPL Token instruction tag: `TransferChecked`.
 const SPL_IX_TRANSFER_CHECKED: u8 = 12;
+/// SPL Token instruction tag: `CloseAccount`.
+const SPL_IX_CLOSE_ACCOUNT: u8 = 9;
 
 /// Parsed Classic SPL Token mint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +89,30 @@ pub fn require_classic_token_program(token_program_info: &AccountInfo) -> Progra
     Ok(())
 }
 
+/// Returns `true` when `mint` belongs to the `{SOL/wSOL, USDC, USDT}` collateral allowlist.
+#[cfg(not(feature = "devnet-mints"))]
+pub fn is_supported_mint(mint: &Pubkey) -> bool {
+    mint == &WSOL_MINT || mint == &USDC_MAINNET_MINT || mint == &USDT_MAINNET_MINT
+}
+
+/// Returns `true` when `mint` belongs to the Devnet `{SOL/wSOL, USDC, USDT}` collateral allowlist.
+#[cfg(feature = "devnet-mints")]
+pub fn is_supported_mint(mint: &Pubkey) -> bool {
+    mint == &WSOL_MINT
+        || mint == &USDC_DEVNET_MINT
+        || mint == &USDT_DEVNET_MINT
+        || mint == &USDC_MAINNET_MINT
+        || mint == &USDT_MAINNET_MINT
+}
+
+/// Verify that `mint` is in the `{SOL/wSOL, USDC, USDT}` collateral allowlist.
+pub fn require_supported_mint(mint: &Pubkey) -> ProgramResult {
+    if !is_supported_mint(mint) {
+        return Err(OpenBetSolanaError::UnsupportedMint.into());
+    }
+    Ok(())
+}
+
 /// Parse and validate a Classic SPL Token mint account.
 pub fn parse_classic_mint(mint_info: &AccountInfo) -> Result<ClassicMint, ProgramError> {
     if mint_info.owner != &SPL_TOKEN_PROGRAM_ID {
@@ -88,6 +125,7 @@ pub fn parse_classic_mint(mint_info: &AccountInfo) -> Result<ClassicMint, Progra
     if data[MINT_IS_INITIALIZED_OFFSET] != 1 {
         return Err(OpenBetSolanaError::InvalidTokenAccount.into());
     }
+    require_supported_mint(mint_info.key)?;
     Ok(ClassicMint {
         decimals: data[MINT_DECIMALS_OFFSET],
     })
@@ -261,6 +299,45 @@ pub fn deposit_exact_checked<'a>(
         return Err(OpenBetSolanaError::UnsupportedTokenTransfer.into());
     }
     Ok(())
+}
+
+/// Close a program-owned Classic SPL Token vault account, sending all vault
+/// lamports (rent) to `destination_info`, signed by the vault authority PDA.
+#[allow(clippy::too_many_arguments)]
+pub fn close_vault_token_account<'a>(
+    token_program_info: &AccountInfo<'a>,
+    vault_info: &AccountInfo<'a>,
+    destination_info: &AccountInfo<'a>,
+    vault_authority_info: &AccountInfo<'a>,
+    expected_vault_authority: &Pubkey,
+    vault_signer_seeds: &[&[u8]],
+) -> ProgramResult {
+    require_classic_token_program(token_program_info)?;
+    if vault_authority_info.key != expected_vault_authority {
+        return Err(OpenBetSolanaError::InvalidPda.into());
+    }
+    if destination_info.key == vault_info.key {
+        return Err(OpenBetSolanaError::InvalidTokenAccount.into());
+    }
+    let instruction = Instruction {
+        program_id: SPL_TOKEN_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(*vault_info.key, false),
+            AccountMeta::new(*destination_info.key, false),
+            AccountMeta::new_readonly(*vault_authority_info.key, true),
+        ],
+        data: vec![SPL_IX_CLOSE_ACCOUNT],
+    };
+    invoke_signed(
+        &instruction,
+        &[
+            vault_info.clone(),
+            destination_info.clone(),
+            vault_authority_info.clone(),
+            token_program_info.clone(),
+        ],
+        &[vault_signer_seeds],
+    )
 }
 
 /// Transfer `amount` tokens from the program-owned `vault` to

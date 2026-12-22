@@ -8,17 +8,25 @@ import {
   verifySolanaProgram,
   type ResolvedSolanaDeployment,
 } from "../../config/solana";
+import { getSupportedSolanaMints, isSupportedSolanaMint } from "../../config/tokens";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
   buildSolanaMarketQuery,
+  encodeCanonicalTermsBytes,
   encodeTermsPayload,
   solanaMarketStorageKey,
   type SolanaMarketRef,
 } from "../../lib/links";
 import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
 import {
+  cacheVerifiedTermsPayload,
+  computeIpfsRawCidV1,
+  publishTermsToCompanion,
+} from "../../lib/terms-store";
+import {
   MAX_OUTCOMES,
   SYS_PROGRAM_ID,
+  WSOL_MINT,
   SolanaBlockhashExpiredError,
   buildCreatePoolInstruction,
   decodeSolanaOpenBetError,
@@ -28,6 +36,7 @@ import {
   parseSolanaPubkey,
 } from "../../solana";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   parseDateTimeLocalToTimestamp,
   timestampToDateTimeLocal,
@@ -51,7 +60,11 @@ import {
 import { SolanaResolverForm, createInitialSolanaResolverFormState, resolveSolanaResolverForm } from "./SolanaResolverForm";
 import type { SolanaResolverFormState } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
-import { canWriteAgainstSolanaMarket, useSplMintState } from "./solana-view-helpers";
+import {
+  canWriteAgainstSolanaMarket,
+  isLegacyMarketProgram,
+  useSplMintState,
+} from "./solana-view-helpers";
 
 const MIN_OUTCOMES = 2;
 const MAX_UINT64 = (1n << 64n) - 1n;
@@ -65,7 +78,9 @@ interface CreatedPool {
   market: string;
 }
 
-function normalizeResolverKind(value: unknown): "inline" | "set" | "pyth" | null {
+function normalizeResolverKind(
+  value: unknown,
+): "inline" | "set" | "pyth" | "optimistic" | null {
   if (typeof value !== "string") return null;
   const compact = value.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (
@@ -96,6 +111,15 @@ function normalizeResolverKind(value: unknown): "inline" | "set" | "pyth" | null
   ) {
     return "pyth";
   }
+  if (
+    compact === "optimistic" ||
+    compact === "optimisticbond" ||
+    compact === "optimisticbondresolver" ||
+    compact === "optimisticresolver" ||
+    compact === "bond"
+  ) {
+    return "optimistic";
+  }
   return null;
 }
 
@@ -119,7 +143,9 @@ function isPriceModeValue(value: unknown): boolean {
 }
 
 /** Mirrors SolanaResolverForm's resolver kind precedence so the desk stays in sync with the form. */
-function resolverFormKind(state: SolanaResolverFormState): "inline" | "set" | "pyth" {
+function resolverFormKind(
+  state: SolanaResolverFormState,
+): "inline" | "set" | "pyth" | "optimistic" {
   let kind = normalizeResolverKind(state.resolverKind);
   if (kind === null) {
     const modeAsKind = isPriceModeValue(state.mode) ? null : normalizeResolverKind(state.mode);
@@ -166,6 +192,7 @@ function describeError(
 
 export function SolanaPoolDesk() {
   const { dict } = useI18n();
+  const { companionUrl } = useRuntimeEndpoints();
   const solana = useSolana();
   const navigateQuery = useNavigateQuery();
 
@@ -189,6 +216,10 @@ export function SolanaPoolDesk() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedPool | null>(null);
+  const [publishingTerms, setPublishingTerms] = useState(false);
+  const [termsPublishNotice, setTermsPublishNotice] = useState<string | null>(
+    null,
+  );
   const deadlinesInitialized = useRef(false);
 
   const activeCluster = solana.activeCluster;
@@ -219,6 +250,10 @@ export function SolanaPoolDesk() {
     };
   const programId = resolvedDeployment.programId;
   const programVerification = verifySolanaProgram(activeCluster, programId, resolvedDeployment);
+  const legacyProgram =
+    isLegacyMarketProgram(programId, resolvedDeployment) ||
+    (programId !== null &&
+      (resolvedDeployment.legacyProgramIds ?? []).includes(programId));
 
   const solanaWithImmutabilityKey = solana as typeof solana & {
     programImmutabilityKey?: (cluster: string, programId: string) => string;
@@ -294,6 +329,8 @@ export function SolanaPoolDesk() {
   );
 
   const parsedMint = parseSolanaPubkey(mintInput);
+  const supportedMints = getSupportedSolanaMints(activeCluster);
+  const mintSupported = parsedMint ? isSupportedSolanaMint(activeCluster, parsedMint) : true;
   const decimals =
     typeof mintState.decimals === "number" &&
     Number.isInteger(mintState.decimals) &&
@@ -337,12 +374,16 @@ export function SolanaPoolDesk() {
   const termsPayload = useMemo(() => {
     if (title.trim().length === 0) return null;
     try {
-      return encodeTermsPayload({
+      const encoded = encodeTermsPayload({
         v: 1,
         title,
         ...(description.trim().length > 0 ? { description } : {}),
         outcomes: effectiveOutcomeLabels.map((label) => label.trim()),
       });
+      return {
+        ...encoded,
+        cid: computeIpfsRawCidV1(encodeCanonicalTermsBytes(encoded.envelope)),
+      };
     } catch {
       return null;
     }
@@ -354,8 +395,9 @@ export function SolanaPoolDesk() {
         numOutcomes,
         expiry: expiryTs,
         resolveDeadline: resolveDeadlineTs,
+        mintDecimals,
       }),
-    [resolverState, numOutcomes, expiryTs, resolveDeadlineTs],
+    [resolverState, numOutcomes, expiryTs, resolveDeadlineTs, mintDecimals],
   );
   const isPythResolver =
     isPythSelected || resolverResolution.resolver?.kind === "PythPrice";
@@ -379,9 +421,13 @@ export function SolanaPoolDesk() {
   });
 
   const mintError =
-    mintInput.trim() !== "" && parsedMint === null
-      ? dict.solana.tx.invalidPubkey
-      : null;
+    mintInput.trim() === ""
+      ? null
+      : parsedMint === null
+        ? dict.solana.tx.invalidPubkey
+        : !mintSupported
+          ? dict.errors.solana.UnsupportedMint
+          : null;
   const seedError =
     poolSeedInput.trim() !== "" && poolSeed === null ? dict.solana.tx.invalidSeed : null;
   const numOutcomesError =
@@ -409,6 +455,7 @@ export function SolanaPoolDesk() {
       poolSeed !== null &&
       poolPda !== null &&
       vaultPda !== null &&
+      mintSupported &&
       mintReady &&
       mintPubkey !== null &&
       mintDecimals !== null &&
@@ -419,6 +466,7 @@ export function SolanaPoolDesk() {
       termsPayload !== null &&
       resolverResolution.ok &&
       resolverResolution.resolver !== null &&
+      !(resolverResolution.resolver.kind === "OptimisticBond" && legacyProgram) &&
       canWrite &&
       !pending,
   );
@@ -489,8 +537,6 @@ export function SolanaPoolDesk() {
       if (typeof solana.submitInstructions !== "function") {
         throw new Error(dict.solana.tx.notConnected);
       }
-      await solana.submitInstructions([instruction]);
-
       const ref: SolanaMarketRef = {
         family: "solana",
         cluster: activeCluster,
@@ -498,15 +544,22 @@ export function SolanaPoolDesk() {
         program: programId,
         market: poolPda,
       };
-      try {
-        if (typeof window !== "undefined") {
-          window.localStorage.setItem(
-            `openbet.terms.${solanaMarketStorageKey(ref)}`,
-            termsPayload.payload,
-          );
-        }
-      } catch {
-        // Local storage is best-effort; the deep link also carries the payload.
+      await solana.submitInstructions([instruction]);
+      cacheVerifiedTermsPayload(
+        termsPayload.payload,
+        termsPayload.termsHash,
+        solanaMarketStorageKey(ref),
+      );
+      if (companionUrl) {
+        void publishTermsToCompanion({
+          companionUrl,
+          payload: termsPayload.payload,
+          termsHash: termsPayload.termsHash,
+        })
+          .then((ok) => {
+            if (ok) setTermsPublishNotice(dict.solana.tx.success);
+          })
+          .catch(() => {});
       }
       const query = buildSolanaMarketQuery({
         cluster: activeCluster,
@@ -514,6 +567,7 @@ export function SolanaPoolDesk() {
         program: programId,
         market: poolPda,
         payload: termsPayload.payload,
+        cid: termsPayload.cid,
       });
       setCreated({
         ref,
@@ -528,6 +582,28 @@ export function SolanaPoolDesk() {
       setError(describeError(err, dict, programId));
     } finally {
       setPending(false);
+    }
+  };
+
+  const handlePublishTerms = async (payload: string, termsHash: string) => {
+    if (!companionUrl) return;
+    setPublishingTerms(true);
+    setTermsPublishNotice(null);
+    try {
+      const ok = await publishTermsToCompanion({
+        companionUrl,
+        payload,
+        termsHash,
+      });
+      setTermsPublishNotice(
+        ok ? dict.solana.tx.success : dict.common.rpcError,
+      );
+    } catch (error) {
+      setTermsPublishNotice(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setPublishingTerms(false);
     }
   };
 
@@ -699,14 +775,41 @@ export function SolanaPoolDesk() {
             hint={dict.solana.desks.common.mintHint}
             error={mintError}
           >
-            <input
-              type="text"
-              value={mintInput}
-              onChange={(event) => setMintInput(event.target.value)}
-              spellCheck={false}
-              autoComplete="off"
-              className={`${INPUT_CLASS} font-mono-tabular`}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={mintInput}
+                onChange={(event) => setMintInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+              />
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.sol)}
+                title={supportedMints.sol}
+                aria-label={dict.v11.useNativeSolLabel}
+                className={SMALL_BUTTON_CLASS}
+              >
+                Native SOL (wSOL)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdc)}
+                title={supportedMints.usdc}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDC
+              </button>
+              <button
+                type="button"
+                onClick={() => setMintInput(supportedMints.usdt)}
+                title={supportedMints.usdt}
+                className={SMALL_BUTTON_CLASS}
+              >
+                USDT
+              </button>
+            </div>
           </Field>
           {mintState.isLoading ? (
             <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
@@ -916,6 +1019,37 @@ export function SolanaPoolDesk() {
                 />
               </div>
               <p className="break-all font-mono-tabular">{termsPayload.payload}</p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
+                  {dict.v11.cidLabel}
+                </span>
+                <CopyButton
+                  value={termsPayload.cid}
+                  className={SMALL_BUTTON_CLASS}
+                />
+              </div>
+              <p className="break-all font-mono-tabular">{termsPayload.cid}</p>
+              {companionUrl ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handlePublishTerms(
+                        termsPayload.payload,
+                        termsPayload.termsHash,
+                      )
+                    }
+                    disabled={publishingTerms}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {publishingTerms ? <Spinner /> : null}
+                    {dict.v11.publishTermsAction}
+                  </button>
+                  {termsPublishNotice ? (
+                    <span className="text-xs">{termsPublishNotice}</span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -928,6 +1062,7 @@ export function SolanaPoolDesk() {
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
         writeAllowed={canWrite}
+        mintDecimals={mintDecimals}
       />
 
       <Card title={dict.solana.desks.common.createAction}>

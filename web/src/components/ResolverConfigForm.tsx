@@ -49,6 +49,8 @@ export function ResolverConfigForm({
   numOutcomes,
   expiry,
   resolveDeadline,
+  stakeTokenDecimals,
+  stakeTokenSymbol,
   onResolutionChange,
 }: {
   state: ResolverFormState;
@@ -56,6 +58,8 @@ export function ResolverConfigForm({
   numOutcomes: number;
   expiry: bigint | null;
   resolveDeadline: bigint | null;
+  stakeTokenDecimals?: number | null;
+  stakeTokenSymbol?: string;
   onResolutionChange: (resolution: ResolverResolution) => void;
 }) {
   const { dict } = useI18n();
@@ -80,8 +84,17 @@ export function ResolverConfigForm({
         resolveDeadline,
         resolvedDeployment,
         feedDecimals,
+        stakeTokenDecimals,
       }),
-    [state, numOutcomes, expiry, resolveDeadline, resolvedDeployment, feedDecimals],
+    [
+      state,
+      numOutcomes,
+      expiry,
+      resolveDeadline,
+      resolvedDeployment,
+      feedDecimals,
+      stakeTokenDecimals,
+    ],
   );
 
   const resolutionKey = useMemo(
@@ -127,6 +140,26 @@ export function ResolverConfigForm({
     });
   };
 
+  const updateArbiter = (index: number, value: string) => {
+    const next = state.arbiters.slice();
+    next[index] = value;
+    update({ arbiters: next });
+  };
+
+  const addArbiter = () => {
+    if (state.arbiters.length >= MAX_MULTISIG_WITNESSES) return;
+    update({ arbiters: [...state.arbiters, ""] });
+  };
+
+  const removeArbiter = (index: number) => {
+    if (state.arbiters.length <= 1) return;
+    const next = state.arbiters.filter((_, itemIndex) => itemIndex !== index);
+    update({
+      arbiters: next,
+      arbiterThreshold: Math.min(state.arbiterThreshold, Math.max(1, next.length)),
+    });
+  };
+
   const isExpiryMode = state.mode === PRICE_MODE.EXPIRY_GTE || state.mode === PRICE_MODE.EXPIRY_LTE;
   const isTouchMode = state.kind === "chainlinkPrice" && !isExpiryMode;
 
@@ -162,12 +195,18 @@ export function ResolverConfigForm({
 
   const thresholdMax = Math.max(1, state.witnesses.length);
   const thresholdValue = Math.min(Math.max(1, state.threshold), thresholdMax);
+  const arbiterThresholdMax = Math.max(1, state.arbiters.length);
+  const arbiterThresholdValue = Math.min(
+    Math.max(1, state.arbiterThreshold),
+    arbiterThresholdMax,
+  );
   const chainlinkDisabled = numOutcomes !== 2;
+  const optimisticDisabled = !resolvedDeployment.contracts?.optimisticBondResolver;
 
   return (
     <Card title={dict.common.resolver}>
       <div className="space-y-4">
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid gap-2 sm:grid-cols-3">
           <button
             type="button"
             onClick={() => update({ kind: "socialMultisig" })}
@@ -199,9 +238,142 @@ export function ResolverConfigForm({
                 : dict.resolvers.chainlinkPrice.description}
             </p>
           </button>
+          <button
+            type="button"
+            disabled={optimisticDisabled}
+            onClick={() => update({ kind: "optimisticBond" })}
+            className={`border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              state.kind === "optimisticBond"
+                ? "border-[var(--border-strong)] bg-[var(--surface)]"
+                : "border-[var(--border)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <p className="text-sm font-semibold">{dict.resolvers.optimisticBond.title}</p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {dict.resolvers.optimisticBond.description}
+            </p>
+          </button>
         </div>
 
-        {state.kind === "socialMultisig" ? (
+        {state.kind === "optimisticBond" ? (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <Field
+                label={dict.resolvers.optimisticBond.bondAmount}
+                hint={stakeTokenSymbol ? `${stakeTokenSymbol}` : undefined}
+              >
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={state.bondAmount}
+                  onChange={(event) => update({ bondAmount: event.target.value })}
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.resolvers.optimisticBond.challengeWindow}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={state.optimisticChallengeWindow}
+                  onChange={(event) =>
+                    update({ optimisticChallengeWindow: event.target.value })
+                  }
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.resolvers.optimisticBond.settlementBuffer}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={state.settlementBuffer}
+                  onChange={(event) => update({ settlementBuffer: event.target.value })}
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                {dict.resolvers.optimisticBond.arbiters}
+              </p>
+              <div className="space-y-2">
+                {state.arbiters.map((arbiter, index) => (
+                  <div key={index} className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={arbiter}
+                      onChange={(event) => updateArbiter(index, event.target.value)}
+                      placeholder={dict.resolvers.optimisticBond.arbiterPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeArbiter(index)}
+                      disabled={state.arbiters.length <= 1}
+                      aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                      title={dict.resolvers.optimisticBond.removeArbiter}
+                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      <span>{dict.resolvers.optimisticBond.removeArbiter}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={addArbiter}
+                disabled={state.arbiters.length >= MAX_MULTISIG_WITNESSES}
+                className={SMALL_BUTTON_CLASS}
+              >
+                <Plus aria-hidden className="h-3.5 w-3.5" />
+                {dict.resolvers.optimisticBond.addArbiter}
+              </button>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label={dict.resolvers.optimisticBond.arbiterThreshold}>
+                <select
+                  value={arbiterThresholdValue}
+                  onChange={(event) =>
+                    update({ arbiterThreshold: Number(event.target.value) })
+                  }
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                >
+                  {Array.from({ length: arbiterThresholdMax }, (_, index) => index + 1).map(
+                    (value) => (
+                      <option key={value} value={value}>
+                        {value}
+                      </option>
+                    ),
+                  )}
+                </select>
+              </Field>
+              <div className="space-y-3 pt-1">
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={state.allowEarlyPropose}
+                    onChange={(event) => update({ allowEarlyPropose: event.target.checked })}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.resolvers.optimisticBond.allowEarlyPropose}</span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={state.forbidStakedArbiter}
+                    onChange={(event) => update({ forbidStakedArbiter: event.target.checked })}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.resolvers.optimisticBond.forbidStakedArbiter}</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        ) : state.kind === "socialMultisig" ? (
           <div className="space-y-4">
             <div className="space-y-2">
               <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">

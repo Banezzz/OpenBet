@@ -1,6 +1,6 @@
 /**
  * Decodes Solana `ProgramError::Custom(code)` failures into localized
- * human-readable messages (`solana/SPEC.md` §6, codes 0..=38).
+ * human-readable messages (`solana/SPEC.md` §6, codes 0..=45).
  *
  * Accepts raw JSON-RPC `InstructionError: [idx, { Custom: code }]` payloads,
  * `sendTransaction` simulation logs containing `custom program error: 0x...`,
@@ -231,10 +231,28 @@ function extractDetail(error: unknown): string | null {
   return null;
 }
 
+const OPTIMISTIC_ERROR_FALLBACKS: Readonly<
+  Partial<Record<Exclude<ReturnType<typeof getOpenBetSolanaErrorName>, null>, string>>
+> = {
+  InvalidOptimisticConfig:
+    "The OptimisticBond configuration is invalid (bond amount, windows, or deadline fit).",
+  ProposalWindowClosed:
+    "The challenge and settlement windows no longer fit before the resolve deadline.",
+  ProposalAlreadyExists: "An optimistic proposal already exists for this market.",
+  ChallengeWindowActive:
+    "The optimistic challenge window is still active or already closed for this action.",
+  SelfChallengeForbidden: "A proposer cannot challenge their own optimistic proposal.",
+  OptimisticNotFinalized: "The optimistic proposal is not finalized yet.",
+  OptimisticBondsUnclaimed:
+    "All owed optimistic bond entitlements must be claimed before closing.",
+};
+
 /**
  * Decodes a Solana RPC, simulation log, or wallet error into a localized
- * message. Known custom codes `0..=38` map to `dict.errors.solana.<Variant>`;
- * unknown failures fall back to the localized unknown-error templates.
+ * message. Known custom codes `0..=45` map to `dict.errors.solana.<Variant>`
+ * when that locale provides a translation, with an English fallback for the
+ * v1.1 optimistic codes `39..=45`; unknown failures fall back to the localized
+ * unknown-error templates.
  */
 export function decodeSolanaOpenBetError(
   error: unknown,
@@ -244,7 +262,12 @@ export function decodeSolanaOpenBetError(
   const code = extractSolanaOpenBetErrorCode(error, expectedProgramId);
   if (code !== null) {
     const name = getOpenBetSolanaErrorName(code);
-    if (name !== null) return dict.errors.solana[name];
+    if (name !== null) {
+      const localized = (dict.errors.solana as unknown as Record<string, string | undefined>)[name];
+      if (typeof localized === "string" && localized.length > 0) return localized;
+      const fallback = OPTIMISTIC_ERROR_FALLBACKS[name];
+      if (fallback !== undefined) return fallback;
+    }
   }
 
   const detail = extractDetail(error);

@@ -17,15 +17,21 @@ import { formatTemplate, type TranslationDictionary } from "../i18n";
 import {
   MAX_INT256,
   MAX_MULTISIG_WITNESSES,
+  MAX_UINT128,
+  MAX_UINT64,
   MAX_UINT80,
+  MIN_OPTIMISTIC_CHALLENGE_WINDOW,
+  MIN_OPTIMISTIC_SETTLEMENT_BUFFER,
   PRICE_MODE,
   encodeChainlinkConfig,
   encodeMultisigConfig,
+  encodeOptimisticConfig,
   isByteHex,
   validateChainlinkConfig,
   validateMultisigConfig,
   type ChainlinkConfig,
   type MultisigConfig,
+  type OptimisticConfig,
   type PriceMode,
 } from "../lib/codecs";
 import type { DeadlineBufferStatus } from "../lib/math";
@@ -376,7 +382,7 @@ export function buildPoolOutcomeLabels(context: PoolOutcomeLabelContext): string
   return labels;
 }
 
-export type ResolverKind = "socialMultisig" | "chainlinkPrice";
+export type ResolverKind = "socialMultisig" | "chainlinkPrice" | "optimisticBond";
 
 export interface ResolverFormState {
   kind: ResolverKind;
@@ -389,6 +395,13 @@ export interface ResolverFormState {
   mode: PriceMode;
   maxStaleness: string;
   touchChallengeWindow: string;
+  bondAmount: string;
+  optimisticChallengeWindow: string;
+  settlementBuffer: string;
+  arbiters: string[];
+  arbiterThreshold: number;
+  allowEarlyPropose: boolean;
+  forbidStakedArbiter: boolean;
 }
 
 export function createInitialResolverFormState(samples?: DeploymentSamples): ResolverFormState {
@@ -403,6 +416,13 @@ export function createInitialResolverFormState(samples?: DeploymentSamples): Res
     mode: PRICE_MODE.EXPIRY_GTE,
     maxStaleness: "3600",
     touchChallengeWindow: "3600",
+    bondAmount: "100",
+    optimisticChallengeWindow: "3600",
+    settlementBuffer: "3600",
+    arbiters: [""],
+    arbiterThreshold: 1,
+    allowEarlyPropose: false,
+    forbidStakedArbiter: true,
   };
 }
 
@@ -418,6 +438,11 @@ export type ResolverValidationErrorKey =
   | "InvalidTargetPrice"
   | "InvalidMaxStaleness"
   | "InvalidTouchChallengeWindow"
+  | "InvalidBondAmount"
+  | "InvalidChallengeWindow"
+  | "InvalidSettlementBuffer"
+  | "InvalidArbiterList"
+  | "InvalidArbiterThreshold"
   | "feedUnavailable";
 
 export interface ResolverResolutionContext {
@@ -426,6 +451,7 @@ export interface ResolverResolutionContext {
   resolveDeadline: bigint | null;
   resolvedDeployment: ResolvedDeployment;
   feedDecimals: number | null;
+  stakeTokenDecimals?: number | null;
 }
 
 export interface ResolverResolution {
@@ -436,6 +462,7 @@ export interface ResolverResolution {
   errorDetail?: string;
   multisigConfig: MultisigConfig | null;
   chainlinkConfig: ChainlinkConfig | null;
+  optimisticConfig: OptimisticConfig | null;
   deadlineBuffer: DeadlineBufferStatus | null;
 }
 
@@ -450,6 +477,7 @@ function resolverFailure(
     errorCode,
     multisigConfig: null,
     chainlinkConfig: null,
+    optimisticConfig: null,
     deadlineBuffer: null,
     ...extra,
   };
@@ -515,10 +543,129 @@ export function resolveResolverForm(
         errorCode: null,
         multisigConfig: config,
         chainlinkConfig: null,
+        optimisticConfig: null,
         deadlineBuffer: null,
       };
     } catch {
       return resolverFailure("InvalidWitnessList");
+    }
+  }
+
+  if (state.kind === "optimisticBond") {
+    const optimisticResolver = contracts.optimisticBondResolver;
+    if (!optimisticResolver) return resolverFailure("resolverUnconfigured");
+    if (context.expiry === null || context.resolveDeadline === null) {
+      return resolverFailure("InvalidDeadlines");
+    }
+
+    const stakeDecimals =
+      context.stakeTokenDecimals === undefined ? 18 : context.stakeTokenDecimals;
+    if (
+      stakeDecimals === null ||
+      !Number.isInteger(stakeDecimals) ||
+      stakeDecimals < 0 ||
+      stakeDecimals > 255
+    ) {
+      return resolverFailure("InvalidBondAmount");
+    }
+
+    const bondAmount = parseTokenAmount(state.bondAmount, stakeDecimals);
+    if (bondAmount === null || bondAmount <= 0n || bondAmount > MAX_UINT128) {
+      return resolverFailure("InvalidBondAmount");
+    }
+
+    const challengeWindow = parseIntegerBigInt(state.optimisticChallengeWindow);
+    if (
+      challengeWindow === null ||
+      challengeWindow < MIN_OPTIMISTIC_CHALLENGE_WINDOW ||
+      challengeWindow > MAX_UINT64
+    ) {
+      return resolverFailure("InvalidChallengeWindow");
+    }
+
+    const settlementBuffer = parseIntegerBigInt(state.settlementBuffer);
+    if (
+      settlementBuffer === null ||
+      settlementBuffer < MIN_OPTIMISTIC_SETTLEMENT_BUFFER ||
+      settlementBuffer > MAX_UINT64
+    ) {
+      return resolverFailure("InvalidSettlementBuffer");
+    }
+
+    if (
+      context.expiry + challengeWindow + settlementBuffer >
+      context.resolveDeadline
+    ) {
+      return resolverFailure("InvalidDeadlines", { deadlineBuffer: "invalid" });
+    }
+
+    if (
+      state.arbiters.length === 0 ||
+      state.arbiters.length > MAX_MULTISIG_WITNESSES
+    ) {
+      return resolverFailure("InvalidArbiterList");
+    }
+    const arbiters: Address[] = [];
+    const seenArbiters = new Set<string>();
+    for (const raw of state.arbiters) {
+      const trimmed = raw.trim();
+      if (!trimmed || !isAddress(trimmed)) {
+        return resolverFailure("InvalidArbiterList");
+      }
+      let checksummed: Address;
+      try {
+        checksummed = getAddress(trimmed);
+      } catch {
+        return resolverFailure("InvalidArbiterList");
+      }
+      if (checksummed === zeroAddress) return resolverFailure("ZeroAddress");
+      const key = checksummed.toLowerCase();
+      if (seenArbiters.has(key)) {
+        return resolverFailure("DuplicateSigner", { errorDetail: checksummed });
+      }
+      seenArbiters.add(key);
+      arbiters.push(checksummed);
+    }
+
+    if (
+      !Number.isInteger(state.arbiterThreshold) ||
+      state.arbiterThreshold < 1 ||
+      state.arbiterThreshold > arbiters.length
+    ) {
+      return resolverFailure("InvalidArbiterThreshold");
+    }
+
+    const config: OptimisticConfig = {
+      bondAmount,
+      challengeWindow,
+      settlementBuffer,
+      arbiters,
+      arbiterThreshold: state.arbiterThreshold,
+      allowEarlyPropose: state.allowEarlyPropose,
+      forbidStakedArbiter: state.forbidStakedArbiter,
+    };
+
+    const deadlineBuffer = evaluateDeadlineBuffer(
+      "touch",
+      context.expiry,
+      challengeWindow + settlementBuffer,
+      context.resolveDeadline,
+    );
+
+    try {
+      const resolverData = encodeOptimisticConfig(config);
+      return {
+        ok: true,
+        resolverAddress: optimisticResolver,
+        resolverData,
+        errorCode: null,
+        multisigConfig: null,
+        chainlinkConfig: null,
+        optimisticConfig: config,
+        deadlineBuffer,
+      };
+    } catch {
+      return resolverFailure("InvalidArbiterList");
     }
   }
 
@@ -589,6 +736,7 @@ export function resolveResolverForm(
       errorCode: null,
       multisigConfig: null,
       chainlinkConfig: config,
+      optimisticConfig: null,
       deadlineBuffer,
     };
   } catch {
@@ -625,6 +773,16 @@ export function resolverErrorMessage(
       return dict.errors.InvalidMaxStaleness;
     case "InvalidTouchChallengeWindow":
       return dict.errors.InvalidTouchChallengeWindow;
+    case "InvalidBondAmount":
+      return dict.errors.InvalidBondAmount;
+    case "InvalidChallengeWindow":
+      return dict.errors.InvalidChallengeWindow;
+    case "InvalidSettlementBuffer":
+      return dict.errors.InvalidSettlementBuffer;
+    case "InvalidArbiterList":
+      return dict.errors.InvalidArbiterList;
+    case "InvalidArbiterThreshold":
+      return dict.errors.InvalidArbiterThreshold;
     case "feedUnavailable":
       return dict.common.invalidInput;
     default:

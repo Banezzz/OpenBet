@@ -7,6 +7,7 @@ import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wa
 
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { getSupportedChain } from "../config/chains";
+import { isSupportedEvmToken } from "../config/tokens";
 import { formatTemplate } from "../i18n";
 import {
   buildMarketQuery,
@@ -16,9 +17,20 @@ import {
   parseTokenAmount,
   type MarketRef,
 } from "../lib";
+import {
+  detectEvmBatchCapabilities,
+  type Eip1193RequestFn,
+} from "../lib/evm-batch";
+import {
+  cacheVerifiedTermsPayload,
+  computeIpfsRawCidV1,
+  encodeCanonicalTermsBytes,
+  publishTermsToCompanion,
+} from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
-import { useTokenInfo } from "./hooks";
+import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
 import {
   createInitialResolverFormState,
   parseAddressField,
@@ -43,6 +55,7 @@ import {
   SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
+  StatusPill,
 } from "./ui";
 
 const MAX_OUTCOMES = 32;
@@ -53,12 +66,14 @@ interface CreatedPool {
   query: string;
   payload: string;
   termsHash: string;
+  cid: string;
   poolId: bigint;
 }
 
 export function PoolDesk() {
   const { dict } = useI18n();
   const { activeChainId, walletChainId, resolvedDeployment } = useDeploymentOverride();
+  const { companionUrl, evmPaymasterUrl } = useRuntimeEndpoints();
   const { refreshChainTimestamp, chainNow } = useChainTimestamp(activeChainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
@@ -96,6 +111,13 @@ export function PoolDesk() {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<CreatedPool | null>(null);
+  const [publishingTerms, setPublishingTerms] = useState(false);
+  const [termsPublishMessage, setTermsPublishMessage] = useState<string | null>(null);
+  const [termsPublishError, setTermsPublishError] = useState<string | null>(null);
+  const [batchCapabilities, setBatchCapabilities] = useState({
+    atomic: false,
+    paymaster: false,
+  });
   const deadlinesInitialized = useRef(false);
 
   useEffect(() => {
@@ -116,6 +138,35 @@ export function PoolDesk() {
     );
   }, [samples?.ethUsdFeed]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const request = walletClient
+      ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
+      : undefined;
+    if (typeof request !== "function" || !connected) {
+      setBatchCapabilities({ atomic: false, paymaster: false });
+      return;
+    }
+    void detectEvmBatchCapabilities({
+      request,
+      chainId: activeChainId,
+      address: connected,
+    })
+      .then((capabilities) => {
+        if (cancelled) return;
+        setBatchCapabilities({
+          atomic: capabilities.atomicBatchSupported,
+          paymaster: capabilities.paymasterServiceSupported && Boolean(evmPaymasterUrl),
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setBatchCapabilities({ atomic: false, paymaster: false });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [walletClient, connected, activeChainId, evmPaymasterUrl]);
+
   const tokenAddress = parseAddressField(tokenInput);
   const tokenInfo = useTokenInfo(
     tokenAddress,
@@ -128,6 +179,14 @@ export function PoolDesk() {
   );
   const tokenReady = tokenMatchesInput && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
+  const supportedTokens = useContractSupportedEvmTokens(
+    activeChainId,
+    poolAddress,
+    resolvedDeployment,
+  );
+  const tokenSupported = tokenAddress
+    ? isSupportedEvmToken(activeChainId, tokenAddress, resolvedDeployment, supportedTokens)
+    : true;
 
   const maxStakePerUser =
     decimals !== null && maxStakeInput.trim() !== ""
@@ -166,10 +225,25 @@ export function PoolDesk() {
     }
   }, [title, description, outcomeLabels, outcomesValid]);
 
+  const termsCid = useMemo(() => {
+    if (!termsPayload) return null;
+    try {
+      return computeIpfsRawCidV1(encodeCanonicalTermsBytes(termsPayload.envelope));
+    } catch {
+      return null;
+    }
+  }, [termsPayload]);
+
   const tokenError =
-    tokenInput.trim() !== "" && (!tokenAddress || tokenInfo.isError)
-      ? dict.common.invalidInput
-      : null;
+    tokenInput.trim() === ""
+      ? null
+      : !tokenAddress
+        ? dict.common.invalidInput
+        : !tokenSupported
+          ? dict.errors.UnsupportedToken
+          : tokenInfo.isError
+            ? dict.common.invalidInput
+            : null;
   const maxStakeError =
     maxStakeInput.trim() === ""
       ? dict.common.invalidInput
@@ -195,6 +269,7 @@ export function PoolDesk() {
       walletClient &&
       !walletChainMismatch &&
       tokenAddress &&
+      tokenSupported &&
       decimals !== null &&
       tokenReady &&
       !tokenInfo.isLoading &&
@@ -215,6 +290,22 @@ export function PoolDesk() {
       await switchChainAsync({ chainId: activeChainId });
     } catch (err) {
       setError(decodeOpenBetError(err, "pool", dict));
+    }
+  };
+
+  const handlePublishTerms = async (payload: string, termsHash: string) => {
+    if (!companionUrl) return;
+    setPublishingTerms(true);
+    setTermsPublishError(null);
+    setTermsPublishMessage(null);
+    try {
+      const ok = await publishTermsToCompanion({ companionUrl, payload, termsHash });
+      if (!ok) throw new Error("publish-rejected");
+      setTermsPublishMessage(dict.terms.verificationStates.verified);
+    } catch (err) {
+      setTermsPublishError(decodeOpenBetError(err, "pool", dict));
+    } finally {
+      setPublishingTerms(false);
     }
   };
 
@@ -301,10 +392,22 @@ export function PoolDesk() {
         contract: poolAddress,
         id: poolId,
       };
-      try {
-        window.localStorage.setItem(marketStorageKey(ref), termsPayload.payload);
-      } catch {
-        // Local storage is a best-effort cache; the deep link carries the payload too.
+      const cid = computeIpfsRawCidV1(encodeCanonicalTermsBytes(termsPayload.envelope));
+      cacheVerifiedTermsPayload(termsPayload.payload, termsPayload.termsHash, marketStorageKey(ref));
+      trackLocalEvmMarket({
+        chainId: activeChainId,
+        kind: "pool",
+        contract: poolAddress,
+        id: poolId,
+      });
+      if (companionUrl) {
+        void publishTermsToCompanion({
+          companionUrl,
+          payload: termsPayload.payload,
+          termsHash: termsPayload.termsHash,
+        }).catch(() => {
+          // Companion publishing is best-effort; the deep link remains authoritative.
+        });
       }
       const query = buildMarketQuery({
         chainId: activeChainId,
@@ -312,12 +415,14 @@ export function PoolDesk() {
         contract: poolAddress,
         id: poolId,
         payload: termsPayload.payload,
+        cid,
       });
       setCreated({
         ref,
         query,
         payload: termsPayload.payload,
         termsHash: termsPayload.termsHash,
+        cid,
         poolId,
       });
       tokenInfo.refresh();
@@ -438,24 +543,33 @@ export function PoolDesk() {
               />
             </Field>
             <div className="space-y-2">
-              {samples?.usdc || samples?.weth ? (
+              {supportedTokens.weth || supportedTokens.usdc || supportedTokens.usdt ? (
                 <div className="flex flex-wrap gap-2">
-                  {samples?.usdc ? (
+                  {supportedTokens.weth ? (
                     <button
                       type="button"
-                      onClick={() => setTokenInput(samples.usdc ?? "")}
+                      onClick={() => setTokenInput(supportedTokens.weth ?? "")}
                       className={SMALL_BUTTON_CLASS}
                     >
-                      {`mUSDC · ${samples.usdc.slice(0, 6)}…${samples.usdc.slice(-4)}`}
+                      {`${supportedTokens.isLocalMocks ? "WETH9" : "ETH (WETH9)"} · ${supportedTokens.weth.slice(0, 6)}…${supportedTokens.weth.slice(-4)}`}
                     </button>
                   ) : null}
-                  {samples?.weth ? (
+                  {supportedTokens.usdc ? (
                     <button
                       type="button"
-                      onClick={() => setTokenInput(samples.weth ?? "")}
+                      onClick={() => setTokenInput(supportedTokens.usdc ?? "")}
                       className={SMALL_BUTTON_CLASS}
                     >
-                      {`mWETH · ${samples.weth.slice(0, 6)}…${samples.weth.slice(-4)}`}
+                      {`${supportedTokens.isLocalMocks ? "mUSDC" : "USDC"} · ${supportedTokens.usdc.slice(0, 6)}…${supportedTokens.usdc.slice(-4)}`}
+                    </button>
+                  ) : null}
+                  {supportedTokens.usdt ? (
+                    <button
+                      type="button"
+                      onClick={() => setTokenInput(supportedTokens.usdt ?? "")}
+                      className={SMALL_BUTTON_CLASS}
+                    >
+                      {`${supportedTokens.isLocalMocks ? "mUSDT" : "USDT"} · ${supportedTokens.usdt.slice(0, 6)}…${supportedTokens.usdt.slice(-4)}`}
                     </button>
                   ) : null}
                 </div>
@@ -560,7 +674,7 @@ export function PoolDesk() {
           </Field>
 
           {termsPayload ? (
-            <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
+            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
                   {dict.terms.hashLabel}
@@ -572,6 +686,35 @@ export function PoolDesk() {
                 />
               </div>
               <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
+              {termsCid ? (
+                <div className="space-y-1 border-t border-[var(--border)] pt-2">
+                  <p className="font-medium uppercase tracking-wide text-[var(--muted)]">
+                    {dict.v11.cidLabel}
+                  </p>
+                  <p className="break-all font-mono-tabular">{termsCid}</p>
+                </div>
+              ) : null}
+              {companionUrl ? (
+                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
+                    }
+                    disabled={publishingTerms}
+                    className={SMALL_BUTTON_CLASS}
+                  >
+                    {publishingTerms ? <Spinner /> : null}
+                    {dict.v11.publishTermsAction}
+                  </button>
+                  {termsPublishMessage ? (
+                    <span className="text-[var(--muted)]">{termsPublishMessage}</span>
+                  ) : null}
+                  {termsPublishError ? (
+                    <span className="text-[var(--muted)]">{termsPublishError}</span>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -583,10 +726,26 @@ export function PoolDesk() {
         numOutcomes={outcomeLabels.length}
         expiry={expiryTs}
         resolveDeadline={resolveDeadlineTs}
+        stakeTokenDecimals={decimals}
+        stakeTokenSymbol={tokenReady ? (tokenInfo.symbol ?? undefined) : undefined}
         onResolutionChange={setResolverResolution}
       />
 
-      <Card title={dict.pool.createAction}>
+      <Card
+        title={dict.pool.createAction}
+        badge={
+          batchCapabilities.atomic || batchCapabilities.paymaster ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {batchCapabilities.atomic ? (
+                <StatusPill>{dict.v11.atomicBatchBadge}</StatusPill>
+              ) : null}
+              {batchCapabilities.paymaster ? (
+                <StatusPill>{dict.v11.paymasterActiveBadge}</StatusPill>
+              ) : null}
+            </div>
+          ) : null
+        }
+      >
         <div className="space-y-3">
           {!connected ? (
             <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
@@ -613,7 +772,27 @@ export function PoolDesk() {
             <dl>
               <DataRow label={dict.pool.poolIdLabel}>{created.poolId.toString()}</DataRow>
               <DataRow label={dict.terms.hashLabel}>{created.termsHash}</DataRow>
+              <DataRow label={dict.v11.cidLabel}>{created.cid}</DataRow>
             </dl>
+            {companionUrl ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePublishTerms(created.payload, created.termsHash)}
+                  disabled={publishingTerms}
+                  className={SMALL_BUTTON_CLASS}
+                >
+                  {publishingTerms ? <Spinner /> : null}
+                  {dict.v11.publishTermsAction}
+                </button>
+                {termsPublishMessage ? (
+                  <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
+                ) : null}
+                {termsPublishError ? (
+                  <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
+                ) : null}
+              </div>
+            ) : null}
             <div className="space-y-1">
               <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
                 {dict.nav.joinByLink}

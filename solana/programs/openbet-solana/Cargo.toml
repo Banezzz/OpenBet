@@ -12,6 +12,7 @@ crate-type = ["cdylib", "lib"]
 default = []
 no-entrypoint = []
 test-oracle = []
+devnet-mints = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(feature, values("custom-heap", "custom-panic"))'] }

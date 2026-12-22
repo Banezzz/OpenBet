@@ -232,6 +232,13 @@ export function Header() {
             </button>
             <button
               type="button"
+              onClick={() => navigateQuery(familyQuery("view=portfolio"))}
+              className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
+            >
+              {dict.portfolio.navLabel}
+            </button>
+            <button
+              type="button"
               onClick={() => setSettingsOpen(true)}
               className="inline-flex items-center gap-1.5 border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >
@@ -528,7 +535,10 @@ export function Header() {
                                 key={wallet.id}
                                 type="button"
                                 disabled={solanaWallet.isConnecting}
-                                onClick={() => void solanaWallet.connect(wallet.id)}
+                                onClick={() => {
+                                  setWalletMenuOpen(false);
+                                  void solanaWallet.connect(wallet.id);
+                                }}
                                 className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
                               >
                                 <span>{wallet.name}</span>

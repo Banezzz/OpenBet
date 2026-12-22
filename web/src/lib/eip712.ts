@@ -428,6 +428,344 @@ export async function verifyOnChainCompatibleTypedSignature(params: {
   }
 }
 
+export interface OptimisticResolverDomain {
+  name: "OpenBetOptimisticBondResolver";
+  version: "1";
+  chainId: number;
+  verifyingContract: Address;
+}
+
+export function optimisticResolverDomain(
+  chainId: number,
+  verifyingContract: Address,
+): OptimisticResolverDomain {
+  return {
+    name: "OpenBetOptimisticBondResolver",
+    version: "1",
+    chainId: assertChainId(chainId),
+    verifyingContract: normalizeAddress(verifyingContract, "verifyingContract"),
+  };
+}
+
+export interface ArbitrateDisputeTypedDataParams {
+  chainId: number;
+  verifyingContract: Address;
+  core: Address;
+  marketId: bigint;
+  rulingOutcome: number;
+  refundBothBonds: boolean;
+}
+
+export interface ArbitrateDisputeTypedData {
+  domain: OptimisticResolverDomain;
+  types: {
+    readonly ArbitrateDispute: readonly [
+      { readonly name: "core"; readonly type: "address" },
+      { readonly name: "marketId"; readonly type: "uint256" },
+      { readonly name: "rulingOutcome"; readonly type: "uint8" },
+      { readonly name: "refundBothBonds"; readonly type: "bool" },
+    ];
+  };
+  primaryType: "ArbitrateDispute";
+  message: {
+    core: Address;
+    marketId: bigint;
+    rulingOutcome: number;
+    refundBothBonds: boolean;
+  };
+}
+
+export function buildArbitrateDisputeTypedData(
+  params: ArbitrateDisputeTypedDataParams,
+): ArbitrateDisputeTypedData {
+  if (typeof params.refundBothBonds !== "boolean") {
+    throw new Error("refundBothBonds must be a boolean");
+  }
+  return {
+    domain: optimisticResolverDomain(params.chainId, params.verifyingContract),
+    types: {
+      ArbitrateDispute: [
+        { name: "core", type: "address" },
+        { name: "marketId", type: "uint256" },
+        { name: "rulingOutcome", type: "uint8" },
+        { name: "refundBothBonds", type: "bool" },
+      ],
+    },
+    primaryType: "ArbitrateDispute",
+    message: {
+      core: normalizeAddress(params.core, "core"),
+      marketId: assertUint256(params.marketId, "marketId"),
+      rulingOutcome: assertOutcome(params.rulingOutcome),
+      refundBothBonds: params.refundBothBonds,
+    },
+  };
+}
+
+export function hashArbitrateDisputeTypedData(
+  params: ArbitrateDisputeTypedDataParams,
+): Hex {
+  return hashTypedData(buildArbitrateDisputeTypedData(params));
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * JSON ticket exchanged through the off-chain relay for an optimistic
+ * arbitration signature. It is only a transport envelope: callers must rebuild
+ * the EIP-712 digest locally and re-verify the signature before submission.
+ */
+export interface OptimisticArbitrateTicket {
+  ticketKind?: string;
+  kind?: string;
+  chainId: number;
+  resolver?: Address;
+  verifyingContract?: Address;
+  resolverAddress?: Address;
+  core: Address;
+  marketId: string;
+  rulingOutcome: number;
+  refundBothBonds: boolean;
+  signer: Address;
+  signature: Hex;
+}
+
+function parseTicketChainId(value: unknown): number {
+  if (typeof value === "number") return assertChainId(value);
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    return assertChainId(Number(value.trim()));
+  }
+  throw new Error("OptimisticArbitrateTicket.chainId must be a positive safe integer");
+}
+
+function parseTicketMarketId(value: unknown): string {
+  if (typeof value === "bigint" || typeof value === "number" || typeof value === "string") {
+    return canonicalMarketId(value);
+  }
+  throw new Error("OptimisticArbitrateTicket.marketId must be a decimal integer string");
+}
+
+function parseTicketBool(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new Error(`${label} must be a boolean`);
+  }
+  return value;
+}
+
+function extractTicketResolverCandidates(ticket: {
+  resolver?: unknown;
+  verifyingContract?: unknown;
+  resolverAddress?: unknown;
+}): Address[] {
+  const candidates: Address[] = [];
+  if (ticket.resolver !== undefined) {
+    candidates.push(normalizeAddress(String(ticket.resolver), "resolver"));
+  }
+  if (ticket.verifyingContract !== undefined) {
+    candidates.push(normalizeAddress(String(ticket.verifyingContract), "verifyingContract"));
+  }
+  if (ticket.resolverAddress !== undefined) {
+    candidates.push(normalizeAddress(String(ticket.resolverAddress), "resolverAddress"));
+  }
+  return candidates;
+}
+
+function resolveTicketResolver(ticket: {
+  resolver?: unknown;
+  verifyingContract?: unknown;
+  resolverAddress?: unknown;
+}): Address {
+  const candidates = extractTicketResolverCandidates(ticket);
+  if (candidates.length === 0) {
+    throw new Error("OptimisticArbitrateTicket must include a resolver/verifyingContract address");
+  }
+  const first = candidates[0];
+  for (const candidate of candidates) {
+    if (candidate.toLowerCase() !== first.toLowerCase()) {
+      throw new Error("OptimisticArbitrateTicket resolver fields disagree");
+    }
+  }
+  return first;
+}
+
+export function serializeOptimisticArbitrateTicket(ticket: OptimisticArbitrateTicket): string {
+  if (!ticket || typeof ticket !== "object") {
+    throw new Error("OptimisticArbitrateTicket must be an object");
+  }
+  const resolver = resolveTicketResolver(ticket);
+  const output: Record<string, unknown> = {};
+  if (ticket.ticketKind !== undefined) {
+    if (typeof ticket.ticketKind !== "string" || ticket.ticketKind.trim() === "") {
+      throw new Error("ticketKind must be a non-empty string");
+    }
+    output.ticketKind = ticket.ticketKind;
+  }
+  if (ticket.kind !== undefined) {
+    if (typeof ticket.kind !== "string" || ticket.kind.trim() === "") {
+      throw new Error("kind must be a non-empty string");
+    }
+    output.kind = ticket.kind;
+  }
+  output.chainId = assertChainId(ticket.chainId);
+  if (ticket.resolver !== undefined) output.resolver = resolver;
+  if (ticket.verifyingContract !== undefined) output.verifyingContract = resolver;
+  if (
+    ticket.resolver === undefined &&
+    ticket.verifyingContract === undefined &&
+    ticket.resolverAddress !== undefined
+  ) {
+    output.resolverAddress = resolver;
+  }
+  output.core = normalizeAddress(ticket.core, "core");
+  output.marketId = parseTicketMarketId(ticket.marketId);
+  output.rulingOutcome = assertOutcome(ticket.rulingOutcome);
+  output.refundBothBonds = parseTicketBool(ticket.refundBothBonds, "refundBothBonds");
+  output.signer = normalizeAddress(ticket.signer, "signer");
+  if (!isByteHex(ticket.signature, { allowEmpty: false })) {
+    throw new Error("signature must be a non-empty even-length hex string");
+  }
+  output.signature = ticket.signature.toLowerCase();
+  return JSON.stringify(output);
+}
+
+export function parseOptimisticArbitrateTicket(json: string): OptimisticArbitrateTicket {
+  if (typeof json !== "string") {
+    throw new Error("OptimisticArbitrateTicket must be a JSON string");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(json);
+  } catch (error) {
+    throw new Error(`Failed to parse OptimisticArbitrateTicket JSON: ${(error as Error).message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("OptimisticArbitrateTicket must be a JSON object");
+  }
+  const raw = parsed as Record<string, unknown>;
+  const resolver = resolveTicketResolver({
+    resolver: raw.resolver,
+    verifyingContract: raw.verifyingContract,
+    resolverAddress: raw.resolverAddress,
+  });
+  if (!isByteHex(raw.signature, { allowEmpty: false })) {
+    throw new Error("OptimisticArbitrateTicket.signature must be a non-empty hex string");
+  }
+  const ticket: OptimisticArbitrateTicket = {
+    chainId: parseTicketChainId(raw.chainId),
+    core: normalizeAddress(String(raw.core), "core"),
+    marketId: parseTicketMarketId(raw.marketId),
+    rulingOutcome: assertOutcome(Number(raw.rulingOutcome)),
+    refundBothBonds: parseTicketBool(raw.refundBothBonds, "refundBothBonds"),
+    signer: normalizeAddress(String(raw.signer), "signer"),
+    signature: raw.signature.toLowerCase() as Hex,
+  };
+  if (raw.ticketKind !== undefined) {
+    if (typeof raw.ticketKind !== "string" || raw.ticketKind.trim() === "") {
+      throw new Error("OptimisticArbitrateTicket.ticketKind must be a non-empty string");
+    }
+    ticket.ticketKind = raw.ticketKind;
+  }
+  if (raw.kind !== undefined) {
+    if (typeof raw.kind !== "string" || raw.kind.trim() === "") {
+      throw new Error("OptimisticArbitrateTicket.kind must be a non-empty string");
+    }
+    ticket.kind = raw.kind;
+  }
+  if (raw.resolver !== undefined) ticket.resolver = resolver;
+  if (raw.verifyingContract !== undefined) ticket.verifyingContract = resolver;
+  if (
+    raw.resolver === undefined &&
+    raw.verifyingContract === undefined &&
+    raw.resolverAddress !== undefined
+  ) {
+    ticket.resolverAddress = resolver;
+  }
+  return ticket;
+}
+
+export interface VerifyOptimisticArbitrateSignatureParams {
+  publicClient: PublicClient;
+  ticket?: OptimisticArbitrateTicket;
+  chainId?: number;
+  verifyingContract?: Address;
+  resolver?: Address;
+  resolverAddress?: Address;
+  core?: Address;
+  marketId?: bigint | string | number;
+  rulingOutcome?: number;
+  refundBothBonds?: boolean;
+  signer?: Address;
+  signature?: Hex;
+}
+
+function isPublicClientLike(value: unknown): value is PublicClient {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      typeof (value as { getBytecode?: unknown }).getBytecode === "function",
+  );
+}
+
+/**
+ * Rebuilds the `ArbitrateDispute` EIP-712 digest locally from the ticket fields
+ * and verifies the signature with the same low-s EOA / ERC-1271 rules as the
+ * on-chain `SignatureChecker`. Relay-provided digests are never trusted.
+ */
+export async function verifyOptimisticArbitrateSignature(
+  params: VerifyOptimisticArbitrateSignatureParams | OptimisticArbitrateTicket,
+  maybePublicClient?: PublicClient | VerifyOptimisticArbitrateSignatureParams,
+): Promise<OnChainCompatibleSignatureResult> {
+  const container = params as VerifyOptimisticArbitrateSignatureParams;
+  let publicClient: PublicClient | undefined = isRecordValue(container)
+    ? container.publicClient
+    : undefined;
+  let ticket: OptimisticArbitrateTicket = container.ticket ?? (params as OptimisticArbitrateTicket);
+
+  if (isPublicClientLike(params) && isRecordValue(maybePublicClient)) {
+    publicClient = params;
+    ticket = maybePublicClient as unknown as OptimisticArbitrateTicket;
+  } else if (isPublicClientLike(maybePublicClient)) {
+    publicClient = maybePublicClient;
+  } else if (isRecordValue(maybePublicClient)) {
+    const nestedClient = (maybePublicClient as { publicClient?: unknown }).publicClient;
+    if (isPublicClientLike(nestedClient)) {
+      publicClient = nestedClient;
+    }
+  }
+
+  if (!publicClient || typeof publicClient.getBytecode !== "function") {
+    throw new Error("verifyOptimisticArbitrateSignature requires a publicClient");
+  }
+
+  const resolver = resolveTicketResolver(ticket);
+  const chainId = parseTicketChainId(ticket.chainId);
+  const core = normalizeAddress(ticket.core, "core");
+  const marketId = parseTicketMarketId(ticket.marketId);
+  const rulingOutcome = assertOutcome(ticket.rulingOutcome);
+  const refundBothBonds = parseTicketBool(ticket.refundBothBonds, "refundBothBonds");
+  const signer = normalizeAddress(ticket.signer, "signer");
+  if (!isByteHex(ticket.signature, { allowEmpty: false })) {
+    throw new Error("OptimisticArbitrateTicket.signature must be a non-empty hex string");
+  }
+
+  const digest = hashArbitrateDisputeTypedData({
+    chainId,
+    verifyingContract: resolver,
+    core,
+    marketId: BigInt(marketId),
+    rulingOutcome,
+    refundBothBonds,
+  });
+
+  return verifyOnChainCompatibleTypedSignature({
+    publicClient,
+    signer,
+    digest,
+    signature: ticket.signature,
+  });
+}
+
 export interface WitnessVoteTicket {
   chainId: number;
   resolver: Address;

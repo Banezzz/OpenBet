@@ -21,6 +21,10 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
     bytes32 public constant POOL_INVITE_TYPEHASH =
         keccak256("PoolInvite(uint256 poolId,address bettor,uint256 deadline)");
 
+    address public immutable override WETH;
+    address public immutable override USDC;
+    address public immutable override USDT;
+
     mapping(uint256 => BetTypes.Pool) private _pools;
     mapping(uint256 => mapping(uint8 => uint256)) public override outcomePool;
     mapping(uint256 => mapping(uint8 => mapping(address => uint256))) public override userOutcomeStake;
@@ -29,7 +33,12 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
 
     uint256 public override nextPoolId = 1;
 
-    constructor() EIP712("OpenBetPool", "1") {}
+    constructor(address weth, address usdc, address usdt) EIP712("OpenBetPool", "1") {
+        if (weth == address(0) && usdc == address(0) && usdt == address(0)) revert ZeroAddress();
+        WETH = weth;
+        USDC = usdc;
+        USDT = usdt;
+    }
 
     // -------------------------------------------------------------------------
     // EIP-712 helpers
@@ -49,6 +58,7 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
 
     function createPool(CreatePoolParams calldata params) external override nonReentrant returns (uint256 poolId) {
         if (params.token == address(0) || params.resolver == address(0)) revert ZeroAddress();
+        if (!isSupportedToken(params.token)) revert UnsupportedToken();
         if (params.numOutcomes < 2 || params.numOutcomes > BetTypes.MAX_POOL_OUTCOMES) revert InvalidNumOutcomes();
         if (
             block.timestamp >= params.bettingCloseTime || params.bettingCloseTime >= params.expiry
@@ -214,6 +224,10 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
 
     function getPool(uint256 poolId) external view override returns (BetTypes.Pool memory) {
         return _pools[poolId];
+    }
+
+    function isSupportedToken(address token) public view override returns (bool) {
+        return token != address(0) && (token == WETH || token == USDC || token == USDT);
     }
 
     function hasStake(uint256 marketId, address account) external view override returns (bool) {

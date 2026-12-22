@@ -271,9 +271,9 @@ contract OpenBetCoreInvariantTest is StdInvariant, Test {
 
     function setUp() public {
         vm.warp(1_700_000_000);
-        core = new OpenBetCore();
         resolver = new MockResolver();
         token = new MockERC20("Mock", "MOCK");
+        core = new OpenBetCore(address(0), address(token), address(0));
         handler = new OpenBetCoreHandler(core, resolver, token);
         targetContract(address(handler));
     }

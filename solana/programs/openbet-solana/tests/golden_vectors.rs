@@ -6,15 +6,19 @@ use std::path::PathBuf;
 use openbet_solana::{
     instruction::OpenBetInstruction,
     pda::{
-        derive_bet_auth_pda, derive_bet_pda, derive_bet_vault_pda, derive_pool_auth_pda,
-        derive_pool_pda, derive_pool_vault_pda, derive_position_pda, derive_tally_pda,
-        derive_witness_set_pda,
+        derive_bet_auth_pda, derive_bet_pda, derive_bet_vault_pda, derive_optimistic_auth_pda,
+        derive_optimistic_state_pda, derive_optimistic_tally_pda, derive_optimistic_vault_pda,
+        derive_pool_auth_pda, derive_pool_pda, derive_pool_vault_pda, derive_position_pda,
+        derive_tally_pda, derive_witness_set_pda,
     },
     pyth::PRICE_UPDATE_V2_DISCRIMINATOR,
     state::{
-        BetAccount, MultisigInlineConfig, PoolAccount, PoolPositionAccount, PriceMode, PythConfig,
-        ResolverSpec, VoteTallyAccount, WitnessSetAccount, BET_DISCRIMINATOR, BET_STATUS_LOCKED,
-        MAX_POOL_OUTCOMES, MUTUAL_NONE, POOL_DISCRIMINATOR, POOL_POSITION_DISCRIMINATOR,
+        BetAccount, MultisigInlineConfig, OptimisticArbiterSpec, OptimisticConfig,
+        OptimisticStateAccount, OptimisticTallyAccount, PoolAccount, PoolPositionAccount,
+        PriceMode, PythConfig, ResolverSpec, VoteTallyAccount, WitnessSetAccount,
+        BET_DISCRIMINATOR, BET_STATUS_LOCKED, MAX_POOL_OUTCOMES, MUTUAL_NONE,
+        OPTIMISTIC_STATE_DISCRIMINATOR, OPTIMISTIC_STATUS_CHALLENGED,
+        OPTIMISTIC_TALLY_DISCRIMINATOR, POOL_DISCRIMINATOR, POOL_POSITION_DISCRIMINATOR,
         POOL_STATUS_OPEN, VOTE_TALLY_DISCRIMINATOR, WITNESS_SET_DISCRIMINATOR,
     },
 };
@@ -84,6 +88,10 @@ fn build_golden_vectors() -> Value {
     let pool_vault = derive_pool_vault_pda(&program_id, &pool.0);
     let position = derive_position_pda(&program_id, &pool.0, &bettor);
     let tally = derive_tally_pda(&program_id, &bet.0, outcome);
+    let opt_state = derive_optimistic_state_pda(&program_id, &bet.0);
+    let opt_auth = derive_optimistic_auth_pda(&program_id, &bet.0);
+    let opt_vault = derive_optimistic_vault_pda(&program_id, &bet.0);
+    let opt_tally = derive_optimistic_tally_pda(&program_id, &bet.0, outcome, false);
 
     let pdas = json!({
         "inputs": {
@@ -94,6 +102,8 @@ fn build_golden_vectors() -> Value {
             "poolSeed": pool_seed.to_string(),
             "setSeed": set_seed.to_string(),
             "outcome": outcome,
+            "optimisticRulingOutcome": outcome,
+            "optimisticRefundBothBonds": false,
         },
         "witnessSet": pda_json(&witness_set),
         "bet": pda_json(&bet),
@@ -104,6 +114,10 @@ fn build_golden_vectors() -> Value {
         "poolVault": pda_json(&pool_vault),
         "position": pda_json(&position),
         "tally": pda_json(&tally),
+        "optimisticState": pda_json(&opt_state),
+        "optimisticAuth": pda_json(&opt_auth),
+        "optimisticVault": pda_json(&opt_vault),
+        "optimisticTally": pda_json(&opt_tally),
     });
 
     // --- Messages ---
@@ -142,6 +156,24 @@ fn build_golden_vectors() -> Value {
         invite_slot,
         outcome,
     );
+    let arbitrate_core_text = openbet_solana::ed25519::format_arbitrate_vote_message(
+        &program_id,
+        1,
+        &bet.0,
+        mutual_slot,
+        outcome,
+        false,
+    )
+    .expect("format arbitrate core message");
+    let arbitrate_pool_text = openbet_solana::ed25519::format_arbitrate_vote_message(
+        &program_id,
+        2,
+        &pool.0,
+        invite_slot,
+        outcome,
+        true,
+    )
+    .expect("format arbitrate pool message");
 
     let messages = json!({
         "mutualResolve": {
@@ -187,6 +219,30 @@ fn build_golden_vectors() -> Value {
             },
             "utf8": vote_pool_text,
             "hex": hex(vote_pool_text.as_bytes()),
+        },
+        "arbitrateVoteCore": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "marketKind": 1,
+                "market": b58(&bet.0),
+                "createdSlot": mutual_slot.to_string(),
+                "rulingOutcome": outcome,
+                "refundBothBonds": false,
+            },
+            "utf8": arbitrate_core_text,
+            "hex": hex(arbitrate_core_text.as_bytes()),
+        },
+        "arbitrateVotePool": {
+            "inputs": {
+                "programId": b58(&program_id),
+                "marketKind": 2,
+                "market": b58(&pool.0),
+                "createdSlot": invite_slot.to_string(),
+                "rulingOutcome": outcome,
+                "refundBothBonds": true,
+            },
+            "utf8": arbitrate_pool_text,
+            "hex": hex(arbitrate_pool_text.as_bytes()),
         },
     });
 
@@ -244,6 +300,39 @@ fn build_golden_vectors() -> Value {
         terms_hash,
         resolver: pyth_resolver.clone(),
     };
+    let optimistic_config_inline = OptimisticConfig {
+        bond_amount: 500,
+        challenge_window: 3_600,
+        settlement_buffer: 3_600,
+        arbiters: OptimisticArbiterSpec::Inline(vec![witness_a, witness_b, witness_c]),
+        arbiter_threshold: 2,
+        allow_early_propose: true,
+        forbid_staked_arbiter: true,
+    };
+    let optimistic_config_set = OptimisticConfig {
+        bond_amount: 500,
+        challenge_window: 7_200,
+        settlement_buffer: 3_600,
+        arbiters: OptimisticArbiterSpec::Set {
+            witness_set: witness_set.0,
+            witness_count: 3,
+        },
+        arbiter_threshold: 2,
+        allow_early_propose: false,
+        forbid_staked_arbiter: false,
+    };
+    let optimistic_expiry = created_at + 2_000;
+    let create_bet_optimistic = OpenBetInstruction::CreateBet {
+        bet_seed,
+        designated_taker: taker,
+        maker_stake: 300,
+        taker_stake: 700,
+        accept_deadline,
+        expiry: optimistic_expiry,
+        resolve_deadline,
+        terms_hash,
+        resolver: ResolverSpec::OptimisticBond(optimistic_config_inline.clone()),
+    };
     let cancel_bet = OpenBetInstruction::CancelBet;
     let accept_bet = OpenBetInstruction::AcceptBet;
     let record_witness_votes = OpenBetInstruction::RecordWitnessVotes {
@@ -291,6 +380,30 @@ fn build_golden_vectors() -> Value {
     let claim_pool = OpenBetInstruction::ClaimPool;
     let close_claimed_position = OpenBetInstruction::CloseClaimedPosition;
     let close_vote_tally = OpenBetInstruction::CloseVoteTally;
+    let propose_optimistic_outcome = OpenBetInstruction::ProposeOptimisticOutcome {
+        market_kind: 1,
+        outcome,
+    };
+    let challenge_optimistic_outcome =
+        OpenBetInstruction::ChallengeOptimisticOutcome { market_kind: 1 };
+    let record_arbitrate_votes = OpenBetInstruction::RecordArbitrateVotes {
+        market_kind: 1,
+        ruling_outcome: outcome,
+        refund_both_bonds: false,
+        ed25519_ix_index: Some(0),
+    };
+    let arbitrate_optimistic_outcome = OpenBetInstruction::ArbitrateOptimisticOutcome {
+        market_kind: 1,
+        ruling_outcome: outcome,
+        refund_both_bonds: false,
+    };
+    let claim_optimistic_bond = OpenBetInstruction::ClaimOptimisticBond { market_kind: 1 };
+    let close_optimistic_state = OpenBetInstruction::CloseOptimisticState { market_kind: 1 };
+    let close_optimistic_tally = OpenBetInstruction::CloseOptimisticTally {
+        market_kind: 1,
+        ruling_outcome: outcome,
+        refund_both_bonds: false,
+    };
 
     let instructions = json!({
         "InitWitnessSet": ix_json(&init_witness_set, 0),
@@ -299,6 +412,7 @@ fn build_golden_vectors() -> Value {
         "CreateBet": {
             "SocialMultisigInline": ix_json(&create_bet_inline, 3),
             "PythPrice": ix_json(&create_bet_pyth, 3),
+            "OptimisticBond": ix_json(&create_bet_optimistic, 3),
         },
         "CancelBet": ix_json(&cancel_bet, 4),
         "AcceptBet": ix_json(&accept_bet, 5),
@@ -316,6 +430,13 @@ fn build_golden_vectors() -> Value {
         "ClaimPool": ix_json(&claim_pool, 17),
         "CloseClaimedPosition": ix_json(&close_claimed_position, 18),
         "CloseVoteTally": ix_json(&close_vote_tally, 19),
+        "ProposeOptimisticOutcome": ix_json(&propose_optimistic_outcome, 20),
+        "ChallengeOptimisticOutcome": ix_json(&challenge_optimistic_outcome, 21),
+        "RecordArbitrateVotes": ix_json(&record_arbitrate_votes, 22),
+        "ArbitrateOptimisticOutcome": ix_json(&arbitrate_optimistic_outcome, 23),
+        "ClaimOptimisticBond": ix_json(&claim_optimistic_bond, 24),
+        "CloseOptimisticState": ix_json(&close_optimistic_state, 25),
+        "CloseOptimisticTally": ix_json(&close_optimistic_tally, 26),
     });
 
     // --- Sample accounts ---
@@ -410,12 +531,46 @@ fn build_golden_vectors() -> Value {
         creator,
         witnesses: vec![witness_a, witness_b, witness_c],
     };
+    let optimistic_state_account = OptimisticStateAccount {
+        discriminator: OPTIMISTIC_STATE_DISCRIMINATOR,
+        bump: opt_state.1,
+        auth_bump: opt_auth.1,
+        vault_bump: opt_vault.1,
+        market_kind: 1,
+        status: OPTIMISTIC_STATUS_CHALLENGED,
+        proposed_outcome: 1,
+        final_outcome: 2,
+        refund_both_bonds: false,
+        proposer_claimed: false,
+        challenger_claimed: false,
+        reserved: 0,
+        market: bet.0,
+        proposer: maker,
+        challenger: taker,
+        bond_amount: 500,
+        proposed_at: created_at + 100,
+        challenge_deadline: created_at + 3_700,
+    };
+    let optimistic_tally_account = OptimisticTallyAccount {
+        discriminator: OPTIMISTIC_TALLY_DISCRIMINATOR,
+        bump: opt_tally.1,
+        market_kind: 1,
+        ruling_outcome: outcome,
+        refund_both_bonds: false,
+        payer: creator,
+        market: bet.0,
+        seen_mask: 0b101,
+    };
 
     let bet_bytes = borsh::to_vec(&bet_account).unwrap();
     let pool_bytes = borsh::to_vec(&pool_account).unwrap();
     let position_bytes = borsh::to_vec(&position_account).unwrap();
     let tally_bytes = borsh::to_vec(&tally_account).unwrap();
     let witness_set_bytes = borsh::to_vec(&witness_set_account).unwrap();
+    let optimistic_state_bytes = borsh::to_vec(&optimistic_state_account).unwrap();
+    let optimistic_tally_bytes = borsh::to_vec(&optimistic_tally_account).unwrap();
+    let optimistic_config_inline_bytes = borsh::to_vec(&optimistic_config_inline).unwrap();
+    let optimistic_config_set_bytes = borsh::to_vec(&optimistic_config_set).unwrap();
 
     let accounts = json!({
         "BetAccount": { "borshHex": hex(&bet_bytes), "len": bet_bytes.len() },
@@ -423,6 +578,8 @@ fn build_golden_vectors() -> Value {
         "PoolPositionAccount": { "borshHex": hex(&position_bytes), "len": position_bytes.len() },
         "VoteTallyAccount": { "borshHex": hex(&tally_bytes), "len": tally_bytes.len() },
         "WitnessSetAccount": { "borshHex": hex(&witness_set_bytes), "len": witness_set_bytes.len() },
+        "OptimisticStateAccount": { "borshHex": hex(&optimistic_state_bytes), "len": optimistic_state_bytes.len() },
+        "OptimisticTallyAccount": { "borshHex": hex(&optimistic_tally_bytes), "len": optimistic_tally_bytes.len() },
     });
 
     json!({
@@ -433,7 +590,13 @@ fn build_golden_vectors() -> Value {
             "PoolAccount": hex(&POOL_DISCRIMINATOR),
             "PoolPositionAccount": hex(&POOL_POSITION_DISCRIMINATOR),
             "VoteTallyAccount": hex(&VOTE_TALLY_DISCRIMINATOR),
+            "OptimisticStateAccount": hex(&OPTIMISTIC_STATE_DISCRIMINATOR),
+            "OptimisticTallyAccount": hex(&OPTIMISTIC_TALLY_DISCRIMINATOR),
             "PriceUpdateV2": hex(&PRICE_UPDATE_V2_DISCRIMINATOR),
+        },
+        "optimisticConfig": {
+            "inline": { "borshHex": hex(&optimistic_config_inline_bytes), "len": optimistic_config_inline_bytes.len() },
+            "set": { "borshHex": hex(&optimistic_config_set_bytes), "len": optimistic_config_set_bytes.len() },
         },
         "pdas": pdas,
         "messages": messages,
@@ -505,6 +668,30 @@ fn golden_vectors_are_deterministic_and_match_file() {
         first["discriminators"]["WitnessSetAccount"],
         json!("4f42575345547631")
     );
+    assert_eq!(
+        first["discriminators"]["OptimisticStateAccount"],
+        json!("4f424f5054497631")
+    );
+    assert_eq!(
+        first["discriminators"]["OptimisticTallyAccount"],
+        json!("4f424f54414c7631")
+    );
+    assert_eq!(
+        first["accounts"]["OptimisticStateAccount"]["len"],
+        json!(139)
+    );
+    assert_eq!(
+        first["accounts"]["OptimisticTallyAccount"]["len"],
+        json!(80)
+    );
+    assert_eq!(
+        first["instructions"]["ProposeOptimisticOutcome"]["tag"],
+        json!(20)
+    );
+    assert_eq!(
+        first["instructions"]["CloseOptimisticTally"]["tag"],
+        json!(26)
+    );
 }
 
 #[test]
@@ -529,6 +716,11 @@ fn account_layout_offsets_match_spec() {
     let tally_bump = vectors["pdas"]["tally"]["bump"].as_u64().unwrap() as u8;
     let witness_set_pda = parse(&vectors["pdas"]["witnessSet"]["address"]);
     let witness_set_bump = vectors["pdas"]["witnessSet"]["bump"].as_u64().unwrap() as u8;
+    let opt_state_pda = parse(&vectors["pdas"]["optimisticState"]["address"]);
+    let opt_state_bump = vectors["pdas"]["optimisticState"]["bump"].as_u64().unwrap() as u8;
+    let opt_auth_bump = vectors["pdas"]["optimisticAuth"]["bump"].as_u64().unwrap() as u8;
+    let opt_vault_bump = vectors["pdas"]["optimisticVault"]["bump"].as_u64().unwrap() as u8;
+    let opt_tally_bump = vectors["pdas"]["optimisticTally"]["bump"].as_u64().unwrap() as u8;
 
     // --- BetAccount offsets (SPEC §2.2) ---
     let bet = decode("BetAccount");
@@ -666,4 +858,51 @@ fn account_layout_offsets_match_spec() {
     assert_eq!(&witness_set[118..150], fixed(8).as_ref());
     assert_eq!(witness_set.len(), 54 + 3 * 32);
     let _ = witness_set_pda;
+
+    // --- OptimisticStateAccount offsets ---
+    let optimistic_state = decode("OptimisticStateAccount");
+    assert_eq!(&optimistic_state[0..8], b"OBOPTIv1");
+    assert_eq!(optimistic_state[8], opt_state_bump);
+    assert_eq!(optimistic_state[9], opt_auth_bump);
+    assert_eq!(optimistic_state[10], opt_vault_bump);
+    assert_eq!(optimistic_state[11], 1); // market_kind Core
+    assert_eq!(optimistic_state[12], OPTIMISTIC_STATUS_CHALLENGED);
+    assert_eq!(optimistic_state[13], 1); // proposed_outcome
+    assert_eq!(optimistic_state[14], 2); // final_outcome
+    assert_eq!(optimistic_state[15], 0); // refund_both_bonds
+    assert_eq!(optimistic_state[16], 0); // proposer_claimed
+    assert_eq!(optimistic_state[17], 0); // challenger_claimed
+    assert_eq!(optimistic_state[18], 0); // reserved
+    assert_eq!(&optimistic_state[19..51], bet_pda.as_ref()); // market
+    assert_eq!(&optimistic_state[51..83], fixed(1).as_ref()); // proposer
+    assert_eq!(&optimistic_state[83..115], fixed(5).as_ref()); // challenger
+    assert_eq!(
+        u64::from_le_bytes(optimistic_state[115..123].try_into().unwrap()),
+        500
+    ); // bond_amount
+    assert_eq!(
+        i64::from_le_bytes(optimistic_state[123..131].try_into().unwrap()),
+        1_000_100
+    ); // proposed_at
+    assert_eq!(
+        i64::from_le_bytes(optimistic_state[131..139].try_into().unwrap()),
+        1_003_700
+    ); // challenge_deadline
+    assert_eq!(optimistic_state.len(), 139);
+    let _ = opt_state_pda;
+
+    // --- OptimisticTallyAccount offsets ---
+    let optimistic_tally = decode("OptimisticTallyAccount");
+    assert_eq!(&optimistic_tally[0..8], b"OBOTALv1");
+    assert_eq!(optimistic_tally[8], opt_tally_bump);
+    assert_eq!(optimistic_tally[9], 1); // market_kind Core
+    assert_eq!(optimistic_tally[10], 1); // ruling_outcome
+    assert_eq!(optimistic_tally[11], 0); // refund_both_bonds
+    assert_eq!(&optimistic_tally[12..44], fixed(2).as_ref()); // payer
+    assert_eq!(&optimistic_tally[44..76], bet_pda.as_ref()); // market
+    assert_eq!(
+        u32::from_le_bytes(optimistic_tally[76..80].try_into().unwrap()),
+        0b101
+    ); // seen_mask
+    assert_eq!(optimistic_tally.len(), 80);
 }

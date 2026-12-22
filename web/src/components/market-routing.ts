@@ -9,9 +9,11 @@ export type MarketRoute =
   | { view: "explorer" }
   | { view: "core-desk" }
   | { view: "pool-desk" }
+  | { view: "portfolio" }
   | { view: "solana-explorer" }
   | { view: "solana-core-desk" }
   | { view: "solana-pool-desk" }
+  | { view: "solana-portfolio" }
   | { view: "invalid"; reason: "market-query" }
   | { view: "core-detail"; market: ParsedMarketQuery }
   | { view: "pool-detail"; market: ParsedMarketQuery }
@@ -27,6 +29,7 @@ const MARKET_QUERY_KEYS = [
   "inviteBettor",
   "inviteDeadline",
   "inviteSig",
+  "cid",
 ] as const;
 
 function hasMarketQueryParams(params: URLSearchParams): boolean {
@@ -41,6 +44,7 @@ const SOLANA_DETAIL_KEYS = [
   "inviteBettor",
   "inviteDeadline",
   "inviteSig",
+  "cid",
 ] as const;
 
 /**
@@ -87,6 +91,7 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
         : { view: "solana-pool-detail", market };
     }
 
+    if (view === "portfolio") return { view: "solana-portfolio" };
     if (view === "core") return { view: "solana-core-desk" };
     if (view === "pool") return { view: "solana-pool-desk" };
     if (view === null || view === "") return { view: "solana-explorer" };
@@ -103,5 +108,6 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
 
   if (view === "core") return { view: "core-desk" };
   if (view === "pool") return { view: "pool-desk" };
+  if (view === "portfolio") return { view: "portfolio" };
   return { view: "explorer" };
 }

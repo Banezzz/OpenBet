@@ -6,6 +6,11 @@ import { Trash2 } from "lucide-react";
 import { getSolanaRpcUrl, type SolanaCluster } from "../../config/solana";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
+  buildSolanaTicketMarketKey,
+  fetchTicketsFromRelay,
+  publishTicketToRelay,
+} from "../../lib/ticket-relay";
+import {
   decodeBase58,
   encodeBase58,
   parseSolanaPubkey,
@@ -38,6 +43,7 @@ import {
   type SolanaInstruction,
 } from "../../solana/tx";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   CopyButton,
@@ -215,6 +221,7 @@ export function SolanaWitnessStudio({
   marketStatus,
 }: SolanaWitnessStudioProps) {
   const { dict } = useI18n();
+  const { companionUrl } = useRuntimeEndpoints();
   const solana = useSolana();
   const { rpc, submitInstructions, solanaWallet, activeCluster } = solana;
   const targetCluster = cluster ?? activeCluster;
@@ -274,6 +281,9 @@ export function SolanaWitnessStudio({
   const [resolvedLocally, setResolvedLocally] = useState(false);
   const [closeDestination, setCloseDestination] = useState("");
   const [closing, setClosing] = useState(false);
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayNotice, setRelayNotice] = useState<string | null>(null);
+  const [relayError, setRelayError] = useState<string | null>(null);
 
   const refreshTally = useCallback(() => {
     setTallyRefreshKey((value) => value + 1);
@@ -366,6 +376,8 @@ export function SolanaWitnessStudio({
     setSignError(null);
     setTxError(null);
     setTxSuccess(null);
+    setRelayNotice(null);
+    setRelayError(null);
   }, [selectedOutcome, programId, marketPda, createdSlot]);
 
   useEffect(() => {
@@ -819,6 +831,88 @@ export function SolanaWitnessStudio({
   const showCloseTally =
     isTerminalMarket || (resolvedLocally && marketStatus === undefined);
 
+  const relayMarketKey = (() => {
+    try {
+      return buildSolanaTicketMarketKey(targetCluster, programId, marketPda);
+    } catch {
+      return null;
+    }
+  })();
+
+  const handlePublishWitnessTicket = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    const rawTicket =
+      signedTicketJson ??
+      (collectedTickets.length > 0
+        ? serializeSolanaWitnessVoteTicket(collectedTickets[0])
+        : null);
+    if (!companionUrl || rawTicket === null || relayMarketKey === null) return;
+    setRelayBusy(true);
+    try {
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "solana-witness-vote",
+        marketKey: relayMarketKey,
+        rawTicket,
+      });
+      setRelayNotice(ok ? dict.solana.tx.success : dict.common.rpcError);
+    } catch (error) {
+      setRelayError(describeError(error, dict, programId));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleFetchWitnessTickets = async () => {
+    setRelayNotice(null);
+    setRelayError(null);
+    if (!companionUrl || relayMarketKey === null) return;
+    setRelayBusy(true);
+    try {
+      const rawTickets = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "solana-witness-vote",
+        marketKey: relayMarketKey,
+        verifyTicket: (rawTicket) => {
+          try {
+            const ticket = parseSolanaWitnessVoteTicket(rawTicket);
+            if (!verifySolanaWitnessVoteTicket(ticket)) return false;
+            if (
+              ticket.kind !== expectedKind ||
+              ticket.programId !== programId ||
+              ticket.market !== marketPda ||
+              ticket.createdSlot !== createdSlot.toString() ||
+              ticket.outcome !== selectedOutcome
+            ) {
+              return false;
+            }
+            return witnesses.includes(ticket.signer);
+          } catch {
+            return false;
+          }
+        },
+      });
+      let count = 0;
+      for (const rawTicket of rawTickets) {
+        try {
+          const ticket = parseSolanaWitnessVoteTicket(rawTicket);
+          await acceptTicket(ticket);
+          count += 1;
+        } catch {
+          // Skip tickets that are already recorded, staked, or no longer valid.
+        }
+      }
+      setRelayNotice(
+        formatTemplate(dict.v11.relaySyncedCount, { count }),
+      );
+    } catch (error) {
+      setRelayError(describeError(error, dict, programId));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
   const handleCloseTally = async () => {
     setTxError(null);
     setTxSuccess(null);
@@ -1059,6 +1153,40 @@ export function SolanaWitnessStudio({
             </button>
           </div>
           {importError ? <InlineAlert tone="plain">{importError}</InlineAlert> : null}
+
+          <div className="space-y-2 border border-[var(--border)] p-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePublishWitnessTicket()}
+                disabled={
+                  relayBusy ||
+                  companionUrl === null ||
+                  (signedTicketJson === null && collectedTickets.length === 0)
+                }
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {relayBusy ? <Spinner /> : null}
+                {dict.v11.publishToRelayAction}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleFetchWitnessTickets()}
+                disabled={
+                  relayBusy || companionUrl === null || !witnessDataReady
+                }
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {dict.v11.fetchFromRelayAction}
+              </button>
+            </div>
+            {relayNotice ? (
+              <InlineAlert tone="plain">{relayNotice}</InlineAlert>
+            ) : null}
+            {relayError ? (
+              <InlineAlert tone="plain">{relayError}</InlineAlert>
+            ) : null}
+          </div>
 
           {collectedTickets.length > 0 ? (
             <ul className="space-y-1">

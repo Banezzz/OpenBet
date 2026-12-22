@@ -34,6 +34,7 @@ export interface MarketQueryParams {
   inviteBettor?: Address;
   inviteDeadline?: bigint | string | number;
   inviteSig?: Hex;
+  cid?: string;
 }
 
 export interface ParsedMarketQuery extends MarketRef {
@@ -41,6 +42,7 @@ export interface ParsedMarketQuery extends MarketRef {
   inviteBettor?: Address;
   inviteDeadline?: bigint;
   inviteSig?: Hex;
+  cid?: string;
 }
 
 const MAX_UINT256 = (1n << 256n) - 1n;
@@ -88,6 +90,15 @@ function parseUintBigInt(value: bigint | string | number): bigint | null {
 
 function isBase64UrlPayload(value: string): boolean {
   return /^[A-Za-z0-9_-]+={0,2}$/.test(value);
+}
+
+/**
+ * Validates an IPFS CIDv1 using the `raw` codec and `sha2-256` multihash in
+ * lowercase RFC 4648 base32 (`b` multibase prefix). The exact length is 59
+ * characters and every such CID is self-authenticating once decoded.
+ */
+export function isValidIpfsRawCidV1(cid: string): boolean {
+  return typeof cid === "string" && /^bafkrei[a-z2-7]{52}$/.test(cid);
 }
 
 function isHexBytes(value: string): value is Hex {
@@ -141,6 +152,12 @@ export function buildMarketQuery(params: MarketQueryParams): string {
       throw new RangeError("inviteSig must be a non-empty hex signature");
     }
     search.set("inviteSig", params.inviteSig);
+  }
+  if (params.cid !== undefined && params.cid !== "") {
+    if (!isValidIpfsRawCidV1(params.cid)) {
+      throw new RangeError("cid must be a valid IPFS CIDv1 raw sha2-256 value");
+    }
+    search.set("cid", params.cid);
   }
 
   return search.toString();
@@ -211,6 +228,12 @@ export function parseMarketQuery(input: URLSearchParams | string): ParsedMarketQ
   if (inviteSig !== null && inviteSig !== "") {
     if (!isHexBytes(inviteSig) || inviteSig.length <= 2) return null;
     parsed.inviteSig = inviteSig;
+  }
+
+  const cid = search.get("cid");
+  if (cid !== null && cid !== "") {
+    if (!isValidIpfsRawCidV1(cid)) return null;
+    parsed.cid = cid;
   }
 
   return parsed;
@@ -366,6 +389,24 @@ export interface EncodedTermsPayload {
   envelope: TermsEnvelopeV1;
 }
 
+function encodeCanonicalTermsInternal(envelope: TermsEnvelopeV1): {
+  sanitized: TermsEnvelopeV1;
+  rawBytes: Uint8Array;
+} {
+  const sanitized = sanitizeTermsEnvelope(envelope);
+  const canonicalJson = serializeTermsEnvelope(sanitized);
+  return { sanitized, rawBytes: new TextEncoder().encode(canonicalJson) };
+}
+
+/**
+ * Returns the exact canonical UTF-8 bytes committed by `termsHash` and hashed
+ * by `computeIpfsRawCidV1`. Keeping one canonicalizer prevents cache/IPFS hash
+ * drift from a second serialization implementation.
+ */
+export function encodeCanonicalTermsBytes(envelope: TermsEnvelopeV1): Uint8Array {
+  return encodeCanonicalTermsInternal(envelope).rawBytes;
+}
+
 /**
  * Canonicalizes and encodes TermsEnvelopeV1:
  *   1. sanitize display text and NFC-normalize every field,
@@ -374,9 +415,7 @@ export interface EncodedTermsPayload {
  *   4. encode those raw bytes as unpadded URL-safe base64url.
  */
 export function encodeTermsPayload(envelope: TermsEnvelopeV1): EncodedTermsPayload {
-  const sanitized = sanitizeTermsEnvelope(envelope);
-  const canonicalJson = serializeTermsEnvelope(sanitized);
-  const rawBytes = new TextEncoder().encode(canonicalJson);
+  const { sanitized, rawBytes } = encodeCanonicalTermsInternal(envelope);
   return {
     payload: bytesToBase64Url(rawBytes),
     termsHash: keccak256(rawBytes),
@@ -504,6 +543,7 @@ export interface SolanaMarketQueryParams {
   inviteBettor?: string;
   inviteDeadline?: bigint | string | number;
   inviteSig?: string;
+  cid?: string;
 }
 
 export interface ParsedSolanaMarketQuery extends SolanaMarketRef {
@@ -513,6 +553,7 @@ export interface ParsedSolanaMarketQuery extends SolanaMarketRef {
   inviteDeadline?: bigint;
   /** 64-byte hex (`0x` + 128 hex chars) or Base58 Ed25519 signature. */
   inviteSig?: string;
+  cid?: string;
 }
 
 const MAX_UINT64 = (1n << 64n) - 1n;
@@ -605,6 +646,12 @@ export function buildSolanaMarketQuery(params: SolanaMarketQueryParams): string 
     }
     search.set("inviteSig", trimmed);
   }
+  if (params.cid !== undefined && params.cid !== "") {
+    if (!isValidIpfsRawCidV1(params.cid)) {
+      throw new RangeError("cid must be a valid IPFS CIDv1 raw sha2-256 value");
+    }
+    search.set("cid", params.cid);
+  }
 
   return search.toString();
 }
@@ -679,6 +726,12 @@ export function parseSolanaMarketQuery(
   if (inviteSig !== null && inviteSig !== "") {
     if (!isValidSolanaInviteSig(inviteSig)) return null;
     parsed.inviteSig = inviteSig.trim();
+  }
+
+  const cid = search.get("cid");
+  if (cid !== null && cid !== "") {
+    if (!isValidIpfsRawCidV1(cid)) return null;
+    parsed.cid = cid;
   }
 
   return parsed;

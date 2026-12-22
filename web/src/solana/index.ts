@@ -15,3 +15,5 @@ export * from "./codecs";
 export * from "./errors";
 export * from "./rpc";
 export * from "./wallet";
+export * from "./wsol";
+export * from "./hermes";

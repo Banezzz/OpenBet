@@ -2,8 +2,7 @@
 
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
-import type { Hex } from "viem";
-import { zeroAddress } from "viem";
+import { encodeFunctionData, zeroAddress, zeroHash, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
@@ -17,20 +16,42 @@ import {
 } from "../config/deployments";
 import { formatTemplate } from "../i18n";
 import {
+  buildEvmTicketMarketKey,
   buildMarketQuery,
   buildPoolInviteTypedData,
+  canUnwrapWethClaim,
   computePoolProjectedPayout,
   decodeChainlinkConfig,
   decodeMultisigConfig,
+  decodeOptimisticConfig,
+  executeEvmBatchOrSequential,
+  fetchTicketsFromRelay,
   formatTokenAmount,
+  getCanonicalWeth9Address,
+  hashPoolInviteTypedData,
   inspectAndUnwrapSignature,
   marketStorageKey,
   parseTokenAmount,
+  EvmBatchPendingTimeoutError,
+  planEvmFundingCalls,
+  publishTicketToRelay,
+  simulatePariMutuelSlippage,
+  verifyOnChainCompatibleTypedSignature,
   verifyTermsPayload,
+  waitForEvmBatchConfirmation,
+  type Eip1193RequestFn,
   type MultisigConfig,
   type ParsedMarketQuery,
+  type PlannedEvmCall,
 } from "../lib";
+import {
+  cacheVerifiedTermsPayload,
+  getCachedTermsPayload,
+  publishTermsToCompanion,
+  resolveTermsForMarket,
+} from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
   useDeploymentOverride,
@@ -38,6 +59,7 @@ import {
 } from "./Providers";
 import {
   useChainlinkFeed,
+  useContractSupportedEvmTokens,
   usePoolData,
   useTokenInfo,
 } from "./hooks";
@@ -57,8 +79,9 @@ import {
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "./guards";
-import { ensureErc20Allowance, isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
 import { ChainlinkProofStudio } from "./ChainlinkProofStudio";
+import { OptimisticBondStudio } from "./OptimisticBondStudio";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
   buildShareUrl,
@@ -79,6 +102,76 @@ import {
 const POOL_STATUS_KEYS = ["NONE", "OPEN", "RESOLVED"] as const;
 const CHAINLINK_MODE_KEYS = ["EXPIRY_GTE", "EXPIRY_LTE", "TOUCH_GTE", "TOUCH_LTE"] as const;
 
+const WETH9_WITHDRAW_ABI = [
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [{ name: "amount", type: "uint256" }],
+    outputs: [],
+  },
+] as const;
+
+interface PoolInviteRelayTicket {
+  chainId: number;
+  pool: Address;
+  poolId: string;
+  bettor: Address;
+  deadline: string;
+  signer: Address;
+  signature: Hex;
+}
+
+function parsePoolInviteRelayTicket(raw: string): PoolInviteRelayTicket | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const chainId = Number(record.chainId);
+    if (!Number.isInteger(chainId) || chainId <= 0) return null;
+    const poolRaw = record.pool ?? record.poolAddress ?? record.verifyingContract;
+    if (typeof poolRaw !== "string") return null;
+    const pool = parseAddressField(poolRaw);
+    if (!pool) return null;
+    const poolIdRaw = record.poolId ?? record.marketId;
+    let poolId: string | null = null;
+    if (typeof poolIdRaw === "string" && /^\d+$/.test(poolIdRaw.trim())) {
+      poolId = BigInt(poolIdRaw.trim()).toString();
+    } else if (
+      typeof poolIdRaw === "number" &&
+      Number.isSafeInteger(poolIdRaw) &&
+      poolIdRaw >= 0
+    ) {
+      poolId = BigInt(poolIdRaw).toString();
+    }
+    if (poolId === null) return null;
+    if (typeof record.bettor !== "string") return null;
+    const bettor = parseAddressField(record.bettor);
+    if (!bettor) return null;
+    const deadlineRaw = record.deadline;
+    let deadline: string | null = null;
+    if (typeof deadlineRaw === "string" && /^\d+$/.test(deadlineRaw.trim())) {
+      deadline = BigInt(deadlineRaw.trim()).toString();
+    } else if (
+      typeof deadlineRaw === "number" &&
+      Number.isSafeInteger(deadlineRaw) &&
+      deadlineRaw >= 0
+    ) {
+      deadline = BigInt(deadlineRaw).toString();
+    }
+    if (deadline === null) return null;
+    if (typeof record.signer !== "string") return null;
+    const signer = parseAddressField(record.signer);
+    if (!signer) return null;
+    if (typeof record.signature !== "string") return null;
+    const signature = parseSignatureHex(record.signature);
+    if (!signature) return null;
+    return { chainId, pool, poolId, bettor, deadline, signer, signature };
+  } catch {
+    return null;
+  }
+}
+
 function sameAddress(a: string | null | undefined, b: string | null | undefined): boolean {
   return Boolean(a && b && a.toLowerCase() === b.toLowerCase());
 }
@@ -89,6 +182,7 @@ function classificationLabel(
 ): string {
   if (classification === "social-multisig") return dict.resolvers.socialMultisig.title;
   if (classification === "chainlink-price") return dict.resolvers.chainlinkPrice.title;
+  if (classification === "optimistic-bond") return dict.resolvers.optimisticBond.title;
   return dict.resolvers.custom.warningBadge;
 }
 
@@ -118,6 +212,7 @@ function invitePrecheckMessage(
 export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const { dict } = useI18n();
   const { activeChainId, walletChainId, resolvedDeployment, overrides } = useDeploymentOverride();
+  const { companionUrl, ipfsGatewayUrl, evmPaymasterUrl } = useRuntimeEndpoints();
   const { chainNow, refreshChainTimestamp } = useChainTimestamp(market.chainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
@@ -178,6 +273,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     market.contract,
     market.chainId,
   );
+  const supportedTokens = useContractSupportedEvmTokens(
+    market.chainId,
+    supportedChain ? market.contract : null,
+    marketDeployment,
+  );
 
   const [cachedPayload, setCachedPayload] = useState<string | null>(null);
   const [userPayload, setUserPayload] = useState("");
@@ -207,10 +307,26 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     market.inviteDeadline !== undefined ? market.inviteDeadline.toString() : "",
   );
   const [bettorInviteSig, setBettorInviteSig] = useState(market.inviteSig ?? "");
+  const [termsRecoverySource, setTermsRecoverySource] = useState<
+    "cache" | "companion" | "ipfs" | null
+  >(null);
+  const [termsPublishing, setTermsPublishing] = useState(false);
+  const [termsPublishMessage, setTermsPublishMessage] = useState<string | null>(null);
+  const [termsPublishError, setTermsPublishError] = useState<string | null>(null);
+  const [useNativeEth, setUseNativeEth] = useState(false);
+  const [relayBusy, setRelayBusy] = useState<string | null>(null);
+  const [relayMessage, setRelayMessage] = useState<string | null>(null);
 
   const inviteDeadlineInit = useRef(false);
+  const placeBetPendingBatchRef = useRef<{
+    batchId: string;
+    account: string;
+    callData: `0x${string}`;
+    submittedInput: string;
+  } | null>(null);
 
   useEffect(() => {
+    placeBetPendingBatchRef.current = null;
     setCachedPayload(null);
     setUserPayload("");
     setCustomResolverAck(false);
@@ -231,12 +347,14 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       market.inviteDeadline !== undefined ? market.inviteDeadline.toString() : "",
     );
     setBettorInviteSig(market.inviteSig ?? "");
-    try {
-      const stored = window.localStorage.getItem(marketStorageKey(market));
-      if (stored) setCachedPayload(stored);
-    } catch {
-      setCachedPayload(null);
-    }
+    setTermsRecoverySource(null);
+    setTermsPublishing(false);
+    setTermsPublishMessage(null);
+    setTermsPublishError(null);
+    setUseNativeEth(false);
+    setRelayBusy(null);
+    setRelayMessage(null);
+    setCachedPayload(null);
     // Reset only when the identity of the market changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -260,6 +378,30 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     setInviteDeadlineLocal(defaultDeadline);
   }, [chainNow, market.chainId, market.kind, market.contract, market.id]);
 
+  useEffect(() => {
+    if (!pool || pool.creator === zeroAddress) return;
+    trackLocalEvmMarket({
+      chainId: market.chainId,
+      kind: "pool",
+      contract: market.contract,
+      id: market.id,
+    });
+  }, [pool, market.chainId, market.contract, market.id]);
+
+  useEffect(() => {
+    if (!pool) return;
+    if (pool.termsHash === zeroHash) {
+      setCachedPayload(null);
+      return;
+    }
+    try {
+      const cached = getCachedTermsPayload(pool.termsHash, marketStorageKey(market));
+      setCachedPayload(cached);
+    } catch {
+      // Cache lookups are best-effort; the deep link or remote tiers remain available.
+    }
+  }, [pool, market.chainId, market.kind, market.contract, market.id]);
+
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
   const effectivePayload = typedPayload ?? rawUrlPayload ?? cachedPayload;
@@ -270,6 +412,61 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         : { status: "missing-payload" as const, envelope: null },
     [pool, effectivePayload],
   );
+
+  useEffect(() => {
+    if (!pool || pool.termsHash === zeroHash) return;
+    if (termsVerification.status !== "verified" || !effectivePayload) return;
+    try {
+      cacheVerifiedTermsPayload(effectivePayload, pool.termsHash, marketStorageKey(market));
+    } catch {
+      // Browser cache persistence is best-effort.
+    }
+  }, [pool, termsVerification.status, effectivePayload, market]);
+
+  useEffect(() => {
+    if (!pool || pool.termsHash === zeroHash) return;
+    if (typedPayload || rawUrlPayload) return;
+    let cancelled = false;
+    void resolveTermsForMarket({
+      onchainTermsHash: pool.termsHash,
+      urlPayload: rawUrlPayload,
+      manualPayload: typedPayload,
+      legacyMarketKey: marketStorageKey(market),
+      cidHint: market.cid ?? null,
+      companionUrl,
+      ipfsGatewayUrl,
+    })
+      .then((resolved) => {
+        if (cancelled) return;
+        if (
+          resolved.status === "verified" &&
+          resolved.payload &&
+          (resolved.source === "cache" ||
+            resolved.source === "companion" ||
+            resolved.source === "ipfs")
+        ) {
+          setCachedPayload(resolved.payload);
+          setTermsRecoverySource(resolved.source);
+        }
+      })
+      .catch(() => {
+        // Remote recovery is best-effort and always verified before display.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    pool,
+    typedPayload,
+    rawUrlPayload,
+    market.chainId,
+    market.kind,
+    market.contract,
+    market.id,
+    market.cid,
+    companionUrl,
+    ipfsGatewayUrl,
+  ]);
   const showPayloadInput = shouldShowManualPayloadInput({
     rawUrlPayload,
     status: termsVerification.status,
@@ -310,6 +507,15 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     if (!pool || classification !== "chainlink-price") return null;
     try {
       return decodeChainlinkConfig(pool.resolverData);
+    } catch {
+      return null;
+    }
+  }, [pool, classification]);
+
+  const optimisticConfig = useMemo(() => {
+    if (!pool || classification !== "optimistic-bond") return null;
+    try {
+      return decodeOptimisticConfig(pool.resolverData);
     } catch {
       return null;
     }
@@ -411,11 +617,37 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     }
   };
 
+  const handlePublishTerms = async () => {
+    if (!companionUrl || !pool || !effectivePayload) return;
+    setTermsPublishing(true);
+    setTermsPublishMessage(null);
+    setTermsPublishError(null);
+    try {
+      const ok = await publishTermsToCompanion({
+        companionUrl,
+        payload: effectivePayload,
+        termsHash: pool.termsHash,
+      });
+      if (!ok) throw new Error("publish-rejected");
+      setTermsPublishMessage(dict.terms.verificationStates.verified);
+    } catch (error) {
+      setTermsPublishError(decodeOpenBetError(error, "pool", dict));
+    } finally {
+      setTermsPublishing(false);
+    }
+  };
+
   const tokenMatchesPool = Boolean(
     pool && tokenInfo.token?.toLowerCase() === pool.token.toLowerCase(),
   );
   const tokenReady = tokenMatchesPool && !tokenInfo.isLoading;
   const tokenDecimals = tokenReady ? tokenInfo.decimals : null;
+  const weth9Address =
+    supportedTokens.weth ?? getCanonicalWeth9Address(market.chainId, marketDeployment);
+  const poolTokenIsWeth9 = Boolean(
+    pool && weth9Address && pool.token.toLowerCase() === weth9Address.toLowerCase(),
+  );
+  const useNativeWrap = useNativeEth && poolTokenIsWeth9;
   const parsedBetAmount =
     pool && tokenDecimals !== null && betAmountInput.trim() !== ""
       ? parseTokenAmount(betAmountInput, tokenDecimals)
@@ -433,6 +665,17 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           existingOutcomePool,
           pool.totalPool,
         )
+      : null;
+
+  const slippage =
+    pool && parsedBetAmount !== null && parsedBetAmount > 0n
+      ? simulatePariMutuelSlippage({
+          additionalStake: parsedBetAmount,
+          existingUserOutcomeStake: existingUserStake,
+          existingUserTotalStake: userTotalStake,
+          existingOutcomePool,
+          existingTotalPool: pool.totalPool,
+        })
       : null;
 
   const gateRequired = pool ? pool.gateSigner.toLowerCase() !== zeroAddress.toLowerCase() : false;
@@ -504,7 +747,9 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       chainlinkMetadataReady &&
       (!gateRequired || invitePrecheck?.ok === true) &&
       (chainNow !== null && chainNow < pool.bettingCloseTime) &&
-      (tokenInfo.balance === null || tokenInfo.balance >= parsedBetAmount) &&
+      (useNativeWrap ||
+        tokenInfo.balance === null ||
+        tokenInfo.balance >= parsedBetAmount) &&
       selectedOutcome >= 1 &&
       selectedOutcome <= pool.numOutcomes &&
       pendingAction === null,
@@ -579,6 +824,121 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     }
   };
 
+  const handlePublishInviteRelay = async () => {
+    setActionError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !connected) return;
+    if (!isGateSigner) {
+      setActionError(dict.errors.UnauthorizedCaller);
+      return;
+    }
+    if (
+      !parsedInviteBettor ||
+      inviteDeadlineTs === null ||
+      !parsedInviteSignature
+    ) {
+      setActionError(dict.common.invalidInput);
+      return;
+    }
+    setRelayBusy("publish");
+    try {
+      const rawTicket = JSON.stringify({
+        chainId: market.chainId,
+        pool: market.contract,
+        poolId: market.id.toString(),
+        bettor: parsedInviteBettor,
+        deadline: inviteDeadlineTs.toString(),
+        signer: connected,
+        signature: parsedInviteSignature,
+      });
+      const ok = await publishTicketToRelay({
+        companionUrl,
+        ticketKind: "evm-pool-invite",
+        marketKey: buildEvmTicketMarketKey(market.chainId, market.contract, market.id),
+        rawTicket,
+      });
+      if (!ok) throw new Error("relay-rejected");
+      setRelayMessage(formatTemplate(dict.v11.relaySyncedCount, { count: 1 }));
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, "pool", dict));
+    } finally {
+      setRelayBusy(null);
+    }
+  };
+
+  const handleFetchInviteRelay = async () => {
+    setActionError(null);
+    setRelayMessage(null);
+    if (!companionUrl || !publicClient || !pool || !connected) return;
+    setRelayBusy("fetch");
+    try {
+      const verifiedByRaw = new Map<
+        string,
+        { ticket: PoolInviteRelayTicket; signature: Hex }
+      >();
+      const raws = await fetchTicketsFromRelay({
+        companionUrl,
+        ticketKind: "evm-pool-invite",
+        marketKey: buildEvmTicketMarketKey(market.chainId, market.contract, market.id),
+        verifyTicket: async (rawTicket) => {
+          try {
+            const ticket = parsePoolInviteRelayTicket(rawTicket);
+            if (!ticket) return false;
+            if (ticket.chainId !== market.chainId) return false;
+            if (ticket.pool.toLowerCase() !== market.contract.toLowerCase()) return false;
+            if (ticket.poolId !== market.id.toString()) return false;
+            if (ticket.bettor.toLowerCase() !== connected.toLowerCase()) return false;
+            if (!sameAddress(ticket.signer, pool.gateSigner)) return false;
+            const verification = await verifyOnChainCompatibleTypedSignature({
+              publicClient,
+              signer: pool.gateSigner,
+              digest: hashPoolInviteTypedData({
+                chainId: ticket.chainId,
+                poolAddress: ticket.pool,
+                poolId: BigInt(ticket.poolId),
+                bettor: ticket.bettor,
+                deadline: BigInt(ticket.deadline),
+              }),
+              signature: ticket.signature,
+            });
+            if (!verification.valid) return false;
+            verifiedByRaw.set(rawTicket, {
+              ticket,
+              signature: verification.unwrappedSignature,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      });
+      const entries = raws
+        .map((rawTicket) => verifiedByRaw.get(rawTicket))
+        .filter((entry): entry is { ticket: PoolInviteRelayTicket; signature: Hex } =>
+          Boolean(entry),
+        );
+      if (entries.length === 0) {
+        setRelayMessage(formatTemplate(dict.v11.relaySyncedCount, { count: 0 }));
+        return;
+      }
+      const usable = entries.filter(
+        (entry) => chainNow === null || BigInt(entry.ticket.deadline) >= chainNow,
+      );
+      const poolForSelection = usable.length > 0 ? usable : entries;
+      const chosen = poolForSelection[poolForSelection.length - 1];
+      setBettorInviteBettor(chosen.ticket.bettor);
+      setBettorInviteDeadline(chosen.ticket.deadline);
+      setBettorInviteSig(chosen.signature);
+      setRelayMessage(
+        formatTemplate(dict.v11.relaySyncedCount, { count: entries.length }),
+      );
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, "pool", dict));
+    } finally {
+      setRelayBusy(null);
+    }
+  };
+
   const handlePlaceBet = async () => {
     setActionError(null);
     setActionSuccess(null);
@@ -598,28 +958,103 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     const gateDeadline = gateRequired ? (invitePrecheck?.deadline ?? 0n) : 0n;
     const gateSig: Hex = gateRequired ? (invitePrecheck?.signature ?? "0x") : "0x";
     setPendingAction("place-bet");
+    const placeBetData = encodeFunctionData({
+      abi: OpenBetPoolABI,
+      functionName: "placeBet",
+      args: [market.id, selectedOutcome, parsedBetAmount, gateDeadline, gateSig],
+    });
+    const submittedInputSnapshot = betAmountInput;
+    const existingPending = placeBetPendingBatchRef.current;
+    let activeBatchId =
+      existingPending &&
+      existingPending.account === connected.toLowerCase() &&
+      existingPending.callData === placeBetData
+        ? existingPending.batchId
+        : null;
     try {
-      await ensureErc20Allowance({
-        walletClient,
-        publicClient,
-        token: pool.token,
-        spender: market.contract,
-        owner: connected,
-        currentAllowance: tokenInfo.allowance ?? 0n,
-        needed: parsedBetAmount,
-      });
-      const hash = await walletClient.writeContract({
-        account: connected,
-        address: market.contract,
-        abi: OpenBetPoolABI,
-        functionName: "placeBet",
-        args: [market.id, selectedOutcome, parsedBetAmount, gateDeadline, gateSig],
-      });
-      await waitForSuccessfulReceipt(publicClient, hash);
+      const request = walletClient
+        ? (walletClient as unknown as { request?: Eip1193RequestFn }).request
+        : undefined;
+      if (activeBatchId) {
+        await waitForEvmBatchConfirmation({
+          request,
+          batchId: activeBatchId,
+          publicClient,
+          requireReceipts: true,
+        });
+      } else {
+        const fundingPlan = planEvmFundingCalls({
+          requiredStake: parsedBetAmount,
+          currentAllowance: tokenInfo.allowance ?? 0n,
+          spender: market.contract,
+          useNativeEth: useNativeWrap,
+          currentWethBalance: tokenInfo.balance ?? 0n,
+          tokenAddress: pool.token,
+          weth9Address: weth9Address ?? undefined,
+          chainId: market.chainId,
+          resolvedDeployment: marketDeployment,
+        });
+        const fundingCalls: PlannedEvmCall[] = fundingPlan.map((call) => ({
+          to: call.to,
+          data: call.data,
+          ...(call.value !== undefined ? { value: call.value } : {}),
+        }));
+        const result = await executeEvmBatchOrSequential({
+          chainId: market.chainId,
+          calls: [...fundingCalls, { to: market.contract, data: placeBetData }],
+          request,
+          address: connected,
+          paymasterUrl: evmPaymasterUrl,
+          sendSequentialCall: async (call) => {
+            if (
+              call.to.toLowerCase() === market.contract.toLowerCase() &&
+              call.data === placeBetData
+            ) {
+              const hash = await walletClient.writeContract({
+                account: connected,
+                address: market.contract,
+                abi: OpenBetPoolABI,
+                functionName: "placeBet",
+                args: [market.id, selectedOutcome, parsedBetAmount, gateDeadline, gateSig],
+              });
+              await waitForSuccessfulReceipt(publicClient, hash);
+              return hash;
+            }
+            const hash = await walletClient.sendTransaction({
+              account: connected,
+              to: call.to,
+              data: call.data,
+              ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+            });
+            await waitForSuccessfulReceipt(publicClient, hash);
+            return hash;
+          },
+        });
+        if (result.mode === "eip5792") {
+          activeBatchId = result.batchId;
+          await waitForEvmBatchConfirmation({
+            request,
+            batchId: result.batchId,
+            publicClient,
+            requireReceipts: true,
+          });
+        }
+      }
+      placeBetPendingBatchRef.current = null;
       await refreshAfterTx();
-      setBetAmountInput("");
+      setBetAmountInput((prev) => (prev === submittedInputSnapshot ? "" : prev));
       setActionSuccess(dict.pool.betPlacedSuccess);
     } catch (error) {
+      if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
+        placeBetPendingBatchRef.current = {
+          batchId: activeBatchId,
+          account: connected.toLowerCase(),
+          callData: placeBetData,
+          submittedInput: submittedInputSnapshot,
+        };
+      } else {
+        placeBetPendingBatchRef.current = null;
+      }
       setActionError(decodeOpenBetError(error, "pool", dict));
     } finally {
       setPendingAction(null);
@@ -778,6 +1213,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim()
       : amount.toString();
+  const formatSignedProfit = (amount: bigint): string => {
+    if (amount > 0n) return `+${formatAmount(amount)}`;
+    if (amount < 0n) return `-${formatAmount(-amount)}`;
+    return formatAmount(0n);
+  };
 
   const isOpen = pool.status === 1;
   const isResolved = pool.status === 2;
@@ -794,8 +1234,9 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
 
   const placeBetDisabled =
     !canPlaceBet ||
-    tokenInfo.balance === null ||
-    (parsedBetAmount !== null && tokenInfo.balance < parsedBetAmount) ||
+    (!useNativeWrap &&
+      (tokenInfo.balance === null ||
+        (parsedBetAmount !== null && tokenInfo.balance < parsedBetAmount))) ||
     (gateRequired && invitePrecheck?.ok !== true);
 
   const claimDisabled =
@@ -807,6 +1248,48 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     claimed ||
     claimPayout <= 0n ||
     !claimRecipientAddress;
+
+  const canUnwrapClaim = canUnwrapWethClaim({
+    chainId: market.chainId,
+    tokenAddress: pool.token,
+    connectedAddress: connected,
+    recipientAddress: claimRecipientAddress,
+    weth9Address,
+    resolvedDeployment: marketDeployment,
+  });
+  const unwrapClaimAmount =
+    tokenInfo.balance !== null && tokenInfo.balance > 0n
+      ? tokenInfo.balance
+      : claimed && claimPayout > 0n
+        ? claimPayout
+        : 0n;
+  const showUnwrapClaim =
+    canUnwrapClaim &&
+    unwrapClaimAmount > 0n &&
+    (claimed || (tokenInfo.balance !== null && tokenInfo.balance > 0n));
+
+  const handleUnwrapWethClaim = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (!connected || !walletClient || !publicClient || !weth9Address) return;
+    if (!showUnwrapClaim || writeBlocked || pendingAction !== null) return;
+    setPendingAction("unwrap");
+    try {
+      const hash = await walletClient.writeContract({
+        account: connected,
+        address: weth9Address,
+        abi: WETH9_WITHDRAW_ABI,
+        functionName: "withdraw",
+        args: [unwrapClaimAmount],
+      });
+      await waitForSuccessfulReceipt(publicClient, hash);
+      await refreshAfterTx();
+    } catch (error) {
+      setActionError(decodeOpenBetError(error, "pool", dict));
+    } finally {
+      setPendingAction(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -920,7 +1403,23 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         </Card>
       ) : null}
 
-      <Card title={dict.terms.title} badge={<StatusPill>{termsStatusLabel}</StatusPill>}>
+      <Card
+        title={dict.terms.title}
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill>{termsStatusLabel}</StatusPill>
+            {termsVerification.status === "verified" && termsRecoverySource === "cache" ? (
+              <StatusPill>{dict.v11.termsRecoveredFromCache}</StatusPill>
+            ) : termsVerification.status === "verified" &&
+              termsRecoverySource === "companion" ? (
+              <StatusPill>{dict.v11.termsRecoveredFromCompanion}</StatusPill>
+            ) : termsVerification.status === "verified" &&
+              termsRecoverySource === "ipfs" ? (
+              <StatusPill>{dict.v11.termsRecoveredFromIpfs}</StatusPill>
+            ) : null}
+          </div>
+        }
+      >
         <div className="space-y-3">
           <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
           {showPayloadInput ? (
@@ -980,6 +1479,25 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               </div>
             </DataRow>
           </dl>
+          {termsVerification.status === "verified" && companionUrl && effectivePayload ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePublishTerms()}
+                disabled={termsPublishing}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {termsPublishing ? <Spinner /> : null}
+                {dict.v11.publishTermsAction}
+              </button>
+              {termsPublishMessage ? (
+                <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
+              ) : null}
+              {termsPublishError ? (
+                <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </Card>
 
@@ -1032,6 +1550,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           {multisigConfig ? (
             <DataRow label={dict.resolvers.socialMultisig.thresholdLabel}>
               {`${multisigConfig.threshold} / ${multisigConfig.witnesses.length}`}
+            </DataRow>
+          ) : null}
+          {optimisticConfig ? (
+            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+              {`${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`}
             </DataRow>
           ) : null}
         </dl>
@@ -1258,6 +1781,18 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                 </Field>
               </div>
 
+              {poolTokenIsWeth9 ? (
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={useNativeEth}
+                    onChange={(event) => setUseNativeEth(event.target.checked)}
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.v11.useNativeEthLabel}</span>
+                </label>
+              ) : null}
+
               {projected && decimals !== null ? (
                 <dl className="border border-[var(--border)] px-3 py-2">
                   <DataRow label={dict.pool.projectedPayoutLabel}>
@@ -1269,7 +1804,36 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                 </dl>
               ) : null}
 
-              {connected &&
+              {slippage && decimals !== null ? (
+                <dl className="border border-[var(--border)] px-3 py-2">
+                  <DataRow label={dict.v11.preBetMultiplierLabel}>
+                    {slippage.preBetMultiplierBps !== null
+                      ? formatBpsDecimal(slippage.preBetMultiplierBps)
+                      : "—"}
+                  </DataRow>
+                  <DataRow label={dict.v11.postBetMultiplierLabel}>
+                    {slippage.postBetMultiplierBps !== null
+                      ? formatBpsDecimal(slippage.postBetMultiplierBps)
+                      : "—"}
+                  </DataRow>
+                  <DataRow label={dict.v11.dilutionImpactLabel}>
+                    {slippage.dilutionImpactBps !== null
+                      ? formatBpsPercent(slippage.dilutionImpactBps)
+                      : "0.00%"}
+                  </DataRow>
+                  <DataRow label={dict.v11.projectedNetProfitLabel}>
+                    {formatSignedProfit(slippage.projectedNetProfit)}
+                  </DataRow>
+                </dl>
+              ) : null}
+              {slippage && !slippage.hasCounterLiquidity ? (
+                <InlineAlert tone="plain">
+                  {dict.v11.noCounterLiquidityWarning}
+                </InlineAlert>
+              ) : null}
+
+              {!useNativeWrap &&
+              connected &&
               tokenInfo.balance !== null &&
               parsedBetAmount !== null &&
               tokenInfo.balance < parsedBetAmount &&
@@ -1359,7 +1923,26 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                           className={SECONDARY_BUTTON_CLASS}
                         />
                       ) : null}
+                      {companionUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => void handlePublishInviteRelay()}
+                          disabled={
+                            relayBusy !== null ||
+                            !inviteSignature ||
+                            !parsedInviteBettor ||
+                            inviteDeadlineTs === null
+                          }
+                          className={SECONDARY_BUTTON_CLASS}
+                        >
+                          {relayBusy === "publish" ? <Spinner /> : null}
+                          {dict.v11.publishToRelayAction}
+                        </button>
+                      ) : null}
                     </div>
+                    {relayMessage ? (
+                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                    ) : null}
                     {inviteLink ? (
                       <div className="space-y-1">
                         <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
@@ -1412,6 +1995,20 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                         className={`${INPUT_CLASS} font-mono-tabular`}
                       />
                     </Field>
+                    {companionUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleFetchInviteRelay()}
+                        disabled={relayBusy !== null || !connected || !publicClient}
+                        className={SECONDARY_BUTTON_CLASS}
+                      >
+                        {relayBusy === "fetch" ? <Spinner /> : null}
+                        {dict.v11.fetchFromRelayAction}
+                      </button>
+                    ) : null}
+                    {relayMessage ? (
+                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                    ) : null}
                     {invitePrecheckText ? (
                       <InlineAlert tone="plain">{invitePrecheckText}</InlineAlert>
                     ) : null}
@@ -1435,7 +2032,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
             </Card>
           ) : null}
 
-          {canResolveNow ? (
+          {canResolveNow && classification !== "optimistic-bond" ? (
             classification === "social-multisig" && multisigConfig ? (
               <WitnessVoteStudio
                 kind="pool"
@@ -1500,6 +2097,29 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         </div>
       ) : null}
 
+      {classification === "optimistic-bond" && optimisticConfig && (isOpen || isResolved) ? (
+        <OptimisticBondStudio
+          kind="pool"
+          chainId={market.chainId}
+          coreAddress={market.contract}
+          resolverAddress={pool.resolver}
+          marketId={market.id}
+          marketStatus={isResolved ? "RESOLVED" : "OPEN"}
+          tokenAddress={pool.token}
+          tokenDecimals={decimals}
+          tokenSymbol={tokenSymbol}
+          numOutcomes={pool.numOutcomes}
+          outcomeLabels={[dict.core.outcomeLabels.VOID, ...outcomeLabels]}
+          observationStart={pool.bettingCloseTime}
+          expiry={pool.expiry}
+          resolveDeadline={pool.resolveDeadline}
+          chainNow={chainNow}
+          optimisticConfig={optimisticConfig}
+          writeDisabled={!unverifiedContractConfirmed || mismatch}
+          onUpdated={refreshAfterTx}
+        />
+      ) : null}
+
       {isResolved ? (
         <Card title={dict.pool.claim.title} description={dict.pool.claim.description}>
           <div className="space-y-3">
@@ -1541,6 +2161,17 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               {pendingAction === "claim" ? <Spinner /> : null}
               {dict.pool.claim.action}
             </button>
+            {showUnwrapClaim ? (
+              <button
+                type="button"
+                onClick={() => void handleUnwrapWethClaim()}
+                disabled={pendingAction !== null || !connected || writeBlocked}
+                className={SECONDARY_BUTTON_CLASS}
+              >
+                {pendingAction === "unwrap" ? <Spinner /> : null}
+                {dict.v11.unwrapWethAction}
+              </button>
+            ) : null}
           </div>
         </Card>
       ) : null}

@@ -13,20 +13,30 @@ import { formatPythPrice } from "../../lib/links";
 import { parseTokenAmount } from "../../lib/math";
 import { parseSolanaPubkey } from "../../solana/base58";
 import {
+  MAX_INLINE_ARBITERS,
   MAX_INLINE_WITNESSES,
   MAX_WITNESS_SET_SIZE,
+  MIN_OPTIMISTIC_CHALLENGE_WINDOW,
+  MIN_OPTIMISTIC_SETTLEMENT_BUFFER,
   buildAppendWitnessesInstruction,
   buildFreezeWitnessSetInstruction,
   buildInitWitnessSetInstruction,
   decodePriceUpdateV2,
   priceUpdateVerificationTag,
+  type OptimisticArbiterSpec,
   type PriceMode,
   type ResolverSpec,
 } from "../../solana/codecs";
 import { decodeSolanaOpenBetError } from "../../solana/errors";
+import {
+  discoverOnChainPythPriceUpdates,
+  fetchHermesLatestPriceUpdate,
+  selectBestPythAccountForMarket,
+} from "../../solana/hermes";
 import { deriveWitnessSetPda } from "../../solana/pda";
 import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
+import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   Field,
@@ -39,7 +49,10 @@ import {
   StatusPill,
 } from "../ui";
 import { useSolana } from "./SolanaProvider";
-import { formatPythFeedSymbol } from "./solana-view-helpers";
+import {
+  formatPythFeedSymbol,
+  isLegacyMarketProgram,
+} from "./solana-view-helpers";
 
 const PRICE_MODES: readonly PriceMode[] = [
   "ExpiryGte",
@@ -59,9 +72,11 @@ export type SolanaResolverFormKind =
   | "inline"
   | "set"
   | "pyth"
+  | "optimistic"
   | "SocialMultisigInline"
   | "SocialMultisigSet"
   | "PythPrice"
+  | "OptimisticBond"
   | "witnessSet";
 
 export interface SolanaResolverFormState {
@@ -81,6 +96,16 @@ export interface SolanaResolverFormState {
   maxStaleness: string | number | bigint;
   touchChallengeWindow: string | number | bigint;
   pythPriceAccount: string;
+  optimisticBondAmount?: string;
+  optimisticChallengeWindow?: string | number | bigint;
+  optimisticSettlementBuffer?: string | number | bigint;
+  optimisticArbiterMode?: "inline" | "set";
+  optimisticArbiters?: string[];
+  optimisticWitnessSetPda?: string;
+  optimisticWitnessCount?: string | number;
+  optimisticArbiterThreshold?: number;
+  allowEarlyPropose?: boolean;
+  forbidStakedArbiter?: boolean;
   /** Optional alternate name accepted by callers that keep the selector separately. */
   resolverKind?: SolanaResolverFormKind | string;
 }
@@ -97,6 +122,7 @@ export interface SolanaResolverResolutionContext {
   numOutcomes: number;
   expiry: bigint | null;
   resolveDeadline: bigint | null;
+  mintDecimals?: number | null;
   dict?: TranslationDictionary;
 }
 
@@ -118,10 +144,22 @@ export function createInitialSolanaResolverFormState(): SolanaResolverFormState 
     maxStaleness: "3600",
     touchChallengeWindow: "3600",
     pythPriceAccount: "",
+    optimisticBondAmount: "1",
+    optimisticChallengeWindow: "3600",
+    optimisticSettlementBuffer: "3600",
+    optimisticArbiterMode: "inline",
+    optimisticArbiters: [""],
+    optimisticWitnessSetPda: "",
+    optimisticWitnessCount: "1",
+    optimisticArbiterThreshold: 1,
+    allowEarlyPropose: false,
+    forbidStakedArbiter: true,
   };
 }
 
-function normalizeResolverKind(value: unknown): "inline" | "set" | "pyth" | null {
+function normalizeResolverKind(
+  value: unknown,
+): "inline" | "set" | "pyth" | "optimistic" | null {
   if (typeof value !== "string") return null;
   const compact = value.toLowerCase().replace(/[^a-z0-9]/g, "");
   if (
@@ -151,6 +189,15 @@ function normalizeResolverKind(value: unknown): "inline" | "set" | "pyth" | null
     compact === "oracle"
   ) {
     return "pyth";
+  }
+  if (
+    compact === "optimistic" ||
+    compact === "optimisticbond" ||
+    compact === "optimisticbondresolver" ||
+    compact === "optimisticresolver" ||
+    compact === "bond"
+  ) {
+    return "optimistic";
   }
   return null;
 }
@@ -298,6 +345,26 @@ function invalidPythConfigFailure(
   );
 }
 
+const INVALID_OPTIMISTIC_CONFIG_FALLBACK =
+  "The OptimisticBond configuration is invalid (bond amount, windows, overflow, or deadline fit).";
+
+function invalidOptimisticConfigFailure(
+  context: SolanaResolverResolutionContext,
+): SolanaResolverResolution {
+  return failure(
+    context.dict?.errors.solana.InvalidOptimisticConfig ??
+      INVALID_OPTIMISTIC_CONFIG_FALLBACK,
+  );
+}
+
+function optimisticArbiterFailure(
+  context: SolanaResolverResolutionContext,
+  code: "InvalidWitnessList" | "InvalidThreshold",
+  fallback: string,
+): SolanaResolverResolution {
+  return failure(context.dict?.errors.solana[code] ?? fallback);
+}
+
 /**
  * Validates the controlled `SolanaResolverFormState` and builds the matching
  * on-chain `ResolverSpec`. Also returns the extra account required by
@@ -393,6 +460,164 @@ export function resolveSolanaResolverForm(
       ok: true,
       resolver,
       witnessSetAccount: witnessSet,
+      errorMessage: null,
+    };
+  }
+
+  if (kind === "optimistic") {
+    const bondInput =
+      typeof state.optimisticBondAmount === "string"
+        ? state.optimisticBondAmount.trim()
+        : "1";
+    const mintDecimals =
+      typeof context.mintDecimals === "number" &&
+      Number.isInteger(context.mintDecimals) &&
+      context.mintDecimals >= 0 &&
+      context.mintDecimals <= 255
+        ? context.mintDecimals
+        : 0;
+    let bondAmount: bigint | null = null;
+    try {
+      bondAmount =
+        bondInput === "" ? null : parseTokenAmount(bondInput, mintDecimals);
+    } catch {
+      bondAmount = null;
+    }
+    if (bondAmount === null || bondAmount < 1n || bondAmount > MAX_UINT64) {
+      return invalidOptimisticConfigFailure(context);
+    }
+
+    const challengeWindow = parseUintBigInt(
+      state.optimisticChallengeWindow ?? "3600",
+    );
+    if (
+      challengeWindow === null ||
+      challengeWindow < MIN_OPTIMISTIC_CHALLENGE_WINDOW ||
+      challengeWindow > MAX_INT64
+    ) {
+      return invalidOptimisticConfigFailure(context);
+    }
+    const settlementBuffer = parseUintBigInt(
+      state.optimisticSettlementBuffer ?? "3600",
+    );
+    if (
+      settlementBuffer === null ||
+      settlementBuffer < MIN_OPTIMISTIC_SETTLEMENT_BUFFER ||
+      settlementBuffer > MAX_INT64
+    ) {
+      return invalidOptimisticConfigFailure(context);
+    }
+
+    if (
+      context.expiry === null ||
+      context.resolveDeadline === null ||
+      typeof context.expiry !== "bigint" ||
+      typeof context.resolveDeadline !== "bigint"
+    ) {
+      return failure(
+        "The deadline ordering is invalid. Time must increase strictly across each phase.",
+      );
+    }
+    const expiry = context.expiry;
+    const resolveDeadline = context.resolveDeadline;
+    if (expiry > MAX_INT64 || resolveDeadline > MAX_INT64) {
+      return invalidOptimisticConfigFailure(context);
+    }
+    const settlementDeadline = expiry + challengeWindow + settlementBuffer;
+    if (
+      settlementDeadline > MAX_INT64 ||
+      settlementDeadline > resolveDeadline
+    ) {
+      return invalidOptimisticConfigFailure(context);
+    }
+
+    const arbiterMode =
+      typeof state.optimisticArbiterMode === "string" &&
+      state.optimisticArbiterMode.toLowerCase() === "set"
+        ? "set"
+        : "inline";
+    let arbiters: OptimisticArbiterSpec;
+    let arbiterCount: number;
+    let witnessSetAccount: string | undefined;
+    if (arbiterMode === "set") {
+      const witnessSet = parseSolanaPubkey(state.optimisticWitnessSetPda ?? "");
+      if (witnessSet === null) {
+        return optimisticArbiterFailure(
+          context,
+          "InvalidWitnessList",
+          "The witness list is invalid: it must contain 1 to 32 unique non-default pubkeys.",
+        );
+      }
+      const witnessCountRaw = parseUintBigInt(state.optimisticWitnessCount ?? "1");
+      if (
+        witnessCountRaw === null ||
+        witnessCountRaw < 1n ||
+        witnessCountRaw > BigInt(MAX_WITNESS_SET_SIZE)
+      ) {
+        return optimisticArbiterFailure(
+          context,
+          "InvalidWitnessList",
+          "The witness list is invalid: it must contain 1 to 32 unique non-default pubkeys.",
+        );
+      }
+      arbiterCount = Number(witnessCountRaw);
+      arbiters = {
+        kind: "Set",
+        witnessSet,
+        witnessCount: arbiterCount,
+      };
+      witnessSetAccount = witnessSet;
+    } else {
+      const parsedArbiters = normalizeWitnessList(
+        Array.isArray(state.optimisticArbiters) ? state.optimisticArbiters : [""],
+        MAX_INLINE_ARBITERS,
+      );
+      if (!parsedArbiters.ok) {
+        return optimisticArbiterFailure(
+          context,
+          "InvalidWitnessList",
+          "The witness list is invalid: it must contain 1 to 12 unique non-default pubkeys.",
+        );
+      }
+      arbiterCount = parsedArbiters.witnesses.length;
+      arbiters = {
+        kind: "Inline",
+        arbiters: parsedArbiters.witnesses,
+      };
+    }
+
+    const thresholdRaw = parseUintBigInt(state.optimisticArbiterThreshold ?? 1);
+    if (
+      thresholdRaw === null ||
+      thresholdRaw < 1n ||
+      thresholdRaw > BigInt(arbiterCount)
+    ) {
+      return optimisticArbiterFailure(
+        context,
+        "InvalidThreshold",
+        "The witness threshold must be between 1 and the number of witnesses.",
+      );
+    }
+
+    const resolver: ResolverSpec = {
+      kind: "OptimisticBond",
+      config: {
+        bondAmount,
+        challengeWindow,
+        settlementBuffer,
+        arbiters,
+        arbiterThreshold: Number(thresholdRaw),
+        allowEarlyPropose: Boolean(state.allowEarlyPropose),
+        forbidStakedArbiter:
+          state.forbidStakedArbiter === undefined
+            ? true
+            : Boolean(state.forbidStakedArbiter),
+      },
+    };
+    return {
+      ok: true,
+      resolver,
+      ...(witnessSetAccount !== undefined ? { witnessSetAccount } : {}),
       errorMessage: null,
     };
   }
@@ -527,6 +752,8 @@ export interface SolanaResolverFormProps {
   onResolutionChange?: (resolution: SolanaResolverResolution) => void;
   /** Gates on-chain WitnessSet builder transactions; read-only inspection stays enabled. */
   writeAllowed?: boolean;
+  /** Live mint decimals for token-denominated OptimisticBond inputs. */
+  mintDecimals?: number | null;
 }
 
 export function SolanaResolverForm({
@@ -537,15 +764,28 @@ export function SolanaResolverForm({
   resolveDeadline,
   onResolutionChange,
   writeAllowed = true,
+  mintDecimals,
 }: SolanaResolverFormProps) {
   const { dict } = useI18n();
+  const { pythHermesUrl } = useRuntimeEndpoints();
+  const solana = useSolana();
   const {
     rpc,
     submitInstructions,
     solanaWallet,
     resolvedSolanaDeployment,
-  } = useSolana();
+    activeCluster,
+  } = solana;
   const programId = resolvedSolanaDeployment?.programId ?? null;
+  const clusterRpc =
+    typeof solana.getRpcForCluster === "function"
+      ? solana.getRpcForCluster(activeCluster)
+      : rpc;
+  const legacyProgramIds = resolvedSolanaDeployment?.legacyProgramIds ?? [];
+  const optimisticDisabled =
+    isLegacyMarketProgram(programId, resolvedSolanaDeployment) ||
+    (programId !== null && legacyProgramIds.includes(programId)) ||
+    (programId === null && legacyProgramIds.length > 0);
   const latestValueRef = useRef(value);
   latestValueRef.current = value;
 
@@ -558,6 +798,10 @@ export function SolanaResolverForm({
   const [inspectingPyth, setInspectingPyth] = useState(false);
   const [pythInspectError, setPythInspectError] = useState<string | null>(null);
   const [pythInspectNotice, setPythInspectNotice] = useState<string | null>(null);
+  const [discoveringPyth, setDiscoveringPyth] = useState(false);
+  const [hermesChecking, setHermesChecking] = useState(false);
+  const [hermesError, setHermesError] = useState<string | null>(null);
+  const [hermesNotice, setHermesNotice] = useState<string | null>(null);
 
   const resolution = useMemo(
     () =>
@@ -565,9 +809,10 @@ export function SolanaResolverForm({
         numOutcomes,
         expiry,
         resolveDeadline,
+        mintDecimals,
         dict,
       }),
-    [value, numOutcomes, expiry, resolveDeadline, dict],
+    [value, numOutcomes, expiry, resolveDeadline, mintDecimals, dict],
   );
 
   const resolutionKey = useMemo(
@@ -592,7 +837,7 @@ export function SolanaResolverForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolutionKey]);
 
-  const resolverKind: "inline" | "set" | "pyth" =
+  const resolverKind: "inline" | "set" | "pyth" | "optimistic" =
     normalizeResolverKind(value.resolverKind) ??
     (normalizePriceMode(value.mode) === null
       ? normalizeResolverKind(value.mode)
@@ -654,6 +899,64 @@ export function SolanaResolverForm({
   const touchMode = isTouchMode(priceMode);
   const feedClassification = classifyPythFeed(value.feedId);
   const normalizedFeedId = normalizeFeedId(value.feedId);
+
+  const arbiterMode: "inline" | "set" =
+    typeof value.optimisticArbiterMode === "string" &&
+    value.optimisticArbiterMode.toLowerCase() === "set"
+      ? "set"
+      : "inline";
+  const optimisticArbiters = Array.isArray(value.optimisticArbiters)
+    ? value.optimisticArbiters
+    : [""];
+  const optimisticWitnessCountNumber = (() => {
+    const parsed = parseUintBigInt(value.optimisticWitnessCount ?? "1");
+    if (parsed === null || parsed < 1n || parsed > BigInt(MAX_WITNESS_SET_SIZE)) {
+      return 1;
+    }
+    return Number(parsed);
+  })();
+  const optimisticThresholdMax =
+    arbiterMode === "inline"
+      ? Math.max(1, optimisticArbiters.length)
+      : optimisticWitnessCountNumber;
+  const rawOptimisticThreshold =
+    typeof value.optimisticArbiterThreshold === "number"
+      ? value.optimisticArbiterThreshold
+      : Number(value.optimisticArbiterThreshold ?? 1);
+  const optimisticThresholdValue = Math.min(
+    Math.max(
+      1,
+      Number.isFinite(rawOptimisticThreshold)
+        ? Math.floor(rawOptimisticThreshold)
+        : 1,
+    ),
+    optimisticThresholdMax,
+  );
+
+  const updateOptimisticArbiter = (index: number, nextValue: string) => {
+    const next = optimisticArbiters.slice();
+    next[index] = nextValue;
+    update({ optimisticArbiters: next });
+  };
+
+  const addOptimisticArbiter = () => {
+    if (optimisticArbiters.length >= MAX_INLINE_ARBITERS) return;
+    update({ optimisticArbiters: [...optimisticArbiters, ""] });
+  };
+
+  const removeOptimisticArbiter = (index: number) => {
+    if (optimisticArbiters.length <= 1) return;
+    const next = optimisticArbiters.filter(
+      (_, itemIndex) => itemIndex !== index,
+    );
+    update({
+      optimisticArbiters: next,
+      optimisticArbiterThreshold: Math.min(
+        Math.max(1, value.optimisticArbiterThreshold ?? 1),
+        Math.max(1, next.length),
+      ),
+    });
+  };
 
   const handleInspectWitnessSet = async () => {
     setSetInspectError(null);
@@ -902,10 +1205,24 @@ export function SolanaResolverForm({
         return;
       }
       const decoded = decodePriceUpdateV2(info.data);
-      const expectedFeed = normalizeFeedId(latestValueRef.current.feedId);
+      const current = latestValueRef.current;
+      const expectedFeed = normalizeFeedId(current.feedId);
+      const configuredMaxConf = parseUintBigInt(current.maxConf);
+      const configuredMaxStaleness = parseUintBigInt(current.maxStaleness);
+      const nowUnix =
+        solana.solanaClockNow ?? BigInt(Math.floor(Date.now() / 1000));
       if (
         expectedFeed === null ||
-        decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase()
+        decoded.feedId.toLowerCase() !== expectedFeed.toLowerCase() ||
+        decoded.price <= 0n ||
+        decoded.prevPublishTime <= 0n ||
+        (configuredMaxConf !== null &&
+          configuredMaxConf > 0n &&
+          decoded.conf > configuredMaxConf) ||
+        (configuredMaxStaleness !== null &&
+          configuredMaxStaleness > 0n &&
+          configuredMaxStaleness <= MAX_INT64 &&
+          decoded.publishTime < nowUnix - configuredMaxStaleness)
       ) {
         setPythInspectError(dict.solana.pyth.preflightError);
         return;
@@ -928,13 +1245,126 @@ export function SolanaResolverForm({
     }
   };
 
+  const handleDiscoverPythAccount = async () => {
+    setPythInspectError(null);
+    setPythInspectNotice(null);
+    const targetFeedId =
+      normalizeFeedId(latestValueRef.current.feedId) ?? normalizedFeedId;
+    if (targetFeedId === null) {
+      setPythInspectError(dict.solana.pyth.preflightError);
+      return;
+    }
+    setDiscoveringPyth(true);
+    try {
+      const current = latestValueRef.current;
+      const hints = current.pythPriceAccount.trim()
+        ? [current.pythPriceAccount]
+        : [];
+      const discovered = await discoverOnChainPythPriceUpdates(
+        clusterRpc,
+        targetFeedId,
+        { hints },
+      );
+      const configuredMaxConf = parseUintBigInt(current.maxConf);
+      const configuredMaxStaleness = parseUintBigInt(current.maxStaleness);
+      const configuredExpo = parseSignedInteger(current.expectedExpo);
+      const nowUnix =
+        solana.solanaClockNow ?? BigInt(Math.floor(Date.now() / 1000));
+      const baseCriteria = {
+        purpose: "creation" as const,
+        feedId: targetFeedId,
+        ...(configuredMaxConf !== null && configuredMaxConf > 0n
+          ? { maxConf: configuredMaxConf }
+          : {}),
+        ...(configuredMaxStaleness !== null &&
+        configuredMaxStaleness > 0n &&
+        configuredMaxStaleness <= MAX_INT64
+          ? { now: nowUnix, maxStaleness: configuredMaxStaleness }
+          : {}),
+      };
+      let best =
+        configuredExpo !== null
+          ? selectBestPythAccountForMarket(discovered.accounts, {
+              ...baseCriteria,
+              expectedExpo: configuredExpo,
+            })
+          : null;
+      if (best === null) {
+        best = selectBestPythAccountForMarket(
+          discovered.accounts,
+          baseCriteria,
+        );
+      }
+      if (best === null) {
+        setPythInspectError(dict.v11.noMatchingOnChainPyth);
+        return;
+      }
+      onChange({
+        ...latestValueRef.current,
+        pythPriceAccount: best.address,
+        expectedExpo: String(best.decoded.expo),
+      });
+      const feed = formatPythFeedSymbol(best.decoded.feedId);
+      setPythInspectNotice(
+        `${feed.label} · ${formatPythPrice(
+          best.decoded.price,
+          best.decoded.expo,
+        )} · ${formatUtcTimestamp(best.decoded.publishTime)}`,
+      );
+    } catch (error) {
+      setPythInspectError(
+        error instanceof Error
+          ? error.message
+          : dict.solana.pyth.preflightError,
+      );
+    } finally {
+      setDiscoveringPyth(false);
+    }
+  };
+
+  const handleCheckHermes = async () => {
+    setHermesError(null);
+    setHermesNotice(null);
+    const targetFeedId =
+      normalizeFeedId(latestValueRef.current.feedId) ?? normalizedFeedId;
+    if (targetFeedId === null) {
+      setHermesError(dict.solana.pyth.preflightError);
+      return;
+    }
+    setHermesChecking(true);
+    try {
+      const update = await fetchHermesLatestPriceUpdate(targetFeedId, {
+        baseUrl: pythHermesUrl,
+      });
+      const price = formatPythPrice(update.price.price, update.price.expo);
+      const conf = formatPythPrice(update.price.conf, update.price.expo);
+      const prevPublishTime =
+        update.prevPublishTime ?? update.prev_publish_time;
+      setHermesNotice(
+        `${dict.v11.hermesLatestLabel}: ${price} · conf ${conf} · expo ${
+          update.price.expo
+        } · ${formatUtcTimestamp(update.price.publishTime)}${
+          prevPublishTime !== null
+            ? ` · prev ${formatUtcTimestamp(prevPublishTime)}`
+            : ""
+        }`,
+      );
+    } catch (error) {
+      setHermesError(
+        error instanceof Error ? error.message : dict.common.rpcError,
+      );
+    } finally {
+      setHermesChecking(false);
+    }
+  };
+
   const pythDisabled = numOutcomes !== 2;
   const errorText = resolution.ok ? null : resolution.errorMessage;
 
   return (
     <Card title={dict.common.resolver}>
       <div className="space-y-4">
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
           <button
             type="button"
             onClick={() => update({ kind: "inline" })}
@@ -982,6 +1412,23 @@ export function SolanaResolverForm({
               {pythDisabled
                 ? dict.errors.solana.UnsupportedOutcomeCount
                 : dict.solana.pyth.description}
+            </p>
+          </button>
+          <button
+            type="button"
+            disabled={optimisticDisabled}
+            onClick={() => update({ kind: "optimistic" })}
+            className={`border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+              resolverKind === "optimistic"
+                ? "border-[var(--border-strong)] bg-[var(--surface)]"
+                : "border-[var(--border)] hover:border-[var(--border-strong)]"
+            }`}
+          >
+            <p className="text-sm font-semibold">
+              {dict.resolvers.optimisticBond.title}
+            </p>
+            <p className="mt-1 text-xs text-[var(--muted)]">
+              {dict.resolvers.optimisticBond.description}
             </p>
           </button>
         </div>
@@ -1200,6 +1647,215 @@ export function SolanaResolverForm({
               </div>
             </div>
           </div>
+        ) : resolverKind === "optimistic" ? (
+          <div className="space-y-4">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <Field label={dict.resolvers.optimisticBond.bondAmount}>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  value={String(value.optimisticBondAmount ?? "1")}
+                  onChange={(event) =>
+                    update({ optimisticBondAmount: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.resolvers.optimisticBond.challengeWindow}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.optimisticChallengeWindow ?? "3600")}
+                  onChange={(event) =>
+                    update({ optimisticChallengeWindow: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.resolvers.optimisticBond.settlementBuffer}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.optimisticSettlementBuffer ?? "3600")}
+                  onChange={(event) =>
+                    update({ optimisticSettlementBuffer: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
+
+            <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    update({
+                      optimisticArbiterMode: "inline",
+                      optimisticArbiterThreshold: Math.min(
+                        Math.max(1, value.optimisticArbiterThreshold ?? 1),
+                        Math.max(1, optimisticArbiters.length),
+                      ),
+                    })
+                  }
+                  className={
+                    arbiterMode === "inline"
+                      ? PRIMARY_BUTTON_CLASS
+                      : SECONDARY_BUTTON_CLASS
+                  }
+                >
+                  {dict.solana.witness.inlineTitle}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    update({
+                      optimisticArbiterMode: "set",
+                      optimisticArbiterThreshold: Math.min(
+                        Math.max(1, value.optimisticArbiterThreshold ?? 1),
+                        optimisticWitnessCountNumber,
+                      ),
+                    })
+                  }
+                  className={
+                    arbiterMode === "set"
+                      ? PRIMARY_BUTTON_CLASS
+                      : SECONDARY_BUTTON_CLASS
+                  }
+                >
+                  {dict.solana.witness.setTitle}
+                </button>
+              </div>
+
+              {arbiterMode === "set" ? (
+                <div className="space-y-3">
+                  <Field label={dict.solana.witness.witnessSetPdaLabel}>
+                    <input
+                      type="text"
+                      value={String(value.optimisticWitnessSetPda ?? "")}
+                      onChange={(event) =>
+                        update({ optimisticWitnessSetPda: event.target.value })
+                      }
+                      placeholder={dict.solana.witness.witnessPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </Field>
+                  <Field label={dict.solana.witness.witnessCountLabel}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={String(value.optimisticWitnessCount ?? "1")}
+                      onChange={(event) =>
+                        update({ optimisticWitnessCount: event.target.value })
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </Field>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                    {dict.resolvers.optimisticBond.arbiters}
+                  </p>
+                  {optimisticArbiters.map((arbiter, index) => (
+                    <div key={index} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={arbiter}
+                        onChange={(event) =>
+                          updateOptimisticArbiter(index, event.target.value)
+                        }
+                        placeholder={dict.solana.witness.witnessPlaceholder}
+                        spellCheck={false}
+                        autoComplete="off"
+                        className={`${INPUT_CLASS} font-mono-tabular`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeOptimisticArbiter(index)}
+                        disabled={optimisticArbiters.length <= 1}
+                        aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                        title={dict.resolvers.optimisticBond.removeArbiter}
+                        className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                      >
+                        <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={addOptimisticArbiter}
+                    disabled={optimisticArbiters.length >= MAX_INLINE_ARBITERS}
+                    className={SMALL_BUTTON_CLASS}
+                  >
+                    <Plus aria-hidden className="h-3.5 w-3.5" />
+                    {dict.resolvers.optimisticBond.addArbiter}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label={dict.resolvers.optimisticBond.arbiterThreshold}>
+                <select
+                  value={optimisticThresholdValue}
+                  onChange={(event) =>
+                    update({
+                      optimisticArbiterThreshold: Number(event.target.value),
+                    })
+                  }
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                >
+                  {Array.from(
+                    { length: optimisticThresholdMax },
+                    (_, index) => index + 1,
+                  ).map((threshold) => (
+                    <option key={threshold} value={threshold}>
+                      {threshold}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <div className="space-y-3 pt-1">
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(value.allowEarlyPropose)}
+                    onChange={(event) =>
+                      update({ allowEarlyPropose: event.target.checked })
+                    }
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.resolvers.optimisticBond.allowEarlyPropose}</span>
+                </label>
+                <label className="flex items-start gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={
+                      value.forbidStakedArbiter === undefined
+                        ? true
+                        : Boolean(value.forbidStakedArbiter)
+                    }
+                    onChange={(event) =>
+                      update({ forbidStakedArbiter: event.target.checked })
+                    }
+                    className="mt-0.5 accent-[var(--accent)]"
+                  />
+                  <span>{dict.resolvers.optimisticBond.forbidStakedArbiter}</span>
+                </label>
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="space-y-4">
             <div className="space-y-2">
@@ -1369,11 +2025,39 @@ export function SolanaResolverForm({
                 </button>
               </div>
             </Field>
+            {normalizedFeedId !== null ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDiscoverPythAccount()}
+                  disabled={discoveringPyth}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {discoveringPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                  {dict.v11.discoverPythAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleCheckHermes()}
+                  disabled={hermesChecking}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {hermesChecking ? <Spinner /> : null}
+                  {dict.v11.checkHermesAction}
+                </button>
+              </div>
+            ) : null}
             {pythInspectError ? (
               <InlineAlert tone="plain">{pythInspectError}</InlineAlert>
             ) : null}
             {pythInspectNotice ? (
               <InlineAlert tone="plain">{pythInspectNotice}</InlineAlert>
+            ) : null}
+            {hermesError ? (
+              <InlineAlert tone="plain">{hermesError}</InlineAlert>
+            ) : null}
+            {hermesNotice ? (
+              <InlineAlert tone="plain">{hermesNotice}</InlineAlert>
             ) : null}
           </div>
         )}

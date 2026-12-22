@@ -10,11 +10,13 @@ import { CoreDesk } from "./CoreDesk";
 import { MarketExplorer } from "./MarketExplorer";
 import { PoolDesk } from "./PoolDesk";
 import { PoolDetail } from "./PoolDetail";
+import { PortfolioDashboard } from "./PortfolioDashboard";
 import { SolanaCoreBetDetail } from "./solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "./solana/SolanaCoreDesk";
 import { SolanaMarketExplorer } from "./solana/SolanaMarketExplorer";
 import { SolanaPoolDesk } from "./solana/SolanaPoolDesk";
 import { SolanaPoolDetail } from "./solana/SolanaPoolDetail";
+import { SolanaPortfolioDashboard } from "./solana/SolanaPortfolioDashboard";
 import { Card, PRIMARY_BUTTON_CLASS, useNavigateQuery } from "./ui";
 
 export function MarketRouter() {
@@ -41,6 +43,7 @@ export function MarketRouter() {
   }
   if (route.view === "solana-core-desk") return <SolanaCoreDesk />;
   if (route.view === "solana-pool-desk") return <SolanaPoolDesk />;
+  if (route.view === "solana-portfolio") return <SolanaPortfolioDashboard />;
   if (route.view === "solana-explorer") return <SolanaMarketExplorer />;
   if (route.view === "core-detail") {
     const market = route.market;
@@ -52,6 +55,7 @@ export function MarketRouter() {
   }
   if (route.view === "core-desk") return <CoreDesk />;
   if (route.view === "pool-desk") return <PoolDesk />;
+  if (route.view === "portfolio") return <PortfolioDashboard />;
   if (route.view === "invalid") {
     const invalidBackQuery =
       rawQuery.includes("family=solana") || chainFamily === "solana" ? "family=solana" : "";

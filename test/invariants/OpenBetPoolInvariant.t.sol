@@ -285,9 +285,9 @@ contract OpenBetPoolInvariantTest is StdInvariant, Test {
 
     function setUp() public {
         vm.warp(1_700_000_000);
-        pool = new OpenBetPool();
         resolver = new MockResolver();
         token = new MockERC20("Mock", "MOCK");
+        pool = new OpenBetPool(address(0), address(token), address(0));
         handler = new OpenBetPoolHandler(pool, resolver, token);
         targetContract(address(handler));
     }

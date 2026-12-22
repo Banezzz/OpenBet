@@ -36,6 +36,14 @@ pub const POOL_VAULT_SEED: &[u8] = b"pool_vault";
 pub const POSITION_SEED: &[u8] = b"position";
 /// Seed prefix for `VoteTallyAccount`.
 pub const TALLY_SEED: &[u8] = b"tally";
+/// Seed prefix for `OptimisticStateAccount`.
+pub const OPTIMISTIC_SEED: &[u8] = b"optimistic";
+/// Seed prefix for the optimistic vault authority PDA.
+pub const OPTIMISTIC_AUTH_SEED: &[u8] = b"optimistic_auth";
+/// Seed prefix for the optimistic vault SPL token account PDA.
+pub const OPTIMISTIC_VAULT_SEED: &[u8] = b"optimistic_vault";
+/// Seed prefix for `OptimisticTallyAccount`.
+pub const OPTIMISTIC_TALLY_SEED: &[u8] = b"opt_tally";
 
 /// Derive `["witness_set", creator, &set_seed_le_u64]`.
 pub fn derive_witness_set_pda(
@@ -100,6 +108,35 @@ pub fn derive_position_pda(
 /// Derive `["tally", market_pda, &[outcome]]`.
 pub fn derive_tally_pda(program_id: &Pubkey, market_pda: &Pubkey, outcome: u8) -> (Pubkey, u8) {
     Pubkey::find_program_address(&[TALLY_SEED, market_pda.as_ref(), &[outcome]], program_id)
+}
+
+/// Derive `["optimistic", market_pda]`.
+pub fn derive_optimistic_state_pda(program_id: &Pubkey, market_pda: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[OPTIMISTIC_SEED, market_pda.as_ref()], program_id)
+}
+
+/// Derive `["optimistic_auth", market_pda]`.
+pub fn derive_optimistic_auth_pda(program_id: &Pubkey, market_pda: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[OPTIMISTIC_AUTH_SEED, market_pda.as_ref()], program_id)
+}
+
+/// Derive `["optimistic_vault", market_pda]`.
+pub fn derive_optimistic_vault_pda(program_id: &Pubkey, market_pda: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[OPTIMISTIC_VAULT_SEED, market_pda.as_ref()], program_id)
+}
+
+/// Derive `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]`.
+pub fn derive_optimistic_tally_pda(
+    program_id: &Pubkey,
+    market_pda: &Pubkey,
+    ruling_outcome: u8,
+    refund_both_bonds: bool,
+) -> (Pubkey, u8) {
+    let suffix = [ruling_outcome, u8::from(refund_both_bonds)];
+    Pubkey::find_program_address(
+        &[OPTIMISTIC_TALLY_SEED, market_pda.as_ref(), &suffix],
+        program_id,
+    )
 }
 
 /// Create (or initialize a pre-funded) PDA account owned by `owner_program`.

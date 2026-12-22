@@ -2,6 +2,7 @@ export { OpenBetCoreABI } from "./OpenBetCore";
 export { OpenBetPoolABI } from "./OpenBetPool";
 export { SocialMultisigResolverABI } from "./SocialMultisigResolver";
 export { ChainlinkPriceResolverABI } from "./ChainlinkPriceResolver";
+export { OptimisticBondResolverABI } from "./OptimisticBondResolver";
 export { AggregatorV3InterfaceABI } from "./AggregatorV3Interface";
 export { IERC20MetadataABI } from "./IERC20Metadata";
 export { IERC20ErrorsABI } from "./IERC20Errors";

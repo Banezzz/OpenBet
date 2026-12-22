@@ -15,7 +15,13 @@ const REQUIRED_CONTRACTS = [
   { contractName: "ChainlinkPriceResolver", key: "chainlinkPriceResolver" },
 ];
 
+// Optional v1.1 contracts: older broadcast fixtures without them remain valid.
+const OPTIONAL_CONTRACTS = [
+  { contractName: "OptimisticBondResolver", key: "optimisticBondResolver" },
+];
+
 const MOCK_TOKEN_CONTRACT = "LocalDevERC20";
+const MOCK_WETH9_CONTRACT = "LocalDevWETH9";
 const MOCK_PRICE_FEED_CONTRACT = "LocalDevAggregatorV3";
 const DEFAULT_SCRIPTS = ["DeployOpenBet.s.sol", "DeployLocalDev.s.sol"];
 
@@ -140,11 +146,14 @@ function extractMocks(transactions, receipts) {
   const mockPriceFeed = null;
   const tokenAddresses = [];
   const feedAddresses = [];
+  const weth9Addresses = [];
 
   transactions.forEach((tx) => {
     if (!isCreateTransaction(tx)) return;
     if (tx.contractName === MOCK_TOKEN_CONTRACT) {
       tokenAddresses.push(validateCreateTransaction(tx, receipts, MOCK_TOKEN_CONTRACT));
+    } else if (tx.contractName === MOCK_WETH9_CONTRACT) {
+      weth9Addresses.push(validateCreateTransaction(tx, receipts, MOCK_WETH9_CONTRACT));
     } else if (tx.contractName === MOCK_PRICE_FEED_CONTRACT) {
       feedAddresses.push(validateCreateTransaction(tx, receipts, MOCK_PRICE_FEED_CONTRACT));
     }
@@ -155,6 +164,12 @@ function extractMocks(transactions, receipts) {
   }
   if (tokenAddresses.length > 1) {
     mockTokens.weth = tokenAddresses[1];
+  }
+  if (tokenAddresses.length > 2) {
+    mockTokens.usdt = tokenAddresses[2];
+  }
+  if (weth9Addresses.length > 0) {
+    mockTokens.weth9 = weth9Addresses[0];
   }
 
   return {
@@ -208,6 +223,22 @@ export function parseBroadcastDeployment(broadcast, { chainId: expectedChainId }
     contracts[key] = address;
   }
 
+  for (const { contractName, key } of OPTIONAL_CONTRACTS) {
+    const matching = [];
+    for (const tx of broadcast.transactions) {
+      if (isCreateTransaction(tx) && tx.contractName === contractName) {
+        matching.push(tx);
+      }
+    }
+    if (matching.length === 0) continue;
+
+    let address = null;
+    for (const tx of matching) {
+      address = validateCreateTransaction(tx, broadcast.receipts, contractName);
+    }
+    contracts[key] = address;
+  }
+
   const { mockTokens, mockPriceFeed } = extractMocks(broadcast.transactions, broadcast.receipts);
 
   return {
@@ -218,17 +249,57 @@ export function parseBroadcastDeployment(broadcast, { chainId: expectedChainId }
   };
 }
 
+function normalizeOptionalStartBlock(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`Invalid startBlock: ${String(raw)}`);
+    }
+    return raw;
+  }
+  if (typeof raw === "bigint") {
+    if (raw < 0n || raw > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Invalid startBlock: ${String(raw)}`);
+    }
+    return Number(raw);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^(?:0x[0-9a-fA-F]+|\d+)$/.test(trimmed)) {
+      throw new Error(`Invalid startBlock: ${raw}`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed < 0n || parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Invalid startBlock: ${raw}`);
+    }
+    return Number(parsed);
+  }
+  throw new Error(`Invalid startBlock: ${String(raw)}`);
+}
+
 /**
  * Build the canonical deployments/<chainId>.json entry.
  */
-export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPriceFeed, updatedAt } = {}) {
+export function buildDeploymentEntry({
+  chainId,
+  contracts,
+  mockTokens,
+  mockPriceFeed,
+  startBlock,
+  updatedAt,
+} = {}) {
   const normalizedChainId = normalizeChainId(chainId);
+  const normalizedStartBlock = normalizeOptionalStartBlock(startBlock);
   if (!isPlainObject(contracts)) {
     throw new Error("Deployment entry requires a contracts object");
   }
 
   const normalizedContracts = {};
   for (const { contractName, key } of REQUIRED_CONTRACTS) {
+    normalizedContracts[key] = normalizeAddress(contracts[key], `${contractName} (${key})`);
+  }
+  for (const { contractName, key } of OPTIONAL_CONTRACTS) {
+    if (contracts[key] === undefined || contracts[key] === null) continue;
     normalizedContracts[key] = normalizeAddress(contracts[key], `${contractName} (${key})`);
   }
 
@@ -245,12 +316,21 @@ export function buildDeploymentEntry({ chainId, contracts, mockTokens, mockPrice
     if (mockTokens.weth !== undefined && mockTokens.weth !== null) {
       samples.weth = normalizeAddress(mockTokens.weth, "samples.weth");
     }
+    if (mockTokens.usdt !== undefined && mockTokens.usdt !== null) {
+      samples.usdt = normalizeAddress(mockTokens.usdt, "samples.usdt");
+    }
+    if (mockTokens.weth9 !== undefined && mockTokens.weth9 !== null) {
+      samples.weth9 = normalizeAddress(mockTokens.weth9, "samples.weth9");
+    }
   }
   if (mockPriceFeed !== undefined && mockPriceFeed !== null) {
     samples.ethUsdFeed = normalizeAddress(mockPriceFeed, "samples.ethUsdFeed");
   }
   if (Object.keys(samples).length > 0) {
     entry.samples = samples;
+  }
+  if (normalizedStartBlock !== null) {
+    entry.startBlock = normalizedStartBlock;
   }
 
   entry.updatedAt = typeof updatedAt === "string" && updatedAt.length > 0 ? updatedAt : new Date().toISOString();
@@ -545,9 +625,13 @@ function reclaimStaleLock(lockPath, staleStat, staleMetadata) {
     const recheckStat = lstatIfExists(lockPath);
     if (recheckStat && recheckStat.ino === staleStat.ino) {
       const recheckMetadata = readLockMetadata(lockPath);
+      const otherAliveOwner =
+        recheckMetadata !== null &&
+        recheckMetadata.pid !== process.pid &&
+        !isProcessMissing(recheckMetadata.pid);
       const sameToken =
         (recheckMetadata?.token ?? null) === (staleMetadata?.token ?? null);
-      if (sameToken) {
+      if (sameToken && !otherAliveOwner) {
         try {
           fs.rmSync(lockPath, { force: true });
         } catch (removeError) {
@@ -647,9 +731,11 @@ export function acquireSyncLock(lockPath, label) {
     const metadataCreatedAt = metadata?.createdAt ?? stat.mtimeMs;
     const age = Date.now() - Math.min(metadataCreatedAt, stat.mtimeMs);
     const stale = age > SYNC_LOCK_STALE_MS;
+    const otherAliveOwner =
+      metadata !== null && metadata.pid !== process.pid && !isProcessMissing(metadata.pid);
     const deadOwner =
       metadata !== null && metadata.pid !== process.pid && isProcessMissing(metadata.pid);
-    if (stale || deadOwner) {
+    if (!otherAliveOwner && (stale || deadOwner)) {
       const reclaimed = reclaimStaleLock(lockPath, stat, metadata);
       if (!reclaimed) {
         if (Date.now() >= deadline) {
@@ -676,9 +762,9 @@ export function withSyncLock(lockPath, label, fn) {
       const currentStat = lstatIfExists(lockPath);
       if (currentStat !== null) {
         const currentMeta = readLockMetadata(lockPath);
-        const sameInode = handle.ino !== null && currentStat.ino === handle.ino;
-        const sameToken = currentMeta?.token === handle.token;
-        if (sameInode || sameToken) {
+        const sameInode = handle.ino === null || currentStat.ino === handle.ino;
+        const sameToken = currentMeta !== null && currentMeta.token === handle.token;
+        if (sameInode && sameToken) {
           fs.rmSync(lockPath, { force: true });
         }
       }
@@ -741,14 +827,33 @@ function reconcileCanonicalManifests(repoRoot, deploymentsDir, existingRegistry,
     }
     if (parsedFile.chainId !== fileChainId) continue;
     const samples = isPlainObject(parsedFile.samples) ? parsedFile.samples : null;
-    buildDeploymentEntry({
+    const normalizedEntry = buildDeploymentEntry({
       chainId: fileChainId,
       contracts: parsedFile.contracts,
-      mockTokens: samples ? { usdc: samples.usdc, weth: samples.weth } : undefined,
+      mockTokens: samples
+        ? {
+            usdc: samples.usdc,
+            weth: samples.weth,
+            usdt: samples.usdt,
+            weth9: samples.weth9,
+          }
+        : undefined,
       mockPriceFeed: samples?.ethUsdFeed,
+      startBlock: parsedFile.startBlock,
       updatedAt: typeof parsedFile.updatedAt === "string" ? parsedFile.updatedAt : undefined,
     });
-    reconciled[String(fileChainId)] = parsedFile;
+    reconciled[String(fileChainId)] = {
+      ...parsedFile,
+      ...normalizedEntry,
+      ...(samples
+        ? {
+            samples: {
+              ...samples,
+              ...(normalizedEntry.samples ?? {}),
+            },
+          }
+        : {}),
+    };
   }
 
   return reconciled;
@@ -941,14 +1046,14 @@ export function syncDeployment(options = {}) {
         ? options.updatedAt
         : new Date().toISOString();
 
-  const entry = buildDeploymentEntry({
+  let finalEntry = buildDeploymentEntry({
     chainId,
     contracts: parsed.contracts,
     mockTokens: parsed.mockTokens,
     mockPriceFeed: parsed.mockPriceFeed,
+    startBlock: options.startBlock,
     updatedAt,
   });
-  const canonicalContent = stringifySortedJson(entry);
 
   const mergedRegistry = withSyncLock(lockPath, "Sync lock", () => {
     assertNoSymlinkChain(repoRoot, deploymentsDir, "Deployments directory");
@@ -966,7 +1071,50 @@ export function syncDeployment(options = {}) {
       existingRegistry,
       chainId,
     );
-    const merged = mergeDeploymentRegistry(reconciledRegistry, chainId, entry);
+    if (options.startBlock === undefined || options.startBlock === null) {
+      let existingStartBlock = null;
+      const existingCanonicalStat = lstatIfExists(canonicalPath);
+      if (existingCanonicalStat && existingCanonicalStat.isFile()) {
+        try {
+          const prevCanonical = readJsonFile(canonicalPath, "Canonical deployment file", repoRoot);
+          if (
+            isPlainObject(prevCanonical) &&
+            typeof prevCanonical.contracts?.pool === "string" &&
+            prevCanonical.contracts.pool.toLowerCase() === finalEntry.contracts.pool.toLowerCase() &&
+            prevCanonical.startBlock !== undefined &&
+            prevCanonical.startBlock !== null
+          ) {
+            existingStartBlock = prevCanonical.startBlock;
+          }
+        } catch {
+          existingStartBlock = null;
+        }
+      }
+      if (existingStartBlock === null) {
+        const prevReg = existingRegistry[String(chainId)];
+        if (
+          isPlainObject(prevReg) &&
+          typeof prevReg.contracts?.pool === "string" &&
+          prevReg.contracts.pool.toLowerCase() === finalEntry.contracts.pool.toLowerCase() &&
+          prevReg.startBlock !== undefined &&
+          prevReg.startBlock !== null
+        ) {
+          existingStartBlock = prevReg.startBlock;
+        }
+      }
+      if (existingStartBlock !== null) {
+        finalEntry = buildDeploymentEntry({
+          chainId,
+          contracts: parsed.contracts,
+          mockTokens: parsed.mockTokens,
+          mockPriceFeed: parsed.mockPriceFeed,
+          startBlock: existingStartBlock,
+          updatedAt,
+        });
+      }
+    }
+    const canonicalContent = stringifySortedJson(finalEntry);
+    const merged = mergeDeploymentRegistry(reconciledRegistry, chainId, finalEntry);
     const registryContent = stringifySortedJson(merged);
     writeCanonicalAndRegistry({
       canonicalPath,
@@ -980,7 +1128,7 @@ export function syncDeployment(options = {}) {
 
   return {
     chainId,
-    entry,
+    entry: finalEntry,
     canonicalPath,
     registryPath,
     registry: mergedRegistry,
@@ -999,6 +1147,7 @@ function usage() {
     "  --deployments-dir <dir>        Override deployments output directory",
     "  --registry <path>              Override web/src/config/deployments.json path",
     "  --repo-root <dir>              Override repository root (defaults to this repo)",
+    "  --start-block <blockNumber>    Optional deployment block height for Companion log indexing",
     "  -h, --help                     Show this help",
   ].join("\n");
 }
@@ -1012,6 +1161,7 @@ function parseCliArgs(argv) {
     "--deployments-dir": "deploymentsDir",
     "--registry": "registryPath",
     "--repo-root": "repoRoot",
+    "--start-block": "startBlock",
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -1069,6 +1219,9 @@ function main() {
   console.log(`  pool: ${result.entry.contracts.pool}`);
   console.log(`  socialMultisigResolver: ${result.entry.contracts.socialMultisigResolver}`);
   console.log(`  chainlinkPriceResolver: ${result.entry.contracts.chainlinkPriceResolver}`);
+  if (result.entry.contracts.optimisticBondResolver) {
+    console.log(`  optimisticBondResolver: ${result.entry.contracts.optimisticBondResolver}`);
+  }
   if (result.entry.samples) {
     console.log(`  samples: ${JSON.stringify(result.entry.samples)}`);
   }

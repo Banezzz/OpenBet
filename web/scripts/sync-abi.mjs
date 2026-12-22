@@ -15,6 +15,7 @@ const TARGETS = [
   { artifact: "OpenBetPool.sol/OpenBetPool.json", exportName: "OpenBetPoolABI", outFile: "OpenBetPool.ts" },
   { artifact: "SocialMultisigResolver.sol/SocialMultisigResolver.json", exportName: "SocialMultisigResolverABI", outFile: "SocialMultisigResolver.ts" },
   { artifact: "ChainlinkPriceResolver.sol/ChainlinkPriceResolver.json", exportName: "ChainlinkPriceResolverABI", outFile: "ChainlinkPriceResolver.ts" },
+  { artifact: "OptimisticBondResolver.sol/OptimisticBondResolver.json", exportName: "OptimisticBondResolverABI", outFile: "OptimisticBondResolver.ts" },
   { artifact: "AggregatorV3Interface.sol/AggregatorV3Interface.json", exportName: "AggregatorV3InterfaceABI", outFile: "AggregatorV3Interface.ts" },
   { artifact: "IERC20Metadata.sol/IERC20Metadata.json", exportName: "IERC20MetadataABI", outFile: "IERC20Metadata.ts" },
   { artifact: "draft-IERC6093.sol/IERC20Errors.json", exportName: "IERC20ErrorsABI", outFile: "IERC20Errors.ts" },
@@ -54,7 +55,7 @@ if (checkOnly) {
   if (!fs.existsSync(indexDest) || fs.readFileSync(indexDest, "utf8") !== indexContent) {
     throw new Error(`ABI index drift detected in ${indexDest}.`);
   }
-  console.log("ABI parity check passed across all 8 contract/interface artifacts.");
+  console.log(`ABI parity check passed across all ${TARGETS.length} contract/interface artifacts.`);
 } else {
   fs.writeFileSync(indexDest, indexContent, "utf8");
   console.log(`Synced ${TARGETS.length} ABIs into ${abiOutDir}`);

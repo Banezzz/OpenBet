@@ -29,6 +29,8 @@ const ADDRESSES = {
   usdc: "0xdc64a140aa3e981100a9beca4e685f962f0cf6c9",
   weth: "0x2279b7a0a67db372996a5fab50d91eaa73d2ebe6",
   ethUsdFeed: "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853",
+  optimisticBondResolver: "0x0dc913e7e2a0e4a3c0e1e2c1e7e0f3a9d1b2c3d4",
+  weth9: "0x1111111111111111111111111111111111111111",
 };
 
 const SCRIPT_PATH = fileURLToPath(new URL("../../scripts/sync-deployment.mjs", import.meta.url));
@@ -48,6 +50,8 @@ function makeHash(index: number): string {
 interface FixtureOptions {
   includeChain?: boolean;
   includeMocks?: boolean;
+  includeOptimistic?: boolean;
+  includeWeth9?: boolean;
 }
 
 function makeBroadcast(chainId: number, options: FixtureOptions = {}): Record<string, any> {
@@ -63,6 +67,18 @@ function makeBroadcast(chainId: number, options: FixtureOptions = {}): Record<st
       { contractName: "LocalDevERC20", contractAddress: ADDRESSES.weth },
       { contractName: "LocalDevAggregatorV3", contractAddress: ADDRESSES.ethUsdFeed },
     );
+  }
+  if (options.includeOptimistic) {
+    deployments.push({
+      contractName: "OptimisticBondResolver",
+      contractAddress: ADDRESSES.optimisticBondResolver,
+    });
+  }
+  if (options.includeWeth9) {
+    deployments.push({
+      contractName: "LocalDevWETH9",
+      contractAddress: ADDRESSES.weth9,
+    });
   }
 
   const transactions = deployments.map((deployment, index) => ({
@@ -808,4 +824,183 @@ describe("sync-deployment", () => {
     expect(parseBroadcastDeployment(withoutChain).chainId).toBeNull();
     expect(parseBroadcastDeployment(withoutChain, { chainId: 8453 }).chainId).toBe(8453);
   });
+
+  it("extracts the optional v1.1 OptimisticBondResolver and LocalDevWETH9 sample", () => {
+    const broadcast = makeBroadcast(31337, {
+      includeMocks: true,
+      includeOptimistic: true,
+      includeWeth9: true,
+    });
+    const parsed = parseBroadcastDeployment(broadcast);
+    expect(parsed.contracts).toEqual({
+      ...checksummedContracts(),
+      optimisticBondResolver: getAddress(ADDRESSES.optimisticBondResolver),
+    });
+    expect(parsed.mockTokens).toEqual({
+      usdc: getAddress(ADDRESSES.usdc),
+      weth: getAddress(ADDRESSES.weth),
+      weth9: getAddress(ADDRESSES.weth9),
+    });
+    expect(parsed.mockPriceFeed).toBe(getAddress(ADDRESSES.ethUsdFeed));
+
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(
+      repoRoot,
+      "DeployLocalDev.s.sol",
+      31337,
+      broadcast,
+    );
+    const result = syncDeployment({
+      repoRoot,
+      chainId: 31337,
+      script: "DeployLocalDev.s.sol",
+      updatedAt: "2026-02-02T00:00:00.000Z",
+    });
+    expect(result.entry.contracts.optimisticBondResolver).toBe(
+      getAddress(ADDRESSES.optimisticBondResolver),
+    );
+    expect(result.entry.samples).toEqual({
+      usdc: getAddress(ADDRESSES.usdc),
+      weth: getAddress(ADDRESSES.weth),
+      weth9: getAddress(ADDRESSES.weth9),
+      ethUsdFeed: getAddress(ADDRESSES.ethUsdFeed),
+    });
+
+    const canonical = JSON.parse(fs.readFileSync(result.canonicalPath, "utf8"));
+    expect(canonical.contracts.optimisticBondResolver).toBe(
+      getAddress(ADDRESSES.optimisticBondResolver),
+    );
+    expect(canonical.samples.weth9).toBe(getAddress(ADDRESSES.weth9));
+    const registry = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
+    expect(registry["31337"].contracts.optimisticBondResolver).toBe(
+      getAddress(ADDRESSES.optimisticBondResolver),
+    );
+    expect(registry["31337"].samples.weth9).toBe(getAddress(ADDRESSES.weth9));
+
+    // Registry reconciliation preserves the optional fields when syncing another chain.
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-02-03T00:00:00.000Z",
+    });
+    const reconciled = JSON.parse(fs.readFileSync(result.registryPath, "utf8"));
+    expect(reconciled["31337"].contracts.optimisticBondResolver).toBe(
+      getAddress(ADDRESSES.optimisticBondResolver),
+    );
+    expect(reconciled["31337"].samples.weth9).toBe(getAddress(ADDRESSES.weth9));
+  });
+
+  it("rejects malformed or unconfirmed optional OptimisticBondResolver and LocalDevWETH9 receipts", () => {
+    const failedOptimistic = makeBroadcast(8453, { includeOptimistic: true });
+    const optimisticTx = failedOptimistic.transactions.find(
+      (tx: Record<string, any>) => tx.contractName === "OptimisticBondResolver",
+    );
+    const optimisticReceipt = failedOptimistic.receipts.find(
+      (receipt: Record<string, any>) => receipt.transactionHash === optimisticTx.hash,
+    );
+    optimisticReceipt.status = "0x0";
+    expect(() => parseBroadcastDeployment(failedOptimistic)).toThrow(/status|unconfirmed|refusing/i);
+
+    const missingOptimisticReceipt = makeBroadcast(8453, { includeOptimistic: true });
+    const missingTx = missingOptimisticReceipt.transactions.find(
+      (tx: Record<string, any>) => tx.contractName === "OptimisticBondResolver",
+    );
+    missingOptimisticReceipt.receipts = missingOptimisticReceipt.receipts.filter(
+      (receipt: Record<string, any>) => receipt.transactionHash !== missingTx.hash,
+    );
+    expect(() => parseBroadcastDeployment(missingOptimisticReceipt)).toThrow(/missing matching receipt/i);
+
+    const badWeth9 = makeBroadcast(31337, { includeWeth9: true });
+    const weth9Tx = badWeth9.transactions.find(
+      (tx: Record<string, any>) => tx.contractName === "LocalDevWETH9",
+    );
+    const weth9Receipt = badWeth9.receipts.find(
+      (receipt: Record<string, any>) => receipt.transactionHash === weth9Tx.hash,
+    );
+    weth9Receipt.contractAddress = "0x1234";
+    expect(() => parseBroadcastDeployment(badWeth9)).toThrow(/malformed|address/i);
+
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, failedOptimistic);
+    expect(() => syncDeployment({ repoRoot, chainId: 8453, script: "DeployOpenBet.s.sol" })).toThrow(
+      /status|unconfirmed|refusing/i,
+    );
+    expect(fs.existsSync(path.join(repoRoot, "deployments", "8453.json"))).toBe(false);
+  });
+
+  it("keeps v1.0 broadcasts without optional contracts backward compatible", () => {
+    const parsed = parseBroadcastDeployment(makeBroadcast(8453));
+    expect("optimisticBondResolver" in parsed.contracts).toBe(false);
+    expect("weth9" in parsed.mockTokens).toBe(false);
+
+    const entry = buildDeploymentEntry({
+      chainId: 8453,
+      contracts: checksummedContracts(),
+      updatedAt: "2026-02-01T00:00:00.000Z",
+    });
+    expect("optimisticBondResolver" in entry.contracts).toBe(false);
+    expect(entry.samples).toBeUndefined();
+  });
+
+  it("supports optional startBlock and preserves it across canonical manifest reconciliation", () => {
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 10, makeBroadcast(10));
+
+    const baseRes = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      startBlock: "0x100",
+      updatedAt: "2026-03-01T00:00:00.000Z",
+    });
+    expect(baseRes.entry.startBlock).toBe(256);
+
+    const opRes = syncDeployment({
+      repoRoot,
+      chainId: 10,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-03-02T00:00:00.000Z",
+    });
+    expect(opRes.entry.startBlock).toBeUndefined();
+    expect(opRes.registry["8453"].startBlock).toBe(256);
+
+    // Re-syncing chain 8453 for the same pool without --start-block preserves startBlock=256.
+    const resyncedBase = syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      updatedAt: "2026-03-03T00:00:00.000Z",
+    });
+    expect(resyncedBase.entry.startBlock).toBe(256);
+    expect(resyncedBase.registry["8453"].startBlock).toBe(256);
+  });
+
+  it("never steals an aged lockfile held by another live local process", async () => {
+    const liveOtherPid = process.ppid > 1 && process.ppid !== process.pid ? process.ppid : null;
+    if (liveOtherPid === null) return;
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    const deploymentsDir = path.join(repoRoot, "deployments");
+    fs.mkdirSync(deploymentsDir, { recursive: true });
+    const lockPath = path.join(deploymentsDir, ".sync-deployment.lock");
+    const staleTime = new Date(Date.now() - 60_000);
+    const liveLock = `${JSON.stringify({
+      pid: liveOtherPid,
+      token: "live-owner-token",
+      createdAt: staleTime.getTime(),
+    })}\n`;
+    fs.writeFileSync(lockPath, liveLock, "utf8");
+    fs.utimesSync(lockPath, staleTime, staleTime);
+
+    const run = await runSyncCli(
+      ["--repo-root", repoRoot, "--chain", "8453", "--script", "DeployOpenBet.s.sol"],
+      repoRoot,
+    );
+    expect(run.code).not.toBe(0);
+    expect(run.stderr).toMatch(/timed out/i);
+    expect(fs.readFileSync(lockPath, "utf8")).toBe(liveLock);
+  }, 15_000);
 });
