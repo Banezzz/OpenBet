@@ -232,6 +232,13 @@ export function Header() {
             </button>
             <button
               type="button"
+              onClick={() => navigateQuery(familyQuery("view=portfolio"))}
+              className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
+            >
+              {dict.portfolio.navLabel}
+            </button>
+            <button
+              type="button"
               onClick={() => setSettingsOpen(true)}
               className="inline-flex items-center gap-1.5 border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >

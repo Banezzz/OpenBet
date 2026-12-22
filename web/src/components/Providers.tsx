@@ -194,6 +194,7 @@ function sanitizeStoredOverrides(input: unknown): Record<string, Partial<ChainCo
       "pool",
       "socialMultisigResolver",
       "chainlinkPriceResolver",
+      "optimisticBondResolver",
     ] as const) {
       if (typeof entry[key] === "string") {
         const address = parseAddressField(entry[key] as string);
@@ -331,12 +332,13 @@ function DeploymentOverrideProvider({ children }: { children: ReactNode }) {
       rpcError: false,
     });
 
-    const entries = Object.entries(contracts) as Array<[keyof ChainContracts, Address]>;
+    const entries = Object.entries(contracts) as Array<[keyof ChainContracts, Address | undefined]>;
     void (async () => {
       const missing: MissingContractBytecode[] = [];
       let rpcError = false;
       await Promise.all(
         entries.map(async ([key, address]) => {
+          if (!address) return;
           try {
             const bytecode = await publicClient.getBytecode({ address });
             if (!bytecode || bytecode === "0x") {

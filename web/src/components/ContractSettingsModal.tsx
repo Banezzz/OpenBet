@@ -24,6 +24,13 @@ import {
   parseAddressField,
   shortenAddress,
 } from "./guards";
+import {
+  clearRuntimeEndpoints,
+  readStoredEndpointOverrides,
+  useRuntimeEndpoints,
+  writeRuntimeEndpoints,
+  type RuntimeEndpointOverrides,
+} from "./runtime-settings";
 import { waitForSuccessfulReceipt } from "./tx";
 import {
   CopyButton,
@@ -59,15 +66,27 @@ const LOCAL_DEV_AGGREGATOR_ABI = [
   },
 ] as const;
 
-const CONTRACT_KEYS: Array<keyof ChainContracts> = [
+const REQUIRED_CONTRACT_KEYS = [
   "core",
   "pool",
   "socialMultisigResolver",
   "chainlinkPriceResolver",
+] as const;
+
+const DISPLAY_CONTRACT_KEYS: Array<keyof ChainContracts> = [
+  ...REQUIRED_CONTRACT_KEYS,
+  "optimisticBondResolver",
 ];
 
-type OverrideInputs = Record<keyof ChainContracts, string>;
-type OverrideErrors = Partial<Record<keyof ChainContracts, string>>;
+interface OverrideInputs {
+  core: string;
+  pool: string;
+  socialMultisigResolver: string;
+  chainlinkPriceResolver: string;
+  optimisticBondResolver: string;
+}
+
+type OverrideErrors = Partial<Record<keyof OverrideInputs, string>>;
 
 function emptyOverrideInputs(): OverrideInputs {
   return {
@@ -75,8 +94,32 @@ function emptyOverrideInputs(): OverrideInputs {
     pool: "",
     socialMultisigResolver: "",
     chainlinkPriceResolver: "",
+    optimisticBondResolver: "",
   };
 }
+
+type EndpointKey = "companionUrl" | "ipfsGatewayUrl" | "evmPaymasterUrl" | "pythHermesUrl";
+
+const ENDPOINT_KEYS: EndpointKey[] = [
+  "companionUrl",
+  "ipfsGatewayUrl",
+  "evmPaymasterUrl",
+  "pythHermesUrl",
+];
+
+type EndpointInputs = Record<EndpointKey, string>;
+type EndpointErrors = Partial<Record<EndpointKey, string>>;
+
+function emptyEndpointInputs(): EndpointInputs {
+  return {
+    companionUrl: "",
+    ipfsGatewayUrl: "",
+    evmPaymasterUrl: "",
+    pythHermesUrl: "",
+  };
+}
+
+const HTTP_URL_PATTERN = /^https?:\/\/\S+$/i;
 
 export function ContractSettingsModal({
   open,
@@ -122,6 +165,9 @@ export function ContractSettingsModal({
   const [settingsFamily, setSettingsFamily] = useState<ChainFamily | null>(null);
   const [solanaProgramInput, setSolanaProgramInput] = useState("");
   const [solanaProgramError, setSolanaProgramError] = useState<string | null>(null);
+  const [endpointInputs, setEndpointInputs] = useState<EndpointInputs>(emptyEndpointInputs);
+  const [endpointErrors, setEndpointErrors] = useState<EndpointErrors>({});
+  const runtimeEndpoints = useRuntimeEndpoints();
 
   const chain = getSupportedChain(activeChainId);
   const chainName = chain ? `${chain.name} (${chain.id})` : `#${activeChainId}`;
@@ -136,6 +182,7 @@ export function ContractSettingsModal({
       pool: contracts?.pool ?? "",
       socialMultisigResolver: contracts?.socialMultisigResolver ?? "",
       chainlinkPriceResolver: contracts?.chainlinkPriceResolver ?? "",
+      optimisticBondResolver: contracts?.optimisticBondResolver ?? "",
     });
     setInputErrors({});
     setFaucetError(null);
@@ -163,6 +210,24 @@ export function ContractSettingsModal({
     setSolanaProgramError(null);
   }, [open, activeCluster, resolvedSolanaDeployment.programId]);
 
+  useEffect(() => {
+    if (!open) return;
+    const stored = readStoredEndpointOverrides();
+    setEndpointInputs({
+      companionUrl: stored.companionUrl ?? runtimeEndpoints.companionUrl ?? "",
+      ipfsGatewayUrl: stored.ipfsGatewayUrl ?? runtimeEndpoints.ipfsGatewayUrl ?? "",
+      evmPaymasterUrl: stored.evmPaymasterUrl ?? runtimeEndpoints.evmPaymasterUrl ?? "",
+      pythHermesUrl: stored.pythHermesUrl ?? runtimeEndpoints.pythHermesUrl ?? "",
+    });
+    setEndpointErrors({});
+  }, [
+    open,
+    runtimeEndpoints.companionUrl,
+    runtimeEndpoints.ipfsGatewayUrl,
+    runtimeEndpoints.evmPaymasterUrl,
+    runtimeEndpoints.pythHermesUrl,
+  ]);
+
   const usdcAddress = parseAddressField(usdcInput);
   const wethAddress = parseAddressField(wethInput);
   const feedAddress = open ? parseAddressField(feedInput) : null;
@@ -185,7 +250,7 @@ export function ContractSettingsModal({
   const handleSave = () => {
     const errors: OverrideErrors = {};
     const parsed: Partial<ChainContracts> = {};
-    for (const key of CONTRACT_KEYS) {
+    for (const key of REQUIRED_CONTRACT_KEYS) {
       const addressValue = parseAddressField(inputs[key]);
       if (!addressValue) {
         errors[key] = dict.common.invalidInput;
@@ -193,10 +258,43 @@ export function ContractSettingsModal({
         parsed[key] = addressValue;
       }
     }
+    const optimisticInput = inputs.optimisticBondResolver.trim();
+    if (optimisticInput !== "") {
+      const parsedOptimistic = parseAddressField(optimisticInput);
+      if (!parsedOptimistic) {
+        errors.optimisticBondResolver = dict.common.invalidInput;
+      } else {
+        parsed.optimisticBondResolver = parsedOptimistic;
+      }
+    }
     setInputErrors(errors);
     if (Object.keys(errors).length > 0) return;
     setChainOverride(activeChainId, parsed as ChainContracts);
     recheckBytecode();
+  };
+
+  const handleSaveEndpoints = () => {
+    const errors: EndpointErrors = {};
+    const overrides: RuntimeEndpointOverrides = {};
+    for (const key of ENDPOINT_KEYS) {
+      const raw = endpointInputs[key].trim();
+      if (raw === "") {
+        overrides[key] = null;
+      } else if (HTTP_URL_PATTERN.test(raw)) {
+        overrides[key] = raw;
+      } else {
+        errors[key] = dict.common.invalidInput;
+      }
+    }
+    setEndpointErrors(errors);
+    if (Object.keys(errors).length > 0) return;
+    writeRuntimeEndpoints(overrides);
+  };
+
+  const handleResetEndpoints = () => {
+    clearRuntimeEndpoints();
+    setEndpointErrors({});
+    setEndpointInputs(emptyEndpointInputs());
   };
 
   const handleClear = () => {
@@ -386,7 +484,7 @@ export function ContractSettingsModal({
                   </span>
                 </div>
                 <dl>
-                  {CONTRACT_KEYS.map((key) => {
+                  {DISPLAY_CONTRACT_KEYS.map((key) => {
                     const contractAddress = resolvedDeployment.contracts?.[key];
                     const missing = missingKeys.has(key);
                     return (
@@ -418,6 +516,18 @@ export function ContractSettingsModal({
                       </DataRow>
                     );
                   })}
+                  {samples?.weth9 ? (
+                    <DataRow label="WETH9">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>{samples.weth9}</span>
+                        <CopyButton
+                          value={samples.weth9}
+                          label={dict.common.copy}
+                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                        />
+                      </div>
+                    </DataRow>
+                  ) : null}
                 </dl>
               </section>
 
@@ -426,7 +536,7 @@ export function ContractSettingsModal({
                   {dict.resolvers.custom.addressLabel}
                 </h3>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  {CONTRACT_KEYS.map((key) => (
+                  {REQUIRED_CONTRACT_KEYS.map((key) => (
                     <Field
                       key={key}
                       label={`${key} · ${dict.common.address}`}
@@ -444,6 +554,24 @@ export function ContractSettingsModal({
                       />
                     </Field>
                   ))}
+                  <Field
+                    label={`optimisticBondResolver · ${dict.common.address} (${dict.common.optional})`}
+                    error={inputErrors.optimisticBondResolver}
+                  >
+                    <input
+                      type="text"
+                      value={inputs.optimisticBondResolver}
+                      onChange={(event) =>
+                        setInputs((previous) => ({
+                          ...previous,
+                          optimisticBondResolver: event.target.value,
+                        }))
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </Field>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <button type="button" onClick={handleSave} className={PRIMARY_BUTTON_CLASS}>
@@ -673,6 +801,18 @@ export function ContractSettingsModal({
                   <DataRow label={dict.solana.program.upgradeAuthorityLabel}>
                     <span>{programImmutability?.upgradeAuthority ?? dict.common.none}</span>
                   </DataRow>
+                  {(resolvedSolanaDeployment.legacyProgramIds ?? []).length > 0 ? (
+                    <DataRow label={`${dict.solana.program.programIdLabel} (v1.0)`}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>{(resolvedSolanaDeployment.legacyProgramIds ?? []).join(", ")}</span>
+                        <CopyButton
+                          value={(resolvedSolanaDeployment.legacyProgramIds ?? []).join(", ")}
+                          label={dict.common.copy}
+                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                        />
+                      </div>
+                    </DataRow>
+                  ) : null}
                 </dl>
               </section>
 
@@ -717,6 +857,95 @@ export function ContractSettingsModal({
               </section>
             </>
           )}
+
+          <section className="space-y-3 border-t border-[var(--border)] pt-4">
+            <h3 className="text-sm font-semibold uppercase tracking-wide">v1.1 Service Endpoints</h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field
+                label={dict.v11.companionUrlLabel}
+                error={endpointErrors.companionUrl}
+              >
+                <input
+                  type="url"
+                  value={endpointInputs.companionUrl}
+                  placeholder="http://127.0.0.1:8787"
+                  onChange={(event) =>
+                    setEndpointInputs((previous) => ({
+                      ...previous,
+                      companionUrl: event.target.value,
+                    }))
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.v11.ipfsGatewayUrlLabel}
+                error={endpointErrors.ipfsGatewayUrl}
+              >
+                <input
+                  type="url"
+                  value={endpointInputs.ipfsGatewayUrl}
+                  placeholder="https://ipfs.io"
+                  onChange={(event) =>
+                    setEndpointInputs((previous) => ({
+                      ...previous,
+                      ipfsGatewayUrl: event.target.value,
+                    }))
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.v11.paymasterUrlLabel}
+                error={endpointErrors.evmPaymasterUrl}
+              >
+                <input
+                  type="url"
+                  value={endpointInputs.evmPaymasterUrl}
+                  onChange={(event) =>
+                    setEndpointInputs((previous) => ({
+                      ...previous,
+                      evmPaymasterUrl: event.target.value,
+                    }))
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.v11.hermesUrlLabel}
+                error={endpointErrors.pythHermesUrl}
+              >
+                <input
+                  type="url"
+                  value={endpointInputs.pythHermesUrl}
+                  placeholder="https://hermes.pyth.network"
+                  onChange={(event) =>
+                    setEndpointInputs((previous) => ({
+                      ...previous,
+                      pythHermesUrl: event.target.value,
+                    }))
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" onClick={handleSaveEndpoints} className={PRIMARY_BUTTON_CLASS}>
+                {dict.common.confirm}
+              </button>
+              <button type="button" onClick={handleResetEndpoints} className={SECONDARY_BUTTON_CLASS}>
+                {dict.solana.wallet.clearOverride}
+              </button>
+            </div>
+          </section>
         </div>
 
         <footer className="flex justify-end border-t border-[var(--border)] px-4 py-3">
