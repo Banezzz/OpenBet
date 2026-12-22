@@ -1301,7 +1301,7 @@ function parseCfgFile(cfgText) {
   return { specName, constants, invariants };
 }
 
-function verifyTlaAndCfgParity(bfsResult) {
+function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
   const problems = [];
   if (!fs.existsSync(TLA_PATH)) {
     return ["formal/OptimisticEscrow.tla is missing"];
@@ -1716,15 +1716,25 @@ function verifyTlaAndCfgParity(bfsResult) {
   };
 
   try {
-    const tlaInitStates = evalAction(parsedTla.operators.get(initOpName).body, null, {}, {}).map(
-      (s) => stateKey(finalizeNextState(s)),
-    );
-    const jsInitStates = [initialState(false), initialState(true)].map((s) => stateKey(s));
-    if (JSON.stringify([...tlaInitStates].sort()) !== JSON.stringify([...jsInitStates].sort())) {
+    const rawTlaInitStates = evalAction(parsedTla.operators.get(initOpName).body, null, {}, {})
+      .map((s) => finalizeNextState(s))
+      .sort((a, b) => Number(a.allowEarlyPropose) - Number(b.allowEarlyPropose));
+    for (const initState of rawTlaInitStates) {
+      for (const invName of parsedCfg.invariants) {
+        const holds = Boolean(evalValue(parsedTla.operators.get(invName).body, initState, {}));
+        if (!holds) {
+          problems.push(`OptimisticEscrow.tla Init state violates INVARIANT ${invName}`);
+          return problems;
+        }
+      }
+    }
+    const rawJsInitStates = [initialState(false), initialState(true)];
+    if (JSON.stringify(rawTlaInitStates) !== JSON.stringify(rawJsInitStates)) {
       problems.push("OptimisticEscrow.tla Init states diverge from verify-statechart.mjs initialState()");
       return problems;
     }
 
+    const jsInvariantMap = new Map(INVARIANTS.map((inv) => [inv.name, inv]));
     const nextBody = parsedTla.operators.get(nextOpName).body;
     const syntheticAdversarialStates = [
       {
@@ -1761,8 +1771,18 @@ function verifyTlaAndCfgParity(bfsResult) {
     const statesToVerify = bfsResult?.stateList ?? [];
     for (const state of statesToVerify) {
       for (const invName of parsedCfg.invariants) {
-        const holds = Boolean(evalValue(parsedTla.operators.get(invName).body, state, {}));
-        if (!holds) {
+        const tlaHolds = Boolean(evalValue(parsedTla.operators.get(invName).body, state, {}));
+        const jsInv = jsInvariantMap.get(invName);
+        if (jsInv) {
+          const jsHolds = Boolean(jsInv.check(state, DEFAULT_PARAMS));
+          if (tlaHolds !== jsHolds) {
+            problems.push(
+              `OptimisticEscrow.tla INVARIANT ${invName} disagrees with JS check on state ${stateKey(state)} (tla=${tlaHolds}, js=${jsHolds})`,
+            );
+            return problems;
+          }
+        }
+        if (!tlaHolds) {
           problems.push(
             `OptimisticEscrow.tla INVARIANT ${invName} failed on state ${stateKey(state)}`,
           );
@@ -1780,6 +1800,62 @@ function verifyTlaAndCfgParity(bfsResult) {
           `OptimisticEscrow.tla Next transition relation diverges from verify-statechart.mjs at state ${stateKey(state)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
         );
         return problems;
+      }
+    }
+
+    // Reverse-prove every TLA+ invariant in OptimisticEscrow.tla so weakening any
+    // formula (e.g. setting an invariant to TRUE) fails --check deterministically.
+    const negativeInvariantProbes = [
+      {
+        invName: "TypeOK",
+        label: "TypeOK non-boolean vaultOpen probe",
+        state: { ...initialState(false), vaultOpen: 1 },
+      },
+      {
+        invName: "MarketSolvency",
+        label: "MarketSolvency over-claim probe",
+        state: { ...initialState(false), marketPhase: "RESOLVED", marketClaimed: C.MarketDeposited + 1 },
+      },
+      {
+        invName: "ChallengeWindowIntegrity",
+        label: "ChallengeWindowIntegrity premature resolver finality probe",
+        state: {
+          ...initialState(false),
+          clock: 1,
+          marketPhase: "RESOLVED",
+          marketPath: "RESOLVER",
+          observationStart: 0,
+          optStatus: "PROPOSED",
+          challengeDeadline: 2,
+          resolvedAt: 1,
+        },
+      },
+      ...mutationResults
+        .filter((m) => m.kind === "invariant" && m.state)
+        .map((m) => ({
+          invName: m.expected,
+          label: `Mutation ${m.id} violating state`,
+          state: m.state,
+          params: { settlementBuffer: m.id === "B" ? 0 : C.SettlementBuffer },
+        })),
+    ];
+    for (const probe of negativeInvariantProbes) {
+      const tlaHolds = Boolean(evalValue(parsedTla.operators.get(probe.invName).body, probe.state, {}));
+      if (tlaHolds) {
+        problems.push(
+          `OptimisticEscrow.tla INVARIANT ${probe.invName} unexpectedly passed on ${probe.label} (formula weakened or tautological)`,
+        );
+        return problems;
+      }
+      const jsInv = jsInvariantMap.get(probe.invName);
+      if (jsInv && probe.invName !== "UnchallengedProposalResolvability") {
+        const jsHolds = Boolean(jsInv.check(probe.state, probe.params ?? DEFAULT_PARAMS));
+        if (tlaHolds !== jsHolds) {
+          problems.push(
+            `OptimisticEscrow.tla INVARIANT ${probe.invName} disagrees with JS check on ${probe.label}`,
+          );
+          return problems;
+        }
       }
     }
     for (const advState of syntheticAdversarialStates) {
@@ -1894,7 +1970,7 @@ function main() {
     statechartStatus = "written";
   }
 
-  const tlaCfgProblems = verifyTlaAndCfgParity(mainResult);
+  const tlaCfgProblems = verifyTlaAndCfgParity(mainResult, mutationResults);
   const auditProblems = verifyAuditCounts(mainResult);
   const auditDiagramProblems = verifyAuditDocument(generated);
   failures.push(...tlaCfgProblems, ...auditProblems, ...auditDiagramProblems);
