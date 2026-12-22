@@ -110,8 +110,9 @@ export class EvmJsonRpcClient {
     this.nextRequestId += 1;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    const fetchFn = this.fetchImpl;
     try {
-      const response = await this.fetchImpl(this.url, {
+      const response = await fetchFn(this.url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: this.nextRequestId, method, params }),

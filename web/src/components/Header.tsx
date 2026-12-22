@@ -535,7 +535,10 @@ export function Header() {
                                 key={wallet.id}
                                 type="button"
                                 disabled={solanaWallet.isConnecting}
-                                onClick={() => void solanaWallet.connect(wallet.id)}
+                                onClick={() => {
+                                  setWalletMenuOpen(false);
+                                  void solanaWallet.connect(wallet.id);
+                                }}
                                 className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
                               >
                                 <span>{wallet.name}</span>

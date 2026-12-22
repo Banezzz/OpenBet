@@ -1643,7 +1643,7 @@ export function OptimisticBondStudio({
               className={PRIMARY_BUTTON_CLASS}
             >
               {pendingAction === "finalize" ? <Spinner /> : null}
-              {dict.resolvers.optimisticBond.closeStateAction}
+              {kind === "core" ? dict.core.resolve.action : dict.pool.resolve.action}
             </button>
           </div>
         ) : null}

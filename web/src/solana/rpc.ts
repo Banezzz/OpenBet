@@ -316,7 +316,7 @@ function requireFetch(): typeof fetch {
   if (typeof impl !== "function") {
     throw new SolanaRpcError("No fetch implementation available for Solana JSON-RPC");
   }
-  return impl;
+  return impl.bind(globalThis);
 }
 
 export class SolanaRpcClient {
@@ -339,8 +339,9 @@ export class SolanaRpcClient {
     this.nextRequestId += 1;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
+    const fetchFn = this.fetchImpl;
     try {
-      const response = await this.fetchImpl(this.url, {
+      const response = await fetchFn(this.url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: this.nextRequestId, method, params }),

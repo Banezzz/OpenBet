@@ -34,6 +34,7 @@ import {
   buildRecordArbitrateVotesInstruction,
   buildResolveBetInstruction,
   buildResolvePoolInstruction,
+  decodeOptimisticTallyAccount,
   formatSolanaArbitrateVoteMessage,
   parseSolanaArbitrateVoteTicket,
   serializeSolanaArbitrateVoteTicket,
@@ -445,9 +446,14 @@ export function SolanaOptimisticStudio({
   useEffect(() => {
     let cancelled = false;
     setTallyError(null);
+    if (stateLoading) {
+      return () => {
+        cancelled = true;
+      };
+    }
     if (
-      optimisticState === null ||
-      optimisticState.status === "Proposed" ||
+      (optimisticState === null && !marketTerminal) ||
+      optimisticState?.status === "Proposed" ||
       typeof clusterRpc?.fetchOptimisticTally !== "function"
     ) {
       setTally(null);
@@ -459,12 +465,49 @@ export function SolanaOptimisticStudio({
     setTallyLoading(true);
     void (async () => {
       try {
-        const next = await clusterRpc.fetchOptimisticTally(
+        let next = await clusterRpc.fetchOptimisticTally(
           programId,
           marketPda,
           tallyRuling,
           tallyRefund,
         );
+        if (
+          next === null &&
+          marketTerminal &&
+          typeof clusterRpc.getMultipleAccountsInfo === "function"
+        ) {
+          const candidatePdas: string[] = [];
+          for (let outcome = 0; outcome <= numOutcomes; outcome += 1) {
+            for (const refund of [false, true]) {
+              try {
+                candidatePdas.push(
+                  deriveOptimisticTallyPda(programId, marketPda, outcome, refund),
+                );
+              } catch {
+                // Skip invalid derivations.
+              }
+            }
+          }
+          if (candidatePdas.length > 0) {
+            const infos = await clusterRpc.getMultipleAccountsInfo(candidatePdas);
+            const decoded: OptimisticTallyAccountData[] = [];
+            for (const info of infos) {
+              if (!info || info.owner !== programId || info.data.length === 0) continue;
+              try {
+                const candidate = decodeOptimisticTallyAccount(info.data);
+                if (candidate.market === marketPda) decoded.push(candidate);
+              } catch {
+                // Ignore non-tally accounts.
+              }
+            }
+            next =
+              (connected !== null
+                ? decoded.find((item) => item.payer === connected)
+                : undefined) ??
+              decoded[0] ??
+              null;
+          }
+        }
         if (!cancelled) setTally(next);
       } catch (error) {
         if (!cancelled) {
@@ -483,6 +526,10 @@ export function SolanaOptimisticStudio({
     programId,
     marketPda,
     targetCluster,
+    stateLoading,
+    marketTerminal,
+    connected,
+    numOutcomes,
     optimisticState?.status,
     tallyRuling,
     tallyRefund,

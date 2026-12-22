@@ -271,27 +271,33 @@ export function SolanaCoreBetDetail({
     bet: initialBet,
   }));
 
-  const fetchBet = useCallback(async (): Promise<void> => {
-    setLoadedBetState({ status: "loading", bet: null });
-    try {
-      const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
-      const account = await clusterRpc.getBetAccount(market.market, market.program);
-      if (account === null) {
+  const fetchBet = useCallback(
+    async (preserveExisting = false): Promise<void> => {
+      setLoadedBetState((prev) => ({
+        status: "loading",
+        bet: preserveExisting ? prev.bet : null,
+      }));
+      try {
+        const clusterRpc = new SolanaRpcClient({ url: getSolanaRpcUrl(market.cluster) });
+        const account = await clusterRpc.getBetAccount(market.market, market.program);
+        if (account === null) {
+          setLoadedBetState({ status: "error", bet: null });
+          return;
+        }
+        setLoadedBetState({ status: "ready", bet: account });
+      } catch {
         setLoadedBetState({ status: "error", bet: null });
-        return;
       }
-      setLoadedBetState({ status: "ready", bet: account });
-    } catch {
-      setLoadedBetState({ status: "error", bet: null });
-    }
-  }, [market.cluster, market.market]);
+    },
+    [market.cluster, market.market, market.program],
+  );
 
   useEffect(() => {
     if (initialBet !== null) {
       setLoadedBetState({ status: "ready", bet: initialBet });
       return;
     }
-    void fetchBet();
+    void fetchBet(false);
   }, [initialBet, fetchBet]);
 
   useEffect(() => {
@@ -300,7 +306,7 @@ export function SolanaCoreBetDetail({
   }, [initialBet, market.cluster, market.program, inspectProgram]);
 
   const refreshBet = useCallback(() => {
-    if (initialBet === null) void fetchBet();
+    if (initialBet === null) void fetchBet(true);
   }, [initialBet, fetchBet]);
 
   const bet = initialBet ?? loadedBetState.bet;
