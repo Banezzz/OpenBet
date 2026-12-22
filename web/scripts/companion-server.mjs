@@ -356,6 +356,7 @@ CREATE TABLE IF NOT EXISTS evm_markets (
   maker_stake TEXT,
   taker_stake TEXT,
   terms_hash TEXT,
+  maker_claimed INTEGER NOT NULL DEFAULT 0,
   proposal_status INTEGER,
   proposal_proposed_outcome INTEGER,
   proposal_final_outcome INTEGER,
@@ -1659,6 +1660,7 @@ export function createCompanionServer(options = {}) {
       resolveDeadline: row.resolve_deadline,
       finalOutcome: row.final_outcome,
       unmatchedWithdrawn: Boolean(row.unmatched_withdrawn),
+      makerClaimed: Boolean(row.maker_claimed),
       fillerCount: row.filler_count,
       termsHash: row.terms_hash,
       proposal: row.proposal_json ? JSON.parse(row.proposal_json) : null,
@@ -2274,6 +2276,63 @@ export function createCompanionServer(options = {}) {
       }
     }
 
+    for (const marketRow of marketRows) {
+      if (marketRow.kind !== "order") continue;
+      const maker = String(marketRow.maker ?? "").toLowerCase();
+      if (!maker) continue;
+      if (normalizedAccount && maker !== normalizedAccount) continue;
+      const normalizedOrder = normalizeEvmOrderMarket(marketRow);
+      const status = Number(marketRow.status);
+      if (status === 1) {
+        activePositions.push({
+          family: "evm",
+          chainId: Number(marketRow.chain_id),
+          kind: "order",
+          role: "maker",
+          contract: marketRow.contract_address,
+          marketId: marketRow.market_id,
+          marketKey: normalizedOrder.marketKey,
+          account: maker,
+          status,
+          statusName: marketRow.status_name,
+          totalStake: marketRow.maker_stake,
+          matchedMaker: marketRow.matched_maker_stake,
+          filledTakerStake: marketRow.filled_taker_stake,
+          unmatchedWithdrawn: Boolean(marketRow.unmatched_withdrawn),
+          outcomeStakes: null,
+          claimed: Boolean(marketRow.maker_claimed),
+        });
+      } else if (status === 3 && !Boolean(marketRow.maker_claimed)) {
+        const payout = computeEvmOrderPayout(
+          {
+            status: 3,
+            maker: marketRow.maker,
+            finalOutcome: Number(marketRow.final_outcome ?? 0),
+            totalMakerStake: marketRow.maker_stake,
+            matchedMakerStake: marketRow.matched_maker_stake,
+            filledTakerStake: marketRow.filled_taker_stake,
+            unmatchedWithdrawn: Boolean(marketRow.unmatched_withdrawn),
+          },
+          "0",
+          "0",
+          maker,
+        );
+        if (payout > 0n) {
+          claimablePayouts.push({
+            family: "evm",
+            chainId: Number(marketRow.chain_id),
+            kind: "order",
+            contract: marketRow.contract_address,
+            marketId: marketRow.market_id,
+            marketKey: normalizedOrder.marketKey,
+            account: maker,
+            amount: payout.toString(),
+            finalOutcome: Number(marketRow.final_outcome ?? 0),
+          });
+        }
+      }
+    }
+
     return {
       activePositions,
       pendingActions,
@@ -2495,6 +2554,20 @@ export function createCompanionServer(options = {}) {
       if (!bettorsBySolanaPool.has(key)) bettorsBySolanaPool.set(key, new Set());
       bettorsBySolanaPool.get(key).add(position.bettor);
     }
+    const orderFillersByOrder = new Map();
+    const stakedOrderFillersByOrder = new Map();
+    for (const fill of orderFillRows) {
+      const key = `${fill.cluster}:${fill.program_id}:${fill.order}`;
+      if (!orderFillersByOrder.has(key)) orderFillersByOrder.set(key, new Set());
+      orderFillersByOrder.get(key).add(fill.filler);
+      if (
+        BigInt(fill.taker_stake ?? "0") > 0n ||
+        BigInt(fill.matched_maker_stake ?? "0") > 0n
+      ) {
+        if (!stakedOrderFillersByOrder.has(key)) stakedOrderFillersByOrder.set(key, new Set());
+        stakedOrderFillersByOrder.get(key).add(fill.filler);
+      }
+    }
 
     const isAccountInvolvedInSolanaBet = (bet, state) => {
       if (!account) return true;
@@ -2515,6 +2588,23 @@ export function createCompanionServer(options = {}) {
       if (pool.gate_signer && pool.gate_signer !== SYSTEM_PROGRAM_ID && pool.gate_signer === account) return true;
       if (bettorsBySolanaPool.get(`${pool.cluster}:${pool.program_id}:${pool.address}`)?.has(account)) return true;
       const members = JSON.parse(pool.members_json || "[]");
+      if (members.includes(account)) return true;
+      if (state) {
+        if (state.proposer === account) return true;
+        if (state.challenger !== SYSTEM_PROGRAM_ID && state.challenger === account) return true;
+      }
+      return false;
+    };
+
+    const isAccountInvolvedInSolanaOrder = (order, state) => {
+      if (!account) return true;
+      if (order.maker === account) return true;
+      if (
+        orderFillersByOrder.get(`${order.cluster}:${order.program_id}:${order.address}`)?.has(account)
+      ) {
+        return true;
+      }
+      const members = JSON.parse(order.members_json || "[]");
       if (members.includes(account)) return true;
       if (state) {
         if (state.proposer === account) return true;
@@ -2762,11 +2852,19 @@ export function createCompanionServer(options = {}) {
       const marketKey = `solana:${order.program_id}:${order.address}`;
       const tombstoned = Number(order.is_tombstoned) === 1;
       const state = stateByMarket.get(`${order.cluster}:${order.program_id}:${order.address}`);
+      const orderInvolved = isAccountInvolvedInSolanaOrder(order, state);
       if (!tombstoned && order.status === "Open") {
         const now = BigInt(nowSec);
         const fillCloseTime = BigInt(order.fill_close_time ?? "0");
         const resolveDeadline = BigInt(order.resolve_deadline ?? "0");
-        if (now > resolveDeadline) {
+        const resolver = JSON.parse(order.resolver_json || "null");
+        const members = JSON.parse(order.members_json || "[]");
+        const orderKey = `${order.cluster}:${order.program_id}:${order.address}`;
+        const accountHasOrderStake =
+          Boolean(account) &&
+          (account === order.maker ||
+            Boolean(stakedOrderFillersByOrder.get(orderKey)?.has(account)));
+        if (orderInvolved && now > resolveDeadline) {
           pendingActions.push({
             family: "solana",
             cluster: order.cluster,
@@ -2777,7 +2875,11 @@ export function createCompanionServer(options = {}) {
             action: "TriggerTimeoutVoidOrder",
             reason: "resolve_deadline_passed",
           });
-        } else if (now >= fillCloseTime && BigInt(order.filled_taker_stake ?? "0") === 0n) {
+        } else if (
+          orderInvolved &&
+          now >= fillCloseTime &&
+          BigInt(order.filled_taker_stake ?? "0") === 0n
+        ) {
           pendingActions.push({
             family: "solana",
             cluster: order.cluster,
@@ -2789,6 +2891,7 @@ export function createCompanionServer(options = {}) {
             reason: "unmatched_order",
           });
         } else if (
+          orderInvolved &&
           state &&
           now >= fillCloseTime &&
           now <= resolveDeadline &&
@@ -2813,6 +2916,86 @@ export function createCompanionServer(options = {}) {
             proposalStatus: state.status,
             reason: state.status === "Arbitrated" ? "arbitrated" : "challenge_window_elapsed",
           });
+        }
+        if (
+          account &&
+          now >= fillCloseTime &&
+          BigInt(order.filled_taker_stake ?? "0") > 0n &&
+          (resolver?.kind === "SocialMultisigInline" ||
+            resolver?.kind === "SocialMultisigSet") &&
+          members.includes(account) &&
+          now <= resolveDeadline &&
+          (Boolean(resolver.config?.allowEarlyResolve) ||
+            now >= BigInt(order.expiry ?? "0")) &&
+          !(Boolean(resolver.config?.forbidStakedWitness) && accountHasOrderStake)
+        ) {
+          pendingActions.push({
+            family: "solana",
+            cluster: order.cluster,
+            programId: order.program_id,
+            kind: "order",
+            marketId: order.address,
+            marketKey,
+            account,
+            action: "RecordWitnessVotes",
+            reason: "witness_duty",
+          });
+        }
+        if (
+          account &&
+          state &&
+          state.status === "Challenged" &&
+          resolver?.kind === "OptimisticBond" &&
+          members.includes(account) &&
+          now <= resolveDeadline &&
+          !(Boolean(resolver.config?.forbidStakedArbiter) && accountHasOrderStake)
+        ) {
+          pendingActions.push({
+            family: "solana",
+            cluster: order.cluster,
+            programId: order.program_id,
+            kind: "order",
+            marketId: order.address,
+            marketKey,
+            account,
+            action: "RecordArbitrateVotes",
+            reason: "arbiter_duty",
+          });
+        }
+      }
+      if (!tombstoned && (!account || order.maker === account)) {
+        if (order.status === "Open") {
+          activePositions.push({
+            family: "solana",
+            cluster: order.cluster,
+            programId: order.program_id,
+            kind: "order",
+            role: "maker",
+            address: order.address,
+            marketId: order.address,
+            marketKey,
+            account: order.maker,
+            status: order.status,
+            totalStake: order.total_maker_stake,
+            matchedMaker: order.matched_maker_stake,
+            filledTakerStake: order.filled_taker_stake,
+            claimed: Boolean(order.maker_claimed),
+            lamports: order.lamports,
+          });
+        } else if (order.status === "Resolved" && !Boolean(order.maker_claimed)) {
+          const payout = computeSolanaOrderMakerPayout(order);
+          if (payout > 0n) {
+            claimablePayouts.push({
+              family: "solana",
+              cluster: order.cluster,
+              programId: order.program_id,
+              kind: "order",
+              marketId: order.address,
+              marketKey,
+              account: order.maker,
+              amount: payout.toString(),
+            });
+          }
         }
       }
     }
@@ -3033,6 +3216,8 @@ export function createCompanionServer(options = {}) {
           address: bet.address,
           owner: bet.maker,
           lamports: bet.lamports,
+          mint: bet.mint,
+          optimisticRequired: betResolver?.kind === "OptimisticBond",
           marketKey,
         });
       }
@@ -3049,7 +3234,15 @@ export function createCompanionServer(options = {}) {
           ? BigInt(pool.total_pool ?? "0")
           : BigInt(outcomePools[finalOutcome - 1] ?? "0");
       const claimedEligible = BigInt(pool.claimed_eligible_stake ?? "0");
-      if (requiredEligible === 0n || claimedEligible === requiredEligible) {
+      const poolResolver = JSON.parse(pool.resolver_json || "null");
+      const optimisticState = stateByMarket.get(
+        `${pool.cluster}:${pool.program_id}:${pool.address}`,
+      );
+      const optimisticClosed = poolResolver?.kind !== "OptimisticBond" || !optimisticState;
+      if (
+        optimisticClosed &&
+        (requiredEligible === 0n || claimedEligible === requiredEligible)
+      ) {
         reclaimableRent.push({
           family: "solana",
           cluster: pool.cluster,
@@ -3062,6 +3255,8 @@ export function createCompanionServer(options = {}) {
           address: pool.address,
           owner: pool.creator,
           lamports: pool.lamports,
+          mint: pool.mint,
+          optimisticRequired: poolResolver?.kind === "OptimisticBond",
           marketKey: `solana:${pool.program_id}:${pool.address}`,
         });
       }
@@ -3088,7 +3283,12 @@ export function createCompanionServer(options = {}) {
         const fillerSettled = claimedFillerStake === requiredFillerStake;
         closeable = makerSettled && unmatchedSettled && fillerSettled;
       }
-      if (closeable) {
+      const orderResolver = JSON.parse(order.resolver_json || "null");
+      const optimisticState = stateByMarket.get(
+        `${order.cluster}:${order.program_id}:${order.address}`,
+      );
+      const optimisticClosed = orderResolver?.kind !== "OptimisticBond" || !optimisticState;
+      if (closeable && optimisticClosed) {
         reclaimableRent.push({
           family: "solana",
           cluster: order.cluster,
@@ -3101,6 +3301,8 @@ export function createCompanionServer(options = {}) {
           address: order.address,
           owner: order.maker,
           lamports: order.lamports,
+          mint: order.mint,
+          optimisticRequired: orderResolver?.kind === "OptimisticBond",
           marketKey: `solana:${order.program_id}:${order.address}`,
         });
       }
@@ -3304,6 +3506,8 @@ export function createCompanionServer(options = {}) {
           address: state.address,
           owner: state.proposer,
           lamports: state.lamports,
+          mint: market?.mint ?? state.mint,
+          optimisticStateProposer: state.proposer,
           marketKey,
         });
       }
@@ -3352,6 +3556,8 @@ export function createCompanionServer(options = {}) {
           address: tally.address,
           owner: tally.payer,
           lamports: tally.lamports,
+          rulingOutcome: Number(tally.ruling_outcome ?? 0),
+          refundBothBonds: Boolean(tally.refund_both_bonds),
           marketKey: `solana:${tally.program_id}:${tally.market}`,
         });
       }
@@ -3965,7 +4171,7 @@ function usage() {
     "  --evm-rpc-fallbacks <chainId=urls>  Comma-separated fallback EVM RPC URLs (repeatable)",
     "  --evm-deployment <path>             Deployment manifest/registry JSON path (repeatable)",
     "  --evm-start-block <chainId=block>   Initial log scan block height for an EVM chain (repeatable)",
-    "  --evm-confirmations <n|chainId=n>   EVM confirmation lag (default: 0)",
+    "  --evm-confirmations <n|chainId=n>   EVM confirmation lag (default: 0 on 31337, 2 on L1/L2)",
     "  --solana-rpc <cluster=url>          Configure a Solana RPC (repeatable)",
     "  --solana-rpc-fallbacks <cluster=urls> Comma-separated fallback Solana RPC URLs (repeatable)",
     "  --solana-program <cluster=programId> Configure an OpenBet Solana program id (repeatable)",

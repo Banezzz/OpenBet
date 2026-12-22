@@ -6,48 +6,224 @@ function normalizeLower(value) {
   return typeof value === "string" ? value.toLowerCase() : value;
 }
 
+const BASE58_PUBKEY_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+function isEvmAddress(value) {
+  return typeof value === "string" && value.startsWith("0x");
+}
+
+function isBase58Pubkey(value) {
+  return (
+    typeof value === "string" &&
+    !value.startsWith("0x") &&
+    BASE58_PUBKEY_PATTERN.test(value)
+  );
+}
+
+/**
+ * Expand a canonical marketKey into the alias forms used across indexer
+ * payloads, SSE subscriptions, and market detail views.
+ */
+export function expandSseMarketKeyAliases(key, { cluster = null } = {}) {
+  if (typeof key !== "string" || key.length === 0) return [];
+  const parts = key.split(":");
+  const family = (parts[0] ?? "").toLowerCase();
+  if (family === "evm") {
+    if (parts.length === 5) {
+      const [, chainId, kind, contract, marketId] = parts;
+      if (!chainId || !kind || !contract || !marketId) return [key.toLowerCase()];
+      const normalizedKind = kind.toLowerCase();
+      const normalizedContract = contract.toLowerCase();
+      return [
+        `evm:${chainId}:${normalizedKind}:${normalizedContract}:${marketId}`,
+        `evm:${chainId}:${normalizedContract}:${marketId}`,
+      ];
+    }
+    if (parts.length === 4) {
+      const [, chainId, contract, marketId] = parts;
+      if (!chainId || !contract || !marketId) return [key.toLowerCase()];
+      const normalizedContract = contract.toLowerCase();
+      return [
+        `evm:${chainId}:${normalizedContract}:${marketId}`,
+        `evm:${chainId}:core:${normalizedContract}:${marketId}`,
+        `evm:${chainId}:pool:${normalizedContract}:${marketId}`,
+        `evm:${chainId}:order:${normalizedContract}:${marketId}`,
+      ];
+    }
+    return [key.toLowerCase()];
+  }
+  if (family === "solana") {
+    if (parts.length === 4) {
+      const [, rawCluster, programId, marketAddress] = parts;
+      if (!rawCluster || !programId || !marketAddress) return [key];
+      return [
+        `solana:${rawCluster.toLowerCase()}:${programId}:${marketAddress}`,
+        `solana:${programId}:${marketAddress}`,
+      ];
+    }
+    if (parts.length === 3) {
+      const [, programId, marketAddress] = parts;
+      if (!programId || !marketAddress) return [key];
+      const aliases = [`solana:${programId}:${marketAddress}`];
+      const knownCluster =
+        typeof cluster === "string" && cluster.trim().length > 0
+          ? cluster.trim().toLowerCase()
+          : null;
+      if (knownCluster) {
+        aliases.push(`solana:${knownCluster}:${programId}:${marketAddress}`);
+      }
+      return aliases;
+    }
+    return [key];
+  }
+  return [key];
+}
+
+function collectWalletCandidates(payload) {
+  const candidates = [];
+  const push = (value) => {
+    if (typeof value === "string" && value.length > 0) {
+      candidates.push(value);
+    } else if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (typeof entry === "string" && entry.length > 0) candidates.push(entry);
+      }
+    }
+  };
+  push(payload.wallet);
+  push(payload.wallets);
+  push(payload.account);
+  push(payload.accounts);
+  for (const field of [
+    "signer",
+    "maker",
+    "taker",
+    "creator",
+    "bettor",
+    "filler",
+    "proposer",
+    "challenger",
+  ]) {
+    push(payload[field]);
+  }
+  if (payload.proposal && typeof payload.proposal === "object") {
+    push(payload.proposal.proposer);
+    push(payload.proposal.challenger);
+  }
+  if (payload.ticket && typeof payload.ticket === "object") {
+    push(payload.ticket.signer);
+    push(payload.ticket.maker);
+    push(payload.ticket.taker);
+  }
+  return candidates;
+}
+
+function walletMatches(candidate, filter) {
+  if (
+    typeof candidate !== "string" ||
+    typeof filter !== "string" ||
+    candidate.length === 0 ||
+    filter.length === 0
+  ) {
+    return false;
+  }
+  if (isEvmAddress(candidate) || isEvmAddress(filter)) {
+    return candidate.toLowerCase() === filter.toLowerCase();
+  }
+  if (isBase58Pubkey(candidate) && isBase58Pubkey(filter)) {
+    return candidate === filter;
+  }
+  return candidate.toLowerCase() === filter.toLowerCase();
+}
+
 function matchesFilters(filters, payload) {
   if (!payload || typeof payload !== "object") return true;
+  const activeFilters = filters && typeof filters === "object" ? filters : {};
   const marketKeys = Array.isArray(payload.marketKeys)
     ? payload.marketKeys.filter((value) => typeof value === "string")
-    : payload.marketKey
+    : typeof payload.marketKey === "string"
       ? [payload.marketKey]
       : [];
 
-  if (filters.marketKey) {
-    if (!marketKeys.includes(filters.marketKey)) return false;
-  }
-  if (filters.termsHash) {
-    if (normalizeLower(payload.termsHash) !== normalizeLower(filters.termsHash)) return false;
-  }
-  if (filters.family) {
+  const hasMarketFilter = Boolean(activeFilters.marketKey);
+  const hasTermsFilter = Boolean(activeFilters.termsHash);
+  const payloadHasMarketKeys = marketKeys.length > 0;
+  const payloadHasTermsHash =
+    typeof payload.termsHash === "string" && payload.termsHash.length > 0;
+  const termsMatched =
+    hasTermsFilter &&
+    payloadHasTermsHash &&
+    normalizeLower(payload.termsHash) === normalizeLower(activeFilters.termsHash);
+
+  if (activeFilters.family) {
+    const family = normalizeLower(String(activeFilters.family));
     if (payload.family) {
-      if (payload.family !== filters.family) return false;
+      if (normalizeLower(String(payload.family)) !== family) return false;
     } else if (marketKeys.length > 0) {
-      if (!marketKeys.some((key) => key.startsWith(`${filters.family}:`))) return false;
-    } else {
+      if (!marketKeys.some((key) => key.toLowerCase().startsWith(`${family}:`))) return false;
+    } else if (!termsMatched) {
       return false;
     }
   }
-  if (filters.chainId) {
+  if (activeFilters.chainId) {
     if (payload.chainId !== undefined && payload.chainId !== null) {
-      if (String(payload.chainId) !== String(filters.chainId)) return false;
+      if (String(payload.chainId) !== String(activeFilters.chainId)) return false;
     } else if (marketKeys.length > 0) {
-      const prefix = `evm:${filters.chainId}:`;
-      if (!marketKeys.some((key) => key.startsWith(prefix))) return false;
-    } else {
+      const prefix = `evm:${activeFilters.chainId}:`;
+      if (!marketKeys.some((key) => key.toLowerCase().startsWith(prefix))) return false;
+    } else if (!termsMatched) {
       return false;
     }
   }
-  if (filters.cluster) {
+  if (activeFilters.cluster) {
+    const wantedCluster = normalizeLower(String(activeFilters.cluster));
     if (payload.cluster !== undefined && payload.cluster !== null) {
-      if (String(payload.cluster) !== String(filters.cluster)) return false;
+      if (normalizeLower(String(payload.cluster)) !== wantedCluster) {
+        return false;
+      }
     } else if (marketKeys.length > 0) {
-      const prefix = `solana:${filters.cluster}:`;
-      if (!marketKeys.some((key) => key.startsWith(prefix))) return false;
-    } else {
+      const matchesClusterOrUnscoped = marketKeys.some((key) => {
+        const parts = key.split(":");
+        if ((parts[0] ?? "").toLowerCase() !== "solana") return false;
+        if (parts.length === 3) return true;
+        if (parts.length >= 4) return (parts[1] ?? "").toLowerCase() === wantedCluster;
+        return false;
+      });
+      if (!matchesClusterOrUnscoped) return false;
+    } else if (!termsMatched) {
       return false;
     }
+  }
+  if (activeFilters.wallet) {
+    const candidates = collectWalletCandidates(payload);
+    if (!candidates.some((candidate) => walletMatches(candidate, activeFilters.wallet))) {
+      return false;
+    }
+  }
+
+  const clusterHint = payload.cluster ?? activeFilters.cluster ?? null;
+  let marketMatched = false;
+  if (hasMarketFilter && payloadHasMarketKeys) {
+    const expandedFilterKeys = new Set(
+      expandSseMarketKeyAliases(activeFilters.marketKey, { cluster: clusterHint }),
+    );
+    outer: for (const payloadKey of marketKeys) {
+      for (const alias of expandSseMarketKeyAliases(payloadKey, { cluster: clusterHint })) {
+        if (expandedFilterKeys.has(alias)) {
+          marketMatched = true;
+          break outer;
+        }
+      }
+    }
+  }
+
+  if (hasMarketFilter && hasTermsFilter) {
+    if (payloadHasTermsHash && !termsMatched && !marketMatched) return false;
+    if (!marketMatched && !termsMatched) return false;
+  } else if (hasMarketFilter) {
+    if (!marketMatched) return false;
+  } else if (hasTermsFilter) {
+    if (!termsMatched) return false;
   }
   return true;
 }
@@ -109,6 +285,7 @@ export function createSseHub({
       family: read("family"),
       chainId: read("chainId"),
       cluster: read("cluster"),
+      wallet: read("wallet"),
     };
   }
 

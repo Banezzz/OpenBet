@@ -81,6 +81,7 @@ export function ensureEvmIndexerSchema(db) {
   ensureColumn("evm_markets", "min_fill_amount", "TEXT");
   ensureColumn("evm_markets", "max_fill_per_user", "TEXT");
   ensureColumn("evm_markets", "claimed_filler_stake", "TEXT");
+  ensureColumn("evm_markets", "maker_claimed", "INTEGER NOT NULL DEFAULT 0");
   try {
     ensureColumn("evm_order_positions", "contract", "TEXT");
   } catch {
@@ -211,7 +212,8 @@ export function createEvmIndexer({
         ? options.confirmations[String(chainId)]
         : undefined);
     if (raw === undefined || raw === null || raw === "") {
-      return 0;
+      const numericChainId = Number(chainId);
+      return numericChainId === 31337 || numericChainId === 1337 ? 0 : 2;
     }
     const numeric = Number(raw);
     if (!Number.isFinite(numeric) || numeric <= 0) return 0;
@@ -272,37 +274,6 @@ export function createEvmIndexer({
     const orderAddress = contracts.order ?? null;
     const optimisticAddress = contracts.optimisticBondResolver ?? null;
 
-    const nextBetId = coreAddress
-      ? BigInt(
-          await client.readContract({
-            address: coreAddress,
-            abi: OPENBET_CORE_ABI,
-            functionName: "nextBetId",
-            args: [],
-          }),
-        )
-      : 1n;
-    const nextPoolId = poolAddress
-      ? BigInt(
-          await client.readContract({
-            address: poolAddress,
-            abi: OPENBET_POOL_ABI,
-            functionName: "nextPoolId",
-            args: [],
-          }),
-        )
-      : 1n;
-    const nextOrderId = orderAddress
-      ? BigInt(
-          await client.readContract({
-            address: orderAddress,
-            abi: OPENBET_ORDER_ABI,
-            functionName: "nextOrderId",
-            args: [],
-          }),
-        )
-      : 1n;
-
     const maxLogChunk = BigInt(
       Number.isInteger(options.evmLogChunkSize) && options.evmLogChunkSize > 0
         ? options.evmLogChunkSize
@@ -331,12 +302,66 @@ export function createEvmIndexer({
     }
 
     const confirmations = getConfirmations(chainId, deployment);
-    if (latestBlock !== null && latestBlock <= BigInt(confirmations)) {
+    const safeTip =
+      latestBlock !== null
+        ? latestBlock > BigInt(confirmations)
+          ? latestBlock - BigInt(confirmations)
+          : 0n
+        : null;
+    let pinnedBlockTag = null;
+    let pinningDisabled = false;
+    const callBlockTag = () =>
+      pinnedBlockTag && !pinningDisabled ? pinnedBlockTag : "latest";
+
+    async function readContractAt(params) {
+      const blockTag = callBlockTag();
+      try {
+        return await client.readContract({ ...params, blockTag });
+      } catch (error) {
+        if (blockTag !== "latest" && confirmations === 0) {
+          pinningDisabled = true;
+          return client.readContract({ ...params, blockTag: "latest" });
+        }
+        throw error;
+      }
+    }
+
+    if (confirmations > 0 && latestBlock !== null && latestBlock <= BigInt(confirmations)) {
+      const lagBetId = coreAddress
+        ? BigInt(
+            await readContractAt({
+              address: coreAddress,
+              abi: OPENBET_CORE_ABI,
+              functionName: "nextBetId",
+              args: [],
+            }),
+          )
+        : 1n;
+      const lagPoolId = poolAddress
+        ? BigInt(
+            await readContractAt({
+              address: poolAddress,
+              abi: OPENBET_POOL_ABI,
+              functionName: "nextPoolId",
+              args: [],
+            }),
+          )
+        : 1n;
+      const lagOrderId = orderAddress
+        ? BigInt(
+            await readContractAt({
+              address: orderAddress,
+              abi: OPENBET_ORDER_ABI,
+              functionName: "nextOrderId",
+              args: [],
+            }),
+          )
+        : 1n;
       return {
         chainId,
-        nextBetId: nextBetId.toString(),
-        nextPoolId: nextPoolId.toString(),
-        nextOrderId: nextOrderId.toString(),
+        nextBetId: lagBetId.toString(),
+        nextPoolId: lagPoolId.toString(),
+        nextOrderId: lagOrderId.toString(),
         markets: 0,
         positions: 0,
         lagging: true,
@@ -344,12 +369,6 @@ export function createEvmIndexer({
         safeTip: "0",
       };
     }
-    const safeTip =
-      latestBlock !== null
-        ? latestBlock > BigInt(confirmations)
-          ? latestBlock - BigInt(confirmations)
-          : 0n
-        : null;
     const blockCache = new Map();
 
     async function fetchBlock(number) {
@@ -368,7 +387,6 @@ export function createEvmIndexer({
       return block;
     }
 
-    let pinnedBlockTag = null;
     let supportsBlockHashes = false;
     let lagging = false;
     let reorgAncestor = null;
@@ -449,7 +467,6 @@ export function createEvmIndexer({
         }
 
         if (!lagging) {
-          pinnedBlockTag = `0x${safeTip.toString(16)}`;
           // Seed a short block-hash window so future reorgs can walk back to
           // a verified common ancestor.
           const windowStart =
@@ -461,6 +478,46 @@ export function createEvmIndexer({
         }
       }
     }
+
+    if (
+      latestBlock !== null &&
+      safeTip !== null &&
+      !lagging &&
+      (supportsBlockHashes || confirmations > 0)
+    ) {
+      pinnedBlockTag = `0x${safeTip.toString(16)}`;
+    }
+
+    const nextBetId = coreAddress
+      ? BigInt(
+          await readContractAt({
+            address: coreAddress,
+            abi: OPENBET_CORE_ABI,
+            functionName: "nextBetId",
+            args: [],
+          }),
+        )
+      : 1n;
+    const nextPoolId = poolAddress
+      ? BigInt(
+          await readContractAt({
+            address: poolAddress,
+            abi: OPENBET_POOL_ABI,
+            functionName: "nextPoolId",
+            args: [],
+          }),
+        )
+      : 1n;
+    const nextOrderId = orderAddress
+      ? BigInt(
+          await readContractAt({
+            address: orderAddress,
+            abi: OPENBET_ORDER_ABI,
+            functionName: "nextOrderId",
+            args: [],
+          }),
+        )
+      : 1n;
 
     if (lagging) {
       return {
@@ -482,23 +539,6 @@ export function createEvmIndexer({
       ).run(chainId, Number(reorgAncestor));
     }
 
-    let pinningDisabled = false;
-    const callBlockTag = () =>
-      pinnedBlockTag && !pinningDisabled ? pinnedBlockTag : "latest";
-
-    async function readContractAt(params) {
-      const blockTag = callBlockTag();
-      try {
-        return await client.readContract({ ...params, blockTag });
-      } catch (error) {
-        if (blockTag !== "latest") {
-          pinningDisabled = true;
-          return client.readContract({ ...params, blockTag: "latest" });
-        }
-        throw error;
-      }
-    }
-
     async function readOptimisticProposalAt(marketKind, marketResolver, targetContract, id, prevMap) {
       const blockTag = callBlockTag();
       try {
@@ -514,7 +554,7 @@ export function createEvmIndexer({
           prevMap,
         );
       } catch (error) {
-        if (blockTag !== "latest") {
+        if (blockTag !== "latest" && confirmations === 0) {
           pinningDisabled = true;
           try {
             return await readOptimisticProposal(
@@ -942,7 +982,7 @@ export function createEvmIndexer({
         let proposal = null;
         let proposalStatus = null;
         if (
-          status === 1 &&
+          (status === 1 || status === 3) &&
           (decodedResolver.kind === RESOLVER_KIND.OPTIMISTIC ||
             (optimisticAddress && resolver === optimisticAddress.toLowerCase()))
         ) {
@@ -983,6 +1023,14 @@ export function createEvmIndexer({
           expiry: BigInt(order.expiry).toString(),
           resolveDeadline: BigInt(order.resolveDeadline).toString(),
           unmatchedWithdrawn: Boolean(order.unmatchedWithdrawn),
+          makerClaimed: Boolean(
+            await readContractAt({
+              address: orderAddress,
+              abi: OPENBET_ORDER_ABI,
+              functionName: "claimed",
+              args: [id, order.maker],
+            }),
+          ),
           fillerCount: Number(order.fillerCount),
           termsHash: order.termsHash,
           proposal,
@@ -1074,12 +1122,12 @@ export function createEvmIndexer({
           fill_close_time, expiry, resolve_deadline, active_outcomes_count, num_outcomes,
           max_stake_per_user, total_pool, outcome_pools_json, maker_stake, taker_stake,
           filled_taker_stake, matched_maker_stake, min_fill_amount, max_fill_per_user,
-          claimed_filler_stake, unmatched_withdrawn, filler_count, terms_hash,
+          claimed_filler_stake, unmatched_withdrawn, maker_claimed, filler_count, terms_hash,
           proposal_status, proposal_proposed_outcome, proposal_final_outcome,
           proposal_refund_both_bonds, proposal_proposed_at, proposal_challenge_deadline,
           proposal_resolve_deadline, proposal_proposer, proposal_challenger, proposal_bond_amount,
           proposal_json, updated_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       );
       for (const market of markets) {
         const proposal = market.proposal;
@@ -1120,6 +1168,7 @@ export function createEvmIndexer({
           market.maxFillPerUser ?? null,
           market.claimedFillerStake ?? null,
           market.unmatchedWithdrawn ? 1 : 0,
+          market.makerClaimed ? 1 : 0,
           market.fillerCount ?? null,
           market.termsHash ?? null,
           proposal ? proposal.status : null,

@@ -88,31 +88,70 @@ export class KeeperLockError extends Error {
 /* Metrics registry + HTTP /health & /metrics server                          */
 /* -------------------------------------------------------------------------- */
 
+function cloneJsonRecord(value) {
+  try {
+    const cloned = JSON.parse(JSON.stringify(value ?? {}));
+    return cloned && typeof cloned === "object" && !Array.isArray(cloned) ? cloned : {};
+  } catch {
+    return {};
+  }
+}
+
 export function createKeeperMetricsRegistry() {
   return {
     cyclesTotal: 0,
+    ticksTotal: 0,
     actionsExecutedTotal: 0,
     actionsSkippedGasTotal: 0,
+    gasSkippedTotal: 0,
     errorsTotal: 0,
     rpcFailoversTotal: 0,
     lastCycleAt: null,
+    lastTickDurationMs: null,
+    actionsTotal: {},
+    balances: {},
+    lowBalance: false,
+    rpcHealth: { evm: {}, solana: {} },
+    pendingMarkets: { evm: 0, solana: 0 },
     snapshot() {
       return {
         cyclesTotal: Number(this.cyclesTotal ?? 0),
+        ticksTotal: Number(this.ticksTotal ?? this.cyclesTotal ?? 0),
         actionsExecutedTotal: Number(this.actionsExecutedTotal ?? 0),
         actionsSkippedGasTotal: Number(this.actionsSkippedGasTotal ?? 0),
+        gasSkippedTotal: Number(this.gasSkippedTotal ?? this.actionsSkippedGasTotal ?? 0),
         errorsTotal: Number(this.errorsTotal ?? 0),
         rpcFailoversTotal: Number(this.rpcFailoversTotal ?? 0),
         lastCycleAt: this.lastCycleAt ?? null,
+        lastTickDurationMs:
+          this.lastTickDurationMs === null || this.lastTickDurationMs === undefined
+            ? null
+            : Number(this.lastTickDurationMs),
+        actionsTotal: cloneJsonRecord(this.actionsTotal),
+        balances: cloneJsonRecord(this.balances),
+        lowBalance: Boolean(this.lowBalance),
+        rpcHealth: cloneJsonRecord(this.rpcHealth),
+        pendingMarkets: {
+          evm: Number(this.pendingMarkets?.evm ?? 0),
+          solana: Number(this.pendingMarkets?.solana ?? 0),
+        },
       };
     },
     reset() {
       this.cyclesTotal = 0;
+      this.ticksTotal = 0;
       this.actionsExecutedTotal = 0;
       this.actionsSkippedGasTotal = 0;
+      this.gasSkippedTotal = 0;
       this.errorsTotal = 0;
       this.rpcFailoversTotal = 0;
       this.lastCycleAt = null;
+      this.lastTickDurationMs = null;
+      this.actionsTotal = {};
+      this.balances = {};
+      this.lowBalance = false;
+      this.rpcHealth = { evm: {}, solana: {} };
+      this.pendingMarkets = { evm: 0, solana: 0 };
     },
   };
 }
@@ -125,25 +164,70 @@ function bumpRegistryCounter(registry, field, amount = 1) {
   registry[field] = current + amount;
 }
 
+function bumpActionCounter(registry, stack, action, result, amount = 1) {
+  if (!registry || amount <= 0) return;
+  if (!isPlainObject(registry.actionsTotal)) registry.actionsTotal = {};
+  const stackKey = String(stack ?? "unknown");
+  const actionKey = String(action ?? "unknown");
+  const resultKey = String(result ?? "unknown");
+  if (!isPlainObject(registry.actionsTotal[stackKey])) registry.actionsTotal[stackKey] = {};
+  if (!isPlainObject(registry.actionsTotal[stackKey][actionKey])) {
+    registry.actionsTotal[stackKey][actionKey] = {};
+  }
+  const bucket = registry.actionsTotal[stackKey][actionKey];
+  bucket[resultKey] = Number(bucket[resultKey] ?? 0) + amount;
+}
+
+function escapePrometheusLabel(value) {
+  return String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/"/g, '\\"');
+}
+
 function snapshotKeeperMetrics(registry) {
   if (!registry) {
     return {
       cyclesTotal: 0,
+      ticksTotal: 0,
       actionsExecutedTotal: 0,
       actionsSkippedGasTotal: 0,
+      gasSkippedTotal: 0,
       errorsTotal: 0,
       rpcFailoversTotal: 0,
       lastCycleAt: null,
+      lastTickDurationMs: null,
+      actionsTotal: {},
+      balances: {},
+      lowBalance: false,
+      rpcHealth: { evm: {}, solana: {} },
+      pendingMarkets: { evm: 0, solana: 0 },
     };
   }
-  if (typeof registry.snapshot === "function") return registry.snapshot();
+  const rawSnapshot =
+    typeof registry.snapshot === "function" ? registry.snapshot() : registry;
+  const snapshot = isPlainObject(rawSnapshot) ? rawSnapshot : {};
   return {
-    cyclesTotal: Number(registry.cyclesTotal ?? 0),
-    actionsExecutedTotal: Number(registry.actionsExecutedTotal ?? 0),
-    actionsSkippedGasTotal: Number(registry.actionsSkippedGasTotal ?? 0),
-    errorsTotal: Number(registry.errorsTotal ?? 0),
-    rpcFailoversTotal: Number(registry.rpcFailoversTotal ?? 0),
-    lastCycleAt: registry.lastCycleAt ?? null,
+    cyclesTotal: Number(snapshot.cyclesTotal ?? 0),
+    ticksTotal: Number(snapshot.ticksTotal ?? snapshot.cyclesTotal ?? 0),
+    actionsExecutedTotal: Number(snapshot.actionsExecutedTotal ?? 0),
+    actionsSkippedGasTotal: Number(snapshot.actionsSkippedGasTotal ?? 0),
+    gasSkippedTotal: Number(snapshot.gasSkippedTotal ?? snapshot.actionsSkippedGasTotal ?? 0),
+    errorsTotal: Number(snapshot.errorsTotal ?? 0),
+    rpcFailoversTotal: Number(snapshot.rpcFailoversTotal ?? 0),
+    lastCycleAt: snapshot.lastCycleAt ?? null,
+    lastTickDurationMs:
+      snapshot.lastTickDurationMs === null || snapshot.lastTickDurationMs === undefined
+        ? null
+        : Number(snapshot.lastTickDurationMs),
+    actionsTotal: cloneJsonRecord(snapshot.actionsTotal),
+    balances: cloneJsonRecord(snapshot.balances),
+    lowBalance: Boolean(snapshot.lowBalance),
+    rpcHealth: cloneJsonRecord(snapshot.rpcHealth),
+    pendingMarkets: {
+      evm: Number(snapshot.pendingMarkets?.evm ?? 0),
+      solana: Number(snapshot.pendingMarkets?.solana ?? 0),
+    },
   };
 }
 
@@ -157,12 +241,18 @@ function renderKeeperPrometheusMetrics(registry) {
     "# HELP openbet_keeper_cycles_total Total keeper cycles completed",
     "# TYPE openbet_keeper_cycles_total counter",
     `openbet_keeper_cycles_total ${snapshot.cyclesTotal}`,
+    "# HELP openbet_keeper_ticks_total Total keeper ticks processed",
+    "# TYPE openbet_keeper_ticks_total counter",
+    `openbet_keeper_ticks_total ${snapshot.ticksTotal}`,
     "# HELP openbet_keeper_actions_executed_total Total keeper actions broadcast",
     "# TYPE openbet_keeper_actions_executed_total counter",
     `openbet_keeper_actions_executed_total ${snapshot.actionsExecutedTotal}`,
     "# HELP openbet_keeper_actions_skipped_gas_total Total keeper actions skipped due to gas ceiling",
     "# TYPE openbet_keeper_actions_skipped_gas_total counter",
     `openbet_keeper_actions_skipped_gas_total ${snapshot.actionsSkippedGasTotal}`,
+    "# HELP openbet_keeper_gas_skipped_total Total keeper actions skipped due to gas ceiling",
+    "# TYPE openbet_keeper_gas_skipped_total counter",
+    `openbet_keeper_gas_skipped_total ${snapshot.gasSkippedTotal}`,
     "# HELP openbet_keeper_rpc_failovers_total Total RPC failover attempts",
     "# TYPE openbet_keeper_rpc_failovers_total counter",
     `openbet_keeper_rpc_failovers_total ${snapshot.rpcFailoversTotal}`,
@@ -172,8 +262,49 @@ function renderKeeperPrometheusMetrics(registry) {
     "# HELP openbet_keeper_last_cycle_timestamp_seconds Unix timestamp of the last keeper cycle",
     "# TYPE openbet_keeper_last_cycle_timestamp_seconds gauge",
     `openbet_keeper_last_cycle_timestamp_seconds ${lastCycleSeconds}`,
-    "",
+    "# HELP openbet_keeper_actions_total Total keeper decisions by stack, action, and result",
+    "# TYPE openbet_keeper_actions_total counter",
   ];
+  const actionsTotal = snapshot.actionsTotal ?? {};
+  for (const stack of Object.keys(actionsTotal).sort()) {
+    const actions = isPlainObject(actionsTotal[stack]) ? actionsTotal[stack] : {};
+    for (const action of Object.keys(actions).sort()) {
+      const results = isPlainObject(actions[action]) ? actions[action] : {};
+      for (const result of Object.keys(results).sort()) {
+        lines.push(
+          `openbet_keeper_actions_total{stack="${escapePrometheusLabel(stack)}",action="${escapePrometheusLabel(action)}",result="${escapePrometheusLabel(result)}"} ${Number(results[result]) || 0}`,
+        );
+      }
+    }
+  }
+  lines.push(
+    "# HELP openbet_keeper_balance_native Native signer balance by stack and network",
+    "# TYPE openbet_keeper_balance_native gauge",
+  );
+  const balances = snapshot.balances ?? {};
+  const balanceEntries = Object.entries(balances).sort(([a], [b]) => a.localeCompare(b));
+  for (const [key, rawValue] of balanceEntries) {
+    const separator = key.indexOf(":");
+    const stack = separator >= 0 ? key.slice(0, separator) : key;
+    const network = separator >= 0 ? key.slice(separator + 1) : "default";
+    const numeric = Number(rawValue);
+    lines.push(
+      `openbet_keeper_balance_native{stack="${escapePrometheusLabel(stack)}",network="${escapePrometheusLabel(network)}"} ${Number.isFinite(numeric) ? numeric : 0}`,
+    );
+  }
+  if (!balanceEntries.some(([key]) => key.startsWith("evm:"))) {
+    lines.push(`openbet_keeper_balance_native{stack="evm",network="default"} 0`);
+  }
+  if (!balanceEntries.some(([key]) => key.startsWith("solana:"))) {
+    lines.push(`openbet_keeper_balance_native{stack="solana",network="default"} 0`);
+  }
+  lines.push(
+    "# HELP openbet_keeper_pending_markets Pending keeper markets by stack",
+    "# TYPE openbet_keeper_pending_markets gauge",
+    `openbet_keeper_pending_markets{stack="evm"} ${Number(snapshot.pendingMarkets?.evm ?? 0)}`,
+    `openbet_keeper_pending_markets{stack="solana"} ${Number(snapshot.pendingMarkets?.solana ?? 0)}`,
+    "",
+  );
   return lines.join("\n");
 }
 
@@ -185,42 +316,64 @@ export async function startKeeperMetricsServer({
 } = {}) {
   const registry = providedRegistry ?? metricsRegistry ?? defaultKeeperMetricsRegistry;
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
-    if (req.method === "GET" && url.pathname === "/health") {
-      const snapshot = snapshotKeeperMetrics(registry);
-      const payload = JSON.stringify({
-        ok: true,
-        cyclesTotal: snapshot.cyclesTotal,
-        actionsExecutedTotal: snapshot.actionsExecutedTotal,
-        actionsSkippedGasTotal: snapshot.actionsSkippedGasTotal,
-        errorsTotal: snapshot.errorsTotal,
-        rpcFailoversTotal: snapshot.rpcFailoversTotal,
-        lastCycleAt: snapshot.lastCycleAt,
-      });
-      res.writeHead(200, {
+    try {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/health") {
+        const snapshot = snapshotKeeperMetrics(registry);
+        const payload = JSON.stringify({
+          ok: true,
+          cyclesTotal: snapshot.cyclesTotal,
+          actionsExecutedTotal: snapshot.actionsExecutedTotal,
+          actionsSkippedGasTotal: snapshot.actionsSkippedGasTotal,
+          errorsTotal: snapshot.errorsTotal,
+          rpcFailoversTotal: snapshot.rpcFailoversTotal,
+          lastCycleAt: snapshot.lastCycleAt,
+          lastTickDurationMs: snapshot.lastTickDurationMs,
+          balances: snapshot.balances,
+          lowBalance: snapshot.lowBalance,
+          rpcHealth: snapshot.rpcHealth,
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(payload),
+          "Cache-Control": "no-store",
+        });
+        res.end(payload);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/metrics") {
+        const body = renderKeeperPrometheusMetrics(registry);
+        res.writeHead(200, {
+          "Content-Type": "text/plain; version=0.0.4",
+          "Content-Length": Buffer.byteLength(body),
+          "Cache-Control": "no-store",
+        });
+        res.end(body);
+        return;
+      }
+      const payload = JSON.stringify({ ok: false, error: "not_found" });
+      res.writeHead(404, {
         "Content-Type": "application/json; charset=utf-8",
         "Content-Length": Buffer.byteLength(payload),
-        "Cache-Control": "no-store",
       });
       res.end(payload);
-      return;
+    } catch {
+      if (!res.headersSent) {
+        const payload = JSON.stringify({ ok: false, error: "bad_request" });
+        res.writeHead(400, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(payload),
+          "Cache-Control": "no-store",
+        });
+        res.end(payload);
+      } else {
+        try {
+          res.end();
+        } catch {
+          // Ignore response teardown errors.
+        }
+      }
     }
-    if (req.method === "GET" && url.pathname === "/metrics") {
-      const body = renderKeeperPrometheusMetrics(registry);
-      res.writeHead(200, {
-        "Content-Type": "text/plain; version=0.0.4",
-        "Content-Length": Buffer.byteLength(body),
-        "Cache-Control": "no-store",
-      });
-      res.end(body);
-      return;
-    }
-    const payload = JSON.stringify({ ok: false, error: "not_found" });
-    res.writeHead(404, {
-      "Content-Type": "application/json; charset=utf-8",
-      "Content-Length": Buffer.byteLength(payload),
-    });
-    res.end(payload);
   });
 
   const actualPort = await new Promise((resolve, reject) => {
@@ -732,6 +885,7 @@ function normalizeKeeperEvmChains(config) {
       maxPhaseProbe,
       nowSec: entry.nowSec ?? entry.now,
       maxFeeGwei: entry.maxFeeGwei ?? config.maxFeeGwei ?? 50,
+      maxPriorityFeeGwei: entry.maxPriorityFeeGwei ?? config.maxPriorityFeeGwei,
       urgentMaxFeeGwei: entry.urgentMaxFeeGwei ?? config.urgentMaxFeeGwei ?? 150,
       urgentWindowSeconds:
         entry.urgentWindowSeconds ?? config.urgentWindowSeconds ?? 1800,
@@ -933,6 +1087,15 @@ function weiToGweiString(wei) {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
+function formatDecimalUnits(value, decimals) {
+  const negative = value < 0n;
+  const absolute = negative ? -value : value;
+  const base = 10n ** BigInt(decimals);
+  const whole = absolute / base;
+  const fraction = (absolute % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
 function isUrgentDeadline(resolveDeadline, nowSec, windowSeconds) {
   if (resolveDeadline === null || resolveDeadline === undefined) return false;
   let deadline;
@@ -984,6 +1147,14 @@ async function broadcastEvmTransaction(
   const urgentMultiplier = feeOptions.urgentPriorityMultiplier ?? 2;
   if (urgent) {
     priorityFeeWei = scaleBigIntByMultiplier(priorityFeeWei, urgentMultiplier);
+  }
+  if (
+    feeOptions.maxPriorityFeeGwei !== undefined &&
+    feeOptions.maxPriorityFeeGwei !== null &&
+    feeOptions.maxPriorityFeeGwei !== ""
+  ) {
+    const priorityCapWei = gweiToWei(feeOptions.maxPriorityFeeGwei);
+    if (priorityFeeWei > priorityCapWei) priorityFeeWei = priorityCapWei;
   }
   const maxFeePerGas = gasPriceWei + priorityFeeWei;
   const ceilingGwei = urgent ? feeOptions.urgentMaxFeeGwei ?? 150 : feeOptions.maxFeeGwei ?? 50;
@@ -1095,6 +1266,7 @@ async function finalizeEvmDecision({
       {
         urgent,
         maxFeeGwei: chainCfg.maxFeeGwei ?? config.maxFeeGwei ?? 50,
+        maxPriorityFeeGwei: chainCfg.maxPriorityFeeGwei ?? config.maxPriorityFeeGwei,
         urgentMaxFeeGwei: chainCfg.urgentMaxFeeGwei ?? config.urgentMaxFeeGwei ?? 150,
         urgentPriorityMultiplier:
           chainCfg.urgentPriorityMultiplier ?? config.urgentPriorityMultiplier ?? 2,
@@ -1330,7 +1502,7 @@ async function evaluateEvmMarketResolver({
       chainId: chainCfg.chainId,
       kind,
       marketId: String(marketId),
-      contract: kind === "core" ? contracts.core : contracts.pool,
+      contract: targetContract,
       resolver: decoded.kind,
       action: "resolve",
       status: "not_ready",
@@ -1793,11 +1965,23 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
     }
   }
 
+  const balances = {};
+  const rawPrivateKey = chainCfg.privateKey ?? config.privateKey ?? null;
+  if (rawPrivateKey) {
+    try {
+      const signer = privateKeyToAccount(rawPrivateKey);
+      const hexBalance = await client.request("eth_getBalance", [signer.address, "latest"]);
+      balances[`evm:${chainCfg.chainId}`] = formatDecimalUnits(BigInt(hexBalance), 18);
+    } catch {
+      // Balance observability is best effort and must never fail a cycle.
+    }
+  }
   return {
     chainId: chainCfg.chainId,
     dryRun: effectiveDryRun,
     rpcUrl: redactRpcUrl(chainCfg.rpcUrl),
     rpcHealth: client.getPoolHealth(),
+    balances,
     decisions,
   };
 }
@@ -2418,7 +2602,7 @@ async function computeSolanaPriorityFee({
             return 0n;
           }
         })
-        .filter((value) => value > 0n)
+        .filter((value) => value >= 0n)
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
       if (values.length > 0) {
         const middle = Math.floor(values.length / 2);
@@ -3061,12 +3245,28 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
     });
   }
 
+  const balances = {};
+  const rawSecretKey = clusterCfg.secretKey ?? config.solanaSecretKey ?? null;
+  if (rawSecretKey) {
+    try {
+      const material = decodeSecretKeyMaterial(rawSecretKey);
+      const balanceResult = await client.request("getBalance", [material.publicKey]);
+      const lamportsValue =
+        balanceResult && typeof balanceResult === "object" && "value" in balanceResult
+          ? balanceResult.value
+          : balanceResult;
+      balances[`solana:${clusterCfg.cluster}`] = formatDecimalUnits(BigInt(lamportsValue ?? 0), 9);
+    } catch {
+      // Balance observability is best effort and must never fail a cycle.
+    }
+  }
   return {
     cluster: clusterCfg.cluster,
     programId: clusterCfg.programId,
     dryRun: effectiveDryRun,
     rpcUrl: redactRpcUrl(clusterCfg.rpcUrl),
     rpcHealth: client.getPoolHealth(),
+    balances,
     decisions,
   };
 }
@@ -3089,6 +3289,7 @@ export async function runKeeperCycle(config = {}) {
   };
 
   const execute = async () => {
+    const tickStartedAt = Date.now();
     const evmChains = normalizeKeeperEvmChains(config);
     const solanaClusters = normalizeKeeperSolanaClusters(config);
     const hasAnyKey =
@@ -3119,11 +3320,88 @@ export async function runKeeperCycle(config = {}) {
     ).length;
     const errors = decisions.filter((decision) => decision?.status === "rpc_error").length;
     const registry = config.metricsRegistry ?? config.registry ?? defaultKeeperMetricsRegistry;
+    const stackOf = (decision) =>
+      decision?.family === "solana"
+        ? "solana"
+        : decision?.family === "evm"
+          ? "evm"
+          : String(decision?.family ?? "unknown");
     bumpRegistryCounter(registry, "cyclesTotal", 1);
+    bumpRegistryCounter(registry, "ticksTotal", 1);
     bumpRegistryCounter(registry, "actionsExecutedTotal", actionsExecuted);
     bumpRegistryCounter(registry, "actionsSkippedGasTotal", actionsSkippedGas);
+    bumpRegistryCounter(registry, "gasSkippedTotal", actionsSkippedGas);
     bumpRegistryCounter(registry, "errorsTotal", errors);
     bumpRegistryCounter(registry, "rpcFailoversTotal", rpcFailovers);
+    for (const decision of decisions) {
+      const action = typeof decision?.action === "string" ? decision.action : "unknown";
+      const result =
+        typeof decision?.status === "string"
+          ? decision.status
+          : decision?.executed === true
+            ? "executed"
+            : "unknown";
+      bumpActionCounter(registry, stackOf(decision), action, result, 1);
+    }
+    const pendingMarkets = { evm: new Set(), solana: new Set() };
+    for (const decision of decisions) {
+      const stack = stackOf(decision);
+      if (stack !== "evm" && stack !== "solana") continue;
+      if (!["core", "pool", "order"].includes(decision?.kind)) continue;
+      if (decision?.executed === true) continue;
+      pendingMarkets[stack].add(`${decision.kind}:${decision.marketId}`);
+    }
+    const balances = {};
+    for (const group of evm) {
+      if (isPlainObject(group?.balances)) Object.assign(balances, group.balances);
+    }
+    for (const group of solana) {
+      if (isPlainObject(group?.balances)) Object.assign(balances, group.balances);
+    }
+    const rpcHealth = { evm: {}, solana: {} };
+    for (const group of evm) {
+      if (group?.chainId !== undefined) {
+        rpcHealth.evm[String(group.chainId)] = group.rpcHealth ?? null;
+      }
+    }
+    for (const group of solana) {
+      if (group?.cluster !== undefined) {
+        rpcHealth.solana[String(group.cluster)] = group.rpcHealth ?? null;
+      }
+    }
+    const previousBalances = isPlainObject(registry.balances) ? registry.balances : {};
+    const mergedBalances = { ...previousBalances, ...balances };
+    const previousRpcHealth = isPlainObject(registry.rpcHealth)
+      ? registry.rpcHealth
+      : { evm: {}, solana: {} };
+    const mergedRpcHealth = {
+      evm: {
+        ...(isPlainObject(previousRpcHealth.evm) ? previousRpcHealth.evm : {}),
+        ...rpcHealth.evm,
+      },
+      solana: {
+        ...(isPlainObject(previousRpcHealth.solana) ? previousRpcHealth.solana : {}),
+        ...rpcHealth.solana,
+      },
+    };
+    const lowBalanceThresholdRaw = Number(
+      config.lowBalanceThreshold ?? config.minBalanceNative ?? 0,
+    );
+    const lowBalanceThreshold = Number.isFinite(lowBalanceThresholdRaw)
+      ? lowBalanceThresholdRaw
+      : 0;
+    const lowBalance = Object.values(mergedBalances).some((value) => {
+      const numeric = Number(value);
+      return Number.isFinite(numeric) && numeric <= lowBalanceThreshold;
+    });
+    registry.balances = mergedBalances;
+    registry.rpcHealth = mergedRpcHealth;
+    registry.pendingMarkets = {
+      evm: pendingMarkets.evm.size,
+      solana: pendingMarkets.solana.size,
+    };
+    registry.lowBalance = lowBalance;
+    registry.lastTickDurationMs = Date.now() - tickStartedAt;
     registry.lastCycleAt = Date.now();
     return {
       ok: true,
@@ -3163,15 +3441,17 @@ function usage() {
     "  --solana-program <cluster=programId> Configure an OpenBet Solana program id (repeatable)",
     "  --private-key <0x...>               EVM keeper key (omit to run dry-run)",
     "  --solana-secret-key <key>           Solana fee-payer key (omit to run dry-run)",
-    "  --max-fee-gwei <gwei>               Normal EVM max fee ceiling (default: 50)",
+    "  --max-fee-gwei <gwei>               Normal EVM max fee ceiling (default: 50; env: KEEPER_MAX_FEE_GWEI)",
+    "  --max-priority-fee-gwei <gwei>      EVM EIP-1559 maxPriorityFeePerGas cap (env: KEEPER_MAX_PRIORITY_FEE_GWEI)",
     "  --urgent-max-fee-gwei <gwei>        Urgent EVM max fee ceiling (default: 150)",
     "  --urgent-window-seconds <seconds>   Deadline window for urgent fees (default: 1800)",
     "  --urgent-priority-multiplier <n>    Urgent priority fee multiplier (default: 2)",
     "  --default-micro-lamports <n>        Fallback Solana priority fee (default: 0)",
     "  --min-priority-micro-lamports <n>   Solana priority fee floor (default: 0)",
-    "  --max-priority-micro-lamports <n>   Solana priority fee cap (default: 1000000)",
+    "  --max-priority-micro-lamports <n>   Solana priority fee cap (default: 1000000; env: KEEPER_SOLANA_MAX_PRIORITY_MICRO_LAMPORTS / KEEPER_MAX_PRIORITY_MICRO_LAMPORTS)",
+    "  --solana-max-priority-micro-lamports <n> Alias for --max-priority-micro-lamports",
     "  --compute-unit-limit <n>            Optional Solana ComputeBudget limit instruction",
-    "  --metrics-port <port>               Serve keeper /health and /metrics on HTTP",
+    "  --metrics-port <port>               Serve keeper /health and /metrics on HTTP (env: KEEPER_METRICS_PORT)",
     "  --metrics-host <host>               Metrics bind host (default: 127.0.0.1)",
     "  --hermes-url <url>                  Optional Pyth Hermes v2 base URL",
     "  --now <unixSeconds>                 Override wall/chain clock for deterministic runs",
@@ -3181,6 +3461,18 @@ function usage() {
 
 export function parseKeeperCliArgs(argv) {
   const envInterval = Number(process.env.KEEPER_INTERVAL_MS ?? 15_000);
+  const readEnvNumber = (name) => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) ? numeric : undefined;
+  };
+  const envMaxFeeGwei = readEnvNumber("KEEPER_MAX_FEE_GWEI");
+  const envMaxPriorityFeeGwei = readEnvNumber("KEEPER_MAX_PRIORITY_FEE_GWEI");
+  const envMaxPriorityMicroLamports =
+    readEnvNumber("KEEPER_SOLANA_MAX_PRIORITY_MICRO_LAMPORTS") ??
+    readEnvNumber("KEEPER_MAX_PRIORITY_MICRO_LAMPORTS");
+  const envMetricsPort = readEnvNumber("KEEPER_METRICS_PORT");
   const options = {
     once: false,
     loop: false,
@@ -3193,6 +3485,12 @@ export function parseKeeperCliArgs(argv) {
     solanaRpc: {},
     solanaRpcFallbacks: {},
     solanaProgram: {},
+    ...(envMaxFeeGwei !== undefined ? { maxFeeGwei: envMaxFeeGwei } : {}),
+    ...(envMaxPriorityFeeGwei !== undefined ? { maxPriorityFeeGwei: envMaxPriorityFeeGwei } : {}),
+    ...(envMaxPriorityMicroLamports !== undefined
+      ? { maxPriorityMicroLamports: envMaxPriorityMicroLamports }
+      : {}),
+    ...(envMetricsPort !== undefined ? { metricsPort: envMetricsPort } : {}),
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -3222,12 +3520,14 @@ export function parseKeeperCliArgs(argv) {
       "--hermes-url": "hermesUrl",
       "--now": "nowSec",
       "--max-fee-gwei": "maxFeeGwei",
+      "--max-priority-fee-gwei": "maxPriorityFeeGwei",
       "--urgent-max-fee-gwei": "urgentMaxFeeGwei",
       "--urgent-window-seconds": "urgentWindowSeconds",
       "--urgent-priority-multiplier": "urgentPriorityMultiplier",
       "--default-micro-lamports": "defaultMicroLamports",
       "--min-priority-micro-lamports": "minPriorityMicroLamports",
       "--max-priority-micro-lamports": "maxPriorityMicroLamports",
+      "--solana-max-priority-micro-lamports": "maxPriorityMicroLamports",
       "--compute-unit-limit": "computeUnitLimit",
       "--metrics-port": "metricsPort",
       "--metrics-host": "metricsHost",
@@ -3242,6 +3542,7 @@ export function parseKeeperCliArgs(argv) {
           "intervalMs",
           "nowSec",
           "maxFeeGwei",
+          "maxPriorityFeeGwei",
           "urgentMaxFeeGwei",
           "urgentWindowSeconds",
           "urgentPriorityMultiplier",
@@ -3314,6 +3615,9 @@ async function main() {
     ...(cli.hermesUrl ? { hermesUrl: cli.hermesUrl } : {}),
     ...(cli.nowSec !== undefined ? { nowSec: cli.nowSec } : {}),
     ...(cli.maxFeeGwei !== undefined ? { maxFeeGwei: cli.maxFeeGwei } : {}),
+    ...(cli.maxPriorityFeeGwei !== undefined
+      ? { maxPriorityFeeGwei: cli.maxPriorityFeeGwei }
+      : {}),
     ...(cli.urgentMaxFeeGwei !== undefined ? { urgentMaxFeeGwei: cli.urgentMaxFeeGwei } : {}),
     ...(cli.urgentWindowSeconds !== undefined ? { urgentWindowSeconds: cli.urgentWindowSeconds } : {}),
     ...(cli.urgentPriorityMultiplier !== undefined
