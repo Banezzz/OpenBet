@@ -1,6 +1,6 @@
 {
   "name": "openbet-web",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,10 @@
     "test": "vitest run",
     "sync-abi": "node scripts/sync-abi.mjs",
     "sync-abi:check": "node scripts/sync-abi.mjs --check",
-    "sync-deployment": "node scripts/sync-deployment.mjs"
+    "sync-deployment": "node scripts/sync-deployment.mjs",
+    "companion": "node scripts/companion-server.mjs",
+    "keeper": "node scripts/keeper.mjs",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.66.0",
@@ -22,6 +25,7 @@
     "wagmi": "^2.14.11"
   },
   "devDependencies": {
+    "@playwright/test": "^1.64.1",
     "@tailwindcss/postcss": "^4.0.9",
     "@types/node": "^22.13.5",
     "@types/react": "^19.0.10",
