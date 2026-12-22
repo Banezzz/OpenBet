@@ -10,9 +10,10 @@ import {OpenBetCore} from "../src/OpenBetCore.sol";
 import {OpenBetPool} from "../src/OpenBetPool.sol";
 import {SocialMultisigResolver} from "../src/resolvers/SocialMultisigResolver.sol";
 import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
+import {OptimisticBondResolver} from "../src/resolvers/OptimisticBondResolver.sol";
 import {DeployOpenBet} from "../script/DeployOpenBet.s.sol";
 import {DeployLocalDev} from "../script/DeployLocalDev.s.sol";
-import {LocalDevAggregatorV3, LocalDevERC20} from "../script/LocalDevMocks.sol";
+import {LocalDevAggregatorV3, LocalDevERC20, LocalDevWETH9} from "../script/LocalDevMocks.sol";
 import {MockSequencerUptimeFeed} from "./mocks/MockSequencerUptimeFeed.sol";
 
 /// @notice Sequencer feed whose `latestRoundData()` always reverts.
@@ -38,6 +39,9 @@ contract DeployOpenBetTest is Test {
     uint256 internal constant OP_SEPOLIA_CHAIN_ID = 11_155_420;
     uint256 internal constant LOCAL_ANVIL_CHAIN_ID = 31_337;
     uint256 internal constant UNKNOWN_SCROLL_CHAIN_ID = 534_352;
+
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
 
     address internal constant BASE_MAINNET_FEED = 0xBCF85224fc0756B9Fa45aA7892530B47e10b6433;
     address internal constant ARBITRUM_ONE_FEED = 0xFdB631F5EE196F0ed6FAa767959853A9F217697D;
@@ -246,6 +250,8 @@ contract DeployOpenBetTest is Test {
         assertEq(weth.decimals(), 18);
         assertEq(weth.balanceOf(address(this)), 100e18);
 
+        _assertLocalDevWeth9(localDev.mockWeth9());
+
         assertEq(feed.decimals(), 8);
         assertEq(feed.description(), "ETH / USD");
 
@@ -284,19 +290,65 @@ contract DeployOpenBetTest is Test {
         assertTrue(res.pool != address(0));
         assertTrue(res.socialMultisigResolver != address(0));
         assertTrue(res.chainlinkPriceResolver != address(0));
+        assertTrue(res.optimisticBondResolver != address(0));
 
         assertGt(res.core.code.length, 0);
         assertGt(res.pool.code.length, 0);
         assertGt(res.socialMultisigResolver.code.length, 0);
         assertGt(res.chainlinkPriceResolver.code.length, 0);
+        assertGt(res.optimisticBondResolver.code.length, 0);
 
         assertEq(OpenBetCore(res.core).nextBetId(), 1);
         assertEq(OpenBetPool(res.pool).nextPoolId(), 1);
         assertTrue(SocialMultisigResolver(res.socialMultisigResolver).DOMAIN_SEPARATOR() != bytes32(0));
 
+        OptimisticBondResolver optimisticResolver = OptimisticBondResolver(res.optimisticBondResolver);
+        bytes32 expectedOptimisticDomain = keccak256(
+            abi.encode(
+                EIP712_DOMAIN_TYPEHASH,
+                keccak256(bytes("OpenBetOptimisticBondResolver")),
+                keccak256(bytes("1")),
+                block.chainid,
+                res.optimisticBondResolver
+            )
+        );
+        assertEq(optimisticResolver.DOMAIN_SEPARATOR(), expectedOptimisticDomain);
+        assertEq(optimisticResolver.MIN_CHALLENGE_WINDOW(), 1 hours);
+        assertEq(optimisticResolver.MIN_SETTLEMENT_BUFFER(), 1 hours);
+
         assertEq(
             address(ChainlinkPriceResolver(res.chainlinkPriceResolver).SEQUENCER_UPTIME_FEED()), expectedSequencerFeed
         );
+    }
+
+    function _assertLocalDevWeth9(address weth9Addr) internal {
+        assertTrue(weth9Addr != address(0));
+        assertGt(weth9Addr.code.length, 0);
+
+        LocalDevWETH9 weth9 = LocalDevWETH9(payable(weth9Addr));
+        assertEq(weth9.name(), "Wrapped Ether");
+        assertEq(weth9.symbol(), "WETH");
+        assertEq(weth9.decimals(), 18);
+
+        address wethUser = makeAddr("wethUser");
+        vm.deal(wethUser, 10 ether);
+
+        vm.prank(wethUser);
+        weth9.deposit{value: 1 ether}();
+        assertEq(weth9.balanceOf(wethUser), 1 ether);
+        assertEq(address(weth9).balance, 1 ether);
+
+        vm.prank(wethUser);
+        weth9.withdraw(0.4 ether);
+        assertEq(weth9.balanceOf(wethUser), 0.6 ether);
+        assertEq(address(weth9).balance, 0.6 ether);
+        assertEq(wethUser.balance, 9.4 ether);
+
+        vm.prank(wethUser);
+        (bool ok,) = address(weth9).call{value: 0.1 ether}("");
+        assertTrue(ok);
+        assertEq(weth9.balanceOf(wethUser), 0.7 ether);
+        assertEq(address(weth9).balance, 0.7 ether);
     }
 
     function _exerciseDeployedMarkets(

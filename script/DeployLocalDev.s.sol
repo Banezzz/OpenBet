@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {console2} from "forge-std/console2.sol";
 
 import {DeployOpenBet} from "./DeployOpenBet.s.sol";
-import {LocalDevAggregatorV3, LocalDevERC20} from "./LocalDevMocks.sol";
+import {LocalDevAggregatorV3, LocalDevERC20, LocalDevWETH9} from "./LocalDevMocks.sol";
 
 /// @title DeployLocalDev
 /// @notice One-command local Anvil deployment: OpenBet contracts without a sequencer feed,
@@ -17,6 +17,7 @@ contract DeployLocalDev is DeployOpenBet {
     address public mockUsdc;
     address public mockWeth;
     address public ethUsdFeed;
+    address public mockWeth9;
 
     function run() external override returns (DeploymentResult memory res) {
         address recipient = msg.sender;
@@ -31,16 +32,19 @@ contract DeployLocalDev is DeployOpenBet {
         weth.mint(recipient, MOCK_WETH_SUPPLY);
 
         LocalDevAggregatorV3 feed = new LocalDevAggregatorV3("ETH / USD", 8, INITIAL_ETH_USD_ANSWER);
+        LocalDevWETH9 weth9 = new LocalDevWETH9();
         vm.stopBroadcast();
 
         mockUsdc = address(usdc);
         mockWeth = address(weth);
         ethUsdFeed = address(feed);
+        mockWeth9 = address(weth9);
 
         _logDeployment(res);
         console2.log("Local dev mocks complete");
         console2.log("  mUSDC:", mockUsdc);
         console2.log("  mWETH:", mockWeth);
         console2.log("  ETH/USD feed:", ethUsdFeed);
+        console2.log("  WETH9:", mockWeth9);
     }
 }

@@ -8,10 +8,11 @@ import {OpenBetCore} from "../src/OpenBetCore.sol";
 import {OpenBetPool} from "../src/OpenBetPool.sol";
 import {SocialMultisigResolver} from "../src/resolvers/SocialMultisigResolver.sol";
 import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
+import {OptimisticBondResolver} from "../src/resolvers/OptimisticBondResolver.sol";
 import {AggregatorV3Interface} from "../src/interfaces/AggregatorV3Interface.sol";
 
 /// @title DeployOpenBet
-/// @notice Deploys the four stateless OpenBet contracts and resolves the L2 sequencer uptime feed.
+/// @notice Deploys the five stateless OpenBet contracts and resolves the L2 sequencer uptime feed.
 /// @dev Never writes files (no filesystem-write cheatcodes) so simulations and tests cannot mutate
 ///      committed deployment artifacts. Broadcast output is turned into manifests by
 ///      `web/scripts/sync-deployment.mjs`.
@@ -22,6 +23,7 @@ contract DeployOpenBet is Script {
         address pool;
         address socialMultisigResolver;
         address chainlinkPriceResolver;
+        address optimisticBondResolver;
         address sequencerUptimeFeed;
     }
 
@@ -84,6 +86,7 @@ contract DeployOpenBet is Script {
         OpenBetPool pool = new OpenBetPool();
         SocialMultisigResolver socialMultisigResolver = new SocialMultisigResolver();
         ChainlinkPriceResolver chainlinkPriceResolver = new ChainlinkPriceResolver(sequencerFeed);
+        OptimisticBondResolver optimisticBondResolver = new OptimisticBondResolver();
 
         res = DeploymentResult({
             chainId: block.chainid,
@@ -91,6 +94,7 @@ contract DeployOpenBet is Script {
             pool: address(pool),
             socialMultisigResolver: address(socialMultisigResolver),
             chainlinkPriceResolver: address(chainlinkPriceResolver),
+            optimisticBondResolver: address(optimisticBondResolver),
             sequencerUptimeFeed: sequencerFeed
         });
     }
@@ -138,6 +142,7 @@ contract DeployOpenBet is Script {
         console2.log("  OpenBetPool:", res.pool);
         console2.log("  SocialMultisigResolver:", res.socialMultisigResolver);
         console2.log("  ChainlinkPriceResolver:", res.chainlinkPriceResolver);
+        console2.log("  OptimisticBondResolver:", res.optimisticBondResolver);
         console2.log("  SequencerUptimeFeed:", res.sequencerUptimeFeed);
     }
 }
