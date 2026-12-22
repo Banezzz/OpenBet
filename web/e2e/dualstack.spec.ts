@@ -1096,21 +1096,25 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       anvilRpcUrl: h.anvilRpcUrl,
     });
 
-    const connectSolanaBrowserWallet = async (page: Page) => {
+    const connectSolanaBrowserWallet = async (page: Page, expectedPubkey: string) => {
       const banner = page.getByRole("banner");
-      const btn = banner.getByRole("button", { name: "Connect Solana wallet" });
-      if (await btn.isVisible()) {
-        await btn.click();
+      const shortPubkey = `${expectedPubkey.slice(0, 4)}…${expectedPubkey.slice(-4)}`;
+      await expect(banner).toContainText("Localnet");
+      await expect(banner).not.toContainText("Loading...");
+      const connectBtn = banner.getByRole("button", { name: "Connect Solana wallet" });
+      await expect(connectBtn.or(banner.getByText(shortPubkey))).toBeVisible();
+      if ((await connectBtn.count()) > 0) {
+        await connectBtn.click();
         await banner.getByRole("button", { name: /Browser Wallet/i }).click();
       }
+      await expect(banner).toContainText(shortPubkey);
     };
 
     try {
       // 1. Maker opens Solana 1v1 Core desk, connects wallet, selects Native SOL (wSOL) + OptimisticBond.
       await solMaker.page.goto(`${h.webBaseUrl}/?family=solana&view=core`);
-      await connectSolanaBrowserWallet(solMaker.page);
-      await expect(solMaker.page.getByRole("banner")).toContainText("Localnet");
-      await expect(solMaker.page.getByRole("banner")).not.toContainText("Loading...");
+      await connectSolanaBrowserWallet(solMaker.page, SOL_MAKER.pubkey);
+      await expect(solMaker.page.getByText(`Connected as ${SOL_MAKER.pubkey}`)).toBeVisible();
 
       // Verify unlisted SPL mint is blocked by the {SOL/wSOL, USDC, USDT} allowlist.
       await fieldControl(solMaker.page, "Classic SPL Mint").fill(SOL_ARBITER.pubkey);
@@ -1214,7 +1218,7 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
 
       // 2. Fresh Taker browser context opens bare Solana URL (no ?payload= or ?cid=), recovers terms, and accepts with native SOL.
       await solTaker.page.goto(bareSolanaUrl);
-      await connectSolanaBrowserWallet(solTaker.page);
+      await connectSolanaBrowserWallet(solTaker.page, SOL_TAKER.pubkey);
       await expect(
         solTaker.page.getByText(
           "Terms recovered from the Companion service and re-verified locally.",
@@ -1222,12 +1226,11 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       ).toBeVisible();
       await expect(solTaker.page.getByText(solTermsTitle)).toBeVisible();
 
-      const takerNativeCheck = solTaker.page.getByRole("checkbox", {
-        name: "Use native SOL (auto-wrap to wSOL)",
-      });
-      if (!(await takerNativeCheck.isChecked())) {
-        await takerNativeCheck.check();
-      }
+      await solTaker.page
+        .getByRole("checkbox", {
+          name: "Use native SOL (auto-wrap to wSOL)",
+        })
+        .check();
       await solTaker.page.getByRole("button", { name: "Accept bet", exact: true }).click();
       await expect(
         solTaker.page.getByText("Locked", { exact: true }).first(),
@@ -1235,34 +1238,32 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
 
       // 3. Maker proposes Outcome 1 (Tag 20: ProposeOptimisticOutcome) funded from native SOL.
       await solMaker.page.goto(bareSolanaUrl);
-      await connectSolanaBrowserWallet(solMaker.page);
+      await connectSolanaBrowserWallet(solMaker.page, SOL_MAKER.pubkey);
       await expect(solMaker.page.getByText("Optimistic Bond Resolver").first()).toBeVisible();
       await fieldControl(solMaker.page, "Proposed outcome").selectOption("1");
-      const proposeNative = solMaker.page.getByRole("checkbox", {
-        name: "Use native SOL (auto-wrap to wSOL)",
-      });
-      if (!(await proposeNative.isChecked())) {
-        await proposeNative.check();
-      }
+      await solMaker.page
+        .getByRole("checkbox", {
+          name: "Use native SOL (auto-wrap to wSOL)",
+        })
+        .check();
       await solMaker.page.getByRole("button", { name: "Propose outcome", exact: true }).click();
       await expect(solMaker.page.getByText("Proposed", { exact: true })).toBeVisible();
 
       // 4. Taker challenges the proposal (Tag 21: ChallengeOptimisticOutcome) funded from native SOL.
       await solTaker.page.reload();
-      await connectSolanaBrowserWallet(solTaker.page);
+      await connectSolanaBrowserWallet(solTaker.page, SOL_TAKER.pubkey);
       await expect(solTaker.page.getByText("Proposed", { exact: true })).toBeVisible();
-      const challengeNative = solTaker.page.getByRole("checkbox", {
-        name: "Use native SOL (auto-wrap to wSOL)",
-      });
-      if (!(await challengeNative.isChecked())) {
-        await challengeNative.check();
-      }
+      await solTaker.page
+        .getByRole("checkbox", {
+          name: "Use native SOL (auto-wrap to wSOL)",
+        })
+        .check();
       await solTaker.page.getByRole("button", { name: "Challenge proposal", exact: true }).click();
       await expect(solTaker.page.getByText("Challenged", { exact: true })).toBeVisible();
 
       // 5. Arbiter signs Ed25519 ArbitrateVote ticket and publishes it to Companion Ticket Relay.
       await solArbiter.page.goto(bareSolanaUrl);
-      await connectSolanaBrowserWallet(solArbiter.page);
+      await connectSolanaBrowserWallet(solArbiter.page, SOL_ARBITER.pubkey);
       await expect(solArbiter.page.getByText("Challenged", { exact: true })).toBeVisible();
       await fieldControl(solArbiter.page, "Ruling outcome").selectOption("1");
       await solArbiter.page
@@ -1275,7 +1276,7 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
 
       // 6. Maker fetches arbitration ticket from Companion Relay, records votes + arbitrates (Tags 22 & 23), and resolves market.
       await solMaker.page.reload();
-      await connectSolanaBrowserWallet(solMaker.page);
+      await connectSolanaBrowserWallet(solMaker.page, SOL_MAKER.pubkey);
       await expect(solMaker.page.getByText("Challenged", { exact: true })).toBeVisible();
       await fieldControl(solMaker.page, "Ruling outcome").selectOption("1");
       await solMaker.page
@@ -1342,7 +1343,7 @@ test.describe("OpenBet v1.1 Dual-Stack Real-Browser E2E", () => {
       // 8. Sync Companion Solana SQLite snapshot and verify SolanaPortfolioDashboard renders Indexer badge.
       await h.companion.syncSolanaOnce("localnet", h.solanaProgramId);
       await solTaker.page.goto(`${h.webBaseUrl}/?family=solana&view=portfolio`);
-      await connectSolanaBrowserWallet(solTaker.page);
+      await connectSolanaBrowserWallet(solTaker.page, SOL_TAKER.pubkey);
       await expect(solTaker.page.getByRole("heading", { name: "Portfolio" })).toBeVisible();
       await expect(solTaker.page.getByText("Indexer", { exact: true })).toBeVisible();
     } finally {
