@@ -396,6 +396,9 @@ contract OpenBetNativeRouter is IOpenBetNativeRouter, ReentrancyGuard {
     }
 
     function _unwrapAndForwardEth(uint256 wethBefore, address payable recipient) private {
+        if (recipient == address(0)) revert ZeroAddress();
+        if (recipient == WETH || recipient == address(this)) revert UnsupportedTokenTransfer();
+
         IERC20 weth = IERC20(WETH);
         uint256 wethAfter = weth.balanceOf(address(this));
         if (wethAfter <= wethBefore) revert UnsupportedTokenTransfer();
@@ -409,7 +412,9 @@ contract OpenBetNativeRouter is IOpenBetNativeRouter, ReentrancyGuard {
 
         (bool ok,) = recipient.call{value: payout}("");
         if (!ok) revert EthTransferFailed();
-        if (address(this).balance != ethBefore) revert UnsupportedTokenTransfer();
+        if (address(this).balance != ethBefore || weth.balanceOf(address(this)) != wethBefore) {
+            revert UnsupportedTokenTransfer();
+        }
     }
 
     function _pullExact(IERC20 erc20, address from, uint256 amount) private {

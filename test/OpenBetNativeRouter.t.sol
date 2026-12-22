@@ -1037,6 +1037,65 @@ contract OpenBetNativeRouterTest is Test {
 
         _assertRouterClean(7, 9, 0.25 ether);
     }
+
+    function test_NativeEthUnwrapRejectsSelfRewrapRecipientsWithoutConsumingClaim() public {
+        IOpenBetCore.CreateBetParams memory betParams = _betParams();
+        betParams.token = address(weth);
+        betParams.makerStake = 1.5 ether;
+        betParams.takerStake = 1.5 ether;
+        vm.prank(maker);
+        uint256 betId = router.createBetWithEth{value: 1.5 ether}(betParams);
+        vm.prank(taker);
+        router.acceptBetWithEth{value: 1.5 ether}(betId);
+        mockResolver.setOutcome(1);
+        core.resolve(betId, "");
+
+        // WETH and router recipients would trap the payout as WETH inside the adminless router.
+        vm.prank(maker);
+        vm.expectRevert(IOpenBetNativeRouter.UnsupportedTokenTransfer.selector);
+        router.claimBetWithEth(betId, payable(address(weth)));
+        assertFalse(core.claimed(betId, maker));
+
+        vm.prank(maker);
+        vm.expectRevert(IOpenBetNativeRouter.UnsupportedTokenTransfer.selector);
+        router.claimBetWithEth(betId, payable(address(router)));
+        assertFalse(core.claimed(betId, maker));
+
+        vm.prank(maker);
+        vm.expectRevert(IOpenBetNativeRouter.ZeroAddress.selector);
+        router.claimBetWithEth(betId, payable(address(0)));
+        assertFalse(core.claimed(betId, maker));
+
+        // A recipient whose receive() re-wraps ETH and sends WETH back to the router is also rejected.
+        RewrapToRouterRecipient rewrapRecipient = new RewrapToRouterRecipient(weth, address(router));
+        vm.prank(maker);
+        vm.expectRevert(IOpenBetNativeRouter.UnsupportedTokenTransfer.selector);
+        router.claimBetWithEth(betId, payable(address(rewrapRecipient)));
+        assertFalse(core.claimed(betId, maker));
+
+        // The original claim remains valid and transfers the exact payout as native ETH.
+        uint256 makerBalanceBefore = maker.balance;
+        vm.prank(maker);
+        router.claimBetWithEth(betId, payable(maker));
+        assertTrue(core.claimed(betId, maker));
+        assertEq(maker.balance, makerBalanceBefore + 3 ether);
+        _assertRouterClean(7, 9, 0.25 ether);
+    }
+}
+
+contract RewrapToRouterRecipient {
+    LocalDevWETH9 internal immutable weth;
+    address internal immutable router;
+
+    constructor(LocalDevWETH9 weth_, address router_) {
+        weth = weth_;
+        router = router_;
+    }
+
+    receive() external payable {
+        weth.deposit{value: msg.value}();
+        weth.transfer(router, msg.value);
+    }
 }
 
 contract RevertingEthRecipient {
