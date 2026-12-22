@@ -1216,10 +1216,13 @@ pub struct Env {
 }
 
 impl Env {
-    /// Create a fresh environment with one Classic SPL Token mint (`decimals = 6`).
+    /// Create a fresh environment with one allowlisted Classic SPL USDC mint (`decimals = 6`).
     pub fn new() -> Self {
         let mut svm = TestSvm::new();
-        let mint = Pubkey::new_from_array([0xAA; 32]);
+        #[cfg(not(feature = "devnet-mints"))]
+        let mint = openbet_solana::token_utils::USDC_MAINNET_MINT;
+        #[cfg(feature = "devnet-mints")]
+        let mint = openbet_solana::token_utils::USDC_DEVNET_MINT;
         svm.add_mint(mint, 6, Pubkey::new_from_array([0xAB; 32]));
         Self {
             svm,

@@ -952,6 +952,18 @@ describe("sync-solana-deployment", () => {
       `#!/bin/sh
 case "$1 $2" in
   "program deploy")
+    case " $* " in
+      *" --program-keypair "*)
+        echo "error: Found argument '--program-keypair' which wasn't expected" >&2
+        exit 1
+        ;;
+      *" --program-id "*)
+        ;;
+      *)
+        echo "error: expected --program-id <PROGRAM_KEYPAIR>" >&2
+        exit 1
+        ;;
+    esac
     : > '${deployMarkerPath}'
     printf '%s\\n' '${JSON.stringify({ programId, signature: DEPLOYMENT_SIGNATURE })}'
     ;;

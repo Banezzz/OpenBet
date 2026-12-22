@@ -1140,3 +1140,79 @@ fn pyth_test_oracle_owner_rejected_without_feature() {
     let test_oracle_owner = solana_program::pubkey!("PythTest11111111111111111111111111111111111");
     assert_create_bet_rejects_oracle_owner(test_oracle_owner, 92);
 }
+
+#[test]
+fn coin_margined_wsol_bet_payout_unchanged_when_sol_price_drops_2000_to_1000() {
+    use openbet_solana::token_utils::WSOL_MINT;
+
+    let mut env = Env::new();
+    env.svm.unix_timestamp = NOW;
+    env.svm
+        .add_mint(WSOL_MINT, 9, Pubkey::new_from_array([0xAB; 32]));
+
+    let maker = TestKey::new(61);
+    let taker = TestKey::new(62);
+    let one_sol = 1_000_000_000u64;
+    let maker_wsol = env.fresh_key();
+    let taker_wsol = env.fresh_key();
+    let payout_wsol = env.fresh_key();
+    env.svm
+        .add_token_account(maker_wsol, WSOL_MINT, maker.pubkey(), one_sol);
+    env.svm
+        .add_token_account(taker_wsol, WSOL_MINT, taker.pubkey(), one_sol);
+    env.svm
+        .add_token_account(payout_wsol, WSOL_MINT, maker.pubkey(), 0);
+
+    // Initial oracle price $2,000 (2000 * 10^8) -> target <= $1,500 at expiry.
+    let target_1500 = 150_000_000_000i64;
+    let price_2000 = 200_000_000_000i64;
+    let price_1000 = 100_000_000_000i64;
+    let cfg = pyth_config(
+        FEED_ID,
+        target_1500,
+        EXPO,
+        500_000_000,
+        PriceMode::ExpiryLte,
+        MAX_STALENESS,
+        0,
+    );
+    let mut params = base_bet_params(taker.pubkey(), cfg);
+    params.maker_stake = one_sol;
+    params.taker_stake = one_sol;
+    let pdas = bet_pdas(&maker.pubkey(), params.bet_seed);
+
+    let preflight_oracle = add_oracle(&mut env, 93, price_2000, NOW - 5, NOW - 15);
+    env.svm
+        .execute(
+            &create_bet_ix(
+                WSOL_MINT,
+                maker.pubkey(),
+                &pdas,
+                maker_wsol,
+                &params,
+                Some(readonly(preflight_oracle)),
+            ),
+            &[&maker],
+        )
+        .expect("create 1 SOL coin-margined bet");
+    env.svm
+        .execute(
+            &accept_bet_ix(taker.pubkey(), &pdas, WSOL_MINT, taker_wsol),
+            &[&taker],
+        )
+        .expect("accept 1 SOL coin-margined bet");
+
+    // Price drops from $2,000 to $1,000 crossing expiry -> Maker wins exact 2 SOL (2_000_000_000 lamports).
+    env.svm.unix_timestamp = EXPIRY + 5;
+    let crossing_oracle = add_oracle(&mut env, 94, price_1000, EXPIRY + 1, EXPIRY - 5);
+    env.svm
+        .execute(&resolve_bet_ix(pdas.bet, crossing_oracle, 0), &[&maker])
+        .expect("resolve bet after price drop");
+    env.svm
+        .execute(
+            &claim_bet_ix(maker.pubkey(), &pdas, WSOL_MINT, payout_wsol),
+            &[&maker],
+        )
+        .expect("claim exact 2 SOL pot");
+    assert_eq!(env.svm.token_amount(&payout_wsol), 2 * one_sol);
+}

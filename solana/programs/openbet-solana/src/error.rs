@@ -148,6 +148,9 @@ pub enum OpenBetSolanaError {
     /// Owed optimistic bond entitlements have not all been claimed.
     #[error("optimistic bonds unclaimed")]
     OptimisticBondsUnclaimed = 45,
+    /// SPL mint is not in the `{SOL/wSOL, USDC, USDT}` collateral allowlist.
+    #[error("unsupported collateral mint")]
+    UnsupportedMint = 46,
 }
 
 impl From<OpenBetSolanaError> for ProgramError {

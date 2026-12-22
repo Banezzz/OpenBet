@@ -695,12 +695,14 @@ else
   # 1. Build the SBF artifact without the `test-oracle` feature.
   # -------------------------------------------------------------------------
   if [ "${SKIP_BUILD:-false}" != "true" ]; then
-    echo "deploy-solana: building openbet-solana (cargo build-sbf --no-default-features)"
+    BUILD_ARGS=(build-sbf --manifest-path solana/programs/openbet-solana/Cargo.toml --no-default-features)
+    if [ "$CLUSTER" = "devnet" ]; then
+      BUILD_ARGS+=(--features devnet-mints)
+    fi
+    echo "deploy-solana: building openbet-solana (cargo ${BUILD_ARGS[*]})"
     (
       cd "$REPO_ROOT"
-      "$CARGO_BIN" build-sbf \
-        --manifest-path solana/programs/openbet-solana/Cargo.toml \
-        --no-default-features
+      "$CARGO_BIN" "${BUILD_ARGS[@]}"
     )
   fi
 
@@ -718,9 +720,12 @@ else
   # -------------------------------------------------------------------------
   # 2. Deploy the program.
   # -------------------------------------------------------------------------
-  DEPLOY_ARGS=(program deploy "$SO_PATH" --program-keypair "$PROGRAM_KEYPAIR" --url "$RPC_URL" --output json)
+  DEPLOY_ARGS=(program deploy "$SO_PATH" --program-id "$PROGRAM_KEYPAIR" --url "$RPC_URL" --output json)
   if [ "$FINALIZE" -eq 1 ]; then
     DEPLOY_ARGS+=(--final)
+  fi
+  if [ "${DEPLOY_USE_RPC:-false}" = "true" ]; then
+    DEPLOY_ARGS+=(--use-rpc)
   fi
 
   # Preflight the RPC genesis hash BEFORE broadcasting the deploy transaction:
