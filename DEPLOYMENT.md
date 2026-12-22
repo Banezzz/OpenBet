@@ -6,14 +6,14 @@ This guide covers the full deployment handoff for OpenBet v1/v1.1: deploying the
 
 OpenBet has no admin, no proxy, and no privileged deployment script writes. All deploy scripts are deterministic broadcast scripts:
 
-- `script/DeployOpenBet.s.sol` resolves the chain's L2 sequencer uptime feed and deploys:
-  - `OpenBetCore`
-  - `OpenBetPool`
+- `script/DeployOpenBet.s.sol` resolves the chain's L2 sequencer uptime feed and canonical `{ WETH9, USDC, USDT }` collateral addresses (overridable via `OPENBET_WETH_TOKEN`, `OPENBET_USDC_TOKEN`, `OPENBET_USDT_TOKEN`) and deploys:
+  - `OpenBetCore(weth, usdc, usdt)`
+  - `OpenBetPool(weth, usdc, usdt)`
   - `SocialMultisigResolver`
   - `ChainlinkPriceResolver` (constructed with the resolved sequencer uptime feed)
   - `OptimisticBondResolver` (optional v1.1 contract recorded as `contracts.optimisticBondResolver`; legacy v1.0 broadcasts without it remain valid)
 - `script/LocalDevMocks.sol` contains `LocalDevERC20`, `LocalDevWETH9`, and `LocalDevAggregatorV3`.
-- `script/DeployLocalDev.s.sol` deploys the OpenBet contracts (with `sequencerFeed = address(0)`) plus `mUSDC`, `mWETH`, `LocalDevWETH9` (`samples.weth9`), and a local `ETH / USD` price feed for one-command Anvil testing.
+- `script/DeployLocalDev.s.sol` deploys `LocalDevWETH9` (`samples.weth9`), `mUSDC` (`samples.usdc`), `mUSDT` (`samples.usdt`), an unlisted `mWETH` sample (`samples.weth`), a local `ETH / USD` price feed, and the OpenBet contracts wired to `{ WETH9, mUSDC, mUSDT }` for one-command Anvil testing.
 - The Solidity scripts **never** call `vm.writeFile` or `vm.writeJson`. Foundry has no `fs_permissions`; simulations and tests cannot mutate committed manifests.
 
 Address handoff flow:

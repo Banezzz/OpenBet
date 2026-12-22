@@ -1,15 +1,21 @@
-# OpenBet v1
+# OpenBet v1.1
 
-OpenBet v1 is an adminless, non-upgradeable, zero-external-protocol-dependency prediction and peer-to-peer wagering settlement protocol. It ships as a **Dual-Stack** system with one shared protocol model on two execution environments:
+OpenBet is an adminless, non-upgradeable, zero-external-protocol-dependency prediction and peer-to-peer wagering settlement protocol. It ships as a **Dual-Stack** system with one shared protocol model on two execution environments, backed by an exhaustive TLA+/CTL formal statechart model, an open-source Node 22 SQLite Companion & Keeper stack, and a real-browser Playwright E2E harness:
 
 - **EVM (`src/`, Foundry)**: Solidity contracts with a **dual-core escrow + shared pluggable resolvers** architecture.
   - **`OpenBetCore`**: 1v1 fixed-odds escrow supporting asymmetric stakes, designated-taker or open-link bets, off-chain mutual resolution, timeout void, and pull-payment claims.
   - **`OpenBetPool`**: multi-party pari-mutuel pool supporting 2 to 32 mutually exclusive outcomes, optional per-user stake caps, optional EIP-712 invite-gated entry, single-sided void, automatic empty-winner void downgrade, timeout void, and pull-payment claims.
-  - **Shared resolvers (`IResolver`)**: stateless verification contracts. v1 ships `SocialMultisigResolver` (M-of-N off-chain multisig) and `ChainlinkPriceResolver` (European expiry anchoring and American touch claims).
-- **Native Solana (`solana/`, `openbet-solana`)**: a Rust program preserving the same adminless 1v1 Core and multi-outcome Pool state machines on Solana. It enforces a **Classic SPL** Token boundary (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`), supports **Ed25519 M-of-N** resolution with inline witnesses and frozen `WitnessSet`/`VoteTally` accounts, and resolves price markets against Pyth `PriceUpdateV2` accounts. The full on-chain specification lives in [`solana/SPEC.md`](./solana/SPEC.md).
-- **Minimalist Monochrome Web App (`web/`)**: a 5-language static-export Next.js application with an `[ EVM | SOLANA ]` chain-family switcher, EIP-712 and Ed25519 off-chain studios, and a Solana market explorer.
+  - **Shared resolvers (`IResolver`)**: `SocialMultisigResolver` (M-of-N off-chain multisig), `ChainlinkPriceResolver` (European expiry anchoring and American touch claims), and v1.1 **`OptimisticBondResolver`** (bonded optimistic proposals, challenges, M-of-N EIP-712 arbitration with optional `refundBothBonds`, and deadlock-free pull-bond refunds).
+- **Native Solana (`solana/`, `openbet-solana`)**: a Rust program preserving the same adminless 1v1 Core and multi-outcome Pool state machines on Solana. Enforces a **Classic SPL** Token boundary (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`), supports **Ed25519 M-of-N** resolution, resolves price markets against Pyth `PriceUpdateV2` accounts, and adds v1.1 **`ResolverSpec::OptimisticBond`** (`Tags 20..=26`, ruling-and-refund-bound `OptimisticTallyAccount`, and dust-sweeping PDA rent closure). Full specification: [`solana/SPEC.md`](./solana/SPEC.md).
+- **Formal Verification & Audit (`formal/`, `SECURITY_AUDIT.md`)**: TLA+ specification (`formal/OptimisticEscrow.tla`) and zero-dependency exhaustive BFS + CTL model checker (`formal/verify-statechart.mjs`) proving `62,474` reachable states and `135,860` transitions deadlock-free (`AG EF TerminalQuiescent`).
+- **Minimalist Monochrome Web App, Companion & Keeper (`web/`)**: a 5-language static-export Next.js application with `[ EVM | SOLANA ]` switching, content-addressed IPFS CIDv1 + Companion terms persistence, an 8-kind cryptographically verified off-chain ticket relay, `WETH9` / `EIP-5792` / `EIP-7677` & native `wSOL` auto-wrapping, Pyth Hermes v2 feed discovery, Pari-Mutuel slippage simulation, a hybrid Companion SQLite / Direct-RPC Portfolio dashboard, and a permissionless Dual-Stack Keeper (`web/scripts/keeper.mjs`).
 
 Both EVM cores can share the same resolver instances; every resolver is stateless and all resolution parameters are supplied per market via `resolverData` and per claim via `proof`.
+
+- **Collateral Allowlist & Coin-Margined Denomination**:
+  - **EVM**: `OpenBetCore` and `OpenBetPool` enforce an immutable `{ WETH, USDC, USDT }` collateral allowlist (`UnsupportedToken()` on any unlisted ERC-20), supporting **ETH** (via 1:1 `WETH9` auto-wrap/unwrap), **USDC**, and **USDT**.
+  - **Solana**: `openbet-solana` enforces an immutable Classic SPL `{ wSOL, USDC, USDT }` mint allowlist (`UnsupportedMint = 46` on any unlisted SPL mint), supporting **SOL** (via 1:1 `wSOL` auto-wrap/unwrap), **USDC**, and **USDT**.
+  - **Coin-Margined (`币本位`) Accounting**: Every market locks and settles strictly in native token quantities (`wei` / `lamports` / raw token units) with zero USD revaluation at expiry — e.g. a `1 ETH` vs `1 ETH` (or `1 SOL` vs `1 SOL`) wager always pays `2 ETH` (`2 SOL`) regardless of ETH/USD or SOL/USD price changes.
 
 ## Repository Layout
 
@@ -26,7 +32,14 @@ src/
 ├── OpenBetPool.sol
 └── resolvers/
     ├── ChainlinkPriceResolver.sol
+    ├── OptimisticBondResolver.sol
     └── SocialMultisigResolver.sol
+formal/
+├── OptimisticEscrow.tla
+├── OptimisticEscrow.cfg
+├── statechart.mmd
+└── verify-statechart.mjs
+SECURITY_AUDIT.md
 test/mocks/
 ├── MockAggregatorV3.sol
 ├── MockERC1271Wallet.sol
@@ -122,6 +135,17 @@ Stateless Chainlink resolver with a minimal local `AggregatorV3Interface`. The c
   - `isTouchClaim == true`: may be submitted after `observationStart` (early settlement allowed); round must be valid and `updatedAt` in `[ctx.observationStart, ctx.expiry]` (`RoundOutsideWindow`); if the touch condition is met returns `1`, else `TouchConditionNotMet`. `TOUCH_GTE` touches when `answer >= targetPrice`; `TOUCH_LTE` touches when `answer <= targetPrice`.
   - `isTouchClaim == false` (no-touch claim): requires `block.timestamp >= ctx.expiry` (`ExpiryNotReached`) and `block.timestamp >= uint256(ctx.expiry) + uint256(touchChallengeWindow)` (`TouchChallengeWindowActive`), then returns `2`. The challenge window prevents a "no" side from front-running a real touch proof at expiry.
 
+### `OptimisticBondResolver` (v1.1)
+
+Bonded optimistic outcome proposal, challenge, and M-of-N EIP-712 arbitration resolver sharing the market's own ERC-20 stake token (`bondToken == market.token`) with exact balance-delta deposit checks and strict pull-only bond withdrawals:
+
+- `validateConfig`: enforces `bondAmount` in `1..type(uint128).max`, `challengeWindow >= 1 hours`, `settlementBuffer >= 1 hours`, `expiry + challengeWindow + settlementBuffer <= resolveDeadline`, 1 to 32 unique non-zero arbiters, and `arbiterThreshold` in `1..arbiters.length`.
+- `proposeOutcome(core, marketKind, marketId, outcome)`: verifies live core/pool status (`LOCKED` on Core; `OPEN`, post-`bettingCloseTime`, and `activeOutcomesCount >= 2` on Pool), observation/early-proposal gates, and `block.timestamp + challengeWindow + settlementBuffer <= resolveDeadline`; pulls `bondAmount` and sets `challengeDeadline = block.timestamp + challengeWindow`.
+- `challengeOutcome(core, marketId)`: non-proposer posts matching `bondAmount` at or before `challengeDeadline`, moving the proposal to `CHALLENGED`.
+- `arbitrateDispute(core, marketId, rulingOutcome, refundBothBonds, signers, signatures)`: verifies M-of-N EIP-712 `ArbitrateDispute(address core,uint256 marketId,uint8 rulingOutcome,bool refundBothBonds)` signatures (EOA or ERC-1271) with bitmap deduplication and signer-only staked-arbiter checks when `forbidStakedArbiter` is enabled.
+- `verifyResolution`: returns `proposedOutcome` once `PROPOSED` passes `challengeDeadline`, returns `finalOutcome` when `ARBITRATED`, and reverts while unproposed or `CHALLENGED`.
+- `claimBond(core, marketId, recipient)`: pull-only bond distribution supporting arbitrary non-zero `recipient` — unchallenged proposer claims `1x` bond; arbitrated winner claims `2x` bond (or `1x` each when `refundBothBonds == true`); if the core market resolves externally (`mutualResolve`, `triggerTimeoutVoid`, or `voidUnmatchedPool`) or passes `resolveDeadline` while `CHALLENGED`, both bonds unlock `1x` each with zero stranding.
+
 ## Native Solana Program (`solana/`)
 
 `solana/programs/openbet-solana` (`openbet-solana`) is a native Rust program that mirrors the EVM protocol invariants without admin keys, pause switches, protocol fees, or emergency withdrawals. See [`solana/SPEC.md`](./solana/SPEC.md) for PDA seeds, Borsh account layouts, instruction tags, and error codes.
@@ -142,6 +166,7 @@ All signing contracts inherit OpenZeppelin `EIP712`, binding `chainId` and `veri
 | `OpenBetCore` | `"OpenBetCore"` | `"1"` | `MutualResolve(uint256 betId,uint8 outcome,uint256 deadline)` | `hashMutualResolve(betId, outcome, deadline)` |
 | `OpenBetPool` | `"OpenBetPool"` | `"1"` | `PoolInvite(uint256 poolId,address bettor,uint256 deadline)` | `hashPoolInvite(poolId, bettor, deadline)` |
 | `SocialMultisigResolver` | `"OpenBetSocialMultisigResolver"` | `"1"` | `WitnessVote(address core,uint256 marketId,uint8 outcome)` | `hashWitnessVote(core, marketId, outcome)` |
+| `OptimisticBondResolver` | `"OpenBetOptimisticBondResolver"` | `"1"` | `ArbitrateDispute(address core,uint256 marketId,uint8 rulingOutcome,bool refundBothBonds)` | `hashArbitrateDispute(core, marketId, rulingOutcome, refundBothBonds)` |
 
 Replay protection fields:
 
@@ -231,4 +256,16 @@ npm ci
 npm run typecheck
 npm test
 npm run build
+
+# Verify TLA+ formal statechart & CTL liveness/conservation properties
+node ../formal/verify-statechart.mjs --check
+
+# Run dual-stack real-browser Playwright E2E (spawns local Anvil, solana-test-validator, and SQLite Companion)
+npm run test:e2e
+
+# Run the dual-stack SQLite Companion indexer + terms store + verified ticket relay
+npm run companion -- --port 8787 --db ./companion.sqlite
+
+# Run the permissionless dual-stack settlement Keeper (dry-run or live execution)
+npm run keeper -- --dry-run
 ```

@@ -13,6 +13,7 @@ OpenBet 是一套无管理员权限、不可升级、零外部协议依赖的熟
 * **编译器与框架**：Solidity `^0.8.24`（开启 `via_ir = false` 优先保证编译速度与审计清晰度），Foundry (`forge`)，OpenZeppelin Contracts `v5.x`。
 * **目标部署网络**：EVM L2（Base / Arbitrum / Optimism 主网及测试网）。
 * **无管理员原则**：核心托管合约严禁引入 `Ownable`、`AccessControl`、暂停开关、手续费抽水或资金紧急提取后门，合约部署即不可变。
+* **白名单抵押代币与币本位记账（Coin-Margined）**：EVM 核心合约（`OpenBetCore`、`OpenBetPool`）在构造器中通过不可变常量（`immutable WETH / USDC / USDT`）严格限定仅支持 **ETH（`WETH9` 1:1 包装）**、**USDC** 与 **USDT** 三类资产（其余任意 ERC-20 调用 `createBet` / `createPool` 立即 revert `UnsupportedToken()`）；所有仓位与结算严格按所选抵押代币的原生数量记账（例如以 `1 ETH` 对赌 `1 ETH` 时，无论到期时 ETH/USD 涨跌如何，奖池恒为 `2 ETH`，不做美元法币重估）。
 * **代币兼容边界**：使用 `SafeERC20`，所有入金操作强制校验 `balanceAfter - balanceBefore == amount`，显式拒绝通缩税（fee-on-transfer）与弹性供应（rebasing）代币。
 * **拉取式提款（Pull Payment）**：严禁在 `resolve`、`triggerTimeoutVoid`、`voidUnmatchedPool` 中向第三方批量推送转账，所有赔付和退款统一由受益人调用 `claim(marketId, recipient)` 拉取，支持指定任意非零 `recipient` 规避稳定币黑名单或钱包损坏风险。
 * **智能合约钱包兼容**：所有离线签名验证统一使用 OpenZeppelin `SignatureChecker.isValidSignatureNow`，原生兼容 EOA、Safe 多签及 Base Smart Wallet（ERC-1271）。
