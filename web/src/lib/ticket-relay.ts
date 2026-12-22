@@ -190,6 +190,55 @@ function extractRawTicket(item: unknown): string | null {
   return JSON.stringify(item);
 }
 
+function parseComparableMarketKey(
+  key: string,
+): { family: "evm"; id: string } | { family: "solana"; id: string } | { family: "raw"; id: string } {
+  const trimmed = key.trim();
+  if (trimmed.startsWith("evm:")) {
+    const parts = trimmed.split(":");
+    if (
+      parts.length === 4 &&
+      /^\d+$/.test(parts[1]) &&
+      /^0x[0-9a-fA-F]{40}$/.test(parts[2]) &&
+      /^\d+$/.test(parts[3])
+    ) {
+      return {
+        family: "evm",
+        id: `${BigInt(parts[1]).toString()}:${parts[2].toLowerCase()}:${BigInt(parts[3]).toString()}`,
+      };
+    }
+    if (
+      parts.length === 5 &&
+      /^\d+$/.test(parts[1]) &&
+      (parts[2] === "core" || parts[2] === "pool" || parts[2] === "market") &&
+      /^0x[0-9a-fA-F]{40}$/.test(parts[3]) &&
+      /^\d+$/.test(parts[4])
+    ) {
+      return {
+        family: "evm",
+        id: `${BigInt(parts[1]).toString()}:${parts[3].toLowerCase()}:${BigInt(parts[4]).toString()}`,
+      };
+    }
+  }
+  if (trimmed.startsWith("solana:")) {
+    const parts = trimmed.split(":");
+    if (parts.length === 3 && parts[1] && parts[2]) {
+      return { family: "solana", id: `${parts[1]}:${parts[2]}` };
+    }
+    if (parts.length === 4 && isSolanaCluster(parts[1]) && parts[2] && parts[3]) {
+      return { family: "solana", id: `${parts[2]}:${parts[3]}` };
+    }
+  }
+  return { family: "raw", id: trimmed };
+}
+
+function marketKeysEquivalent(a: string, b: string): boolean {
+  if (a === b) return true;
+  const left = parseComparableMarketKey(a);
+  const right = parseComparableMarketKey(b);
+  return left.family === right.family && left.id === right.id;
+}
+
 function rawTicketMatchesQuery(
   rawTicket: string,
   ticketKind: TicketRelayKind,
@@ -203,7 +252,7 @@ function rawTicketMatchesQuery(
     if (
       typeof record.marketKey === "string" &&
       record.marketKey.trim() !== "" &&
-      record.marketKey !== marketKey
+      !marketKeysEquivalent(record.marketKey, marketKey)
     ) {
       return false;
     }
@@ -229,7 +278,7 @@ function itemMatchesQuery(
   if (
     typeof record.marketKey === "string" &&
     record.marketKey.trim() !== "" &&
-    record.marketKey !== marketKey
+    !marketKeysEquivalent(record.marketKey, marketKey)
   ) {
     return false;
   }

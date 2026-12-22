@@ -1826,6 +1826,7 @@ export function createCompanionServer(options = {}) {
         ...ticket,
         ticketKind,
         programId,
+        bet: betPda,
         betPda,
         createdSlot,
         outcome,
@@ -1858,6 +1859,7 @@ export function createCompanionServer(options = {}) {
         ...ticket,
         ticketKind,
         programId,
+        pool: poolPda,
         poolPda,
         createdSlot,
         bettor,
@@ -1916,6 +1918,7 @@ export function createCompanionServer(options = {}) {
         ticketKind,
         programId,
         kind,
+        market: marketPda,
         marketPda,
         createdSlot,
         outcome,
@@ -1979,6 +1982,7 @@ export function createCompanionServer(options = {}) {
         ticketKind,
         programId,
         kind,
+        market: marketPda,
         marketPda,
         createdSlot,
         rulingOutcome,
@@ -2023,17 +2027,228 @@ export function createCompanionServer(options = {}) {
   /* Ticket storage                                                         */
   /* ---------------------------------------------------------------------- */
 
-  function handlePostTicket(res, ticket) {
-    if (!isPlainObject(ticket)) {
+  function parseCanonicalTicketMarketKey(key) {
+    if (typeof key !== "string" || key.length === 0) return { family: "invalid" };
+    if (key.startsWith("evm:")) {
+      const parts = key.split(":");
+      if (
+        parts.length === 4 &&
+        /^\d+$/.test(parts[1]) &&
+        /^0x[0-9a-fA-F]{40}$/.test(parts[2]) &&
+        /^\d+$/.test(parts[3])
+      ) {
+        return {
+          family: "evm",
+          segment: null,
+          chainId: BigInt(parts[1]).toString(),
+          contract: parts[2].toLowerCase(),
+          marketId: BigInt(parts[3]).toString(),
+        };
+      }
+      if (
+        parts.length === 5 &&
+        /^\d+$/.test(parts[1]) &&
+        (parts[2] === "core" || parts[2] === "pool" || parts[2] === "market") &&
+        /^0x[0-9a-fA-F]{40}$/.test(parts[3]) &&
+        /^\d+$/.test(parts[4])
+      ) {
+        return {
+          family: "evm",
+          segment: parts[2],
+          chainId: BigInt(parts[1]).toString(),
+          contract: parts[3].toLowerCase(),
+          marketId: BigInt(parts[4]).toString(),
+        };
+      }
+      return { family: "invalid" };
+    }
+    if (key.startsWith("solana:")) {
+      const parts = key.split(":");
+      if (parts.length === 3 && parts[1].length > 0 && parts[2].length > 0) {
+        return {
+          family: "solana",
+          cluster: null,
+          programId: parts[1],
+          marketAddress: parts[2],
+        };
+      }
+      if (
+        parts.length === 4 &&
+        (parts[1] === "mainnet-beta" || parts[1] === "devnet" || parts[1] === "localnet") &&
+        parts[2].length > 0 &&
+        parts[3].length > 0
+      ) {
+        return {
+          family: "solana",
+          cluster: parts[1],
+          programId: parts[2],
+          marketAddress: parts[3],
+        };
+      }
+      return { family: "invalid" };
+    }
+    return { family: "custom", key };
+  }
+
+  function expandMarketKeyAliases(marketKey, { includeAllEvmSegments = false } = {}) {
+    const parsed = parseCanonicalTicketMarketKey(marketKey);
+    if (parsed.family === "evm") {
+      if (!includeAllEvmSegments && parsed.segment) {
+        return [
+          `evm:${parsed.chainId}:${parsed.segment}:${parsed.contract}:${parsed.marketId}`,
+          `evm:${parsed.chainId}:${parsed.contract}:${parsed.marketId}`,
+        ];
+      }
+      return [
+        `evm:${parsed.chainId}:${parsed.contract}:${parsed.marketId}`,
+        `evm:${parsed.chainId}:core:${parsed.contract}:${parsed.marketId}`,
+        `evm:${parsed.chainId}:pool:${parsed.contract}:${parsed.marketId}`,
+        `evm:${parsed.chainId}:market:${parsed.contract}:${parsed.marketId}`,
+      ];
+    }
+    if (parsed.family === "solana") {
+      if (parsed.cluster) {
+        return [
+          `solana:${parsed.cluster}:${parsed.programId}:${parsed.marketAddress}`,
+          `solana:${parsed.programId}:${parsed.marketAddress}`,
+        ];
+      }
+      return [
+        `solana:${parsed.programId}:${parsed.marketAddress}`,
+        `solana:mainnet-beta:${parsed.programId}:${parsed.marketAddress}`,
+        `solana:devnet:${parsed.programId}:${parsed.marketAddress}`,
+        `solana:localnet:${parsed.programId}:${parsed.marketAddress}`,
+      ];
+    }
+    return [marketKey];
+  }
+
+  function validateExplicitMarketKey(explicitMarketKey, verifiedMarketKeyDefault) {
+    const parsedExplicit = parseCanonicalTicketMarketKey(explicitMarketKey);
+    if (parsedExplicit.family === "invalid") {
+      throw new CompanionHttpError(400, "invalid_ticket", "malformed canonical marketKey");
+    }
+    if (parsedExplicit.family === "custom") return;
+    const parsedDefault = parseCanonicalTicketMarketKey(verifiedMarketKeyDefault);
+    if (parsedExplicit.family !== parsedDefault.family) {
+      throw new CompanionHttpError(400, "invalid_ticket", "marketKey family does not match signed ticket");
+    }
+    if (parsedExplicit.family === "evm") {
+      if (
+        parsedExplicit.chainId !== parsedDefault.chainId ||
+        parsedExplicit.contract !== parsedDefault.contract ||
+        parsedExplicit.marketId !== parsedDefault.marketId
+      ) {
+        throw new CompanionHttpError(400, "invalid_ticket", "marketKey does not match signed EVM ticket target");
+      }
+      return;
+    }
+    if (
+      parsedExplicit.programId !== parsedDefault.programId ||
+      parsedExplicit.marketAddress !== parsedDefault.marketAddress
+    ) {
+      throw new CompanionHttpError(400, "invalid_ticket", "marketKey does not match signed Solana ticket target");
+    }
+  }
+
+  function mapInnerTicketKindAlias(innerKind, outerKind) {
+    if (typeof innerKind !== "string" || innerKind.length === 0) {
+      throw new CompanionHttpError(400, "invalid_ticket", "inner ticketKind must be a non-empty string");
+    }
+    if (TICKET_KINDS.has(innerKind)) return innerKind;
+    const isEvm = EVM_TICKET_KINDS.has(outerKind);
+    if (innerKind === "mutual-resolve") {
+      return isEvm ? "evm-mutual-resolve" : "solana-mutual-resolve";
+    }
+    if (innerKind === "pool-invite") {
+      return isEvm ? "evm-pool-invite" : "solana-pool-invite";
+    }
+    if (innerKind === "witness-vote") {
+      return isEvm ? "evm-witness-vote" : "solana-witness-vote";
+    }
+    if (innerKind === "arbitrate-vote" || innerKind === "optimistic-arbitrate") {
+      return isEvm ? "evm-optimistic-arbitrate" : "solana-optimistic-arbitrate";
+    }
+    throw new CompanionHttpError(400, "invalid_ticket", `unsupported inner ticketKind: ${innerKind}`);
+  }
+
+  function unwrapTicketEnvelope(body) {
+    if (!isPlainObject(body)) {
       throw new CompanionHttpError(400, "invalid_ticket", "ticket must be a JSON object");
     }
-    if (typeof ticket.ticketKind !== "string" || !TICKET_KINDS.has(ticket.ticketKind)) {
+    if (typeof body.ticketKind !== "string" || !TICKET_KINDS.has(body.ticketKind)) {
       throw new CompanionHttpError(
         400,
         "unsupported_ticket_kind",
         `ticketKind must be one of ${[...TICKET_KINDS].join(", ")}`,
       );
     }
+    if (body.rawTicket === undefined) {
+      return { ticket: body, preservedRawTicket: null };
+    }
+    let inner;
+    let preservedRawTicket;
+    if (typeof body.rawTicket === "string") {
+      const trimmed = body.rawTicket.trim();
+      if (trimmed.length === 0) {
+        throw new CompanionHttpError(400, "invalid_ticket", "rawTicket must be a non-empty JSON string");
+      }
+      try {
+        inner = JSON.parse(trimmed);
+      } catch {
+        throw new CompanionHttpError(400, "invalid_ticket", "rawTicket is not valid JSON");
+      }
+      if (!isPlainObject(inner)) {
+        throw new CompanionHttpError(400, "invalid_ticket", "rawTicket must decode to a JSON object");
+      }
+      preservedRawTicket = body.rawTicket;
+    } else if (isPlainObject(body.rawTicket)) {
+      inner = body.rawTicket;
+      preservedRawTicket = JSON.stringify(body.rawTicket);
+    } else {
+      throw new CompanionHttpError(400, "invalid_ticket", "rawTicket must be a JSON string or object");
+    }
+
+    if (inner.ticketKind !== undefined) {
+      const mappedInner = mapInnerTicketKindAlias(inner.ticketKind, body.ticketKind);
+      if (mappedInner !== body.ticketKind) {
+        throw new CompanionHttpError(
+          400,
+          "invalid_ticket",
+          `inner ticketKind (${String(inner.ticketKind)}) does not match outer ticketKind (${body.ticketKind})`,
+        );
+      }
+    }
+    if (
+      typeof inner.marketKey === "string" &&
+      inner.marketKey.length > 0 &&
+      typeof body.marketKey === "string" &&
+      body.marketKey.length > 0 &&
+      !expandMarketKeyAliases(body.marketKey).includes(inner.marketKey)
+    ) {
+      throw new CompanionHttpError(400, "invalid_ticket", "inner marketKey does not match outer marketKey");
+    }
+
+    let inferredCluster = null;
+    if (typeof body.marketKey === "string" && body.marketKey.startsWith("solana:")) {
+      const parsedKey = parseCanonicalTicketMarketKey(body.marketKey);
+      if (parsedKey.family === "solana" && parsedKey.cluster) {
+        inferredCluster = parsedKey.cluster;
+      }
+    }
+
+    const merged = {
+      ...inner,
+      ticketKind: body.ticketKind,
+      ...(body.marketKey !== undefined ? { marketKey: body.marketKey } : {}),
+      ...(inferredCluster && inner.cluster === undefined ? { cluster: inferredCluster } : {}),
+    };
+    delete merged.rawTicket;
+    return { ticket: merged, preservedRawTicket };
+  }
+
+  function handlePostTicket(res, rawBody) {
+    const { ticket, preservedRawTicket } = unwrapTicketEnvelope(rawBody);
     return (EVM_TICKET_KINDS.has(ticket.ticketKind)
       ? Promise.resolve(verifyAndNormalizeEvmTicket(ticket))
       : verifyAndNormalizeSolanaTicket(ticket)
@@ -2048,13 +2263,19 @@ export function createCompanionServer(options = {}) {
         ) {
           throw new CompanionHttpError(400, "invalid_ticket", "marketKey must be a non-empty string (<=256 chars)");
         }
+        validateExplicitMarketKey(explicitMarketKey, verified.marketKeyDefault);
         marketKey = explicitMarketKey;
       }
+      const keyAliases = [
+        ...new Set([marketKey, ...expandMarketKeyAliases(marketKey, { includeAllEvmSegments: true })]),
+      ];
+      const keyPlaceholders = keyAliases.map(() => "?").join(", ");
       const intentKey = `${verified.outcomeForIntent ?? ""}:${verified.refundForIntent ?? ""}:${
         verified.bettorCanonical ?? ""
       }`;
       const payload = {
         ...verified.normalized,
+        ...(preservedRawTicket !== null ? { rawTicket: preservedRawTicket } : {}),
         marketKey,
         intentKey,
       };
@@ -2062,9 +2283,9 @@ export function createCompanionServer(options = {}) {
       const outcome = withTransaction(db, () => {
         const existing = db
           .prepare(
-            `SELECT * FROM tickets WHERE market_key = ? AND ticket_kind = ? AND signer_canonical = ? AND intent_key = ?`,
+            `SELECT * FROM tickets WHERE market_key IN (${keyPlaceholders}) AND ticket_kind = ? AND signer_canonical = ? AND intent_key = ? LIMIT 1`,
           )
-          .get(marketKey, ticket.ticketKind, verified.signerCanonical, intentKey);
+          .get(...keyAliases, ticket.ticketKind, verified.signerCanonical, intentKey);
 
         if (existing) {
           const existingDeadline = existing.deadline === null ? -1n : BigInt(existing.deadline);
@@ -2075,9 +2296,10 @@ export function createCompanionServer(options = {}) {
           }
           db.prepare(
             `UPDATE tickets
-             SET signature = ?, deadline = ?, payload_json = ?, updated_at = ?
+             SET market_key = ?, signature = ?, deadline = ?, payload_json = ?, updated_at = ?
              WHERE id = ?`,
           ).run(
+            marketKey,
             verified.normalized.signature,
             verified.deadlineCanonical,
             JSON.stringify(payload),
@@ -2088,8 +2310,8 @@ export function createCompanionServer(options = {}) {
         }
 
         const countRow = db
-          .prepare("SELECT COUNT(*) AS count FROM tickets WHERE market_key = ?")
-          .get(marketKey);
+          .prepare(`SELECT COUNT(*) AS count FROM tickets WHERE market_key IN (${keyPlaceholders})`)
+          .get(...keyAliases);
         if (Number(countRow?.count ?? 0) >= maxTicketsPerMarket) {
           throw new CompanionHttpError(
             429,
@@ -2129,8 +2351,9 @@ export function createCompanionServer(options = {}) {
     const values = [];
     const marketKey = searchParams.get("marketKey");
     if (marketKey) {
-      filters.push("market_key = ?");
-      values.push(marketKey);
+      const aliases = [...new Set([marketKey, ...expandMarketKeyAliases(marketKey)])];
+      filters.push(`market_key IN (${aliases.map(() => "?").join(", ")})`);
+      values.push(...aliases);
     }
     const ticketKind = searchParams.get("ticketKind");
     if (ticketKind) {

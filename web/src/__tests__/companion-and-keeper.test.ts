@@ -2923,4 +2923,157 @@ describe("keeper", () => {
     expect(cycle.ok).toBe(true);
     expect(fs.existsSync(lockPath)).toBe(false);
   });
+
+  it("interoperates end-to-end with frontend terms-store and ticket-relay client helpers", async () => {
+    const {
+      buildEvmTicketMarketKey,
+      buildSolanaTicketMarketKey,
+      fetchTicketsFromRelay,
+      publishTicketToRelay,
+    } = await import("../lib/ticket-relay");
+    const { publishTermsToCompanion, resolveTermsForMarket } = await import("../lib/terms-store");
+    const { encodeTermsPayload } = await import("../lib/links");
+    const {
+      parseOptimisticArbitrateTicket,
+      serializeOptimisticArbitrateTicket,
+      verifyOptimisticArbitrateSignature,
+    } = await import("../lib/eip712");
+    const {
+      parseSolanaArbitrateVoteTicket,
+      serializeSolanaArbitrateVoteTicket,
+      signSolanaOffchainMessage,
+      verifySolanaArbitrateVoteTicket,
+    } = await import("../solana/codecs");
+
+    const { baseUrl } = await startCompanion({ nowSec: 1_800_000_000 });
+
+    // 1. Terms round-trip via frontend publishTermsToCompanion -> resolveTermsForMarket.
+    const encodedTerms = encodeTermsPayload({
+      v: 1,
+      title: "Live Companion Round-Trip",
+      description: "Verifies browser client <-> Companion wire compatibility",
+      outcomes: ["YES", "NO"],
+    });
+    const termsPublished = await publishTermsToCompanion({
+      companionUrl: baseUrl,
+      payload: encodedTerms.payload,
+      termsHash: encodedTerms.termsHash,
+    });
+    expect(termsPublished).toBe(true);
+
+    const resolvedTerms = await resolveTermsForMarket({
+      onchainTermsHash: encodedTerms.termsHash,
+      companionUrl: baseUrl,
+    });
+    expect(resolvedTerms.status).toBe("verified");
+    expect(resolvedTerms.source).toBe("companion");
+    expect(resolvedTerms.envelope?.title).toBe("Live Companion Round-Trip");
+
+    // 2. EVM OptimisticArbitrateTicket round-trip via publishTicketToRelay -> fetchTicketsFromRelay.
+    const chainId = 31337;
+    const evmSig = await signEvmArbitrateDispute({
+      account: OPTIMISTIC_ACCOUNT,
+      chainId,
+      resolver: OPTIMISTIC,
+      core: CORE,
+      marketId: 11n,
+      rulingOutcome: 1,
+      refundBothBonds: true,
+    });
+    const rawEvmTicket = serializeOptimisticArbitrateTicket({
+      chainId,
+      resolver: OPTIMISTIC,
+      core: CORE,
+      marketId: "11",
+      rulingOutcome: 1,
+      refundBothBonds: true,
+      signer: OPTIMISTIC_ACCOUNT.address,
+      signature: evmSig as `0x${string}`,
+    });
+    const evmMarketKey = buildEvmTicketMarketKey(chainId, CORE, 11n);
+    expect(
+      await publishTicketToRelay({
+        companionUrl: baseUrl,
+        ticketKind: "evm-optimistic-arbitrate",
+        marketKey: evmMarketKey,
+        rawTicket: rawEvmTicket,
+      }),
+    ).toBe(true);
+
+    // Cross-market stuffing with mismatched canonical marketKey must fail 400.
+    expect(
+      await publishTicketToRelay({
+        companionUrl: baseUrl,
+        ticketKind: "evm-optimistic-arbitrate",
+        marketKey: buildEvmTicketMarketKey(chainId, CORE, 999n),
+        rawTicket: rawEvmTicket,
+      }),
+    ).toBe(false);
+
+    const mockPublicClient = {
+      getBytecode: async () => undefined,
+    } as unknown as import("viem").PublicClient;
+    const fetchedEvm = await fetchTicketsFromRelay({
+      companionUrl: baseUrl,
+      ticketKind: "evm-optimistic-arbitrate",
+      marketKey: evmMarketKey,
+      verifyTicket: async (raw) => {
+        const parsed = parseOptimisticArbitrateTicket(raw);
+        return verifyOptimisticArbitrateSignature({ publicClient: mockPublicClient, ticket: parsed });
+      },
+    });
+    expect(fetchedEvm).toEqual([rawEvmTicket]);
+
+    // 3. Solana ArbitrateVoteTicket round-trip via publishTicketToRelay -> fetchTicketsFromRelay.
+    const programId = makeSolanaKey(91).pubkey;
+    const marketPda = makeSolanaKey(92).pubkey;
+    const arbiter = makeSolanaKey(93);
+    const solMsg = wire.formatSolanaArbitrateVoteMessage({
+      programId,
+      kind: "pool",
+      marketPda,
+      createdSlot: 777n,
+      rulingOutcome: 2,
+      refundBothBonds: false,
+    });
+    const solSigHex = wire.bytesToHex(signSolanaOffchainMessage(arbiter.seed, solMsg));
+    const rawSolTicket = serializeSolanaArbitrateVoteTicket({
+      ticketKind: "arbitrate-vote",
+      kind: "pool",
+      programId,
+      market: marketPda,
+      createdSlot: "777",
+      rulingOutcome: 2,
+      refundBothBonds: false,
+      signer: arbiter.pubkey,
+      signature: solSigHex,
+    });
+    const solMarketKey = buildSolanaTicketMarketKey("localnet", programId, marketPda);
+    expect(
+      await publishTicketToRelay({
+        companionUrl: baseUrl,
+        ticketKind: "solana-optimistic-arbitrate",
+        marketKey: solMarketKey,
+        rawTicket: rawSolTicket,
+      }),
+    ).toBe(true);
+
+    // Mismatched outer ticketKind vs inner ticketKind ("arbitrate-vote") must fail 400.
+    expect(
+      await publishTicketToRelay({
+        companionUrl: baseUrl,
+        ticketKind: "solana-witness-vote",
+        marketKey: solMarketKey,
+        rawTicket: rawSolTicket,
+      }),
+    ).toBe(false);
+
+    const fetchedSol = await fetchTicketsFromRelay({
+      companionUrl: baseUrl,
+      ticketKind: "solana-optimistic-arbitrate",
+      marketKey: solMarketKey,
+      verifyTicket: (raw) => verifySolanaArbitrateVoteTicket(parseSolanaArbitrateVoteTicket(raw)),
+    });
+    expect(fetchedSol).toEqual([rawSolTicket]);
+  });
 });
