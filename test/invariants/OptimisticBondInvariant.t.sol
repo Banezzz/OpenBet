@@ -14,6 +14,28 @@ import {OpenBetPool} from "../../src/OpenBetPool.sol";
 import {OptimisticBondResolver} from "../../src/resolvers/OptimisticBondResolver.sol";
 import {MockERC20} from "../mocks/MockERC20.sol";
 
+contract AdversarialFlippableCore {
+    mapping(uint256 => BetTypes.Bet) internal _bets;
+    uint256 public nextId = 1;
+
+    function createFakeBet(BetTypes.Bet memory bet_) external returns (uint256 id) {
+        id = nextId++;
+        _bets[id] = bet_;
+    }
+
+    function setStatus(uint256 id, BetTypes.BetStatus status_) external {
+        _bets[id].status = status_;
+    }
+
+    function getBet(uint256 id) external view returns (BetTypes.Bet memory) {
+        return _bets[id];
+    }
+
+    function hasStake(uint256, address) external pure returns (bool) {
+        return false;
+    }
+}
+
 /// @notice Stateful handler driving OptimisticBondResolver across multiple shared-token Core and Pool markets.
 contract OptimisticBondHandler is Test {
     uint256 public constant ACTOR_COUNT = 6;
@@ -38,6 +60,7 @@ contract OptimisticBondHandler is Test {
 
     OpenBetCore public immutable core;
     OpenBetPool public immutable pool;
+    AdversarialFlippableCore public immutable fakeCore;
     OptimisticBondResolver public immutable resolver;
     MockERC20 public immutable token;
 
@@ -54,6 +77,7 @@ contract OptimisticBondHandler is Test {
     constructor(OpenBetCore core_, OpenBetPool pool_, OptimisticBondResolver resolver_, MockERC20 token_) {
         core = core_;
         pool = pool_;
+        fakeCore = new AdversarialFlippableCore();
         resolver = resolver_;
         token = token_;
 
@@ -216,6 +240,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(core) && m.core != address(pool)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.NONE) continue;
             if (!_marketProposable(m)) continue;
@@ -240,8 +265,10 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(core) && m.core != address(pool)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.PROPOSED) continue;
+            if (p.proposerClaimed || p.challengerClaimed) continue;
             if (block.timestamp > uint256(p.challengeDeadline)) continue;
             if (!_marketUnresolved(m)) continue;
 
@@ -268,8 +295,10 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(core) && m.core != address(pool)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status != IOptimisticBondResolver.ProposalStatus.CHALLENGED) continue;
+            if (p.proposerClaimed || p.challengerClaimed || p.refundBothBonds) continue;
             if (block.timestamp > uint256(p.resolveDeadline)) continue;
             if (!_marketUnresolved(m)) continue;
 
@@ -289,6 +318,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(core) && m.core != address(pool)) continue;
             IOptimisticBondResolver.Proposal memory p = resolver.getProposal(m.core, m.marketId);
             if (p.status == IOptimisticBondResolver.ProposalStatus.NONE) continue;
             if (p.status == IOptimisticBondResolver.ProposalStatus.CHALLENGED) continue;
@@ -322,7 +352,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
-            if (m.marketKind != 1) continue;
+            if (m.marketKind != 1 || m.core != address(core)) continue;
             BetTypes.Bet memory bet = core.getBet(m.marketId);
             if (bet.status != BetTypes.BetStatus.LOCKED) continue;
 
@@ -351,6 +381,7 @@ contract OptimisticBondHandler is Test {
 
         for (uint256 i = 0; i < len; ++i) {
             MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(core) && m.core != address(pool)) continue;
             if (m.marketKind == 1) {
                 BetTypes.Bet memory bet = core.getBet(m.marketId);
                 if (bet.status != BetTypes.BetStatus.LOCKED) continue;
@@ -458,6 +489,65 @@ contract OptimisticBondHandler is Test {
         }
     }
 
+    function createAdversarialFakeCoreMarket(uint256 paramSeed, bool allowEarly, bool forbidStaked) external {
+        uint256 h = uint256(keccak256(abi.encode(paramSeed)));
+        uint64 nowTs = uint64(block.timestamp);
+        uint64 localAcceptDeadline = nowTs + uint64(bound(h >> 64, 1, 6 hours));
+        uint64 localExpiry = localAcceptDeadline + uint64(bound(h >> 128, 1, 12 hours));
+        uint64 localResolveDeadline =
+            localExpiry + CHALLENGE_WINDOW + SETTLEMENT_BUFFER + uint64(bound(h >> 192, 1, 12 hours));
+
+        uint256 fakeBetId = fakeCore.createFakeBet(
+            BetTypes.Bet({
+                maker: actors[h % ACTOR_COUNT],
+                taker: actors[(h + 1) % ACTOR_COUNT],
+                token: address(token),
+                resolver: address(resolver),
+                makerStake: 1 ether,
+                takerStake: 1 ether,
+                acceptDeadline: localAcceptDeadline,
+                lockedAt: nowTs,
+                expiry: localExpiry,
+                resolveDeadline: localResolveDeadline,
+                status: BetTypes.BetStatus.LOCKED,
+                finalOutcome: 0,
+                termsHash: bytes32(0),
+                resolverData: abi.encode(_configFor(allowEarly, forbidStaked))
+            })
+        );
+
+        _markets.push(
+            MarketRecord({
+                marketKind: 1,
+                core: address(fakeCore),
+                marketId: fakeBetId,
+                numOutcomes: 2,
+                observationStart: nowTs,
+                expiry: localExpiry,
+                resolveDeadline: localResolveDeadline,
+                bondAmount: BOND_AMOUNT,
+                allowEarlyPropose: allowEarly,
+                forbidStakedArbiter: forbidStaked
+            })
+        );
+        totalCalls++;
+    }
+
+    function flipAdversarialFakeCoreStatus(uint256 marketSeed, uint8 statusSeed) external {
+        uint256 len = _markets.length;
+        if (len == 0) return;
+        uint256 start = marketSeed % len;
+        for (uint256 i = 0; i < len; ++i) {
+            MarketRecord storage m = _markets[(start + i) % len];
+            if (m.core != address(fakeCore)) continue;
+            BetTypes.BetStatus nextStatus =
+                (statusSeed % 2 == 0) ? BetTypes.BetStatus.LOCKED : BetTypes.BetStatus.RESOLVED;
+            fakeCore.setStatus(m.marketId, nextStatus);
+            totalCalls++;
+            return;
+        }
+    }
+
     function warpTime(uint256 deltaSeed) external {
         vm.warp(block.timestamp + bound(uint256(deltaSeed), 1, 12 hours));
         totalCalls++;
@@ -515,14 +605,14 @@ contract OptimisticBondHandler is Test {
         }
 
         if (m.marketKind == 1) {
-            return core.getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
+            return IOpenBetCore(m.core).getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
         }
         BetTypes.Pool memory poolState = pool.getPool(m.marketId);
         return poolState.status == BetTypes.PoolStatus.OPEN && poolState.activeOutcomesCount >= 2;
     }
 
     function _marketUnresolved(MarketRecord storage m) internal view returns (bool) {
-        if (m.marketKind == 1) return core.getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
+        if (m.marketKind == 1) return IOpenBetCore(m.core).getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
         return pool.getPool(m.marketId).status == BetTypes.PoolStatus.OPEN;
     }
 
@@ -614,9 +704,11 @@ contract OptimisticBondInvariantTest is StdInvariant, Test {
             if (p.status == IOptimisticBondResolver.ProposalStatus.ARBITRATED) {
                 terminal = true;
             } else if (p.status == IOptimisticBondResolver.ProposalStatus.PROPOSED) {
-                terminal = block.timestamp > uint256(p.challengeDeadline) || !_isMarketStillUnresolved(m);
+                terminal =
+                    p.proposerClaimed || block.timestamp > uint256(p.challengeDeadline) || !_isMarketStillUnresolved(m);
             } else {
-                terminal = block.timestamp > uint256(p.resolveDeadline) || !_isMarketStillUnresolved(m);
+                terminal = p.refundBothBonds || p.proposerClaimed || p.challengerClaimed
+                    || block.timestamp > uint256(p.resolveDeadline) || !_isMarketStillUnresolved(m);
             }
 
             if (terminal) {
@@ -702,7 +794,7 @@ contract OptimisticBondInvariantTest is StdInvariant, Test {
             if (m.marketKind == 1) {
                 assertEq(
                     uint256(p.observationStart),
-                    uint256(core.getBet(m.marketId).lockedAt),
+                    uint256(IOpenBetCore(m.core).getBet(m.marketId).lockedAt),
                     "core observationStart mismatch"
                 );
             } else {
@@ -716,7 +808,7 @@ contract OptimisticBondInvariantTest is StdInvariant, Test {
     }
 
     function _isMarketStillUnresolved(OptimisticBondHandler.MarketRecord memory m) internal view returns (bool) {
-        if (m.marketKind == 1) return core.getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
+        if (m.marketKind == 1) return IOpenBetCore(m.core).getBet(m.marketId).status == BetTypes.BetStatus.LOCKED;
         return pool.getPool(m.marketId).status == BetTypes.PoolStatus.OPEN;
     }
 }

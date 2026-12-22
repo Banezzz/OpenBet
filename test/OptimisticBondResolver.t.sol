@@ -15,6 +15,32 @@ import {MockERC1271Wallet} from "./mocks/MockERC1271Wallet.sol";
 import {MockFeeOnTransferERC20} from "./mocks/MockFeeOnTransferERC20.sol";
 import {MockResolver} from "./mocks/MockResolver.sol";
 
+contract MaliciousFlippableCore {
+    BetTypes.Bet internal _bet;
+    bool public revertOnRead;
+
+    function configureBet(BetTypes.Bet memory bet_) external {
+        _bet = bet_;
+    }
+
+    function setStatus(BetTypes.BetStatus status_) external {
+        _bet.status = status_;
+    }
+
+    function setRevertOnRead(bool shouldRevert) external {
+        revertOnRead = shouldRevert;
+    }
+
+    function getBet(uint256) external view returns (BetTypes.Bet memory) {
+        require(!revertOnRead, "FAKE_CORE_REVERT");
+        return _bet;
+    }
+
+    function hasStake(uint256, address) external pure returns (bool) {
+        return false;
+    }
+}
+
 contract OptimisticBondResolverTest is Test {
     bytes32 internal constant EIP712_DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
@@ -1403,6 +1429,89 @@ contract OptimisticBondResolverTest is Test {
 
         assertEq(totalPaid, 2 * bondAmount);
         assertEq(token.balanceOf(address(resolver)), 0);
+    }
+
+    function test_MaliciousFakeCoreStatusFlipCannotDrainOtherMarketBonds() public {
+        bytes memory honestData = abi.encode(_defaultConfig());
+        uint256 victimBetId = _createLockedCoreBet(honestData);
+        address victimProposer = makeAddr("victimProposer");
+        address victimChallenger = makeAddr("victimChallenger");
+        _fundAndApprove(victimProposer);
+        _fundAndApprove(victimChallenger);
+
+        vm.prank(victimProposer);
+        resolver.proposeOutcome(address(core), 1, victimBetId, 1);
+        vm.prank(victimChallenger);
+        resolver.challengeOutcome(address(core), victimBetId);
+        uint256 victimBonds = 2 * BOND_AMOUNT;
+        assertEq(token.balanceOf(address(resolver)), victimBonds);
+
+        // Vector 1: CHALLENGED -> FakeCore flips to RESOLVED -> proposer claims 1x ->
+        // FakeCore flips back to LOCKED -> attacker tries arbitrateDispute for 2x challenger payout.
+        MaliciousFlippableCore fakeCore = new MaliciousFlippableCore();
+        uint64 nowTs = uint64(block.timestamp);
+        fakeCore.configureBet(
+            BetTypes.Bet({
+                maker: attacker,
+                taker: challenger,
+                token: address(token),
+                resolver: address(resolver),
+                makerStake: 1 ether,
+                takerStake: 1 ether,
+                acceptDeadline: nowTs + 100,
+                lockedAt: nowTs,
+                expiry: nowTs + 1000,
+                resolveDeadline: nowTs + 10_000,
+                status: BetTypes.BetStatus.LOCKED,
+                finalOutcome: 0,
+                termsHash: keccak256("fake-1"),
+                resolverData: honestData
+            })
+        );
+
+        vm.prank(proposer);
+        resolver.proposeOutcome(address(fakeCore), 1, 1, 1);
+        vm.prank(challenger);
+        resolver.challengeOutcome(address(fakeCore), 1);
+        assertEq(token.balanceOf(address(resolver)), victimBonds + 2 * BOND_AMOUNT);
+
+        // FakeCore reports RESOLVED so proposer claims 1x refund.
+        fakeCore.setStatus(BetTypes.BetStatus.RESOLVED);
+        vm.prank(proposer);
+        assertEq(resolver.claimBond(address(fakeCore), 1, proposer), BOND_AMOUNT);
+
+        // FakeCore flips back to LOCKED and attempts to arbitrate a 2x payout to challenger.
+        fakeCore.setStatus(BetTypes.BetStatus.LOCKED);
+        address[] memory signers = _twoSigners();
+        bytes32 digest = resolver.hashArbitrateDispute(address(fakeCore), 1, 2, false);
+        bytes[] memory sigs = _signTwo(PK_W1, PK_W2, digest);
+        vm.expectRevert(IOptimisticBondResolver.MarketAlreadySettled.selector);
+        resolver.arbitrateDispute(address(fakeCore), 1, 2, false, signers, sigs);
+
+        // Even if FakeCore now starts reverting on getBet(), the challenger's 1x refund remains latched & claimable.
+        fakeCore.setRevertOnRead(true);
+        assertEq(resolver.previewClaimableBond(address(fakeCore), 1, challenger), BOND_AMOUNT);
+        vm.prank(challenger);
+        assertEq(resolver.claimBond(address(fakeCore), 1, challenger), BOND_AMOUNT);
+        assertEq(token.balanceOf(address(resolver)), victimBonds);
+
+        // Vector 2: PROPOSED -> FakeCore flips to RESOLVED -> proposer claims 1x ->
+        // FakeCore flips back to LOCKED -> attacker tries challengeOutcome + arbitrateDispute.
+        fakeCore.setRevertOnRead(false);
+        fakeCore.setStatus(BetTypes.BetStatus.LOCKED);
+        vm.prank(proposer);
+        resolver.proposeOutcome(address(fakeCore), 1, 2, 1);
+        fakeCore.setStatus(BetTypes.BetStatus.RESOLVED);
+        vm.prank(proposer);
+        assertEq(resolver.claimBond(address(fakeCore), 2, proposer), BOND_AMOUNT);
+
+        fakeCore.setStatus(BetTypes.BetStatus.LOCKED);
+        vm.prank(challenger);
+        vm.expectRevert(IOptimisticBondResolver.MarketAlreadySettled.selector);
+        resolver.challengeOutcome(address(fakeCore), 2);
+
+        // Victim market's 2x bond pool remains 100% intact.
+        assertEq(token.balanceOf(address(resolver)), victimBonds);
     }
 
     // -------------------------------------------------------------------------

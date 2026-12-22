@@ -162,6 +162,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         Proposal storage p = _proposals[computeProposalKey(core, marketId)];
         if (p.status == ProposalStatus.NONE) revert NoExistingProposal();
         if (p.status != ProposalStatus.PROPOSED) revert ProposalNotProposed();
+        if (p.proposerClaimed || p.challengerClaimed) revert MarketAlreadySettled();
         if (block.timestamp > uint256(p.challengeDeadline)) revert ChallengeWindowClosed();
         if (msg.sender == p.proposer) revert SelfChallengeForbidden();
         if (!_isMarketStillUnresolved(p.marketKind, core, marketId)) revert MarketAlreadySettled();
@@ -190,6 +191,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         Proposal storage p = _proposals[computeProposalKey(core, marketId)];
         if (p.status == ProposalStatus.NONE) revert NoExistingProposal();
         if (p.status != ProposalStatus.CHALLENGED) revert ProposalNotChallenged();
+        if (p.proposerClaimed || p.challengerClaimed || p.refundBothBonds) revert MarketAlreadySettled();
         if (block.timestamp > uint256(p.resolveDeadline)) revert ResolveDeadlinePassed();
         if (!_isMarketStillUnresolved(p.marketKind, core, marketId)) revert MarketAlreadySettled();
 
@@ -234,6 +236,14 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         payout = _claimableBond(p, core, marketId, msg.sender);
         if (payout == 0) revert NothingToClaim();
 
+        uint256 maxRemaining = p.challenger == address(0)
+            ? (p.proposerClaimed ? 0 : p.bondAmount)
+            : (uint256(p.proposerClaimed ? 0 : 1) + uint256(p.challengerClaimed ? 0 : 1)) * p.bondAmount;
+        if (payout > maxRemaining) revert MarketAlreadySettled();
+
+        if (p.status == ProposalStatus.CHALLENGED) {
+            p.refundBothBonds = true;
+        }
         if (isProposer) {
             p.proposerClaimed = true;
         } else if (isChallenger) {
@@ -419,8 +429,9 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         }
 
         if (status == ProposalStatus.CHALLENGED) {
-            bool refundable =
-                block.timestamp > uint256(p.resolveDeadline) || !_isMarketStillUnresolved(p.marketKind, core, marketId);
+            bool refundable = p.refundBothBonds || p.proposerClaimed || p.challengerClaimed
+                || block.timestamp > uint256(p.resolveDeadline)
+                || !_isMarketStillUnresolved(p.marketKind, core, marketId);
             if (!refundable) return 0;
             if (account == p.proposer) {
                 return p.proposerClaimed ? 0 : p.bondAmount;
