@@ -650,10 +650,10 @@ v1.2 adds a fixed-odds, partially fillable order product:
 
 * **`OpenBetOrder`** (EVM order core) and **`OrderAccount`** (Solana PDA account) hold maker stake `TotalMakerStake` against opposing taker stake `TotalTakerStake` at fixed odds. Independent fillers (`f1`, `f2` in the formal bounds) fill additive slices; each 1-unit taker fill matches `MatchedSlice` units of maker stake.
 * **`OpenBetNativeRouter`** is an adminless, non-upgradeable native-asset adapter. It accepts the chain's native asset, wraps/unwraps only through the canonical wrapped-native token (`WETH9` on EVM; Classic SPL wSOL on Solana), and forwards exact value to the bound order.
-* **Bidirectional immutable binding:** `OpenBetNativeRouter` stores `OpenBetOrder` as an immutable deployment value (`order()`), and `OpenBetOrder` stores the router as an immutable value (`nativeRouter()`). Both directions are validated on every native-routed path:
-  * `OpenBetNativeRouter` reverts unless the destination equals its immutable `order()` and `order.nativeRouter()` equals the router address;
-  * `OpenBetOrder` reverts unless the caller of a native-entry path equals its immutable `nativeRouter()`.
-  Neither address can be changed after deployment; there is no owner, proxy, pause, or emergency withdrawal.
+* **Bidirectional immutable binding:** `OpenBetNativeRouter` stores `CORE()`, `POOL()`, `ORDER()`, `OPTIMISTIC_RESOLVER()`, and `WETH()` as immutable deployment values, and verifies bidirectional binding at construction time (`_verifyBinding` checks `target.TRUSTED_ROUTER() == address(this)` and `target.WETH() == WETH`).
+  * `OpenBetCore`, `OpenBetPool`, `OpenBetOrder`, and `OptimisticBondResolver` store the router as an immutable value (`TRUSTED_ROUTER()`) and enforce `msg.sender == TRUSTED_ROUTER` on every `*FromRouter` entrypoint;
+  * `OpenBetNativeRouter` never accepts caller-supplied approval targets and always forwards to its immutable deployment addresses.
+  Neither the router address nor the target addresses can be changed after deployment; there is no owner, proxy, pause, or emergency withdrawal.
 
 ### 10.2 `OpenBetNativeRouter` Interface
 
