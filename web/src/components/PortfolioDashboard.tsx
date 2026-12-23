@@ -1444,7 +1444,6 @@ export function PortfolioDashboard() {
   const sections: ReadonlyArray<{
     id: string;
     title: string;
-    kpiLabel: string;
     items: readonly EvmPortfolioItem[];
     totals: readonly string[];
     accent: string;
@@ -1452,7 +1451,6 @@ export function PortfolioDashboard() {
     {
       id: "portfolio-active",
       title: dict.portfolio.activePositions,
-      kpiLabel: dict.uiV2.kpiActiveCount,
       items: snapshot.activePositions,
       totals: tokenTotals(snapshot.activePositions),
       accent: "bg-[var(--fg)]",
@@ -1460,7 +1458,6 @@ export function PortfolioDashboard() {
     {
       id: "portfolio-pending",
       title: dict.portfolio.pendingActions,
-      kpiLabel: dict.uiV2.kpiPendingCount,
       items: snapshot.pendingActions,
       // Mixes stakes to pay with bonds to collect, so a sum would be meaningless.
       totals: [],
@@ -1469,7 +1466,6 @@ export function PortfolioDashboard() {
     {
       id: "portfolio-claimable",
       title: dict.portfolio.claimablePayouts,
-      kpiLabel: dict.uiV2.kpiClaimableCount,
       items: snapshot.claimablePayouts,
       totals: tokenTotals(snapshot.claimablePayouts),
       accent: "bg-[var(--yes)]",
@@ -1477,9 +1473,31 @@ export function PortfolioDashboard() {
     {
       id: "portfolio-rent",
       title: dict.portfolio.reclaimableRent,
-      kpiLabel: dict.uiV2.kpiRentReclaimable,
       items: snapshot.reclaimableRent,
       totals: tokenTotals(snapshot.reclaimableRent),
+      accent: "bg-[var(--muted)]",
+    },
+  ];
+
+  const [activeSection, pendingSection, claimableSection] = sections;
+  const kpiTiles = [
+    { ...activeSection, label: dict.uiV2.kpiActiveCount, count: activeSection.items.length },
+    { ...pendingSection, label: dict.uiV2.kpiPendingCount, count: pendingSection.items.length },
+    {
+      ...claimableSection,
+      label: dict.uiV2.kpiClaimableCount,
+      count: claimableSection.items.length,
+    },
+    {
+      // EVM markets hold no reclaimable rent, so the last tile sums the others.
+      id: activeSection.id,
+      label: dict.portfolio.title,
+      count: new Set(
+        [...activeSection.items, ...pendingSection.items, ...claimableSection.items].map(
+          (entry) => `${entry.kind}:${entry.contract.toLowerCase()}:${entry.marketId}`,
+        ),
+      ).size,
+      totals: [],
       accent: "bg-[var(--muted)]",
     },
   ];
@@ -1521,20 +1539,20 @@ export function PortfolioDashboard() {
       ) : null}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-        {sections.map((section) => (
+        {kpiTiles.map((tile) => (
           <a
-            key={section.id}
-            href={`#${section.id}`}
+            key={tile.label}
+            href={`#${tile.id}`}
             className="flex min-w-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] outline-none transition hover:border-[var(--border-strong)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]"
           >
             <span className="flex items-center gap-2 text-sm font-medium text-[var(--muted)]">
-              <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${section.accent}`} />
-              {section.kpiLabel}
+              <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${tile.accent}`} />
+              {tile.label}
             </span>
             <span className="mt-3 font-mono-tabular text-4xl font-semibold tracking-tight">
-              {section.items.length.toString()}
+              {tile.count.toString()}
             </span>
-            {section.totals.map((total) => (
+            {tile.totals.map((total) => (
               <span
                 key={total}
                 className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]"

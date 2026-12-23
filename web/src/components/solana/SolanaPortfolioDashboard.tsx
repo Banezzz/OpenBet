@@ -234,6 +234,7 @@ export function normalizeCompanionSolanaItem(
   cluster: string,
   mode: "position" | "action" | "payout" | "rent",
   index: number,
+  marketMints?: ReadonlyMap<string, string>,
 ): SolanaPortfolioItem | null {
   if (!isRecord(raw)) return null;
   const rawCluster = readString(raw.cluster);
@@ -269,7 +270,11 @@ export function normalizeCompanionSolanaItem(
       ? readString(raw.address) ||
         readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner)
       : readString(raw.account ?? raw.bettor ?? raw.filler ?? raw.owner)) || null;
-  const mint = readString(raw.mint) || undefined;
+  const mint =
+    readString(raw.mint) ||
+    marketMints?.get(market) ||
+    marketMints?.get(readString(raw.marketKey)) ||
+    undefined;
   const optimisticRequired =
     typeof raw.optimisticRequired === "boolean"
       ? raw.optimisticRequired
@@ -304,6 +309,15 @@ export function normalizeCompanionSolanaItem(
 
 type SolanaAccountInfoReader = Pick<SolanaRpcClient, "getAccountInfo">;
 
+function decodeMainMarket(
+  kind: SolanaPortfolioKind,
+  data: Uint8Array,
+): BetAccountData | PoolAccountData | OrderAccountData {
+  if (kind === "core") return decodeBetAccount(data);
+  if (kind === "pool") return decodePoolAccount(data);
+  return decodeOrderAccount(data);
+}
+
 async function recoverMainMarketMintAndOptimisticFlag(
   rpc: SolanaAccountInfoReader | null | undefined,
   kind: "core" | "pool" | "order",
@@ -313,12 +327,7 @@ async function recoverMainMarketMintAndOptimisticFlag(
   try {
     const info = await rpc.getAccountInfo(market);
     if (!info || !(info.data instanceof Uint8Array)) return null;
-    const decoded =
-      kind === "core"
-        ? decodeBetAccount(info.data)
-        : kind === "pool"
-          ? decodePoolAccount(info.data)
-          : decodeOrderAccount(info.data);
+    const decoded = decodeMainMarket(kind, info.data);
     return {
       mint: decoded.mint,
       optimisticRequired: decoded.resolver.kind === "OptimisticBond",
@@ -357,19 +366,90 @@ async function recoverOptimisticTallyArgs(
   }
 }
 
-function parseCompanionSolanaSnapshot(
+/** Mints of the payload's market rows by address, market ID, and market key. */
+function collectCompanionMarketMints(
+  markets: unknown,
+  cluster: string,
+): ReadonlyMap<string, string> {
+  const mints = new Map<string, string>();
+  for (const entry of toArray(markets)) {
+    if (!isRecord(entry)) continue;
+    const rawCluster = readString(entry.cluster);
+    if (rawCluster && rawCluster !== cluster) continue;
+    const mint = parseSolanaPubkey(readString(entry.mint));
+    if (mint === null || mint === SYSTEM_PROGRAM_ID) continue;
+    for (const key of [entry.address, entry.marketId, entry.marketKey].map(readString)) {
+      if (key) mints.set(key, mint);
+    }
+  }
+  return mints;
+}
+
+export function parseCompanionSolanaSnapshot(
   payload: Record<string, unknown>,
   cluster: string,
 ): SolanaPortfolioSnapshot {
+  const marketMints = collectCompanionMarketMints(payload.markets, cluster);
   const map = (mode: "position" | "action" | "payout" | "rent", value: unknown) =>
     toArray(value)
-      .map((entry, index) => normalizeCompanionSolanaItem(entry, cluster, mode, index))
+      .map((entry, index) => normalizeCompanionSolanaItem(entry, cluster, mode, index, marketMints))
       .filter((entry): entry is SolanaPortfolioItem => entry !== null);
   return {
     activePositions: map("position", payload.activePositions),
     pendingActions: map("action", payload.pendingActions),
     claimablePayouts: map("payout", payload.claimablePayouts),
     reclaimableRent: map("rent", payload.reclaimableRent),
+  };
+}
+
+/**
+ * Reads the mints the Companion left out from the market accounts, in one
+ * batch. Returns the same snapshot when nothing could be resolved; rent rows
+ * are paid in lamports and need no mint here.
+ */
+export async function backfillSolanaPortfolioMints(
+  rpc: Pick<SolanaRpcClient, "getMultipleAccountsInfo"> | null | undefined,
+  snapshot: SolanaPortfolioSnapshot,
+): Promise<SolanaPortfolioSnapshot> {
+  if (!rpc || typeof rpc.getMultipleAccountsInfo !== "function") return snapshot;
+  const kinds = new Map<string, SolanaPortfolioKind>();
+  for (const item of [
+    ...snapshot.activePositions,
+    ...snapshot.pendingActions,
+    ...snapshot.claimablePayouts,
+  ]) {
+    if (item.mint || !item.kind || readBigInt(item.amount) <= 0n) continue;
+    if (parseSolanaPubkey(item.market) !== null) kinds.set(item.market, item.kind);
+  }
+  if (kinds.size === 0) return snapshot;
+
+  const mints = new Map<string, string>();
+  try {
+    const markets = Array.from(kinds);
+    const infos = await rpc.getMultipleAccountsInfo(markets.map(([market]) => market));
+    markets.forEach(([market, kind], index) => {
+      const data = infos[index]?.data;
+      if (!(data instanceof Uint8Array)) return;
+      try {
+        mints.set(market, decodeMainMarket(kind, data).mint);
+      } catch {
+        // Closed markets are 9-byte tombstones without a mint.
+      }
+    });
+  } catch {
+    return snapshot;
+  }
+  if (mints.size === 0) return snapshot;
+  const fill = (items: readonly SolanaPortfolioItem[]): SolanaPortfolioItem[] =>
+    items.map((item) => {
+      const mint = item.mint ?? mints.get(item.market);
+      return mint ? { ...item, mint } : item;
+    });
+  return {
+    ...snapshot,
+    activePositions: fill(snapshot.activePositions),
+    pendingActions: fill(snapshot.pendingActions),
+    claimablePayouts: fill(snapshot.claimablePayouts),
   };
 }
 
@@ -1584,34 +1664,39 @@ function formatLamports(lamports: bigint): string {
   return `${formatTokenAmount(lamports, LAMPORT_DECIMALS, 6)} SOL`;
 }
 
-/** Token amount for allowlisted mints, raw base units for anything else. */
+/** `null` without known decimals: raw base units would read as token amounts. */
 function formatPortfolioAmount(
   amount: bigint,
   mint: string | undefined,
   cluster: SolanaCluster,
-): string {
+): string | null {
   const collateral = resolveSolanaCollateral(mint, cluster);
-  if (collateral) {
-    return `${formatTokenAmount(amount, collateral.decimals)} ${collateral.symbol}`;
-  }
-  return mint ? `${amount.toString()} (${shortenAddress(mint)})` : amount.toString();
+  return collateral
+    ? `${formatTokenAmount(amount, collateral.decimals)} ${collateral.symbol}`
+    : null;
 }
 
 interface PortfolioMintTotals {
   readonly byMint: ReadonlyMap<string, bigint>;
-  /** Rows with an amount whose mint the data source did not report. */
+  /** Rows with an amount whose mint, and so its decimals, is not known. */
   readonly unknownCount: number;
 }
 
 /** Never adds amounts across mints: their decimals and value differ. */
-function sumAmountsByMint(items: readonly SolanaPortfolioItem[]): PortfolioMintTotals {
+function sumAmountsByMint(
+  items: readonly SolanaPortfolioItem[],
+  cluster: SolanaCluster,
+): PortfolioMintTotals {
   const byMint = new Map<string, bigint>();
   let unknownCount = 0;
   for (const item of items) {
     const amount = readBigInt(item.amount);
     if (amount <= 0n) continue;
-    if (item.mint) byMint.set(item.mint, (byMint.get(item.mint) ?? 0n) + amount);
-    else unknownCount += 1;
+    if (item.mint && resolveSolanaCollateral(item.mint, cluster)) {
+      byMint.set(item.mint, (byMint.get(item.mint) ?? 0n) + amount);
+    } else {
+      unknownCount += 1;
+    }
   }
   return { byMint, unknownCount };
 }
@@ -1757,6 +1842,11 @@ export function SolanaPortfolioDashboard() {
       setSnapshot(nextSnapshot);
       setSource(nextSource);
       setIsLoading(false);
+
+      if (nextSource !== "indexer") return;
+      // Shown first without amounts, so a slow RPC never delays the list.
+      const backfilled = await backfillSolanaPortfolioMints(rpc, nextSnapshot);
+      if (!cancelled && backfilled !== nextSnapshot) setSnapshot(backfilled);
     };
 
     void run().catch(() => {
@@ -2074,10 +2164,10 @@ export function SolanaPortfolioDashboard() {
   };
 
   const describeTotals = (items: readonly SolanaPortfolioItem[]): string[] => {
-    const { byMint, unknownCount } = sumAmountsByMint(items);
+    const { byMint, unknownCount } = sumAmountsByMint(items, activeCluster);
     const lines = Array.from(byMint, ([mint, amount]) =>
       formatPortfolioAmount(amount, mint, activeCluster),
-    );
+    ).filter((line) => line !== null);
     if (unknownCount > 0) lines.push(`${dict.common.unknown}: ${unknownCount}`);
     return lines;
   };

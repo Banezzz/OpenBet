@@ -93,6 +93,7 @@ import {
   buildEvmLiveMarketKey,
   useCompanionLiveSync,
 } from "./shared";
+import { formatOrderPotLabel } from "./shared/MarketSummaryCard";
 import {
   checkNativeRouterBinding,
   getPermitDeadline,
@@ -153,19 +154,39 @@ function classificationLabel(
   return dict.resolvers.custom.warningBadge;
 }
 
+function greatestCommonDivisor(a: bigint, b: bigint): bigint {
+  let [x, y] = [a, b];
+  while (y !== 0n) [x, y] = [y, x % y];
+  return x;
+}
+
 /**
- * Quick-fill amount in base units, or `null` when the order has no fillable
- * amount for this account. Integer math only, raised to the effective minimum.
+ * Quick-fill amount in base units, or `null` when this share of the capacity is
+ * not a clean fill. Shares are snapped down to the smallest step that matches a
+ * whole number of maker units, so a chip never hits `FillTooSmall` and never
+ * loses a fraction of the maker slice to rounding.
  */
-function computeQuickFillAmount(
-  capacity: bigint,
-  minFill: bigint,
-  percent: bigint,
-): bigint | null {
-  if (capacity <= 0n || minFill > capacity) return null;
-  const share = (capacity * percent) / 100n;
-  const amount = share < minFill ? minFill : share;
-  return amount > 0n ? amount : null;
+export function computeQuickFillAmount(params: {
+  fillCapacity: bigint;
+  effectiveMinFill: bigint;
+  totalMakerStake: bigint;
+  totalTakerStake: bigint;
+  percent: bigint;
+}): bigint | null {
+  const { fillCapacity, effectiveMinFill, totalMakerStake, totalTakerStake, percent } = params;
+  if (fillCapacity <= 0n || totalMakerStake <= 0n || totalTakerStake <= 0n) return null;
+  // Prefer exact step multiples when available so zero maker-slice dust is lost,
+  // and fall back to the raw share on coprime ratios when floor mulDiv still > 0.
+  const step = totalTakerStake / greatestCommonDivisor(totalMakerStake, totalTakerStake);
+  const share = (fillCapacity * percent) / 100n;
+  const snapped = (share / step) * step;
+  const amount =
+    snapped > 0n
+      ? snapped
+      : (share * totalMakerStake) / totalTakerStake > 0n
+        ? share
+        : 0n;
+  return amount > 0n && amount >= effectiveMinFill && amount <= fillCapacity ? amount : null;
 }
 
 export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
@@ -1549,7 +1570,13 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     { label: dict.uiV2.quickFillMax, percent: 100n },
   ].map(({ label, percent }) => ({
     label,
-    amount: computeQuickFillAmount(fillCapacity, effectiveMinFill, percent),
+    amount: computeQuickFillAmount({
+      fillCapacity,
+      effectiveMinFill,
+      totalMakerStake: order.totalMakerStake,
+      totalTakerStake: order.totalTakerStake,
+      percent,
+    }),
   }));
 
   const feedback = <ActionFeedback error={actionError} success={actionSuccess} />;
@@ -1987,7 +2014,12 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     <>
       <MarketHeroCard
         potLabel={dict.uiV2.totalPotLabel}
-        pot={formatAmount(order.totalMakerStake + order.totalTakerStake)}
+        pot={formatOrderPotLabel(
+          order,
+          isOpen && !fillClosePassed,
+          (amount) => (decimals !== null ? formatTokenAmount(amount, decimals) : amount.toString()),
+          tokenSymbol,
+        )}
         stage={stage}
         chainNow={chainNow}
         closeTime={order.fillCloseTime}

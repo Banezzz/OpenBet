@@ -99,6 +99,7 @@ import {
   StickyBetSlipLayout,
   TermsVerificationCard,
 } from "../shared";
+import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
 import {
   Card,
   CopyButton,
@@ -2383,7 +2384,7 @@ function SolanaOrderDetailContent({
         ? 2
         : 0;
   const orderLabels = [outcomeLabelAt(1), outcomeLabelAt(2)];
-  const totalPot = order.totalMakerStake + order.totalTakerStake;
+  const acceptsFills = isOpen && !fillCloseTimePassed;
   const canCancelOpenOrder = isMaker && isOpen && order.filledTakerStake === 0n;
   const showCloseOrder = isMaker && orderCloseSettled && optimisticClosed;
 
@@ -2936,8 +2937,13 @@ function SolanaOrderDetailContent({
         kindLabel={dict.order.title}
         resolverLabel={resolverDisplayLabel(order.resolver, dict)}
         potLabel={dict.uiV2.totalPotLabel}
-        potValue={formatStakeWithSymbol(totalPot)}
-        potTitle={totalPot.toString()}
+        potValue={formatOrderPotLabel(
+          order,
+          acceptsFills,
+          formatStake,
+          liveDecimals !== null ? (collateralSymbol ?? "") : "",
+        )}
+        potTitle={formatOrderPotLabel(order, acceptsFills, (amount) => amount.toString(), "")}
         odds={{
           sideAStake: order.totalMakerStake,
           sideBStake: order.totalTakerStake,
