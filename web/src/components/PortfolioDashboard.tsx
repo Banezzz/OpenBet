@@ -11,9 +11,10 @@ import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { decodeOptimisticConfig } from "../lib/codecs";
 import { buildMarketQuery } from "../lib/links";
-import { computeOrderFillerPayout, computeOrderMakerPayout } from "../lib/math";
+import { computeOrderFillerPayout, computeOrderMakerPayout, formatTokenAmount } from "../lib/math";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { parseAddressField, shortenAddress } from "./guards";
+import { useContractSupportedEvmTokens } from "./hooks";
 import {
   readTrackedLocalEvmMarkets,
   useRuntimeEndpoints,
@@ -27,6 +28,7 @@ import {
   Spinner,
   StatusPill,
   useNavigateQuery,
+  type StatusPillTone,
 } from "./ui";
 
 type PortfolioSource = "indexer" | "direct-rpc";
@@ -48,6 +50,8 @@ interface EvmPortfolioSnapshot {
   readonly pendingActions: readonly EvmPortfolioItem[];
   readonly claimablePayouts: readonly EvmPortfolioItem[];
   readonly reclaimableRent: readonly EvmPortfolioItem[];
+  /** Collateral by `marketTokenKey`; item amounts are raw units of this token. */
+  readonly marketTokens: ReadonlyMap<string, Address>;
 }
 
 const EMPTY_SNAPSHOT: EvmPortfolioSnapshot = {
@@ -55,6 +59,7 @@ const EMPTY_SNAPSHOT: EvmPortfolioSnapshot = {
   pendingActions: [],
   claimablePayouts: [],
   reclaimableRent: [],
+  marketTokens: new Map(),
 };
 
 const COMPANION_TIMEOUT_MS = 5000;
@@ -64,6 +69,14 @@ const CORE_STATUS_NAMES = ["NONE", "OPEN", "LOCKED", "CANCELLED", "RESOLVED"] as
 const POOL_STATUS_NAMES = ["NONE", "OPEN", "RESOLVED"] as const;
 const ORDER_STATUS_NAMES = ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const;
 const PROPOSAL_STATUS_NAMES = ["NONE", "PROPOSED", "CHALLENGED", "ARBITRATED"] as const;
+const ITEM_STATUS_TONE: Readonly<Record<string, StatusPillTone | undefined>> = {
+  OPEN: "yes",
+  LOCKED: "warn",
+  CANCELLED: "no",
+  PROPOSED: "warn",
+  CHALLENGED: "no",
+  ARBITRATED: "warn",
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -90,6 +103,17 @@ function readBigInt(value: unknown): bigint {
     }
   }
   return 0n;
+}
+
+function marketTokenKey(item: Pick<EvmPortfolioItem, "kind" | "contract" | "marketId">): string {
+  return `${item.kind}:${item.contract.toLowerCase()}:${item.marketId}`;
+}
+
+/** Collateral amount in base units, or `null` when the item carries none. */
+function collateralAmount(item: EvmPortfolioItem): bigint | null {
+  // Direct RPC reports the winning outcome index, not a stake, for resolutions.
+  if (item.action === "resolve" || !/^\d+$/.test(item.amount)) return null;
+  return BigInt(item.amount);
 }
 
 function normalizeCompanionItem(
@@ -148,6 +172,7 @@ function parseCompanionSnapshot(
     pendingActions: map("action", payload.pendingActions),
     claimablePayouts: map("payout", payload.claimablePayouts),
     reclaimableRent: [],
+    marketTokens: new Map(),
   };
 }
 
@@ -182,6 +207,59 @@ async function fetchCompanionPortfolio(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * The Companion portfolio omits collateral addresses, so read them from each
+ * referenced market. Unreadable markets are left out and show no amount.
+ */
+async function loadMarketTokens(
+  publicClient: PublicClient,
+  snapshot: EvmPortfolioSnapshot,
+): Promise<ReadonlyMap<string, Address>> {
+  const markets = new Map<string, EvmPortfolioItem>();
+  for (const item of [
+    ...snapshot.activePositions,
+    ...snapshot.pendingActions,
+    ...snapshot.claimablePayouts,
+  ]) {
+    if (collateralAmount(item) !== null) markets.set(marketTokenKey(item), item);
+  }
+  const tokens = new Map<string, Address>();
+  await Promise.all(
+    Array.from(markets, async ([key, item]) => {
+      const args = [BigInt(item.marketId)] as const;
+      const address = item.contract;
+      try {
+        const market =
+          item.kind === "core"
+            ? await publicClient.readContract({
+                address,
+                abi: OpenBetCoreABI,
+                functionName: "getBet",
+                args,
+              })
+            : item.kind === "pool"
+              ? await publicClient.readContract({
+                  address,
+                  abi: OpenBetPoolABI,
+                  functionName: "getPool",
+                  args,
+                })
+              : await publicClient.readContract({
+                  address,
+                  abi: OpenBetOrderABI,
+                  functionName: "getOrder",
+                  args,
+                });
+        const token = parseAddressField(String(market.token));
+        if (token) tokens.set(key, token);
+      } catch {
+        // Amounts without a known token stay hidden.
+      }
+    }),
+  );
+  return tokens;
 }
 
 function latestIds(nextId: bigint): bigint[] {
@@ -232,6 +310,7 @@ function trackedIdsForKind(
 interface CoreBetRecord {
   readonly maker: string;
   readonly taker: string;
+  readonly token: string;
   readonly resolver: string;
   readonly resolverData: `0x${string}`;
   readonly makerStake: bigint;
@@ -244,6 +323,7 @@ interface CoreBetRecord {
 
 interface PoolRecord {
   readonly creator: string;
+  readonly token: string;
   readonly resolver: string;
   readonly resolverData: `0x${string}`;
   readonly bettingCloseTime: bigint;
@@ -543,6 +623,11 @@ async function loadDirectRpcPortfolio(params: {
   const pendingActions: EvmPortfolioItem[] = [];
   const claimablePayouts: EvmPortfolioItem[] = [];
   const accountLower = account ? account.toLowerCase() : null;
+  const marketTokens = new Map<string, Address>();
+  const rememberToken = (kind: PortfolioKind, contract: Address, id: bigint, rawToken: string) => {
+    const token = parseAddressField(rawToken);
+    if (token) marketTokens.set(marketTokenKey({ kind, contract, marketId: id.toString() }), token);
+  };
 
   let nextBetId = 0n;
   let nextPoolId = 0n;
@@ -610,6 +695,7 @@ async function loadDirectRpcPortfolio(params: {
         const bet: CoreBetRecord = {
           maker: String(raw.maker),
           taker: String(raw.taker),
+          token: String(raw.token),
           resolver: String(raw.resolver),
           resolverData: (typeof raw.resolverData === "string" && raw.resolverData.startsWith("0x")
             ? raw.resolverData
@@ -639,6 +725,7 @@ async function loadDirectRpcPortfolio(params: {
         });
         const pool: PoolRecord = {
           creator: String(raw.creator),
+          token: String(raw.token),
           resolver: String(raw.resolver),
           resolverData: (typeof raw.resolverData === "string" && raw.resolverData.startsWith("0x")
             ? raw.resolverData
@@ -701,6 +788,7 @@ async function loadDirectRpcPortfolio(params: {
     if (!entry) continue;
     const { id, bet } = entry;
     if (bet.status === 0) continue;
+    rememberToken("core", contracts.core, id, bet.token);
     const statusName = CORE_STATUS_NAMES[bet.status] ?? "UNKNOWN";
     const makerLower = bet.maker.toLowerCase();
     const takerLower = bet.taker.toLowerCase();
@@ -817,6 +905,7 @@ async function loadDirectRpcPortfolio(params: {
     if (!entry) continue;
     const { id, pool } = entry;
     if (pool.status === 0) continue;
+    rememberToken("pool", contracts.pool, id, pool.token);
     const statusName = POOL_STATUS_NAMES[pool.status] ?? "UNKNOWN";
     const isOpen = pool.status === 1;
     const isResolved = pool.status === 2;
@@ -940,6 +1029,7 @@ async function loadDirectRpcPortfolio(params: {
     if (!entry) continue;
     const { id, order } = entry;
     if (order.status === 0) continue;
+    if (contracts.order) rememberToken("order", contracts.order, id, order.token);
     const statusName = ORDER_STATUS_NAMES[order.status] ?? "UNKNOWN";
     const isOpen = order.status === 1;
     const isResolved = order.status === 3;
@@ -1109,6 +1199,7 @@ async function loadDirectRpcPortfolio(params: {
     pendingActions,
     claimablePayouts,
     reclaimableRent: [],
+    marketTokens,
   };
 }
 
@@ -1134,6 +1225,11 @@ export function PortfolioDashboard() {
   const orderAddress = contracts?.order ?? null;
   const optimisticAddress = contracts?.optimisticBondResolver ?? null;
   const clockReady = chainNow !== null;
+  const collateralTokens = useContractSupportedEvmTokens(
+    activeChainId,
+    coreAddress,
+    resolvedDeployment,
+  );
 
   const { syncStatus } = useCompanionLiveSync({
     companionUrl,
@@ -1191,6 +1287,11 @@ export function PortfolioDashboard() {
       setSnapshot(nextSnapshot);
       setSource(nextSource);
       setIsLoading(false);
+
+      if (nextSource === "indexer" && address && publicClient) {
+        const marketTokens = await loadMarketTokens(publicClient, nextSnapshot);
+        if (!cancelled) setSnapshot({ ...nextSnapshot, marketTokens });
+      }
     };
 
     void run().catch(() => {
@@ -1299,57 +1400,102 @@ export function PortfolioDashboard() {
     return action;
   };
 
-  const renderSection = (title: string, items: readonly EvmPortfolioItem[]) => (
-    <Card title={title}>
-      {items.length === 0 ? (
-        <p className="text-sm text-[var(--muted)]">{dict.portfolio.emptySection}</p>
-      ) : (
-        <div className="space-y-2">
-          {items.map((item, index) => {
-            const status = statusLabel(item);
-            const action = actionLabel(item);
-            return (
-              <button
-                key={`${item.key}:${index}`}
-                type="button"
-                onClick={() => openMarket(item)}
-                className="flex w-full items-center justify-between gap-3 border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-left transition-colors hover:border-[var(--border-strong)]"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono-tabular text-sm font-semibold">
-                      {`${item.kind === "core" ? "CORE" : item.kind === "pool" ? "POOL" : "ORDER"} #${item.marketId}`}
-                    </span>
-                    {status ? <StatusPill>{status}</StatusPill> : null}
-                    {action ? <span className="text-xs">{action}</span> : null}
-                  </div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
-                    <span className="font-mono-tabular">{shortenAddress(item.contract)}</span>
-                    {item.amount ? (
-                      <span className="font-mono-tabular">
-                        {`${dict.common.amount}: ${item.amount}`}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-                <ArrowRight aria-hidden className="h-4 w-4 shrink-0 text-[var(--muted)]" />
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </Card>
-  );
+  const describeCollateral = (
+    item: EvmPortfolioItem,
+  ): { symbol: string; decimals: number } | null => {
+    const token = snapshot.marketTokens.get(marketTokenKey(item))?.toLowerCase();
+    if (!token) return null;
+    if (collateralTokens.weth?.toLowerCase() === token) return { symbol: "ETH", decimals: 18 };
+    if (collateralTokens.usdc?.toLowerCase() === token) return { symbol: "USDC", decimals: 6 };
+    if (collateralTokens.usdt?.toLowerCase() === token) return { symbol: "USDT", decimals: 6 };
+    return null;
+  };
+
+  const amountLabel = (item: EvmPortfolioItem): string | null => {
+    if (item.action === "resolve" && item.amount) {
+      return `${dict.common.outcome}: ${item.amount}`;
+    }
+    const amount = collateralAmount(item);
+    const collateral = describeCollateral(item);
+    if (amount === null || collateral === null) return null;
+    return `${formatTokenAmount(amount, collateral.decimals)} ${collateral.symbol}`;
+  };
+
+  /** One exact total per token; empty when any amount cannot be attributed. */
+  const tokenTotals = (items: readonly EvmPortfolioItem[]): string[] => {
+    const totals = new Map<string, { amount: bigint; decimals: number }>();
+    for (const item of items) {
+      const amount = collateralAmount(item);
+      if (amount === null) continue;
+      const collateral = describeCollateral(item);
+      if (collateral === null) return [];
+      const previous = totals.get(collateral.symbol)?.amount ?? 0n;
+      totals.set(collateral.symbol, {
+        amount: previous + amount,
+        decimals: collateral.decimals,
+      });
+    }
+    return Array.from(
+      totals,
+      ([symbol, { amount, decimals }]) => `${formatTokenAmount(amount, decimals)} ${symbol}`,
+    );
+  };
+
+  const sections: ReadonlyArray<{
+    id: string;
+    title: string;
+    kpiLabel: string;
+    items: readonly EvmPortfolioItem[];
+    totals: readonly string[];
+    accent: string;
+  }> = [
+    {
+      id: "portfolio-active",
+      title: dict.portfolio.activePositions,
+      kpiLabel: dict.uiV2.kpiActiveCount,
+      items: snapshot.activePositions,
+      totals: tokenTotals(snapshot.activePositions),
+      accent: "bg-[var(--fg)]",
+    },
+    {
+      id: "portfolio-pending",
+      title: dict.portfolio.pendingActions,
+      kpiLabel: dict.uiV2.kpiPendingCount,
+      items: snapshot.pendingActions,
+      // Mixes stakes to pay with bonds to collect, so a sum would be meaningless.
+      totals: [],
+      accent: "bg-[var(--warn)]",
+    },
+    {
+      id: "portfolio-claimable",
+      title: dict.portfolio.claimablePayouts,
+      kpiLabel: dict.uiV2.kpiClaimableCount,
+      items: snapshot.claimablePayouts,
+      totals: tokenTotals(snapshot.claimablePayouts),
+      accent: "bg-[var(--yes)]",
+    },
+    {
+      id: "portfolio-rent",
+      title: dict.portfolio.reclaimableRent,
+      kpiLabel: dict.uiV2.kpiRentReclaimable,
+      items: snapshot.reclaimableRent,
+      totals: tokenTotals(snapshot.reclaimableRent),
+      accent: "bg-[var(--muted)]",
+    },
+  ];
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{dict.portfolio.title}</h1>
-          <p className="mt-1 text-sm text-[var(--muted)]">{dict.portfolio.subtitle}</p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.portfolio.title}</h1>
+          <p className="mt-2 text-base leading-relaxed text-[var(--muted)]">
+            {dict.portfolio.subtitle}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <LiveSyncBadge status={syncStatus} />
+          {/* E2E expects this pill to be the only standalone source label. */}
           <StatusPill>
             {source === "indexer"
               ? dict.portfolio.sourceIndexer
@@ -1360,10 +1506,44 @@ export function PortfolioDashboard() {
             onClick={() => setRefreshKey((value) => value + 1)}
             className={SMALL_BUTTON_CLASS}
           >
-            <RefreshCw aria-hidden className="h-3.5 w-3.5" />
+            <RefreshCw
+              aria-hidden
+              className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
+            />
             {dict.portfolio.refreshAction}
           </button>
         </div>
+      </div>
+
+      {loadError ? <InlineAlert tone="strong">{dict.common.rpcError}</InlineAlert> : null}
+      {!isConnected || !address ? (
+        <InlineAlert tone="plain">{dict.wallet.connect}</InlineAlert>
+      ) : null}
+
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        {sections.map((section) => (
+          <a
+            key={section.id}
+            href={`#${section.id}`}
+            className="flex min-w-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] outline-none transition hover:border-[var(--border-strong)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]"
+          >
+            <span className="flex items-center gap-2 text-sm font-medium text-[var(--muted)]">
+              <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${section.accent}`} />
+              {section.kpiLabel}
+            </span>
+            <span className="mt-3 font-mono-tabular text-4xl font-semibold tracking-tight">
+              {section.items.length.toString()}
+            </span>
+            {section.totals.map((total) => (
+              <span
+                key={total}
+                className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]"
+              >
+                {total}
+              </span>
+            ))}
+          </a>
+        ))}
       </div>
 
       {isLoading ? (
@@ -1373,18 +1553,68 @@ export function PortfolioDashboard() {
         </div>
       ) : null}
 
-      {loadError ? <InlineAlert tone="strong">{dict.common.rpcError}</InlineAlert> : null}
-
-      {!isConnected || !address ? (
-        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-          {dict.wallet.connect}
-        </p>
-      ) : null}
-
-      {renderSection(dict.portfolio.activePositions, snapshot.activePositions)}
-      {renderSection(dict.portfolio.pendingActions, snapshot.pendingActions)}
-      {renderSection(dict.portfolio.claimablePayouts, snapshot.claimablePayouts)}
-      {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent)}
+      <div className="grid items-start gap-6 lg:grid-cols-2">
+        {sections.map((section) => (
+          <div key={section.id} id={section.id} className="min-w-0 scroll-mt-28">
+            <Card title={section.title}>
+              {section.items.length === 0 ? (
+                <p className="py-4 text-center text-sm text-[var(--muted)]">
+                  {dict.portfolio.emptySection}
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {section.items.map((item, index) => {
+                    const status = statusLabel(item);
+                    const action = actionLabel(item);
+                    const amount = amountLabel(item);
+                    return (
+                      <li key={`${item.key}:${index}`}>
+                        <button
+                          type="button"
+                          onClick={() => openMarket(item)}
+                          className="group flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] p-4 text-left outline-none transition hover:border-[var(--border-strong)] hover:bg-[var(--surface)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]"
+                        >
+                          <span className="min-w-0 space-y-1.5">
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono-tabular text-sm font-semibold">
+                                {`${item.kind === "core" ? "CORE" : item.kind === "pool" ? "POOL" : "ORDER"} #${item.marketId}`}
+                              </span>
+                              {status ? (
+                                <StatusPill tone={ITEM_STATUS_TONE[item.status.toUpperCase()]}>
+                                  {status}
+                                </StatusPill>
+                              ) : null}
+                            </span>
+                            <span className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-[var(--muted)]">
+                              {action ? (
+                                <span className="font-medium text-[var(--fg)]">{action}</span>
+                              ) : null}
+                              <span className="font-mono-tabular">
+                                {shortenAddress(item.contract)}
+                              </span>
+                            </span>
+                          </span>
+                          <span className="flex min-w-0 items-center gap-3">
+                            {amount ? (
+                              <span className="break-all text-right font-mono-tabular text-sm font-semibold">
+                                {amount}
+                              </span>
+                            ) : null}
+                            <ArrowRight
+                              aria-hidden
+                              className="h-4 w-4 shrink-0 text-[var(--muted)] transition group-hover:translate-x-0.5 group-hover:text-[var(--fg)]"
+                            />
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </Card>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

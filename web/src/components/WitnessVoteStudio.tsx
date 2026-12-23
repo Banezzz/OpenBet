@@ -41,6 +41,7 @@ import {
   SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
+  StatusPill,
 } from "./ui";
 
 export interface WitnessVoteStudioProps {
@@ -646,9 +647,7 @@ export function WitnessVoteStudio({
       title={dict.resolvers.socialMultisig.studioTitle}
       description={dict.resolvers.socialMultisig.studioDescription}
       badge={
-        <span className="border border-[var(--border)] px-2 py-0.5 text-xs font-mono-tabular">
-          {`${multisigConfig.threshold}/${multisigConfig.witnesses.length}`}
-        </span>
+        <StatusPill>{`${multisigConfig.threshold}/${multisigConfig.witnesses.length}`}</StatusPill>
       }
     >
       <div className="space-y-5">
@@ -672,7 +671,7 @@ export function WitnessVoteStudio({
                 type="button"
                 disabled={switchingChain}
                 onClick={() => void handleSwitchNetwork()}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+                className="rounded-lg border border-[var(--accent-fg)] px-3 py-1.5 text-xs font-semibold transition hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
               >
                 {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
               </button>
@@ -706,9 +705,11 @@ export function WitnessVoteStudio({
                 ? dict.resolvers.socialMultisig.signingVote
                 : dict.resolvers.socialMultisig.signVoteAction}
             </button>
-            <span className="border border-[var(--border)] px-2 py-1 text-xs font-mono-tabular">
+            <StatusPill
+              tone={signedState === dict.resolvers.socialMultisig.signedVote ? "yes" : "neutral"}
+            >
               {signedState}
-            </span>
+            </StatusPill>
           </div>
 
           {!connected ? (
@@ -719,7 +720,7 @@ export function WitnessVoteStudio({
               {formatTemplate(dict.errors.NotAWitness, { signer: connected })}
             </p>
           ) : null}
-          {signError ? <InlineAlert tone="plain">{signError}</InlineAlert> : null}
+          {signError ? <InlineAlert tone="strong">{signError}</InlineAlert> : null}
           {erc6492Warning ? (
             <InlineAlert
               tone="strong"
@@ -730,9 +731,9 @@ export function WitnessVoteStudio({
           ) : null}
 
           {signedTicketJson ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                <p className="text-xs font-medium text-[var(--muted)]">
                   {dict.resolvers.socialMultisig.copyVoteTicket}
                 </p>
                 <CopyButton
@@ -741,14 +742,14 @@ export function WitnessVoteStudio({
                   className={SMALL_BUTTON_CLASS}
                 />
               </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
+              <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3 font-mono-tabular text-[11px]">
                 {signedTicketJson}
               </pre>
             </div>
           ) : null}
 
           {companionUrl ? (
-            <div className="space-y-2 border border-[var(--border)] p-3">
+            <div className="space-y-3 rounded-xl border border-[var(--border)] p-4">
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
@@ -769,15 +770,15 @@ export function WitnessVoteStudio({
                   {dict.v11.fetchFromRelayAction}
                 </button>
               </div>
-              {relayError ? <InlineAlert tone="plain">{relayError}</InlineAlert> : null}
+              {relayError ? <InlineAlert tone="strong">{relayError}</InlineAlert> : null}
               {relayMessage ? <InlineAlert tone="plain">{relayMessage}</InlineAlert> : null}
             </div>
           ) : null}
         </div>
 
-        <div className="space-y-3 border-t border-[var(--border)] pt-4">
+        <div className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold uppercase tracking-wide">
+            <h3 className="text-base font-semibold tracking-tight">
               {dict.resolvers.socialMultisig.collectVotesTitle}
             </h3>
             <span className="font-mono-tabular text-xs">
@@ -814,7 +815,7 @@ export function WitnessVoteStudio({
                 return (
                   <li
                     key={`${ticket.signer.toLowerCase()}-${ticket.outcome}`}
-                    className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 text-xs"
                   >
                     <div className="min-w-0 space-y-0.5">
                       <p className="font-medium">
@@ -824,9 +825,9 @@ export function WitnessVoteStudio({
                         {ticket.signer}
                       </p>
                       {staked ? (
-                        <span className="inline-flex border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
+                        <StatusPill tone="no">
                           {dict.resolvers.socialMultisig.stakedWitnessExcludedBadge}
-                        </span>
+                        </StatusPill>
                       ) : null}
                     </div>
                     <button
@@ -867,12 +868,12 @@ export function WitnessVoteStudio({
           ))}
 
           {earlyBlocked ? (
-            <InlineAlert tone="plain">
+            <InlineAlert tone="warn">
               {dict.resolvers.socialMultisig.earlyResolveDisabledNotice}
             </InlineAlert>
           ) : null}
           {deadlinePassed ? (
-            <InlineAlert tone="plain">{dict.errors.ResolveDeadlinePassed}</InlineAlert>
+            <InlineAlert tone="warn">{dict.errors.ResolveDeadlinePassed}</InlineAlert>
           ) : null}
           {!earlyBlocked && !deadlinePassed && missingVotes > 0 ? (
             <p className="text-xs text-[var(--muted)]">
@@ -891,9 +892,9 @@ export function WitnessVoteStudio({
             {submitting ? <Spinner /> : null}
             {dict.resolvers.socialMultisig.submitResolutionAction}
           </button>
-          {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
+          {txError ? <InlineAlert tone="strong">{txError}</InlineAlert> : null}
           {txSuccess ? (
-            <InlineAlert tone="plain">
+            <InlineAlert tone="success">
               {kind === "core" ? dict.core.resolve.success : kind === "pool" ? dict.pool.resolve.success : dict.order.resolveSuccess}
             </InlineAlert>
           ) : null}

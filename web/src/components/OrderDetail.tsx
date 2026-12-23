@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
 import { encodeFunctionData, zeroAddress, zeroHash, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
@@ -22,7 +21,6 @@ import {
   buildNativeRouterEthUnwrapCall,
   buildNativeRouterPermitDepositCall,
   buildOrderInviteTypedData,
-  computeCoreImpliedOdds,
   computeOrderEffectiveMinFill,
   computeOrderFillerPayout,
   computeOrderMakerPayout,
@@ -90,6 +88,7 @@ import {
   ChallengeCountdownBanner,
   ShareLinkCard,
   SlippageSimulatorCard,
+  StickyBetSlipLayout,
   TermsVerificationCard,
   buildEvmLiveMarketKey,
   useCompanionLiveSync,
@@ -102,7 +101,23 @@ import {
   useNativeRouterBinding,
 } from "./shared/native-router";
 import { ChainlinkProofStudio } from "./ChainlinkProofStudio";
-import { OptimisticBondStudio } from "./OptimisticBondStudio";
+import {
+  ActionFeedback,
+  BinaryOutcomePreview,
+  describeBinaryWinner,
+  MarketDetailTopBar,
+  MarketHeroCard,
+  MarketNetworkAlert,
+  PendingGateHints,
+  PermitFundingNote,
+  resolveBinarySideLabels,
+  SecurityGateCard,
+  SettlementSummary,
+  SLIP_BUTTON_CLASS,
+  SlipCard,
+  type MarketLifecycleStage,
+} from "./CoreBetDetail";
+import { OptimisticBondStudio, ToggleCard } from "./OptimisticBondStudio";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
   buildShareUrl,
@@ -118,6 +133,7 @@ import {
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
+  type StatusPillTone,
 } from "./ui";
 
 const ORDER_STATUS_KEYS = ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const;
@@ -135,6 +151,21 @@ function classificationLabel(
   if (classification === "chainlink-price") return dict.resolvers.chainlinkPrice.title;
   if (classification === "optimistic-bond") return dict.resolvers.optimisticBond.title;
   return dict.resolvers.custom.warningBadge;
+}
+
+/**
+ * Quick-fill amount in base units, or `null` when the order has no fillable
+ * amount for this account. Integer math only, raised to the effective minimum.
+ */
+function computeQuickFillAmount(
+  capacity: bigint,
+  minFill: bigint,
+  percent: bigint,
+): bigint | null {
+  if (capacity <= 0n || minFill > capacity) return null;
+  const share = (capacity * percent) / 100n;
+  const amount = share < minFill ? minFill : share;
+  return amount > 0n ? amount : null;
 }
 
 export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
@@ -539,10 +570,29 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     }
   };
 
+  const marketLabel = `${dict.order.orderIdLabel} #${market.id.toString()}`;
+  const plainHero = (
+    <MarketDetailTopBar
+      title={dict.order.detailTitle}
+      marketLabel={marketLabel}
+      syncStatus={syncStatus}
+    />
+  );
+  const networkAlert = (
+    <MarketNetworkAlert
+      unsupported={connectedChainUnsupported}
+      expected={{ name: marketChainName, chainId: market.chainId }}
+      connected={{ name: connectedChainName, chainId: effectiveConnectedChainId }}
+      switching={switchingChain}
+      canSwitch={Boolean(marketChain)}
+      onSwitch={() => void handleSwitchNetwork()}
+    />
+  );
+
   if (!supportedChain) {
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.order.detailTitle}</h1>
+        {plainHero}
         <InlineAlert tone="strong">{dict.wallet.unsupportedChain}</InlineAlert>
       </div>
     );
@@ -560,29 +610,10 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
   if (orderError || !order || order.maker === zeroAddress) {
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.order.detailTitle}</h1>
+        {plainHero}
         <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
-        {mismatch ? (
-          <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-            <div className="space-y-2">
-              <p>
-                {connectedChainUnsupported
-                  ? dict.wallet.unsupportedChain
-                  : formatTemplate(dict.wallet.networkMismatchDescription, {
-                      chain: marketChainName,
-                    })}
-              </p>
-              <button
-                type="button"
-                disabled={switchingChain || !marketChain}
-                onClick={() => void handleSwitchNetwork()}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
-              >
-                {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
-              </button>
-            </div>
-          </InlineAlert>
-        ) : null}
+        {mismatch ? networkAlert : null}
+        <ActionFeedback error={actionError} success={null} />
       </div>
     );
   }
@@ -604,7 +635,6 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
   const tokenReady = tokenMatchesOrder && !tokenInfo.isLoading;
   const decimals = tokenReady ? tokenInfo.decimals : null;
   const tokenSymbol = tokenReady ? (tokenInfo.symbol ?? "") : "";
-  const tokenName = tokenReady && tokenInfo.symbol ? tokenInfo.symbol : "";
   const formatAmount = (amount: bigint): string =>
     decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim()
@@ -764,16 +794,18 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     order.filledTakerStake > 0n;
 
   let claimPayout = 0n;
+  let makerPayout: ReturnType<typeof computeOrderMakerPayout> | null = null;
   if (connected && isResolved) {
     try {
       if (isMaker) {
-        claimPayout = computeOrderMakerPayout({
+        makerPayout = computeOrderMakerPayout({
           totalMakerStake: order.totalMakerStake,
           matchedMakerStake: order.matchedMakerStake,
           filledTakerStake: order.filledTakerStake,
           finalOutcome: order.finalOutcome,
           unmatchedWithdrawn: order.unmatchedWithdrawn,
-        }).totalPayout;
+        });
+        claimPayout = makerPayout.totalPayout;
       } else {
         claimPayout = computeOrderFillerPayout({
           userFill,
@@ -1463,15 +1495,6 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
       chainNow < order.expiry + chainlinkConfig.touchChallengeWindow,
   );
 
-  let impliedOdds: ReturnType<typeof computeCoreImpliedOdds> | null = null;
-  if (order.totalMakerStake > 0n && order.totalTakerStake > 0n) {
-    try {
-      impliedOdds = computeCoreImpliedOdds(order.totalMakerStake, order.totalTakerStake);
-    } catch {
-      impliedOdds = null;
-    }
-  }
-
   const filledProgressBps =
     order.totalTakerStake > 0n
       ? (order.filledTakerStake * 10_000n) / order.totalTakerStake
@@ -1493,56 +1516,460 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     claimPayout <= 0n ||
     !claimRecipientAddress;
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{dict.order.detailTitle}</h1>
-          <p className="mt-1 font-mono-tabular text-xs text-[var(--muted)]">
-            {`${dict.order.orderIdLabel} #${market.id.toString()}`}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>
-            {unverifiedMarketContract
-              ? dict.wallet.unverifiedContractBadge
-              : classificationLabel(classification, dict)}
-          </StatusPill>
-          {nativeRouterVerified ? <StatusPill>{dict.nativeRouter.oneTxBadge}</StatusPill> : null}
-        </div>
-      </div>
+  // The contract has no locked status: fills freeze at the close time or once full.
+  const stage: MarketLifecycleStage = isResolved
+    ? "resolved"
+    : !isOpen
+      ? "cancelled"
+      : fillClosePassed || remainingTakerStake === 0n
+        ? "locked"
+        : "open";
+  const statusTone: StatusPillTone = isResolved
+    ? "neutral"
+    : !isOpen
+      ? "no"
+      : stage === "locked"
+        ? "warn"
+        : "yes";
+  const sideLabels = resolveBinarySideLabels({
+    classification,
+    chainlinkConfig,
+    feedDecimals,
+    feedSymbol,
+    terms: termsVerification,
+    dict,
+  });
+  const fillCapacity =
+    maxFillRemaining !== null && maxFillRemaining < remainingTakerStake
+      ? maxFillRemaining
+      : remainingTakerStake;
+  const quickFills = [
+    { label: dict.uiV2.quickFill25, percent: 25n },
+    { label: dict.uiV2.quickFill50, percent: 50n },
+    { label: dict.uiV2.quickFillMax, percent: 100n },
+  ].map(({ label, percent }) => ({
+    label,
+    amount: computeQuickFillAmount(fillCapacity, effectiveMinFill, percent),
+  }));
 
-      {mismatch ? (
-        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-          <div className="space-y-2">
-            <p>
-              {connectedChainUnsupported
-                ? dict.wallet.unsupportedChain
-                : formatTemplate(dict.wallet.networkMismatchDescription, {
-                    chain: marketChainName,
-                  })}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
-            </p>
-            <button
-              type="button"
-              disabled={switchingChain || !marketChain}
-              onClick={() => void handleSwitchNetwork()}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
-            >
-              {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
-            </button>
-          </div>
+  const feedback = <ActionFeedback error={actionError} success={actionSuccess} />;
+
+  const unwrapToggle =
+    orderTokenIsWeth9 && nativeRouterAddress ? (
+      <ToggleCard
+        label={dict.nativeRouter.ethUnwrapLabel}
+        checked={unwrapNativeEth}
+        onChange={setUnwrapNativeEth}
+      />
+    ) : null;
+
+  const withdrawCard = canWithdrawUnmatched ? (
+    <Card title={dict.order.withdrawUnmatchedAction}>
+      <div className="space-y-4">
+        <dl className="rounded-xl bg-[var(--surface)] px-4 py-1">
+          <DataRow label={dict.order.unmatchedMakerStake}>
+            {formatAmount(unmatchedMakerStake)}
+          </DataRow>
+        </dl>
+        <Field
+          label={dict.core.claim.recipientLabel}
+          hint={dict.core.claim.recipientHint}
+          error={withdrawRecipientError}
+        >
+          <input
+            type="text"
+            value={withdrawRecipient}
+            onChange={(event) =>
+              dispatchWithdrawRecipient({ type: "user-input", value: event.target.value })
+            }
+            spellCheck={false}
+            autoComplete="off"
+            className={`${INPUT_CLASS} font-mono-tabular`}
+          />
+        </Field>
+        {unwrapToggle}
+        <button
+          type="button"
+          onClick={() => void handleWithdrawUnmatched()}
+          disabled={
+            writeBlocked || pendingAction !== null || !connected || !withdrawRecipientAddress
+          }
+          className={SLIP_BUTTON_CLASS}
+        >
+          {pendingAction === "withdraw-unmatched" ? <Spinner /> : null}
+          {dict.order.withdrawUnmatchedAction}
+        </button>
+      </div>
+    </Card>
+  ) : null;
+
+  // The CTA precedes the simulator so it stays in view while the slip is sticky.
+  const fillSlip = (
+    <SlipCard title={dict.uiV2.betSlipTitle}>
+      <BinaryOutcomePreview
+        labels={sideLabels}
+        makerStake={order.totalMakerStake}
+        takerStake={order.totalTakerStake}
+        formatAmount={formatAmount}
+        highlighted={isMaker ? 1 : 2}
+      />
+      {fillClosePassed ? (
+        <InlineAlert tone="warn">{dict.errors.FillingClosed}</InlineAlert>
+      ) : null}
+      {isMaker ? <InlineAlert tone="plain">{dict.errors.SelfBetForbidden}</InlineAlert> : null}
+      <Field
+        label={dict.order.fillAmountLabel}
+        hint={`${dict.order.minFillAmount}: ${formatAmount(effectiveMinFill)}`}
+        error={fillAmountError}
+      >
+        <input
+          type="text"
+          inputMode="decimal"
+          value={fillAmountInput}
+          onChange={(event) => setFillAmountInput(event.target.value)}
+          className={`${INPUT_CLASS} py-3! font-mono-tabular text-lg! font-semibold`}
+        />
+      </Field>
+      <div className="grid grid-cols-3 gap-2">
+        {quickFills.map(({ label, amount }) => (
+          <button
+            key={label}
+            type="button"
+            disabled={
+              amount === null || decimals === null || fillClosePassed || pendingAction !== null
+            }
+            onClick={() => {
+              if (amount === null || decimals === null) return;
+              setFillAmountInput(formatTokenAmount(amount, decimals));
+            }}
+            className={SMALL_BUTTON_CLASS}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {orderTokenIsWeth9 ? (
+        <ToggleCard
+          label={dict.v11.useNativeEthLabel}
+          checked={useNativeEth}
+          onChange={setUseNativeEth}
+          badge={
+            nativeRouterVerified ? (
+              <StatusPill tone="yes">{dict.nativeRouter.oneTxBadge}</StatusPill>
+            ) : null
+          }
+        />
+      ) : nativeRouterVerified &&
+        parsedFillAmount !== null &&
+        (tokenInfo.allowance ?? 0n) < parsedFillAmount ? (
+        <PermitFundingNote />
+      ) : null}
+      {!useNativeWrap &&
+      connected &&
+      tokenInfo.balance !== null &&
+      parsedFillAmount !== null &&
+      tokenInfo.balance < parsedFillAmount &&
+      decimals !== null ? (
+        <InlineAlert tone="warn">
+          {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+            sender: connected,
+            balance: formatTokenAmount(tokenInfo.balance, decimals),
+            needed: formatTokenAmount(parsedFillAmount, decimals),
+          })}
         </InlineAlert>
       ) : null}
+      {gateRequired && invitePrecheckError ? (
+        <InlineAlert tone="warn">{invitePrecheckError}</InlineAlert>
+      ) : null}
+      <PendingGateHints
+        hints={[
+          customResolverConfirmed ? null : dict.resolvers.custom.confirmCheckbox,
+          unverifiedFeedConfirmed ? null : dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox,
+          unverifiedContractConfirmed ? null : dict.wallet.unverifiedContractCheckbox,
+        ]}
+      />
+      {!connected ? (
+        <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => void handleFill()}
+        disabled={fillDisabled}
+        className={SLIP_BUTTON_CLASS}
+      >
+        {pendingAction === "fill" ? <Spinner /> : null}
+        {pendingAction === "fill" ? dict.common.loading : dict.order.fillAction}
+      </button>
+      {parsedFillAmount !== null &&
+      parsedFillAmount > 0n &&
+      parsedFillAmount <= order.totalTakerStake ? (
+        <SlippageSimulatorCard
+          mode="order"
+          decimals={decimals}
+          symbol={tokenSymbol}
+          fillAmount={parsedFillAmount}
+          totalMakerStake={order.totalMakerStake}
+          totalTakerStake={order.totalTakerStake}
+          title={dict.order.impliedOdds}
+        />
+      ) : (
+        <p className="text-xs leading-relaxed text-[var(--muted)]">{dict.order.zeroDustNote}</p>
+      )}
+    </SlipCard>
+  );
 
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+  const activeSlip = isOpen ? (
+    <>
+      {feedback}
+
+      {/* Makers cannot fill their own order, so their actions come first. */}
+      {canCancel ? (
+        <Card title={dict.order.cancelAction}>
+          <div className="space-y-4">
+            <Field
+              label={dict.core.cancel.recipientLabel}
+              hint={dict.core.cancel.recipientHint}
+              error={cancelRecipientError}
+            >
+              <input
+                type="text"
+                value={cancelRecipient}
+                onChange={(event) =>
+                  dispatchCancelRecipient({ type: "user-input", value: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            {unwrapToggle}
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              disabled={
+                writeBlocked || pendingAction !== null || !connected || !cancelRecipientAddress
+              }
+              className={SLIP_BUTTON_CLASS}
+            >
+              {pendingAction === "cancel" ? <Spinner /> : null}
+              {dict.order.cancelAction}
+            </button>
+          </div>
+        </Card>
+      ) : null}
+
+      {withdrawCard}
+
+      {fillSlip}
+
+      {connected && userFill > 0n ? (
+        <Card title={dict.portfolio.activePositions}>
+          <dl>
+            <DataRow label={dict.order.fillAmountLabel}>{formatAmount(userFill)}</DataRow>
+            <DataRow label={dict.order.matchedMakerStake}>
+              {formatAmount(userMatchedMaker)}
+            </DataRow>
+          </dl>
+        </Card>
+      ) : null}
+    </>
+  ) : null;
+
+  const payoutRows = [
+    ...(makerPayout && makerPayout.unmatchedComponent > 0n
+      ? [
+          {
+            label: dict.order.unmatchedMakerStake,
+            value: formatAmount(makerPayout.unmatchedComponent),
+          },
+        ]
+      : []),
+    ...(userFill > 0n
+      ? [
+          { label: dict.order.fillAmountLabel, value: formatAmount(userFill) },
+          { label: dict.order.matchedMakerStake, value: formatAmount(userMatchedMaker) },
+        ]
+      : []),
+  ];
+
+  const postResolutionSlip = isResolved ? (
+    <SlipCard title={dict.uiV2.settlementSlipTitle}>
+      {feedback}
+      <SettlementSummary
+        outcome={describeBinaryWinner(order.finalOutcome, finalOutcomeLabel, sideLabels, dict)}
+        isVoid={order.finalOutcome === 0}
+        payoutLabel={dict.pool.claim.payoutLabel}
+        payout={connected ? formatAmount(claimPayout) : null}
+        rows={payoutRows}
+      />
+      {claimed ? <InlineAlert tone="plain">{dict.errors.AlreadyClaimed}</InlineAlert> : null}
+      {connected && !claimed && claimPayout === 0n ? (
+        <InlineAlert tone="plain">{dict.errors.NothingToClaim}</InlineAlert>
+      ) : null}
+      <Field
+        label={dict.core.claim.recipientLabel}
+        hint={dict.core.claim.recipientHint}
+        error={claimRecipientError}
+      >
+        <input
+          type="text"
+          value={claimRecipient}
+          onChange={(event) =>
+            dispatchClaimRecipient({ type: "user-input", value: event.target.value })
+          }
+          spellCheck={false}
+          autoComplete="off"
+          className={`${INPUT_CLASS} font-mono-tabular`}
+        />
+      </Field>
+      {unwrapToggle}
+      {!connected ? (
+        <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => void handleClaim()}
+        disabled={claimDisabled}
+        className={SLIP_BUTTON_CLASS}
+      >
+        {pendingAction === "claim" ? <Spinner /> : null}
+        {dict.order.claimAction}
+      </button>
+    </SlipCard>
+  ) : null;
+
+  const proofStudio =
+    canResolveNow && classification !== "optimistic-bond" ? (
+      classification === "social-multisig" && multisigConfig ? (
+        <WitnessVoteStudio
+          kind="order"
+          chainId={market.chainId}
+          coreAddress={market.contract}
+          resolverAddress={order.resolver}
+          marketId={market.id}
+          numOutcomes={2}
+          outcomeLabels={activeOutcomeLabels}
+          expiry={order.expiry}
+          resolveDeadline={order.resolveDeadline}
+          chainNow={chainNow}
+          multisigConfig={multisigConfig}
+          writeDisabled={!unverifiedContractConfirmed || mismatch}
+          onResolved={refreshAfterTx}
+        />
+      ) : classification === "chainlink-price" && chainlinkConfig ? (
+        <ChainlinkProofStudio
+          kind="order"
+          chainId={market.chainId}
+          coreAddress={market.contract}
+          marketId={market.id}
+          expiry={order.expiry}
+          resolveDeadline={order.resolveDeadline}
+          observationStart={order.fillCloseTime}
+          chainNow={chainNow}
+          chainlinkConfig={chainlinkConfig}
+          feedDecimals={feedDecimals}
+          feedSymbol={feedSymbol}
+          writeDisabled={!unverifiedContractConfirmed || mismatch}
+          onResolved={refreshAfterTx}
+        />
+      ) : classification === "custom-unknown" ? (
+        <InlineAlert tone="warn">
+          {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
+            address: order.resolver,
+          })}
+        </InlineAlert>
+      ) : (
+        <InlineAlert tone="strong">{dict.common.invalidInput}</InlineAlert>
+      )
+    ) : null;
+
+  // Stays mounted after RESOLVED so bonds can still be claimed and unwrapped.
+  const bondStudio =
+    classification === "optimistic-bond" && optimisticConfig && (isOpen || isResolved) ? (
+      <OptimisticBondStudio
+        kind="order"
+        chainId={market.chainId}
+        coreAddress={market.contract}
+        resolverAddress={order.resolver}
+        marketId={market.id}
+        marketStatus={isResolved ? "RESOLVED" : "OPEN"}
+        tokenAddress={order.token}
+        tokenDecimals={decimals}
+        tokenSymbol={tokenSymbol}
+        numOutcomes={2}
+        outcomeLabels={activeOutcomeLabels}
+        observationStart={order.fillCloseTime}
+        expiry={order.expiry}
+        resolveDeadline={order.resolveDeadline}
+        chainNow={chainNow}
+        optimisticConfig={optimisticConfig}
+        marketReadyForProposal={isOpen ? order.filledTakerStake > 0n : true}
+        writeDisabled={!unverifiedContractConfirmed || mismatch}
+        onUpdated={refreshAfterTx}
+      />
+    ) : null;
+
+  const hero = (
+    <>
+      <MarketDetailTopBar
+        title={dict.order.detailTitle}
+        marketLabel={marketLabel}
+        syncStatus={syncStatus}
+      >
+        <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
+        <StatusPill tone={unverifiedMarketContract ? "no" : "neutral"}>
+          {unverifiedMarketContract
+            ? dict.wallet.unverifiedContractBadge
+            : classificationLabel(classification, dict)}
+        </StatusPill>
+      </MarketDetailTopBar>
+
+      {mismatch ? networkAlert : null}
+      {activeSlip || postResolutionSlip ? null : feedback}
+
+      {unverifiedMarketContract ? (
+        <SecurityGateCard
+          tone="no"
+          title={dict.wallet.unverifiedContractTitle}
+          description={dict.wallet.unverifiedContractDescription}
+          acknowledged={unverifiedContractAck}
+          onAcknowledge={setUnverifiedContractAck}
+          acknowledgeLabel={dict.wallet.unverifiedContractCheckbox}
+        >
+          <DataRow label={dict.common.contractAddress}>{market.contract}</DataRow>
+          <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
+            {marketDeployment.contracts?.order ?? dict.wallet.unverifiedContractNoCanonical}
+          </DataRow>
+        </SecurityGateCard>
+      ) : null}
+
+      {classification === "custom-unknown" ? (
+        <SecurityGateCard
+          tone="warn"
+          title={dict.resolvers.custom.unverifiedTitle}
+          description={formatTemplate(dict.resolvers.custom.unverifiedDescription, {
+            address: order.resolver,
+          })}
+          acknowledged={customResolverAck}
+          onAcknowledge={setCustomResolverAck}
+          acknowledgeLabel={dict.resolvers.custom.confirmCheckbox}
+        />
+      ) : null}
+
+      {chainlinkConfig && feedUnverified ? (
+        <SecurityGateCard
+          tone="warn"
+          title={dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+          description={dict.resolvers.chainlinkPrice.unverifiedFeedDescription}
+          acknowledged={unverifiedFeedAck}
+          onAcknowledge={setUnverifiedFeedAck}
+          acknowledgeLabel={dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
+        >
+          <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+            {chainlinkConfig.priceFeed}
+          </DataRow>
+        </SecurityGateCard>
+      ) : null}
 
       {touchWindowActive && chainlinkConfig && chainNow !== null ? (
         <ChallengeCountdownBanner
@@ -1553,74 +1980,39 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+    </>
+  );
 
-      <ShareLinkCard
-        query={canonicalQuery}
-        companionUrl={companionUrl}
-        syncStatus={syncStatus}
+  const main = (
+    <>
+      <MarketHeroCard
+        potLabel={dict.uiV2.totalPotLabel}
+        pot={formatAmount(order.totalMakerStake + order.totalTakerStake)}
+        stage={stage}
+        chainNow={chainNow}
+        closeTime={order.fillCloseTime}
+        expiry={order.expiry}
+        odds={{
+          sideAStake: order.totalMakerStake,
+          sideBStake: order.totalTakerStake,
+          sideALabel: sideLabels[0],
+          sideBLabel: sideLabels[1],
+          winningOutcome: isResolved ? order.finalOutcome : null,
+          fillRatioBps: Number(filledProgressBps),
+        }}
+        tiles={[
+          {
+            label: dict.order.matchedMakerStake,
+            value: `${formatAmount(order.matchedMakerStake)} / ${formatAmount(order.totalMakerStake)}`,
+          },
+          {
+            label: dict.order.filledTakerStake,
+            value: `${formatAmount(order.filledTakerStake)} / ${formatAmount(order.totalTakerStake)}`,
+          },
+          { label: dict.order.fillCloseTime, value: formatUtcTimestamp(order.fillCloseTime) },
+          { label: dict.order.expiryLabel, value: formatUtcTimestamp(order.expiry) },
+        ]}
       />
-
-      {unverifiedMarketContract ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.wallet.unverifiedContractTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.wallet.unverifiedContractDescription}</p>
-            <dl>
-              <DataRow label={dict.common.contractAddress}>
-                <span className="break-all font-mono-tabular">{market.contract}</span>
-              </DataRow>
-              <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
-                {marketDeployment.contracts?.order ?? dict.wallet.unverifiedContractNoCanonical}
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedContractAck}
-                onChange={(event) => setUnverifiedContractAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.wallet.unverifiedContractCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      {classification === "custom-unknown" ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.resolvers.custom.unverifiedTitle}
-            </span>
-          }
-        >
-          <div className="space-y-2 text-sm">
-            <p>
-              {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
-                address: order.resolver,
-              })}
-            </p>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={customResolverAck}
-                onChange={(event) => setCustomResolverAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.resolvers.custom.confirmCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
 
       <TermsVerificationCard
         termsHash={order.termsHash}
@@ -1642,101 +2034,218 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         onPublish={handlePublishTerms}
       />
 
-      <Card title={dict.order.detailTitle}>
-        <dl>
-          <DataRow label={dict.order.orderIdLabel}>{market.id.toString()}</DataRow>
-          <DataRow label={dict.common.contractAddress}>
-            <span className="break-all">{market.contract}</span>
-          </DataRow>
-          <DataRow label={dict.order.makerLabel}>{order.maker}</DataRow>
-          <DataRow label={dict.order.tokenLabel}>
-            {tokenName && decimals !== null
-              ? `${tokenName} · ${order.token}`
-              : order.token}
-          </DataRow>
-          <DataRow label={dict.common.resolver}>
-            <div className="space-y-1">
-              <span className="break-all">{order.resolver}</span>
-              <span className="block text-xs text-[var(--muted)]">
-                {unverifiedMarketContract
-                  ? dict.wallet.unverifiedContractBadge
-                  : classificationLabel(classification, dict)}
-              </span>
-            </div>
-          </DataRow>
-          <DataRow label={dict.order.gateSignerLabel}>
-            {gateRequired ? order.gateSigner : dict.common.none}
-          </DataRow>
-          <DataRow label={dict.order.totalMakerStake}>
-            {formatAmount(order.totalMakerStake)}
-          </DataRow>
-          <DataRow label={dict.order.totalTakerStake}>
-            {formatAmount(order.totalTakerStake)}
-          </DataRow>
-          <DataRow label={dict.order.filledProgress}>
-            {`${formatAmount(order.filledTakerStake)} / ${formatAmount(order.totalTakerStake)} · ${formatBpsPercent(filledProgressBps)}`}
-          </DataRow>
-          <DataRow label={dict.order.filledTakerStake}>
-            {formatAmount(order.filledTakerStake)}
-          </DataRow>
-          <DataRow label={dict.order.matchedMakerStake}>
-            {formatAmount(order.matchedMakerStake)}
-          </DataRow>
-          <DataRow label={dict.order.unmatchedMakerStake}>
-            {formatAmount(unmatchedMakerStake)}
-          </DataRow>
-          <DataRow label={dict.order.minFillAmount}>
-            {formatAmount(order.minFillAmount)}
-          </DataRow>
-          <DataRow label={dict.order.maxFillPerUser}>
-            {order.maxFillPerUser === 0n
-              ? dict.common.none
-              : formatAmount(order.maxFillPerUser)}
-          </DataRow>
-          <DataRow label={dict.order.fillCloseTime}>
-            {`${formatUtcTimestamp(order.fillCloseTime)} · ${order.fillCloseTime.toString()}`}
-          </DataRow>
-          <DataRow label={dict.order.expiryLabel}>
-            {`${formatUtcTimestamp(order.expiry)} · ${order.expiry.toString()}`}
-          </DataRow>
-          <DataRow label={dict.order.resolveDeadlineLabel}>
-            {`${formatUtcTimestamp(order.resolveDeadline)} · ${order.resolveDeadline.toString()}`}
-          </DataRow>
-          <DataRow label={dict.common.status}>{statusLabel}</DataRow>
-          <DataRow label={dict.common.winner}>
-            {isResolved ? finalOutcomeLabel : dict.common.none}
-          </DataRow>
-          <DataRow label="unmatchedWithdrawn">
-            {order.unmatchedWithdrawn ? "true" : "false"}
-          </DataRow>
-          <DataRow label={`fillerCount`}>{order.fillerCount.toString()}</DataRow>
-          {impliedOdds ? (
-            <DataRow label={dict.order.impliedOdds}>
-              {`${dict.core.impliedOdds.makerMultiplierLabel}: ${impliedOdds.makerMultiplier} · ${dict.core.impliedOdds.takerMultiplierLabel}: ${impliedOdds.takerMultiplier}`}
-            </DataRow>
-          ) : null}
-          <DataRow label={dict.common.outcome}>
-            {classification === "chainlink-price" && chainlinkDerivedLabels
-              ? `${chainlinkDerivedLabels.outcome1} / ${chainlinkDerivedLabels.outcome2}`
-              : `${dict.core.outcomeLabels.MAKER_WINS} / ${dict.core.outcomeLabels.TAKER_WINS}`}
-          </DataRow>
-        </dl>
-      </Card>
+      {proofStudio || bondStudio ? (
+        <div id="resolve" className="scroll-mt-28">
+          {proofStudio}
+          {bondStudio}
+        </div>
+      ) : null}
 
-      {isConnected ? (
-        <Card title={dict.portfolio.activePositions}>
-          <dl>
-            <DataRow label={dict.order.fillAmountLabel}>{formatAmount(userFill)}</DataRow>
-            <DataRow label={dict.order.matchedMakerStake}>
-              {formatAmount(userMatchedMaker)}
-            </DataRow>
-            <DataRow label={dict.order.claimAction}>
-              {claimed ? dict.errors.AlreadyClaimed : dict.common.none}
-            </DataRow>
-            {isResolved ? (
-              <DataRow label={dict.order.claimAction}>{formatAmount(claimPayout)}</DataRow>
-            ) : null}
-          </dl>
+      {/* After the studio: its unwrap toggle must stay the first one in the DOM. */}
+      {isResolved ? withdrawCard : null}
+
+      {canVoidUnmatched ? (
+        <Card title={dict.order.voidUnmatchedAction}>
+          <button
+            type="button"
+            onClick={() => void handleVoidUnmatched()}
+            disabled={writeBlocked || pendingAction !== null || !connected}
+            className={PRIMARY_BUTTON_CLASS}
+          >
+            {pendingAction === "void-unmatched" ? <Spinner /> : null}
+            {dict.order.voidUnmatchedAction}
+          </button>
+        </Card>
+      ) : null}
+
+      {canTimeoutVoid ? (
+        <Card title={dict.order.timeoutVoidAction}>
+          <button
+            type="button"
+            onClick={() => void handleTimeoutVoid()}
+            disabled={writeBlocked || pendingAction !== null || !connected}
+            className={PRIMARY_BUTTON_CLASS}
+          >
+            {pendingAction === "timeout-void" ? <Spinner /> : null}
+            {dict.order.timeoutVoidAction}
+          </button>
+        </Card>
+      ) : null}
+
+      {isOpen && gateRequired ? (
+        <Card title={dict.order.inviteTitle} description={dict.order.inviteDescription}>
+          <div className="space-y-4">
+            {isGateSigner ? (
+              <div className="space-y-4">
+                <p className="text-sm">{dict.order.inviteRequiredNotice}</p>
+                <DataRow label={dict.order.gateSignerLabel}>{order.gateSigner}</DataRow>
+                <Field label={dict.order.inviteFillerLabel}>
+                  <input
+                    type="text"
+                    value={inviteFillerInput}
+                    onChange={(event) => setInviteFillerInput(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <DeadlineInput
+                  label={dict.order.inviteDeadlineLabel}
+                  value={inviteDeadlineLocal}
+                  onChange={setInviteDeadlineLocal}
+                />
+                {inviteErc6492 ? (
+                  <InlineAlert
+                    tone="strong"
+                    title={dict.resolvers.socialMultisig.erc6492WarningTitle}
+                  >
+                    {dict.resolvers.socialMultisig.erc6492WarningDescription}
+                  </InlineAlert>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSignInvite()}
+                    disabled={inviteSigning}
+                    className={PRIMARY_BUTTON_CLASS}
+                  >
+                    {inviteSigning ? <Spinner /> : null}
+                    {dict.order.inviteSignAction}
+                  </button>
+                </div>
+                <Field label={dict.order.inviteSignatureLabel}>
+                  <textarea
+                    value={inviteSignature}
+                    readOnly
+                    rows={2}
+                    spellCheck={false}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  {inviteSignature ? (
+                    <CopyButton
+                      value={inviteSignature}
+                      label={dict.common.copy}
+                      className={SECONDARY_BUTTON_CLASS}
+                    />
+                  ) : null}
+                  {signedTicketJson ? (
+                    <CopyButton
+                      value={signedTicketJson}
+                      label={dict.order.inviteTicketLabel}
+                      className={SECONDARY_BUTTON_CLASS}
+                    />
+                  ) : null}
+                  {companionUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => void handlePublishInviteRelay()}
+                      disabled={
+                        relayBusy !== null ||
+                        !inviteSignature ||
+                        !parsedInviteFiller ||
+                        inviteDeadlineTsForSign === null
+                      }
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {relayBusy === "publish" ? <Spinner /> : null}
+                      {dict.v11.publishToRelayAction}
+                    </button>
+                  ) : null}
+                </div>
+                {relayMessage ? (
+                  <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                ) : null}
+                {inviteLink ? (
+                  <div className="space-y-4">
+                    <p className="text-xs font-medium text-[var(--muted)]">
+                      {dict.nav.joinByLink}
+                    </p>
+                    <p className="break-all rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 font-mono-tabular text-xs">
+                      {inviteLink}
+                    </p>
+                    <CopyButton
+                      value={inviteLink}
+                      label={dict.common.copy}
+                      className={PRIMARY_BUTTON_CLASS}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm">{dict.order.inviteRequiredNotice}</p>
+                <Field label={dict.order.inviteFillerLabel}>
+                  <input
+                    type="text"
+                    value={bettorInviteBettor}
+                    onChange={(event) => setBettorInviteBettor(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <Field label={dict.order.inviteDeadlineLabel}>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={bettorInviteDeadline}
+                    onChange={(event) => setBettorInviteDeadline(event.target.value)}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <Field label={dict.order.inviteSignatureLabel}>
+                  <textarea
+                    value={bettorInviteSig}
+                    onChange={(event) => setBettorInviteSig(event.target.value)}
+                    rows={2}
+                    spellCheck={false}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <Field
+                  label={dict.order.inviteTicketLabel}
+                  error={inviteImportError ?? undefined}
+                >
+                  <textarea
+                    value={inviteTicketInput}
+                    onChange={(event) => setInviteTicketInput(event.target.value)}
+                    rows={3}
+                    spellCheck={false}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleImportInviteTicket()}
+                    disabled={!inviteTicketInput.trim() || !publicClient}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {dict.order.inviteImportAction}
+                  </button>
+                  {companionUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchInvites()}
+                      disabled={relayBusy !== null || !connected || !publicClient}
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {relayBusy === "fetch" ? <Spinner /> : null}
+                      {dict.v11.fetchFromRelayAction}
+                    </button>
+                  ) : null}
+                </div>
+                {relayMessage ? (
+                  <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                ) : null}
+                {invitePrecheckError ? (
+                  <InlineAlert tone="plain">{invitePrecheckError}</InlineAlert>
+                ) : null}
+              </div>
+            )}
+          </div>
         </Card>
       ) : null}
 
@@ -1745,7 +2254,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
           title={dict.resolvers.chainlinkPrice.title}
           badge={
             feedClassification ? (
-              <StatusPill>
+              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
                 {feedClassification.verified
                   ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
                   : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
@@ -1763,7 +2272,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
               {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
             </DataRow>
             <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              <span className="break-all font-mono-tabular">{chainlinkConfig.priceFeed}</span>
+              {chainlinkConfig.priceFeed}
             </DataRow>
             {feedDecimals !== null ? (
               <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
@@ -1789,569 +2298,69 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         </Card>
       ) : null}
 
-      {chainlinkConfig && feedUnverified ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+      <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+
+      <Card title={dict.uiV2.technicalProvenanceTitle}>
+        <dl>
+          <DataRow label={dict.common.contractAddress}>{market.contract}</DataRow>
+          <DataRow label={dict.order.makerLabel}>{order.maker}</DataRow>
+          <DataRow label={dict.order.tokenLabel}>
+            {tokenSymbol && decimals !== null ? `${tokenSymbol} · ${order.token}` : order.token}
+          </DataRow>
+          <DataRow label={dict.common.resolver}>
+            <span className="block">{order.resolver}</span>
+            <span className="block font-sans text-xs text-[var(--muted)]">
+              {unverifiedMarketContract
+                ? dict.wallet.unverifiedContractBadge
+                : classificationLabel(classification, dict)}
             </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.resolvers.chainlinkPrice.unverifiedFeedDescription}</p>
-            <dl>
-              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-                <span className="break-all font-mono-tabular">
-                  {chainlinkConfig.priceFeed}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedFeedAck}
-                onChange={(event) => setUnverifiedFeedAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
+          </DataRow>
+          <DataRow label={dict.order.gateSignerLabel}>
+            {gateRequired ? order.gateSigner : dict.common.none}
+          </DataRow>
+          <DataRow label={dict.order.totalMakerStake}>
+            {formatAmount(order.totalMakerStake)}
+          </DataRow>
+          <DataRow label={dict.order.totalTakerStake}>
+            {formatAmount(order.totalTakerStake)}
+          </DataRow>
+          <DataRow label={dict.order.filledProgress}>
+            {`${formatAmount(order.filledTakerStake)} / ${formatAmount(order.totalTakerStake)} · ${formatBpsPercent(filledProgressBps)}`}
+          </DataRow>
+          <DataRow label={dict.order.matchedMakerStake}>
+            {formatAmount(order.matchedMakerStake)}
+          </DataRow>
+          <DataRow label={dict.order.unmatchedMakerStake}>
+            {formatAmount(unmatchedMakerStake)}
+          </DataRow>
+          <DataRow label="unmatchedWithdrawn">
+            {order.unmatchedWithdrawn ? "true" : "false"}
+          </DataRow>
+          <DataRow label="fillerCount">{order.fillerCount.toString()}</DataRow>
+          <DataRow label={dict.order.minFillAmount}>{formatAmount(order.minFillAmount)}</DataRow>
+          <DataRow label={dict.order.maxFillPerUser}>
+            {order.maxFillPerUser === 0n ? dict.common.none : formatAmount(order.maxFillPerUser)}
+          </DataRow>
+          <DataRow label={dict.order.fillCloseTime}>
+            {`${formatUtcTimestamp(order.fillCloseTime)} · ${order.fillCloseTime.toString()}`}
+          </DataRow>
+          <DataRow label={dict.order.expiryLabel}>
+            {`${formatUtcTimestamp(order.expiry)} · ${order.expiry.toString()}`}
+          </DataRow>
+          <DataRow label={dict.order.resolveDeadlineLabel}>
+            {`${formatUtcTimestamp(order.resolveDeadline)} · ${order.resolveDeadline.toString()}`}
+          </DataRow>
+        </dl>
+      </Card>
+    </>
+  );
 
-      {isOpen ? (
-        <div className="space-y-6">
-          <Card title={dict.order.fillAction} description={dict.order.zeroDustNote}>
-            <div className="space-y-3">
-              {!connected ? (
-                <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-              ) : null}
-              {fillClosePassed ? (
-                <InlineAlert tone="plain">{dict.errors.FillingClosed}</InlineAlert>
-              ) : null}
-              {isMaker ? (
-                <InlineAlert tone="plain">{dict.errors.SelfBetForbidden}</InlineAlert>
-              ) : null}
-              <Field
-                label={dict.order.fillAmountLabel}
-                hint={`${dict.order.minFillAmount}: ${formatAmount(effectiveMinFill)}`}
-                error={fillAmountError}
-              >
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={fillAmountInput}
-                  onChange={(event) => setFillAmountInput(event.target.value)}
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              {orderTokenIsWeth9 ? (
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={useNativeEth}
-                    onChange={(event) => setUseNativeEth(event.target.checked)}
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.v11.useNativeEthLabel}</span>
-                </label>
-              ) : null}
-              {parsedFillAmount !== null && parsedFillAmount > 0n ? (
-                <SlippageSimulatorCard
-                  mode="order"
-                  decimals={decimals}
-                  symbol={tokenSymbol}
-                  fillAmount={parsedFillAmount}
-                  totalMakerStake={order.totalMakerStake}
-                  totalTakerStake={order.totalTakerStake}
-                  title={dict.order.impliedOdds}
-                />
-              ) : null}
-              {!useNativeWrap &&
-              connected &&
-              tokenInfo.balance !== null &&
-              parsedFillAmount !== null &&
-              tokenInfo.balance < parsedFillAmount &&
-              decimals !== null ? (
-                <InlineAlert tone="plain">
-                  {formatTemplate(dict.errors.ERC20InsufficientBalance, {
-                    sender: connected,
-                    balance: formatTokenAmount(tokenInfo.balance, decimals),
-                    needed: formatTokenAmount(parsedFillAmount, decimals),
-                  })}
-                </InlineAlert>
-              ) : null}
-              {gateRequired && invitePrecheckError ? (
-                <InlineAlert tone="plain">{invitePrecheckError}</InlineAlert>
-              ) : null}
-              {classification === "custom-unknown" && !customResolverAck ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.resolvers.custom.confirmCheckbox}
-                </p>
-              ) : null}
-              {chainlinkConfig && !unverifiedFeedConfirmed ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
-                </p>
-              ) : null}
-              {!unverifiedContractConfirmed ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.wallet.unverifiedContractCheckbox}
-                </p>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => void handleFill()}
-                disabled={fillDisabled}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "fill" ? <Spinner /> : null}
-                {pendingAction === "fill" ? dict.common.loading : dict.order.fillAction}
-              </button>
-            </div>
-          </Card>
-
-          {gateRequired ? (
-            <Card title={dict.order.inviteTitle} description={dict.order.inviteDescription}>
-              <div className="space-y-4">
-                {isGateSigner ? (
-                  <div className="space-y-3">
-                    <p className="text-sm">{dict.order.inviteRequiredNotice}</p>
-                    <DataRow label={dict.order.gateSignerLabel}>{order.gateSigner}</DataRow>
-                    <Field label={dict.order.inviteFillerLabel}>
-                      <input
-                        type="text"
-                        value={inviteFillerInput}
-                        onChange={(event) => setInviteFillerInput(event.target.value)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <DeadlineInput
-                      label={dict.order.inviteDeadlineLabel}
-                      value={inviteDeadlineLocal}
-                      onChange={setInviteDeadlineLocal}
-                    />
-                    {inviteErc6492 ? (
-                      <InlineAlert
-                        tone="strong"
-                        title={dict.resolvers.socialMultisig.erc6492WarningTitle}
-                      >
-                        {dict.resolvers.socialMultisig.erc6492WarningDescription}
-                      </InlineAlert>
-                    ) : null}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleSignInvite()}
-                        disabled={inviteSigning}
-                        className={PRIMARY_BUTTON_CLASS}
-                      >
-                        {inviteSigning ? <Spinner /> : null}
-                        {dict.order.inviteSignAction}
-                      </button>
-                    </div>
-                    <Field label={dict.order.inviteSignatureLabel}>
-                      <textarea
-                        value={inviteSignature}
-                        readOnly
-                        rows={2}
-                        spellCheck={false}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {inviteSignature ? (
-                        <CopyButton
-                          value={inviteSignature}
-                          label={dict.common.copy}
-                          className={SECONDARY_BUTTON_CLASS}
-                        />
-                      ) : null}
-                      {signedTicketJson ? (
-                        <CopyButton
-                          value={signedTicketJson}
-                          label={dict.order.inviteTicketLabel}
-                          className={SECONDARY_BUTTON_CLASS}
-                        />
-                      ) : null}
-                      {companionUrl ? (
-                        <button
-                          type="button"
-                          onClick={() => void handlePublishInviteRelay()}
-                          disabled={
-                            relayBusy !== null ||
-                            !inviteSignature ||
-                            !parsedInviteFiller ||
-                            inviteDeadlineTsForSign === null
-                          }
-                          className={SECONDARY_BUTTON_CLASS}
-                        >
-                          {relayBusy === "publish" ? <Spinner /> : null}
-                          {dict.v11.publishToRelayAction}
-                        </button>
-                      ) : null}
-                    </div>
-                    {relayMessage ? (
-                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
-                    ) : null}
-                    {inviteLink ? (
-                      <div className="space-y-1">
-                        <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                          {dict.nav.joinByLink}
-                        </p>
-                        <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                          {inviteLink}
-                        </p>
-                        <CopyButton
-                          value={inviteLink}
-                          label={dict.common.copy}
-                          className={PRIMARY_BUTTON_CLASS}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <p className="text-sm">{dict.order.inviteRequiredNotice}</p>
-                    <Field label={dict.order.inviteFillerLabel}>
-                      <input
-                        type="text"
-                        value={bettorInviteBettor}
-                        onChange={(event) => setBettorInviteBettor(event.target.value)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <Field label={dict.order.inviteDeadlineLabel}>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={bettorInviteDeadline}
-                        onChange={(event) => setBettorInviteDeadline(event.target.value)}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <Field label={dict.order.inviteSignatureLabel}>
-                      <textarea
-                        value={bettorInviteSig}
-                        onChange={(event) => setBettorInviteSig(event.target.value)}
-                        rows={2}
-                        spellCheck={false}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <Field
-                      label={dict.order.inviteTicketLabel}
-                      error={inviteImportError ?? undefined}
-                    >
-                      <textarea
-                        value={inviteTicketInput}
-                        onChange={(event) => setInviteTicketInput(event.target.value)}
-                        rows={3}
-                        spellCheck={false}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleImportInviteTicket()}
-                        disabled={!inviteTicketInput.trim() || !publicClient}
-                        className={SECONDARY_BUTTON_CLASS}
-                      >
-                        {dict.order.inviteImportAction}
-                      </button>
-                      {companionUrl ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleFetchInvites()}
-                          disabled={relayBusy !== null || !connected || !publicClient}
-                          className={SECONDARY_BUTTON_CLASS}
-                        >
-                          {relayBusy === "fetch" ? <Spinner /> : null}
-                          {dict.v11.fetchFromRelayAction}
-                        </button>
-                      ) : null}
-                    </div>
-                    {relayMessage ? (
-                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
-                    ) : null}
-                    {invitePrecheckError ? (
-                      <InlineAlert tone="plain">{invitePrecheckError}</InlineAlert>
-                    ) : null}
-                  </div>
-                )}
-              </div>
-            </Card>
-          ) : null}
-
-          {canCancel ? (
-            <Card title={dict.order.cancelAction}>
-              <div className="space-y-3">
-                <Field
-                  label={dict.core.cancel.recipientLabel}
-                  hint={dict.core.cancel.recipientHint}
-                  error={cancelRecipientError}
-                >
-                  <input
-                    type="text"
-                    value={cancelRecipient}
-                    onChange={(event) =>
-                      dispatchCancelRecipient({ type: "user-input", value: event.target.value })
-                    }
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-                {orderTokenIsWeth9 && nativeRouterAddress ? (
-                  <label className="flex items-start gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={unwrapNativeEth}
-                      onChange={(event) => setUnwrapNativeEth(event.target.checked)}
-                      className="mt-0.5 accent-[var(--accent)]"
-                    />
-                    <span>{dict.nativeRouter.ethUnwrapLabel}</span>
-                  </label>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => void handleCancel()}
-                  disabled={
-                    writeBlocked ||
-                    pendingAction !== null ||
-                    !connected ||
-                    !cancelRecipientAddress
-                  }
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "cancel" ? <Spinner /> : null}
-                  {dict.order.cancelAction}
-                </button>
-              </div>
-            </Card>
-          ) : null}
-
-          {canVoidUnmatched ? (
-            <Card title={dict.order.voidUnmatchedAction}>
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleVoidUnmatched()}
-                  disabled={writeBlocked || pendingAction !== null || !connected}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "void-unmatched" ? <Spinner /> : null}
-                  {dict.order.voidUnmatchedAction}
-                </button>
-              </div>
-            </Card>
-          ) : null}
-
-          {canTimeoutVoid ? (
-            <Card title={dict.order.timeoutVoidAction}>
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleTimeoutVoid()}
-                  disabled={writeBlocked || pendingAction !== null || !connected}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "timeout-void" ? <Spinner /> : null}
-                  {dict.order.timeoutVoidAction}
-                </button>
-              </div>
-            </Card>
-          ) : null}
-
-          {canResolveNow && classification !== "optimistic-bond" ? (
-            <div id="resolve" className="space-y-6">
-              {classification === "social-multisig" && multisigConfig ? (
-                <WitnessVoteStudio
-                  kind="order"
-                  chainId={market.chainId}
-                  coreAddress={market.contract}
-                  resolverAddress={order.resolver}
-                  marketId={market.id}
-                  numOutcomes={2}
-                  outcomeLabels={activeOutcomeLabels}
-                  expiry={order.expiry}
-                  resolveDeadline={order.resolveDeadline}
-                  chainNow={chainNow}
-                  multisigConfig={multisigConfig}
-                  writeDisabled={!unverifiedContractConfirmed || mismatch}
-                  onResolved={refreshAfterTx}
-                />
-              ) : classification === "chainlink-price" && chainlinkConfig ? (
-                <ChainlinkProofStudio
-                  kind="order"
-                  chainId={market.chainId}
-                  coreAddress={market.contract}
-                  marketId={market.id}
-                  expiry={order.expiry}
-                  resolveDeadline={order.resolveDeadline}
-                  observationStart={order.fillCloseTime}
-                  chainNow={chainNow}
-                  chainlinkConfig={chainlinkConfig}
-                  feedDecimals={feedDecimals}
-                  feedSymbol={feedSymbol}
-                  writeDisabled={!unverifiedContractConfirmed || mismatch}
-                  onResolved={refreshAfterTx}
-                />
-              ) : classification === "custom-unknown" ? (
-                <InlineAlert tone="plain">
-                  {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
-                    address: order.resolver,
-                  })}
-                </InlineAlert>
-              ) : (
-                <InlineAlert tone="plain">{dict.common.invalidInput}</InlineAlert>
-              )}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-          {canWithdrawUnmatched ? (
-            <Card title={dict.order.withdrawUnmatchedAction}>
-              <div className="space-y-3">
-                <Field
-                  label={dict.core.claim.recipientLabel}
-                  hint={dict.core.claim.recipientHint}
-                  error={withdrawRecipientError}
-                >
-                  <input
-                    type="text"
-                    value={withdrawRecipient}
-                    onChange={(event) =>
-                      dispatchWithdrawRecipient({ type: "user-input", value: event.target.value })
-                    }
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-                {orderTokenIsWeth9 && nativeRouterAddress ? (
-                  <label className="flex items-start gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={unwrapNativeEth}
-                      onChange={(event) => setUnwrapNativeEth(event.target.checked)}
-                      className="mt-0.5 accent-[var(--accent)]"
-                    />
-                    <span>{dict.nativeRouter.ethUnwrapLabel}</span>
-                  </label>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={() => void handleWithdrawUnmatched()}
-                  disabled={
-                    writeBlocked ||
-                    pendingAction !== null ||
-                    !connected ||
-                    !withdrawRecipientAddress
-                  }
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "withdraw-unmatched" ? <Spinner /> : null}
-                  {dict.order.withdrawUnmatchedAction}
-                </button>
-              </div>
-            </Card>
-          ) : null}
-
-      {classification === "optimistic-bond" && optimisticConfig && (isOpen || isResolved) ? (
-        <div id="resolve">
-          <OptimisticBondStudio
-            kind="order"
-            chainId={market.chainId}
-            coreAddress={market.contract}
-            resolverAddress={order.resolver}
-            marketId={market.id}
-            marketStatus={isResolved ? "RESOLVED" : isOpen ? "OPEN" : "CANCELLED"}
-            tokenAddress={order.token}
-            tokenDecimals={decimals}
-            tokenSymbol={tokenSymbol}
-            numOutcomes={2}
-            outcomeLabels={activeOutcomeLabels}
-            observationStart={order.fillCloseTime}
-            expiry={order.expiry}
-            resolveDeadline={order.resolveDeadline}
-            chainNow={chainNow}
-            optimisticConfig={optimisticConfig}
-            marketReadyForProposal={
-              order.status === 1 ? order.filledTakerStake > 0n : true
-            }
-            writeDisabled={!unverifiedContractConfirmed || mismatch}
-            onUpdated={refreshAfterTx}
-          />
-        </div>
-      ) : null}
-
-      {isResolved ? (
-        <Card title={dict.order.claimAction}>
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.common.winner}>{finalOutcomeLabel}</DataRow>
-              <DataRow label={dict.pool.claim.payoutLabel}>
-                {connected ? formatAmount(claimPayout) : dict.common.none}
-              </DataRow>
-            </dl>
-            {claimed ? (
-              <InlineAlert tone="plain">{dict.errors.AlreadyClaimed}</InlineAlert>
-            ) : null}
-            {connected && !claimed && claimPayout === 0n ? (
-              <InlineAlert tone="plain">{dict.errors.NothingToClaim}</InlineAlert>
-            ) : null}
-            <Field
-              label={dict.core.claim.recipientLabel}
-              hint={dict.core.claim.recipientHint}
-              error={claimRecipientError}
-            >
-              <input
-                type="text"
-                value={claimRecipient}
-                onChange={(event) =>
-                  dispatchClaimRecipient({ type: "user-input", value: event.target.value })
-                }
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            {orderTokenIsWeth9 && nativeRouterAddress ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={unwrapNativeEth}
-                  onChange={(event) => setUnwrapNativeEth(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.nativeRouter.ethUnwrapLabel}</span>
-              </label>
-            ) : null}
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleClaim()}
-              disabled={claimDisabled}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "claim" ? <Spinner /> : null}
-              {dict.order.claimAction}
-            </button>
-          </div>
-        </Card>
-      ) : null}
-    </div>
+  return (
+    <StickyBetSlipLayout
+      hero={hero}
+      activeSlip={activeSlip}
+      main={main}
+      postResolutionSlip={postResolutionSlip}
+    />
   );
 }
-

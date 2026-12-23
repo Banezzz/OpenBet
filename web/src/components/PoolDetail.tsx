@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
 import { encodeFunctionData, zeroAddress, zeroHash, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
 
@@ -23,7 +22,6 @@ import {
   buildNativeRouterPermitDepositCall,
   buildPoolInviteTypedData,
   canUnwrapWethClaim,
-  computePoolProjectedPayout,
   decodeChainlinkConfig,
   decodeMultisigConfig,
   decodeOptimisticConfig,
@@ -39,7 +37,6 @@ import {
   EvmBatchPendingTimeoutError,
   planEvmFundingCalls,
   publishTicketToRelay,
-  simulatePariMutuelSlippage,
   verifyOnChainCompatibleTypedSignature,
   verifyTermsPayload,
   waitForEvmBatchConfirmation,
@@ -87,6 +84,8 @@ import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
   ShareLinkCard,
+  SlippageSimulatorCard,
+  StickyBetSlipLayout,
   TermsVerificationCard,
   buildEvmLiveMarketKey,
   useCompanionLiveSync,
@@ -99,7 +98,21 @@ import {
   useNativeRouterBinding,
 } from "./shared/native-router";
 import { ChainlinkProofStudio } from "./ChainlinkProofStudio";
-import { OptimisticBondStudio } from "./OptimisticBondStudio";
+import {
+  ActionFeedback,
+  MarketDetailTopBar,
+  MarketHeroCard,
+  MarketNetworkAlert,
+  OutcomeCard,
+  PendingGateHints,
+  PermitFundingNote,
+  SecurityGateCard,
+  SettlementSummary,
+  SLIP_BUTTON_CLASS,
+  SlipCard,
+  type MarketLifecycleStage,
+} from "./CoreBetDetail";
+import { OptimisticBondStudio, ToggleCard } from "./OptimisticBondStudio";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
   buildShareUrl,
@@ -112,12 +125,13 @@ import {
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
   SECONDARY_BUTTON_CLASS,
-  SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
 } from "./ui";
 
 const POOL_STATUS_KEYS = ["NONE", "OPEN", "RESOLVED"] as const;
+/** Larger pools fall back to a select so the slip stays compact. */
+const OUTCOME_CARD_LIMIT = 6;
 const CHAINLINK_MODE_KEYS = ["EXPIRY_GTE", "EXPIRY_LTE", "TOUCH_GTE", "TOUCH_LTE"] as const;
 
 const WETH9_WITHDRAW_ABI = [
@@ -693,27 +707,6 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   const existingOutcomePool = outcomePools[currentOutcomeIndex] ?? 0n;
   const existingUserStake = userStakes[currentOutcomeIndex] ?? 0n;
 
-  const projected =
-    pool && parsedBetAmount !== null && parsedBetAmount > 0n
-      ? computePoolProjectedPayout(
-          parsedBetAmount,
-          existingUserStake,
-          existingOutcomePool,
-          pool.totalPool,
-        )
-      : null;
-
-  const slippage =
-    pool && parsedBetAmount !== null && parsedBetAmount > 0n
-      ? simulatePariMutuelSlippage({
-          additionalStake: parsedBetAmount,
-          existingUserOutcomeStake: existingUserStake,
-          existingUserTotalStake: userTotalStake,
-          existingOutcomePool,
-          existingTotalPool: pool.totalPool,
-        })
-      : null;
-
   const gateRequired = pool ? pool.gateSigner.toLowerCase() !== zeroAddress.toLowerCase() : false;
   const isGateSigner = pool ? sameAddress(connected, pool.gateSigner) : false;
 
@@ -1276,10 +1269,29 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     }
   };
 
+  const marketLabel = `${dict.pool.poolIdLabel} #${market.id.toString()}`;
+  const plainHero = (
+    <MarketDetailTopBar
+      title={dict.pool.detailTitle}
+      marketLabel={marketLabel}
+      syncStatus={syncStatus}
+    />
+  );
+  const networkAlert = (
+    <MarketNetworkAlert
+      unsupported={connectedChainUnsupported}
+      expected={{ name: marketChainName, chainId: market.chainId }}
+      connected={{ name: connectedChainName, chainId: effectiveConnectedChainId }}
+      switching={switchingChain}
+      canSwitch={Boolean(marketChain)}
+      onSwitch={() => void handleSwitchNetwork()}
+    />
+  );
+
   if (!supportedChain) {
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.pool.detailTitle}</h1>
+        {plainHero}
         <InlineAlert tone="strong">{dict.wallet.unsupportedChain}</InlineAlert>
       </div>
     );
@@ -1297,35 +1309,10 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
   if (isError || !pool || pool.creator === zeroAddress) {
     return (
       <div className="space-y-6">
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.pool.detailTitle}</h1>
+        {plainHero}
         <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert>
-        {mismatch ? (
-          <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-            <div className="space-y-2">
-              <p>
-                {connectedChainUnsupported
-                  ? dict.wallet.unsupportedChain
-                  : formatTemplate(dict.wallet.networkMismatchDescription, {
-                      chain: marketChainName,
-                    })}
-              </p>
-              <p className="font-mono-tabular text-xs">
-                {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
-              </p>
-              <p className="font-mono-tabular text-xs">
-                {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
-              </p>
-              <button
-                type="button"
-                disabled={switchingChain}
-                onClick={() => void handleSwitchNetwork()}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-              >
-                {dict.wallet.networkMismatchAction}
-              </button>
-            </div>
-          </InlineAlert>
-        ) : null}
+        {mismatch ? networkAlert : null}
+        <ActionFeedback error={actionError} success={null} />
       </div>
     );
   }
@@ -1341,11 +1328,6 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${tokenSymbol}`.trim()
       : amount.toString();
-  const formatSignedProfit = (amount: bigint): string => {
-    if (amount > 0n) return `+${formatAmount(amount)}`;
-    if (amount < 0n) return `-${formatAmount(-amount)}`;
-    return formatAmount(0n);
-  };
 
   const isOpen = pool.status === 1;
   const isResolved = pool.status === 2;
@@ -1456,116 +1438,363 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       chainNow < pool.expiry + chainlinkConfig.touchChallengeWindow,
   );
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{dict.pool.detailTitle}</h1>
-          <p className="mt-1 font-mono-tabular text-xs text-[var(--muted)]">
-            {`${dict.pool.poolIdLabel} #${market.id.toString()}`}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>
-            {unverifiedMarketContract
-              ? dict.wallet.unverifiedContractBadge
-              : classificationLabel(classification, dict)}
-          </StatusPill>
-        </div>
-      </div>
+  // The contract has no locked status: stakes freeze once betting closes.
+  const stage: MarketLifecycleStage = isResolved
+    ? "resolved"
+    : bettingClosed
+      ? "locked"
+      : "open";
+  const outcomes = Array.from({ length: pool.numOutcomes }, (_, index) => {
+    const amount = outcomePools[index] ?? 0n;
+    return {
+      id: index + 1,
+      label: outcomeLabelAt(index + 1),
+      amount,
+      userStake: userStakes[index] ?? 0n,
+      shareBps: pool.totalPool > 0n ? (amount * 10_000n) / pool.totalPool : null,
+      multiplierBps: amount > 0n ? (pool.totalPool * 10_000n) / amount : null,
+    };
+  });
+  const betAmountError = maxStakeExceeded
+    ? dict.errors.MaxStakeExceeded
+    : betAmountInput.trim() === ""
+      ? null
+      : parsedBetAmount === null
+        ? dict.common.invalidInput
+        : parsedBetAmount === 0n
+          ? dict.errors.ZeroAmount
+          : null;
 
-      {mismatch ? (
-        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-          <div className="space-y-2">
-            <p>
-              {connectedChainUnsupported
-                ? dict.wallet.unsupportedChain
-                : formatTemplate(dict.wallet.networkMismatchDescription, {
-                    chain: marketChainName,
-                  })}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${marketChainName} (${market.chainId})`}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${connectedChainName} (${effectiveConnectedChainId})`}
-            </p>
-            <button
-              type="button"
-              disabled={switchingChain || !marketChain}
-              onClick={() => void handleSwitchNetwork()}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
-            >
-              {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
-            </button>
+  const feedback = <ActionFeedback error={actionError} success={actionSuccess} />;
+
+  // The CTA precedes the simulator so it stays in view while the slip is sticky.
+  const betSlip = (
+    <SlipCard title={dict.uiV2.betSlipTitle}>
+      {feedback}
+      {bettingClosed ? (
+        <InlineAlert tone="warn">{dict.errors.BettingClosed}</InlineAlert>
+      ) : null}
+      {outcomes.length <= OUTCOME_CARD_LIMIT ? (
+        <div role="group" aria-label={dict.uiV2.selectOutcomeLabel} className="space-y-1.5">
+          <p className="text-[13px] font-medium">{dict.uiV2.selectOutcomeLabel}</p>
+          <div className="grid grid-cols-2 gap-3">
+            {outcomes.map((outcome) => (
+              <OutcomeCard
+                key={outcome.id}
+                tone={outcome.id === 1 ? "yes" : outcome.id === 2 ? "no" : "neutral"}
+                label={outcome.label}
+                probabilityBps={outcome.shareBps}
+                multiplierBps={outcome.multiplierBps}
+                selected={selectedOutcome === outcome.id}
+                onSelect={() => setSelectedOutcome(outcome.id)}
+              />
+            ))}
           </div>
+        </div>
+      ) : (
+        <Field label={dict.common.outcome}>
+          <select
+            value={selectedOutcome}
+            onChange={(event) => setSelectedOutcome(Number(event.target.value))}
+            className={INPUT_CLASS}
+          >
+            {outcomes.map((outcome) => (
+              <option key={outcome.id} value={outcome.id}>
+                {`${outcome.id} · ${outcome.label}`}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      <Field
+        label={dict.pool.betAmountLabel}
+        hint={
+          maxStakeRemaining !== null
+            ? `${dict.pool.maxStakePerUserLabel}: ${formatAmount(pool.maxStakePerUser)}`
+            : undefined
+        }
+        error={betAmountError}
+      >
+        <input
+          type="text"
+          inputMode="decimal"
+          value={betAmountInput}
+          onChange={(event) => setBetAmountInput(event.target.value)}
+          className={`${INPUT_CLASS} py-3! font-mono-tabular text-lg! font-semibold`}
+        />
+      </Field>
+      {poolTokenIsWeth9 ? (
+        <ToggleCard
+          label={dict.v11.useNativeEthLabel}
+          checked={useNativeEth}
+          onChange={setUseNativeEth}
+          badge={
+            nativeRouterVerified ? (
+              <StatusPill tone="yes">{dict.nativeRouter.oneTxBadge}</StatusPill>
+            ) : null
+          }
+        />
+      ) : nativeRouterVerified &&
+        parsedBetAmount !== null &&
+        (tokenInfo.allowance ?? 0n) < parsedBetAmount ? (
+        <PermitFundingNote />
+      ) : null}
+      {!useNativeWrap &&
+      connected &&
+      tokenInfo.balance !== null &&
+      parsedBetAmount !== null &&
+      tokenInfo.balance < parsedBetAmount &&
+      decimals !== null ? (
+        <InlineAlert tone="warn">
+          {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+            sender: connected,
+            balance: formatTokenAmount(tokenInfo.balance, decimals),
+            needed: formatTokenAmount(parsedBetAmount, decimals),
+          })}
         </InlineAlert>
       ) : null}
+      {gateRequired && !invitePrecheck?.ok ? (
+        <InlineAlert tone="warn">
+          {invitePrecheckText ?? dict.pool.inviteRequiredNotice}
+        </InlineAlert>
+      ) : null}
+      <PendingGateHints
+        hints={[
+          customResolverConfirmed ? null : dict.resolvers.custom.confirmCheckbox,
+          unverifiedFeedConfirmed ? null : dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox,
+          unverifiedContractConfirmed ? null : dict.wallet.unverifiedContractCheckbox,
+        ]}
+      />
+      {!connected ? (
+        <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => void handlePlaceBet()}
+        disabled={placeBetDisabled}
+        className={SLIP_BUTTON_CLASS}
+      >
+        {pendingAction === "place-bet" ? <Spinner /> : null}
+        {dict.pool.placeBetAction}
+      </button>
+      {parsedBetAmount !== null && parsedBetAmount > 0n ? (
+        <SlippageSimulatorCard
+          decimals={decimals}
+          symbol={tokenSymbol}
+          additionalStake={parsedBetAmount}
+          existingUserOutcomeStake={existingUserStake}
+          existingUserTotalStake={userTotalStake}
+          existingOutcomePool={existingOutcomePool}
+          existingTotalPool={pool.totalPool}
+        />
+      ) : null}
+    </SlipCard>
+  );
 
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+  const claimSlip = (
+    <SlipCard title={dict.uiV2.settlementSlipTitle} description={dict.pool.claim.description}>
+      {feedback}
+      <SettlementSummary
+        outcome={finalOutcomeLabel}
+        isVoid={pool.finalOutcome === 0}
+        payoutLabel={dict.pool.claim.payoutLabel}
+        payout={connected ? formatAmount(claimPayout) : null}
+        rows={outcomes
+          .filter((outcome) => outcome.userStake > 0n)
+          .map((outcome) => ({
+            label: `${outcome.id} · ${outcome.label}`,
+            value: formatAmount(outcome.userStake),
+          }))}
+      />
+      {claimed ? <InlineAlert tone="plain">{dict.errors.AlreadyClaimed}</InlineAlert> : null}
+      {connected && !claimed && claimPayout === 0n ? (
+        <InlineAlert tone="plain">{dict.errors.NothingToClaim}</InlineAlert>
+      ) : null}
+      <h3 className="text-sm font-semibold tracking-tight">{dict.pool.claim.title}</h3>
+      <Field
+        label={dict.pool.claim.recipientLabel}
+        hint={dict.pool.claim.recipientHint}
+        error={claimRecipientError}
+      >
+        <input
+          type="text"
+          value={claimRecipient}
+          onChange={(event) =>
+            dispatchClaimRecipient({ type: "user-input", value: event.target.value })
+          }
+          spellCheck={false}
+          autoComplete="off"
+          className={`${INPUT_CLASS} font-mono-tabular`}
+        />
+      </Field>
+      {poolTokenIsWeth9 && nativeRouterAddress ? (
+        <ToggleCard
+          label={dict.nativeRouter.ethUnwrapLabel}
+          checked={unwrapNativeEth}
+          onChange={setUnwrapNativeEth}
+        />
+      ) : null}
+      {!connected ? (
+        <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+      ) : null}
+      <button
+        type="button"
+        onClick={() => void handleClaim()}
+        disabled={claimDisabled}
+        className={SLIP_BUTTON_CLASS}
+      >
+        {pendingAction === "claim" ? <Spinner /> : null}
+        {dict.pool.claim.action}
+      </button>
+      {showUnwrapClaim ? (
+        <button
+          type="button"
+          onClick={() => void handleUnwrapWethClaim()}
+          disabled={pendingAction !== null || !connected || writeBlocked}
+          className={`${SECONDARY_BUTTON_CLASS} w-full`}
+        >
+          {pendingAction === "unwrap" ? <Spinner /> : null}
+          {dict.v11.unwrapWethAction}
+        </button>
+      ) : null}
+    </SlipCard>
+  );
+
+  const activeSlip = isOpen ? betSlip : null;
+  const postResolutionSlip = isResolved ? claimSlip : null;
+
+  const proofStudio =
+    canResolveNow && classification !== "optimistic-bond" ? (
+      classification === "social-multisig" && multisigConfig ? (
+        <WitnessVoteStudio
+          kind="pool"
+          chainId={market.chainId}
+          coreAddress={market.contract}
+          resolverAddress={pool.resolver}
+          marketId={market.id}
+          numOutcomes={pool.numOutcomes}
+          outcomeLabels={[dict.core.outcomeLabels.VOID, ...outcomeLabels]}
+          expiry={pool.expiry}
+          resolveDeadline={pool.resolveDeadline}
+          chainNow={chainNow}
+          multisigConfig={multisigConfig}
+          writeDisabled={!unverifiedContractConfirmed}
+          onResolved={refreshAfterTx}
+        />
+      ) : classification === "chainlink-price" && chainlinkConfig ? (
+        <ChainlinkProofStudio
+          kind="pool"
+          chainId={market.chainId}
+          coreAddress={market.contract}
+          marketId={market.id}
+          expiry={pool.expiry}
+          resolveDeadline={pool.resolveDeadline}
+          observationStart={pool.bettingCloseTime}
+          chainNow={chainNow}
+          chainlinkConfig={chainlinkConfig}
+          feedDecimals={feedDecimals}
+          feedSymbol={feedSymbol}
+          writeDisabled={!unverifiedContractConfirmed}
+          onResolved={refreshAfterTx}
+        />
+      ) : classification === "custom-unknown" ? (
+        <InlineAlert tone="warn">
+          {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
+            address: pool.resolver,
+          })}
+        </InlineAlert>
+      ) : (
+        <InlineAlert tone="strong">{dict.common.invalidInput}</InlineAlert>
+      )
+    ) : null;
+
+  // Stays mounted after RESOLVED so bonds can still be claimed and unwrapped.
+  const bondStudio =
+    classification === "optimistic-bond" && optimisticConfig && (isOpen || isResolved) ? (
+      <OptimisticBondStudio
+        kind="pool"
+        chainId={market.chainId}
+        coreAddress={market.contract}
+        resolverAddress={pool.resolver}
+        marketId={market.id}
+        marketStatus={isResolved ? "RESOLVED" : "OPEN"}
+        tokenAddress={pool.token}
+        tokenDecimals={decimals}
+        tokenSymbol={tokenSymbol}
+        numOutcomes={pool.numOutcomes}
+        outcomeLabels={[dict.core.outcomeLabels.VOID, ...outcomeLabels]}
+        observationStart={pool.bettingCloseTime}
+        expiry={pool.expiry}
+        resolveDeadline={pool.resolveDeadline}
+        chainNow={chainNow}
+        optimisticConfig={optimisticConfig}
+        writeDisabled={!unverifiedContractConfirmed || mismatch}
+        onUpdated={refreshAfterTx}
+      />
+    ) : null;
+
+  const hero = (
+    <>
+      <MarketDetailTopBar
+        title={dict.pool.detailTitle}
+        marketLabel={marketLabel}
+        syncStatus={syncStatus}
+      >
+        <StatusPill tone={isOpen ? (bettingClosed ? "warn" : "yes") : "neutral"}>
+          {statusLabel}
+        </StatusPill>
+        <StatusPill tone={unverifiedMarketContract ? "no" : "neutral"}>
+          {unverifiedMarketContract
+            ? dict.wallet.unverifiedContractBadge
+            : classificationLabel(classification, dict)}
+        </StatusPill>
+      </MarketDetailTopBar>
+
+      {mismatch ? networkAlert : null}
+      {activeSlip || postResolutionSlip ? null : feedback}
 
       {unverifiedMarketContract ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.wallet.unverifiedContractTitle}
-            </span>
-          }
+        <SecurityGateCard
+          tone="no"
+          title={dict.wallet.unverifiedContractTitle}
+          description={dict.wallet.unverifiedContractDescription}
+          acknowledged={unverifiedContractAck}
+          onAcknowledge={setUnverifiedContractAck}
+          acknowledgeLabel={dict.wallet.unverifiedContractCheckbox}
         >
-          <div className="space-y-3 text-sm">
-            <p>{dict.wallet.unverifiedContractDescription}</p>
-            <dl>
-              <DataRow label={dict.common.contractAddress}>
-                <span className="break-all font-mono-tabular">{market.contract}</span>
-              </DataRow>
-              <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
-                {marketDeployment.contracts?.pool ?? dict.wallet.unverifiedContractNoCanonical}
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedContractAck}
-                onChange={(event) => setUnverifiedContractAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.wallet.unverifiedContractCheckbox}</span>
-            </label>
-          </div>
-        </Card>
+          <DataRow label={dict.common.contractAddress}>{market.contract}</DataRow>
+          <DataRow label={dict.wallet.unverifiedContractCanonicalLabel}>
+            {marketDeployment.contracts?.pool ?? dict.wallet.unverifiedContractNoCanonical}
+          </DataRow>
+        </SecurityGateCard>
       ) : null}
 
       {classification === "custom-unknown" ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.resolvers.custom.unverifiedTitle}
-            </span>
-          }
+        <SecurityGateCard
+          tone="warn"
+          title={dict.resolvers.custom.unverifiedTitle}
+          description={formatTemplate(dict.resolvers.custom.unverifiedDescription, {
+            address: pool.resolver,
+          })}
+          acknowledged={customResolverAck}
+          onAcknowledge={setCustomResolverAck}
+          acknowledgeLabel={dict.resolvers.custom.confirmCheckbox}
+        />
+      ) : null}
+
+      {chainlinkConfig && feedUnverified ? (
+        <SecurityGateCard
+          tone="warn"
+          title={dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+          description={dict.resolvers.chainlinkPrice.unverifiedFeedDescription}
+          acknowledged={unverifiedFeedAck}
+          onAcknowledge={setUnverifiedFeedAck}
+          acknowledgeLabel={dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
         >
-          <div className="space-y-2 text-sm">
-            <p>
-              {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
-                address: pool.resolver,
-              })}
-            </p>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={customResolverAck}
-                onChange={(event) => setCustomResolverAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.resolvers.custom.confirmCheckbox}</span>
-            </label>
-          </div>
-        </Card>
+          <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+            {chainlinkConfig.priceFeed}
+          </DataRow>
+        </SecurityGateCard>
       ) : null}
 
       {touchWindowActive && chainlinkConfig && chainNow !== null ? (
@@ -1577,11 +1806,42 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+    </>
+  );
 
-      <ShareLinkCard
-        query={canonicalQuery}
-        companionUrl={companionUrl}
-        syncStatus={syncStatus}
+  const main = (
+    <>
+      <MarketHeroCard
+        potLabel={dict.pool.totalPoolLabel}
+        pot={formatAmount(pool.totalPool)}
+        stage={stage}
+        chainNow={chainNow}
+        closeTime={pool.bettingCloseTime}
+        expiry={pool.expiry}
+        odds={{
+          outcomes: outcomes.map((outcome) => ({
+            index: outcome.id,
+            label: outcome.label,
+            amount: outcome.amount,
+          })),
+          totalPool: pool.totalPool,
+          winningOutcome: isResolved ? pool.finalOutcome : null,
+        }}
+        tiles={[
+          {
+            label: dict.pool.activeOutcomesLabel,
+            value: `${pool.activeOutcomesCount} / ${pool.numOutcomes}`,
+          },
+          {
+            label: dict.pool.bettingCloseTimeLabel,
+            value: formatUtcTimestamp(pool.bettingCloseTime),
+          },
+          { label: dict.core.expiryLabel, value: formatUtcTimestamp(pool.expiry) },
+          {
+            label: dict.core.resolveDeadlineLabel,
+            value: formatUtcTimestamp(pool.resolveDeadline),
+          },
+        ]}
       />
 
       <TermsVerificationCard
@@ -1604,63 +1864,254 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         onPublish={handlePublishTerms}
       />
 
-      <Card title={dict.pool.detailTitle}>
-        <dl>
-          <DataRow label={dict.pool.poolIdLabel}>{market.id.toString()}</DataRow>
-          <DataRow label={dict.common.contractAddress}>
-            <span className="break-all">{market.contract}</span>
-          </DataRow>
-          <DataRow label={dict.pool.creatorLabel}>{pool.creator}</DataRow>
-          <DataRow label={dict.common.token}>
-            {tokenSymbol && decimals !== null
-              ? `${tokenSymbol} · ${pool.token}`
-              : pool.token}
-          </DataRow>
-          <DataRow label={dict.common.resolver}>
-            <div className="space-y-1">
-              <span className="break-all">{pool.resolver}</span>
-              <span className="block text-xs text-[var(--muted)]">
-                {unverifiedMarketContract
-                  ? dict.wallet.unverifiedContractBadge
-                  : classificationLabel(classification, dict)}
-              </span>
-            </div>
-          </DataRow>
-          <DataRow label={dict.pool.gateSignerLabel}>
-            {pool.gateSigner.toLowerCase() === zeroAddress.toLowerCase()
-              ? dict.common.none
-              : pool.gateSigner}
-          </DataRow>
-          <DataRow label={dict.pool.bettingCloseTimeLabel}>
-            {`${formatUtcTimestamp(pool.bettingCloseTime)} · ${pool.bettingCloseTime.toString()}`}
-          </DataRow>
-          <DataRow label={dict.core.expiryLabel}>
-            {`${formatUtcTimestamp(pool.expiry)} · ${pool.expiry.toString()}`}
-          </DataRow>
-          <DataRow label={dict.core.resolveDeadlineLabel}>
-            {`${formatUtcTimestamp(pool.resolveDeadline)} · ${pool.resolveDeadline.toString()}`}
-          </DataRow>
-          <DataRow label={dict.pool.numOutcomesLabel}>{pool.numOutcomes.toString()}</DataRow>
-          <DataRow label={dict.pool.activeOutcomesLabel}>
-            {pool.activeOutcomesCount.toString()}
-          </DataRow>
-          <DataRow label={dict.pool.maxStakePerUserLabel}>
-            {pool.maxStakePerUser === 0n ? "0" : formatAmount(pool.maxStakePerUser)}
-          </DataRow>
-          {isResolved ? (
-            <DataRow label={dict.common.winner}>{finalOutcomeLabel}</DataRow>
-          ) : null}
-          {multisigConfig ? (
-            <DataRow label={dict.resolvers.socialMultisig.thresholdLabel}>
-              {`${multisigConfig.threshold} / ${multisigConfig.witnesses.length}`}
-            </DataRow>
-          ) : null}
-          {optimisticConfig ? (
-            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
-              {`${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`}
-            </DataRow>
-          ) : null}
-        </dl>
+      {proofStudio || bondStudio ? (
+        <div id="resolve" className="scroll-mt-28">
+          {proofStudio}
+          {bondStudio}
+        </div>
+      ) : null}
+
+      {canVoidUnmatched ? (
+        <Card
+          title={dict.pool.voidUnmatched.title}
+          description={dict.pool.voidUnmatched.description}
+        >
+          <button
+            type="button"
+            onClick={() => void handleVoidUnmatched()}
+            disabled={writeBlocked || pendingAction !== null || !connected}
+            className={PRIMARY_BUTTON_CLASS}
+          >
+            {pendingAction === "void-unmatched" ? <Spinner /> : null}
+            {dict.pool.voidUnmatched.action}
+          </button>
+        </Card>
+      ) : null}
+
+      {canTimeoutVoid ? (
+        <Card title={dict.pool.timeoutVoid.title} description={dict.pool.timeoutVoid.description}>
+          <div className="space-y-3">
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleTimeoutVoid()}
+              disabled={writeBlocked || pendingAction !== null || !connected}
+              className={PRIMARY_BUTTON_CLASS}
+            >
+              {pendingAction === "timeout-void" ? <Spinner /> : null}
+              {dict.pool.timeoutVoid.action}
+            </button>
+          </div>
+        </Card>
+      ) : null}
+
+      {isOpen && gateRequired ? (
+        <Card title={dict.pool.inviteStudio.title} description={dict.pool.inviteRequiredNotice}>
+          <div className="space-y-4">
+            {isGateSigner ? (
+              <div className="space-y-4">
+                <p className="text-sm">{dict.pool.inviteStudio.description}</p>
+                <DataRow label={dict.pool.inviteStudio.signerLabel}>
+                  {pool.gateSigner}
+                </DataRow>
+                <Field
+                  label={dict.pool.inviteStudio.bettorLabel}
+                  hint={dict.pool.inviteStudio.bettorHint}
+                >
+                  <input
+                    type="text"
+                    value={inviteBettorInput}
+                    onChange={(event) => setInviteBettorInput(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <DeadlineInput
+                  label={dict.pool.inviteStudio.deadlineLabel}
+                  hint={dict.pool.inviteStudio.deadlineHint}
+                  value={inviteDeadlineLocal}
+                  onChange={setInviteDeadlineLocal}
+                />
+                {inviteErc6492 ? (
+                  <InlineAlert
+                    tone="strong"
+                    title={dict.resolvers.socialMultisig.erc6492WarningTitle}
+                  >
+                    {dict.resolvers.socialMultisig.erc6492WarningDescription}
+                  </InlineAlert>
+                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSignInvite()}
+                    disabled={inviteSigning}
+                    className={PRIMARY_BUTTON_CLASS}
+                  >
+                    {inviteSigning ? <Spinner /> : null}
+                    {dict.pool.inviteStudio.signAction}
+                  </button>
+                </div>
+                <Field label={dict.pool.inviteStudio.signatureLabel}>
+                  <textarea
+                    value={inviteSignature}
+                    readOnly
+                    rows={2}
+                    spellCheck={false}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  {inviteSignature ? (
+                    <CopyButton
+                      value={inviteSignature}
+                      label={dict.pool.inviteStudio.copySignatureAction}
+                      className={SECONDARY_BUTTON_CLASS}
+                    />
+                  ) : null}
+                  {companionUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => void handlePublishInviteRelay()}
+                      disabled={
+                        relayBusy !== null ||
+                        !inviteSignature ||
+                        !parsedInviteBettor ||
+                        inviteDeadlineTs === null
+                      }
+                      className={SECONDARY_BUTTON_CLASS}
+                    >
+                      {relayBusy === "publish" ? <Spinner /> : null}
+                      {dict.v11.publishToRelayAction}
+                    </button>
+                  ) : null}
+                </div>
+                {relayMessage ? (
+                  <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                ) : null}
+                {inviteLink ? (
+                  <div className="space-y-4">
+                    <p className="text-xs font-medium text-[var(--muted)]">
+                      {dict.pool.inviteStudio.inviteLinkLabel}
+                    </p>
+                    <p className="break-all rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 font-mono-tabular text-xs">
+                      {inviteLink}
+                    </p>
+                    <CopyButton
+                      value={inviteLink}
+                      label={dict.pool.inviteStudio.copyInviteLinkAction}
+                      className={PRIMARY_BUTTON_CLASS}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <Field
+                  label={dict.pool.inviteStudio.bettorLabel}
+                  hint={dict.pool.inviteStudio.bettorHint}
+                >
+                  <input
+                    type="text"
+                    value={bettorInviteBettor}
+                    onChange={(event) => setBettorInviteBettor(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <Field
+                  label={dict.pool.inviteStudio.deadlineLabel}
+                  hint={dict.pool.inviteStudio.deadlineHint}
+                >
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={bettorInviteDeadline}
+                    onChange={(event) => setBettorInviteDeadline(event.target.value)}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                <Field label={dict.pool.inviteStudio.signatureLabel}>
+                  <textarea
+                    value={bettorInviteSig}
+                    onChange={(event) => setBettorInviteSig(event.target.value)}
+                    rows={2}
+                    spellCheck={false}
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                </Field>
+                {companionUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleFetchInviteRelay()}
+                    disabled={relayBusy !== null || !connected || !publicClient}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {relayBusy === "fetch" ? <Spinner /> : null}
+                    {dict.v11.fetchFromRelayAction}
+                  </button>
+                ) : null}
+                {relayMessage ? (
+                  <InlineAlert tone="plain">{relayMessage}</InlineAlert>
+                ) : null}
+                {invitePrecheckText ? (
+                  <InlineAlert tone="plain">{invitePrecheckText}</InlineAlert>
+                ) : null}
+              </div>
+            )}
+          </div>
+        </Card>
+      ) : null}
+
+      <Card title={dict.pool.oddsBoardTitle} description={dict.pool.oddsBoardDescription}>
+        <ul className="divide-y divide-[var(--border-subtle)]">
+          {outcomes.map((outcome) => {
+            const isWinner = isResolved && pool.finalOutcome === outcome.id;
+            return (
+              <li key={outcome.id} className="space-y-2.5 py-4 first:pt-0 last:pb-0">
+                <div className="flex items-start justify-between gap-3">
+                  <p className="min-w-0 break-words text-sm font-semibold">
+                    {`${outcome.id} · ${outcome.label}`}
+                  </p>
+                  {isWinner ? <StatusPill tone="yes">{dict.common.winner}</StatusPill> : null}
+                </div>
+                <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4">
+                  <div className="min-w-0">
+                    <dt className="text-[var(--muted)]">{dict.pool.outcomePoolLabel}</dt>
+                    <dd className="mt-0.5 break-words font-mono-tabular font-semibold">
+                      {formatAmount(outcome.amount)}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-[var(--muted)]">{dict.pool.shareLabel}</dt>
+                    <dd className="mt-0.5 font-mono-tabular font-semibold">
+                      {formatBpsPercent(outcome.shareBps ?? 0n)}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-[var(--muted)]">{dict.pool.multiplierLabel}</dt>
+                    <dd className="mt-0.5 font-mono-tabular font-semibold">
+                      {outcome.multiplierBps !== null
+                        ? formatBpsDecimal(outcome.multiplierBps)
+                        : "—"}
+                    </dd>
+                  </div>
+                  {connected && outcome.userStake > 0n ? (
+                    <div className="min-w-0">
+                      <dt className="text-[var(--muted)]">{dict.pool.betAmountLabel}</dt>
+                      <dd className="mt-0.5 break-words font-mono-tabular font-semibold">
+                        {formatAmount(outcome.userStake)}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              </li>
+            );
+          })}
+        </ul>
       </Card>
 
       {chainlinkConfig ? (
@@ -1668,7 +2119,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           title={dict.resolvers.chainlinkPrice.title}
           badge={
             feedClassification ? (
-              <StatusPill>
+              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
                 {feedClassification.verified
                   ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
                   : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
@@ -1686,7 +2137,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
               {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
             </DataRow>
             <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              <span className="break-all font-mono-tabular">{chainlinkConfig.priceFeed}</span>
+              {chainlinkConfig.priceFeed}
             </DataRow>
             {feedDecimals !== null ? (
               <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
@@ -1708,592 +2159,60 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         </Card>
       ) : null}
 
-      {chainlinkConfig && feedUnverified ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.resolvers.chainlinkPrice.unverifiedFeedTitle}
+      <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+
+      <Card title={dict.uiV2.technicalProvenanceTitle}>
+        <dl>
+          <DataRow label={dict.common.contractAddress}>{market.contract}</DataRow>
+          <DataRow label={dict.pool.creatorLabel}>{pool.creator}</DataRow>
+          <DataRow label={dict.common.token}>
+            {tokenSymbol && decimals !== null ? `${tokenSymbol} · ${pool.token}` : pool.token}
+          </DataRow>
+          <DataRow label={dict.common.resolver}>
+            <span className="block">{pool.resolver}</span>
+            <span className="block font-sans text-xs text-[var(--muted)]">
+              {unverifiedMarketContract
+                ? dict.wallet.unverifiedContractBadge
+                : classificationLabel(classification, dict)}
             </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.resolvers.chainlinkPrice.unverifiedFeedDescription}</p>
-            <dl>
-              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-                <span className="break-all font-mono-tabular">
-                  {chainlinkConfig.priceFeed}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedFeedAck}
-                onChange={(event) => setUnverifiedFeedAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      <Card
-        title={dict.pool.oddsBoardTitle}
-        description={dict.pool.oddsBoardDescription}
-      >
-        <div className="space-y-4">
-          <dl>
-            <DataRow label={dict.pool.totalPoolLabel}>{formatAmount(pool.totalPool)}</DataRow>
-            <DataRow label={dict.pool.activeOutcomesLabel}>
-              {`${pool.activeOutcomesCount} / ${pool.numOutcomes}`}
+          </DataRow>
+          {multisigConfig ? (
+            <DataRow label={dict.resolvers.socialMultisig.thresholdLabel}>
+              {`${multisigConfig.threshold} / ${multisigConfig.witnesses.length}`}
             </DataRow>
-          </dl>
-          <div className="space-y-3">
-            {Array.from({ length: pool.numOutcomes }, (_, index) => index).map((index) => {
-              const outcomeId = index + 1;
-              const outcomePool = outcomePools[index] ?? 0n;
-              const userStake = userStakes[index] ?? 0n;
-              const shareBps =
-                pool.totalPool > 0n ? (outcomePool * 10_000n) / pool.totalPool : 0n;
-              const multiplierBps =
-                outcomePool > 0n ? (pool.totalPool * 10_000n) / outcomePool : 0n;
-              const widthPercent = Number(shareBps) / 100;
-              const isWinner = isResolved && pool.finalOutcome === outcomeId;
-              return (
-                <div
-                  key={outcomeId}
-                  className={`space-y-1.5 border p-3 ${
-                    isWinner
-                      ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                      : "border-[var(--border)]"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-sm font-medium">
-                      {`${outcomeId} · ${outcomeLabelAt(outcomeId)}`}
-                    </p>
-                    {isWinner ? <StatusPill>{dict.common.winner}</StatusPill> : null}
-                  </div>
-                  <div className="h-2 w-full bg-[var(--surface)]">
-                    <div
-                      className="h-2 bg-[var(--accent)]"
-                      style={{ width: `${Math.min(100, Math.max(0, widthPercent))}%` }}
-                    />
-                  </div>
-                  <div className="grid gap-1 text-xs sm:grid-cols-2">
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.pool.outcomePoolLabel}: `}</span>
-                      <span className="font-mono-tabular">{formatAmount(outcomePool)}</span>
-                    </p>
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.pool.shareLabel}: `}</span>
-                      <span className="font-mono-tabular">{formatBpsPercent(shareBps)}</span>
-                    </p>
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.pool.multiplierLabel}: `}</span>
-                      <span className="font-mono-tabular">{formatBpsDecimal(multiplierBps)}</span>
-                    </p>
-                    {connected && userStake > 0n ? (
-                      <p>
-                        <span className="text-[var(--muted)]">{`${dict.pool.betAmountLabel}: `}</span>
-                        <span className="font-mono-tabular">{formatAmount(userStake)}</span>
-                      </p>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+          ) : null}
+          {optimisticConfig ? (
+            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+              {`${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`}
+            </DataRow>
+          ) : null}
+          <DataRow label={dict.pool.gateSignerLabel}>
+            {gateRequired ? pool.gateSigner : dict.common.none}
+          </DataRow>
+          <DataRow label={dict.pool.maxStakePerUserLabel}>
+            {pool.maxStakePerUser === 0n ? "0" : formatAmount(pool.maxStakePerUser)}
+          </DataRow>
+          <DataRow label={dict.pool.numOutcomesLabel}>{pool.numOutcomes.toString()}</DataRow>
+          <DataRow label={dict.pool.bettingCloseTimeLabel}>
+            {`${formatUtcTimestamp(pool.bettingCloseTime)} · ${pool.bettingCloseTime.toString()}`}
+          </DataRow>
+          <DataRow label={dict.core.expiryLabel}>
+            {`${formatUtcTimestamp(pool.expiry)} · ${pool.expiry.toString()}`}
+          </DataRow>
+          <DataRow label={dict.core.resolveDeadlineLabel}>
+            {`${formatUtcTimestamp(pool.resolveDeadline)} · ${pool.resolveDeadline.toString()}`}
+          </DataRow>
+        </dl>
       </Card>
+    </>
+  );
 
-      {isOpen ? (
-        <div className="space-y-6">
-          <Card title={dict.pool.placeBetAction}>
-            <div className="space-y-4">
-              {bettingClosed ? (
-                <InlineAlert tone="plain">{dict.errors.BettingClosed}</InlineAlert>
-              ) : null}
-              {!connected ? (
-                <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-              ) : null}
-              {gateRequired && !invitePrecheck?.ok ? (
-                <InlineAlert tone="plain">
-                  {invitePrecheckText ?? dict.pool.inviteRequiredNotice}
-                </InlineAlert>
-              ) : null}
-              {classification === "custom-unknown" && !customResolverAck ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.resolvers.custom.confirmCheckbox}
-                </p>
-              ) : null}
-              {chainlinkConfig && !unverifiedFeedConfirmed ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.resolvers.chainlinkPrice.unverifiedFeedCheckbox}
-                </p>
-              ) : null}
-              {!unverifiedContractConfirmed ? (
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.wallet.unverifiedContractCheckbox}
-                </p>
-              ) : null}
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label={dict.common.outcome}>
-                  <select
-                    value={selectedOutcome}
-                    onChange={(event) => setSelectedOutcome(Number(event.target.value))}
-                    className={INPUT_CLASS}
-                  >
-                    {Array.from({ length: pool.numOutcomes }, (_, index) => index + 1).map(
-                      (outcomeId) => (
-                        <option key={outcomeId} value={outcomeId}>
-                          {`${outcomeId} · ${outcomeLabelAt(outcomeId)}`}
-                        </option>
-                      ),
-                    )}
-                  </select>
-                </Field>
-                <Field
-                  label={dict.pool.betAmountLabel}
-                  hint={
-                    maxStakeRemaining !== null
-                      ? `${dict.pool.maxStakePerUserLabel}: ${formatAmount(pool.maxStakePerUser)}`
-                      : dict.pool.maxStakePerUserHint
-                  }
-                  error={
-                    maxStakeExceeded
-                      ? dict.errors.MaxStakeExceeded
-                      : betAmountInput.trim() !== "" &&
-                          (parsedBetAmount === null || parsedBetAmount === 0n)
-                        ? parsedBetAmount === 0n
-                          ? dict.errors.ZeroAmount
-                          : dict.common.invalidInput
-                        : undefined
-                  }
-                >
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={betAmountInput}
-                    onChange={(event) => setBetAmountInput(event.target.value)}
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-              </div>
-
-              {poolTokenIsWeth9 ? (
-                <div className="space-y-1">
-                  <label className="flex items-start gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={useNativeEth}
-                      onChange={(event) => setUseNativeEth(event.target.checked)}
-                      className="mt-0.5 accent-[var(--accent)]"
-                    />
-                    <span>{dict.v11.useNativeEthLabel}</span>
-                  </label>
-                  {nativeRouterVerified ? (
-                    <StatusPill>{dict.nativeRouter.oneTxBadge}</StatusPill>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {projected && decimals !== null ? (
-                <dl className="border border-[var(--border)] px-3 py-2">
-                  <DataRow label={dict.pool.projectedPayoutLabel}>
-                    {formatAmount(projected.payout)}
-                  </DataRow>
-                  <DataRow label={dict.pool.projectedMultiplierLabel}>
-                    {formatBpsDecimal(projected.multiplierBps)}
-                  </DataRow>
-                </dl>
-              ) : null}
-
-              {slippage && decimals !== null ? (
-                <dl className="border border-[var(--border)] px-3 py-2">
-                  <DataRow label={dict.v11.preBetMultiplierLabel}>
-                    {slippage.preBetMultiplierBps !== null
-                      ? formatBpsDecimal(slippage.preBetMultiplierBps)
-                      : "—"}
-                  </DataRow>
-                  <DataRow label={dict.v11.postBetMultiplierLabel}>
-                    {slippage.postBetMultiplierBps !== null
-                      ? formatBpsDecimal(slippage.postBetMultiplierBps)
-                      : "—"}
-                  </DataRow>
-                  <DataRow label={dict.v11.dilutionImpactLabel}>
-                    {slippage.dilutionImpactBps !== null
-                      ? formatBpsPercent(slippage.dilutionImpactBps)
-                      : "0.00%"}
-                  </DataRow>
-                  <DataRow label={dict.v11.projectedNetProfitLabel}>
-                    {formatSignedProfit(slippage.projectedNetProfit)}
-                  </DataRow>
-                </dl>
-              ) : null}
-              {slippage && !slippage.hasCounterLiquidity ? (
-                <InlineAlert tone="plain">
-                  {dict.v11.noCounterLiquidityWarning}
-                </InlineAlert>
-              ) : null}
-
-              {!useNativeWrap &&
-              connected &&
-              tokenInfo.balance !== null &&
-              parsedBetAmount !== null &&
-              tokenInfo.balance < parsedBetAmount &&
-              decimals !== null ? (
-                <InlineAlert tone="plain">
-                  {formatTemplate(dict.errors.ERC20InsufficientBalance, {
-                    sender: connected,
-                    balance: formatTokenAmount(tokenInfo.balance, decimals),
-                    needed: formatTokenAmount(parsedBetAmount, decimals),
-                  })}
-                </InlineAlert>
-              ) : null}
-
-              <button
-                type="button"
-                onClick={() => void handlePlaceBet()}
-                disabled={placeBetDisabled}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "place-bet" ? <Spinner /> : null}
-                {dict.pool.placeBetAction}
-              </button>
-            </div>
-          </Card>
-
-          {gateRequired ? (
-            <Card title={dict.pool.inviteStudio.title} description={dict.pool.inviteRequiredNotice}>
-              <div className="space-y-4">
-                {isGateSigner ? (
-                  <div className="space-y-3">
-                    <p className="text-sm">{dict.pool.inviteStudio.description}</p>
-                    <DataRow label={dict.pool.inviteStudio.signerLabel}>
-                      {pool.gateSigner}
-                    </DataRow>
-                    <Field
-                      label={dict.pool.inviteStudio.bettorLabel}
-                      hint={dict.pool.inviteStudio.bettorHint}
-                    >
-                      <input
-                        type="text"
-                        value={inviteBettorInput}
-                        onChange={(event) => setInviteBettorInput(event.target.value)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <DeadlineInput
-                      label={dict.pool.inviteStudio.deadlineLabel}
-                      hint={dict.pool.inviteStudio.deadlineHint}
-                      value={inviteDeadlineLocal}
-                      onChange={setInviteDeadlineLocal}
-                    />
-                    {inviteErc6492 ? (
-                      <InlineAlert
-                        tone="strong"
-                        title={dict.resolvers.socialMultisig.erc6492WarningTitle}
-                      >
-                        {dict.resolvers.socialMultisig.erc6492WarningDescription}
-                      </InlineAlert>
-                    ) : null}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void handleSignInvite()}
-                        disabled={inviteSigning}
-                        className={PRIMARY_BUTTON_CLASS}
-                      >
-                        {inviteSigning ? <Spinner /> : null}
-                        {dict.pool.inviteStudio.signAction}
-                      </button>
-                    </div>
-                    <Field label={dict.pool.inviteStudio.signatureLabel}>
-                      <textarea
-                        value={inviteSignature}
-                        readOnly
-                        rows={2}
-                        spellCheck={false}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <div className="flex flex-wrap items-center gap-2">
-                      {inviteSignature ? (
-                        <CopyButton
-                          value={inviteSignature}
-                          label={dict.pool.inviteStudio.copySignatureAction}
-                          className={SECONDARY_BUTTON_CLASS}
-                        />
-                      ) : null}
-                      {companionUrl ? (
-                        <button
-                          type="button"
-                          onClick={() => void handlePublishInviteRelay()}
-                          disabled={
-                            relayBusy !== null ||
-                            !inviteSignature ||
-                            !parsedInviteBettor ||
-                            inviteDeadlineTs === null
-                          }
-                          className={SECONDARY_BUTTON_CLASS}
-                        >
-                          {relayBusy === "publish" ? <Spinner /> : null}
-                          {dict.v11.publishToRelayAction}
-                        </button>
-                      ) : null}
-                    </div>
-                    {relayMessage ? (
-                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
-                    ) : null}
-                    {inviteLink ? (
-                      <div className="space-y-1">
-                        <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                          {dict.pool.inviteStudio.inviteLinkLabel}
-                        </p>
-                        <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                          {inviteLink}
-                        </p>
-                        <CopyButton
-                          value={inviteLink}
-                          label={dict.pool.inviteStudio.copyInviteLinkAction}
-                          className={PRIMARY_BUTTON_CLASS}
-                        />
-                      </div>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <Field
-                      label={dict.pool.inviteStudio.bettorLabel}
-                      hint={dict.pool.inviteStudio.bettorHint}
-                    >
-                      <input
-                        type="text"
-                        value={bettorInviteBettor}
-                        onChange={(event) => setBettorInviteBettor(event.target.value)}
-                        spellCheck={false}
-                        autoComplete="off"
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <Field
-                      label={dict.pool.inviteStudio.deadlineLabel}
-                      hint={dict.pool.inviteStudio.deadlineHint}
-                    >
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={bettorInviteDeadline}
-                        onChange={(event) => setBettorInviteDeadline(event.target.value)}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    <Field label={dict.pool.inviteStudio.signatureLabel}>
-                      <textarea
-                        value={bettorInviteSig}
-                        onChange={(event) => setBettorInviteSig(event.target.value)}
-                        rows={2}
-                        spellCheck={false}
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                    </Field>
-                    {companionUrl ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleFetchInviteRelay()}
-                        disabled={relayBusy !== null || !connected || !publicClient}
-                        className={SECONDARY_BUTTON_CLASS}
-                      >
-                        {relayBusy === "fetch" ? <Spinner /> : null}
-                        {dict.v11.fetchFromRelayAction}
-                      </button>
-                    ) : null}
-                    {relayMessage ? (
-                      <InlineAlert tone="plain">{relayMessage}</InlineAlert>
-                    ) : null}
-                    {invitePrecheckText ? (
-                      <InlineAlert tone="plain">{invitePrecheckText}</InlineAlert>
-                    ) : null}
-                  </div>
-                )}
-              </div>
-            </Card>
-          ) : null}
-
-          {canVoidUnmatched ? (
-            <Card title={dict.pool.voidUnmatched.title} description={dict.pool.voidUnmatched.description}>
-              <button
-                type="button"
-                onClick={() => void handleVoidUnmatched()}
-                disabled={writeBlocked || pendingAction !== null || !connected}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "void-unmatched" ? <Spinner /> : null}
-                {dict.pool.voidUnmatched.action}
-              </button>
-            </Card>
-          ) : null}
-
-          {canResolveNow && classification !== "optimistic-bond" ? (
-            classification === "social-multisig" && multisigConfig ? (
-              <WitnessVoteStudio
-                kind="pool"
-                chainId={market.chainId}
-                coreAddress={market.contract}
-                resolverAddress={pool.resolver}
-                marketId={market.id}
-                numOutcomes={pool.numOutcomes}
-                outcomeLabels={[dict.core.outcomeLabels.VOID, ...outcomeLabels]}
-                expiry={pool.expiry}
-                resolveDeadline={pool.resolveDeadline}
-                chainNow={chainNow}
-                multisigConfig={multisigConfig}
-                writeDisabled={!unverifiedContractConfirmed}
-                onResolved={refreshAfterTx}
-              />
-            ) : classification === "chainlink-price" && chainlinkConfig ? (
-              <ChainlinkProofStudio
-                kind="pool"
-                chainId={market.chainId}
-                coreAddress={market.contract}
-                marketId={market.id}
-                expiry={pool.expiry}
-                resolveDeadline={pool.resolveDeadline}
-                observationStart={pool.bettingCloseTime}
-                chainNow={chainNow}
-                chainlinkConfig={chainlinkConfig}
-                feedDecimals={feedDecimals}
-                feedSymbol={feedSymbol}
-                writeDisabled={!unverifiedContractConfirmed}
-                onResolved={refreshAfterTx}
-              />
-            ) : classification === "custom-unknown" ? (
-              <InlineAlert tone="plain">
-                {formatTemplate(dict.resolvers.custom.unverifiedDescription, {
-                  address: pool.resolver,
-                })}
-              </InlineAlert>
-            ) : (
-              <InlineAlert tone="plain">{dict.common.invalidInput}</InlineAlert>
-            )
-          ) : null}
-
-          {canTimeoutVoid ? (
-            <Card title={dict.pool.timeoutVoid.title} description={dict.pool.timeoutVoid.description}>
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleTimeoutVoid()}
-                  disabled={writeBlocked || pendingAction !== null || !connected}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "timeout-void" ? <Spinner /> : null}
-                  {dict.pool.timeoutVoid.action}
-                </button>
-                {!connected ? (
-                  <p className="text-xs text-[var(--muted)]">{dict.wallet.connect}</p>
-                ) : null}
-              </div>
-            </Card>
-          ) : null}
-        </div>
-      ) : null}
-
-      {classification === "optimistic-bond" && optimisticConfig && (isOpen || isResolved) ? (
-        <OptimisticBondStudio
-          kind="pool"
-          chainId={market.chainId}
-          coreAddress={market.contract}
-          resolverAddress={pool.resolver}
-          marketId={market.id}
-          marketStatus={isResolved ? "RESOLVED" : "OPEN"}
-          tokenAddress={pool.token}
-          tokenDecimals={decimals}
-          tokenSymbol={tokenSymbol}
-          numOutcomes={pool.numOutcomes}
-          outcomeLabels={[dict.core.outcomeLabels.VOID, ...outcomeLabels]}
-          observationStart={pool.bettingCloseTime}
-          expiry={pool.expiry}
-          resolveDeadline={pool.resolveDeadline}
-          chainNow={chainNow}
-          optimisticConfig={optimisticConfig}
-          writeDisabled={!unverifiedContractConfirmed || mismatch}
-          onUpdated={refreshAfterTx}
-        />
-      ) : null}
-
-      {isResolved ? (
-        <Card title={dict.pool.claim.title} description={dict.pool.claim.description}>
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.common.winner}>{finalOutcomeLabel}</DataRow>
-              <DataRow label={dict.pool.claim.payoutLabel}>
-                {connected ? formatAmount(claimPayout) : dict.common.none}
-              </DataRow>
-            </dl>
-            {claimed ? <InlineAlert tone="plain">{dict.errors.AlreadyClaimed}</InlineAlert> : null}
-            {connected && !claimed && claimPayout === 0n ? (
-              <InlineAlert tone="plain">{dict.errors.NothingToClaim}</InlineAlert>
-            ) : null}
-            <Field
-              label={dict.pool.claim.recipientLabel}
-              hint={dict.pool.claim.recipientHint}
-              error={claimRecipientError}
-            >
-              <input
-                type="text"
-                value={claimRecipient}
-                onChange={(event) =>
-                  dispatchClaimRecipient({ type: "user-input", value: event.target.value })
-                }
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            {poolTokenIsWeth9 && nativeRouterAddress ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={unwrapNativeEth}
-                  onChange={(event) => setUnwrapNativeEth(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.nativeRouter.ethUnwrapLabel}</span>
-              </label>
-            ) : null}
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleClaim()}
-              disabled={claimDisabled}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "claim" ? <Spinner /> : null}
-              {dict.pool.claim.action}
-            </button>
-            {showUnwrapClaim ? (
-              <button
-                type="button"
-                onClick={() => void handleUnwrapWethClaim()}
-                disabled={pendingAction !== null || !connected || writeBlocked}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {pendingAction === "unwrap" ? <Spinner /> : null}
-                {dict.v11.unwrapWethAction}
-              </button>
-            ) : null}
-          </div>
-        </Card>
-      ) : null}
-    </div>
+  return (
+    <StickyBetSlipLayout
+      hero={hero}
+      activeSlip={activeSlip}
+      main={main}
+      postResolutionSlip={postResolutionSlip}
+    />
   );
 }

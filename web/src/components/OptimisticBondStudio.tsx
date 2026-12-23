@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { encodeFunctionData, zeroAddress, type Address, type Hex } from "viem";
 import { useAccount, usePublicClient, useSwitchChain, useWalletClient } from "wagmi";
@@ -67,6 +67,7 @@ import {
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
+  type StatusPillTone,
 } from "./ui";
 
 const WETH9_WITHDRAW_ABI = [
@@ -78,6 +79,49 @@ const WETH9_WITHDRAW_ABI = [
     outputs: [],
   },
 ] as const;
+
+/** Tactile checkbox row. `badge` joins the accessible name, so keep it short. */
+export function ToggleCard({
+  label,
+  checked,
+  onChange,
+  badge,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  badge?: ReactNode;
+}) {
+  return (
+    <label
+      className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-sm transition hover:border-[var(--border-strong)] ${
+        checked
+          ? "border-[var(--border-strong)] bg-[var(--surface)]"
+          : "border-[var(--border)] bg-[var(--surface-elevated)]"
+      }`}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+        className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
+      />
+      <span className="min-w-0 flex-1 font-medium">{label}</span>
+      {badge}
+    </label>
+  );
+}
+
+const DISPLAY_STATUS_TONE = {
+  NONE: "neutral",
+  PROPOSED: "warn",
+  CHALLENGED: "no",
+  ARBITRATED: "warn",
+  FINALIZED: "yes",
+  DEADLOCKED: "no",
+} as const satisfies Record<string, StatusPillTone>;
+
+const STUDIO_SECTION_CLASS = "space-y-4 border-t border-[var(--border-subtle)] pt-5";
 
 export interface OptimisticBondStudioProps {
   kind: "core" | "pool" | "order";
@@ -1460,7 +1504,7 @@ export function OptimisticBondStudio({
       description={dict.resolvers.optimisticBond.description}
       badge={
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
+          <StatusPill tone={DISPLAY_STATUS_TONE[displayStatus]}>{statusLabel}</StatusPill>
           {nativeRouterVerified ? (
             <StatusPill>{dict.nativeRouter.oneTxBadge}</StatusPill>
           ) : null}
@@ -1488,7 +1532,7 @@ export function OptimisticBondStudio({
                 type="button"
                 disabled={switchingChain}
                 onClick={() => void handleSwitchNetwork()}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+                className="rounded-lg border border-[var(--accent-fg)] px-3 py-1.5 text-xs font-semibold transition hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
               >
                 {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
               </button>
@@ -1509,41 +1553,55 @@ export function OptimisticBondStudio({
           />
         ) : null}
 
-        {actionError ? <InlineAlert tone="plain">{actionError}</InlineAlert> : null}
-        {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
+        {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
+        {actionSuccess ? <InlineAlert tone="success">{actionSuccess}</InlineAlert> : null}
 
-        <dl>
-          <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
-            {formatBond(proposalBondAmount)}
-          </DataRow>
-          <DataRow label={dict.resolvers.optimisticBond.challengeWindow}>
-            {optimisticConfig.challengeWindow.toString()}
-          </DataRow>
-          <DataRow label={dict.resolvers.optimisticBond.settlementBuffer}>
-            {optimisticConfig.settlementBuffer.toString()}
-          </DataRow>
-          <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
-            {`${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`}
-          </DataRow>
-          {proposal ? (
-            <>
-              <DataRow label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
-                {`${proposal.proposedOutcome} · ${outcomeLabel(proposal.proposedOutcome)}`}
-              </DataRow>
-              <DataRow label={dict.core.makerLabel}>{proposal.proposer}</DataRow>
-              {proposal.challenger !== zeroAddress ? (
-                <DataRow label={dict.core.takerLabel}>{proposal.challenger}</DataRow>
-              ) : null}
-              <DataRow label={dict.core.resolveDeadlineLabel}>
-                {`${formatUtcTimestamp(proposal.challengeDeadline)} · ${proposal.challengeDeadline.toString()}`}
-              </DataRow>
-            </>
-          ) : null}
+        <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {[
+            {
+              label: dict.resolvers.optimisticBond.bondAmount,
+              value: formatBond(proposalBondAmount),
+            },
+            {
+              label: dict.resolvers.optimisticBond.arbiterThreshold,
+              value: `${optimisticConfig.arbiterThreshold} / ${optimisticConfig.arbiters.length}`,
+            },
+            {
+              label: dict.resolvers.optimisticBond.challengeWindow,
+              value: optimisticConfig.challengeWindow.toString(),
+            },
+            {
+              label: dict.resolvers.optimisticBond.settlementBuffer,
+              value: optimisticConfig.settlementBuffer.toString(),
+            },
+          ].map((tile) => (
+            <div key={tile.label} className="min-w-0 rounded-xl bg-[var(--surface)] px-3.5 py-3">
+              <dt className="text-xs text-[var(--muted)]">{tile.label}</dt>
+              <dd className="mt-1 break-all font-mono-tabular text-sm font-semibold">
+                {tile.value}
+              </dd>
+            </div>
+          ))}
         </dl>
 
+        {proposal ? (
+          <dl>
+            <DataRow label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
+              {`${proposal.proposedOutcome} · ${outcomeLabel(proposal.proposedOutcome)}`}
+            </DataRow>
+            <DataRow label={dict.core.makerLabel}>{proposal.proposer}</DataRow>
+            {proposal.challenger !== zeroAddress ? (
+              <DataRow label={dict.core.takerLabel}>{proposal.challenger}</DataRow>
+            ) : null}
+            <DataRow label={dict.common.deadline}>
+              {`${formatUtcTimestamp(proposal.challengeDeadline)} · ${proposal.challengeDeadline.toString()}`}
+            </DataRow>
+          </dl>
+        ) : null}
+
         {rawStatus === 0 && isMarketUnresolved ? (
-          <div className="space-y-3 border-t border-[var(--border)] pt-4">
-            <h3 className="text-sm font-semibold uppercase tracking-wide">
+          <div className={STUDIO_SECTION_CLASS}>
+            <h3 className="text-base font-semibold tracking-tight">
               {dict.resolvers.optimisticBond.proposeAction}
             </h3>
             <Field label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
@@ -1562,31 +1620,31 @@ export function OptimisticBondStudio({
               </select>
             </Field>
             {weth9TokenForPropose ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={useNativeEth}
-                  onChange={(event) => setUseNativeEth(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.useNativeEthLabel}</span>
-              </label>
+              <ToggleCard
+                label={dict.v11.useNativeEthLabel}
+                checked={useNativeEth}
+                onChange={setUseNativeEth}
+              />
             ) : null}
             {!optimisticConfig.allowEarlyPropose &&
             chainNow !== null &&
             chainNow < expiry ? (
-              <InlineAlert tone="plain">{dict.errors.EarlyProposeNotAllowed}</InlineAlert>
+              <InlineAlert tone="warn">{dict.errors.EarlyProposeNotAllowed}</InlineAlert>
             ) : null}
             {kind !== "core" && chainNow !== null && chainNow < observationStart ? (
-              <InlineAlert tone="plain">{dict.errors.BettingNotClosed}</InlineAlert>
+              <InlineAlert tone="warn">
+                {kind === "order"
+                  ? dict.errors.FillingNotClosed
+                  : dict.errors.BettingNotClosed}
+              </InlineAlert>
             ) : null}
             {kind === "order" && !marketReadyForProposal ? (
-              <InlineAlert tone="plain">{dict.errors.OrderUnmatched}</InlineAlert>
+              <InlineAlert tone="warn">{dict.errors.OrderUnmatched}</InlineAlert>
             ) : null}
             {chainNow !== null &&
             chainNow + optimisticConfig.challengeWindow + optimisticConfig.settlementBuffer >
               resolveDeadline ? (
-              <InlineAlert tone="plain">{dict.errors.ProposalWindowClosed}</InlineAlert>
+              <InlineAlert tone="warn">{dict.errors.ProposalWindowClosed}</InlineAlert>
             ) : null}
             <button
               type="button"
@@ -1601,26 +1659,22 @@ export function OptimisticBondStudio({
         ) : null}
 
         {rawStatus === 1 && proposal && isMarketUnresolved ? (
-          <div className="space-y-3 border-t border-[var(--border)] pt-4">
-            <h3 className="text-sm font-semibold uppercase tracking-wide">
+          <div className={STUDIO_SECTION_CLASS}>
+            <h3 className="text-base font-semibold tracking-tight">
               {dict.resolvers.optimisticBond.challengeAction}
             </h3>
             {weth9TokenForBond ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={useNativeEth}
-                  onChange={(event) => setUseNativeEth(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.useNativeEthLabel}</span>
-              </label>
+              <ToggleCard
+                label={dict.v11.useNativeEthLabel}
+                checked={useNativeEth}
+                onChange={setUseNativeEth}
+              />
             ) : null}
             {connected && sameAddress(connected, proposal.proposer) ? (
               <InlineAlert tone="plain">{dict.errors.SelfChallengeForbidden}</InlineAlert>
             ) : null}
             {chainNow !== null && chainNow > proposal.challengeDeadline ? (
-              <InlineAlert tone="plain">{dict.errors.ChallengeWindowClosed}</InlineAlert>
+              <InlineAlert tone="warn">{dict.errors.ChallengeWindowClosed}</InlineAlert>
             ) : null}
             <button
               type="button"
@@ -1639,17 +1693,17 @@ export function OptimisticBondStudio({
         isMarketUnresolved &&
         chainNow !== null &&
         chainNow <= resolveDeadline ? (
-          <div className="space-y-4 border-t border-[var(--border)] pt-4">
+          <div className={STUDIO_SECTION_CLASS}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold uppercase tracking-wide">
+              <h3 className="text-base font-semibold tracking-tight">
                 {dict.resolvers.optimisticBond.arbitrateAction}
               </h3>
-              <span className="border border-[var(--border)] px-2 py-0.5 text-xs font-mono-tabular">
+              <StatusPill>
                 {`${optimisticConfig.arbiterThreshold}/${optimisticConfig.arbiters.length}`}
-              </span>
+              </StatusPill>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
+            <div className="grid items-end gap-4 sm:grid-cols-2">
               <Field label={dict.resolvers.optimisticBond.rulingOutcomeLabel}>
                 <select
                   value={rulingOutcome}
@@ -1665,18 +1719,14 @@ export function OptimisticBondStudio({
                   )}
                 </select>
               </Field>
-              <label className="flex items-start gap-2 pt-7 text-sm">
-                <input
-                  type="checkbox"
-                  checked={refundBothBonds}
-                  onChange={(event) => setRefundBothBonds(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.resolvers.optimisticBond.refundBothBondsLabel}</span>
-              </label>
+              <ToggleCard
+                label={dict.resolvers.optimisticBond.refundBothBondsLabel}
+                checked={refundBothBonds}
+                onChange={setRefundBothBonds}
+              />
             </div>
 
-            <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+            <div className="space-y-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1706,7 +1756,7 @@ export function OptimisticBondStudio({
               {signedTicketJson ? (
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                    <p className="text-xs font-medium text-[var(--muted)]">
                       {dict.resolvers.optimisticBond.ticketLabel}
                     </p>
                     <CopyButton
@@ -1715,7 +1765,7 @@ export function OptimisticBondStudio({
                       className={SMALL_BUTTON_CLASS}
                     />
                   </div>
-                  <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3 font-mono-tabular text-[11px]">
                     {signedTicketJson}
                   </pre>
                 </div>
@@ -1744,7 +1794,7 @@ export function OptimisticBondStudio({
 
               {companionUrl ? (
                 <div className="space-y-2 border-t border-[var(--border)] pt-3">
-                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                  <p className="text-xs font-medium text-[var(--muted)]">
                     {dict.resolvers.optimisticBond.ticketRelayLabel}
                   </p>
                   <div className="flex flex-wrap gap-2">
@@ -1767,7 +1817,7 @@ export function OptimisticBondStudio({
                       {dict.resolvers.optimisticBond.relayFetchAction}
                     </button>
                   </div>
-                  {relayError ? <InlineAlert tone="plain">{relayError}</InlineAlert> : null}
+                  {relayError ? <InlineAlert tone="strong">{relayError}</InlineAlert> : null}
                   {relayMessage ? <InlineAlert tone="plain">{relayMessage}</InlineAlert> : null}
                 </div>
               ) : null}
@@ -1782,7 +1832,7 @@ export function OptimisticBondStudio({
                   return (
                     <li
                       key={ticketStorageKey(ticket)}
-                      className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 text-xs"
                     >
                       <div className="min-w-0 space-y-0.5">
                         <p className="font-medium">
@@ -1796,9 +1846,9 @@ export function OptimisticBondStudio({
                           {ticket.signer}
                         </p>
                         {staked ? (
-                          <span className="inline-flex border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
+                          <StatusPill tone="no">
                             {dict.resolvers.optimisticBond.forbidStakedArbiter}
-                          </span>
+                          </StatusPill>
                         ) : null}
                       </div>
                       <button
@@ -1865,7 +1915,7 @@ export function OptimisticBondStudio({
         ) : null}
 
         {canFinalize ? (
-          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+          <div className={STUDIO_SECTION_CLASS}>
             <button
               type="button"
               onClick={() => void handleFinalize()}
@@ -1881,12 +1931,12 @@ export function OptimisticBondStudio({
         {(rawStatus !== 0 && proposal) ||
         isMarketResolved ||
         (isMarketUnresolved && chainNow !== null && chainNow > resolveDeadline) ? (
-          <div className="space-y-3 border-t border-[var(--border)] pt-4">
+          <div className={STUDIO_SECTION_CLASS}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold uppercase tracking-wide">
+              <h3 className="text-base font-semibold tracking-tight">
                 {dict.resolvers.optimisticBond.claimBondAction}
               </h3>
-              <span className="font-mono-tabular text-xs">
+              <span className="font-mono-tabular text-lg font-semibold tracking-tight">
                 {formatBond(claimableBond)}
               </span>
             </div>
@@ -1915,39 +1965,37 @@ export function OptimisticBondStudio({
               />
             </Field>
             {weth9TokenForBond && nativeRouterAddress ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={unwrapNativeEth}
-                  onChange={(event) => setUnwrapNativeEth(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.nativeRouter.ethUnwrapLabel}</span>
-              </label>
+              <ToggleCard
+                label={dict.nativeRouter.ethUnwrapLabel}
+                checked={unwrapNativeEth}
+                onChange={setUnwrapNativeEth}
+              />
             ) : null}
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
             ) : null}
-            <button
-              type="button"
-              onClick={() => void handleClaimBond()}
-              disabled={!canClaimBond}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "claim-bond" ? <Spinner /> : null}
-              {dict.resolvers.optimisticBond.claimBondAction}
-            </button>
-            {canUnwrapBond ? (
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => void handleUnwrapWeth()}
-                disabled={pendingAction !== null || !connected || !walletClient || !publicClient}
-                className={SECONDARY_BUTTON_CLASS}
+                onClick={() => void handleClaimBond()}
+                disabled={!canClaimBond}
+                className={PRIMARY_BUTTON_CLASS}
               >
-                {pendingAction === "unwrap-bond" ? <Spinner /> : null}
-                {dict.v11.unwrapWethAction}
+                {pendingAction === "claim-bond" ? <Spinner /> : null}
+                {dict.resolvers.optimisticBond.claimBondAction}
               </button>
-            ) : null}
+              {canUnwrapBond ? (
+                <button
+                  type="button"
+                  onClick={() => void handleUnwrapWeth()}
+                  disabled={pendingAction !== null || !connected || !walletClient || !publicClient}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {pendingAction === "unwrap-bond" ? <Spinner /> : null}
+                  {dict.v11.unwrapWethAction}
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
       </div>
