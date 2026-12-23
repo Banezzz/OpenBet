@@ -15,6 +15,7 @@ import {
   formatTokenAmount,
   marketStorageKey,
   parseTokenAmount,
+  sanitizeDisplayText,
   type MarketRef,
 } from "../lib";
 import {
@@ -41,18 +42,30 @@ import {
   type ResolverResolution,
 } from "./guards";
 import { waitForSuccessfulReceipt } from "./tx";
-import { ResolverConfigForm } from "./ResolverConfigForm";
 import {
-  buildShareUrl,
-  Card,
-  CopyButton,
-  DataRow,
-  DeadlineInput,
+  CreationStepRail,
+  CreationStudioShell,
+  MarketSummaryCard,
+} from "./shared";
+import {
+  CompanionPublishRow,
+  CreationReceipt,
+  DeadlineTimeline,
+  EvmCollateralField,
+  OutcomeBadges,
+  ProvenanceDetails,
+  ResolverConfigForm,
+  StakeReadout,
+  StudioGroup,
+  StudioStep,
+  buildCreationSteps,
+  describeEvmResolverPreview,
+} from "./ResolverConfigForm";
+import {
   Field,
   InlineAlert,
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
-  SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
@@ -434,13 +447,99 @@ export function PoolDesk() {
     }
   };
 
-  const shareUrl = created ? buildShareUrl(created.query) : null;
+  const symbol = tokenReady ? (tokenInfo.symbol ?? "") : "";
+  const resolverPreview = describeEvmResolverPreview(
+    resolverState,
+    resolverResolution,
+    activeChainId,
+    resolvedDeployment,
+    dict,
+  );
+  const previewOutcomes =
+    resolverPreview.outcomeLabels ??
+    outcomeLabels.map(
+      (label, index) =>
+        sanitizeDisplayText(label).trim() ||
+        formatTemplate(dict.pool.outcomeLabel, { index: index + 1 }),
+    );
+  const steps = buildCreationSteps(dict, [
+    termsPayload !== null && gateSigner !== null,
+    tokenReady &&
+      tokenSupported &&
+      !tokenInfo.isError &&
+      maxStakePerUser !== null &&
+      timeline.valid,
+    resolverResolution?.ok === true,
+  ]);
+
+  const preview = (
+    <>
+      {created ? (
+        <CreationReceipt
+          title={dict.pool.detailTitle}
+          badge={<StatusPill tone="yes">{`#${created.poolId.toString()}`}</StatusPill>}
+          rows={[
+            { label: dict.pool.poolIdLabel, value: created.poolId.toString() },
+            { label: dict.terms.hashLabel, value: created.termsHash },
+            { label: dict.v11.cidLabel, value: created.cid },
+          ]}
+          query={created.query}
+          payload={created.payload}
+          companionUrl={companionUrl}
+          publish={{
+            onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
+            publishing: publishingTerms,
+            message: termsPublishMessage,
+            error: termsPublishError,
+          }}
+        />
+      ) : null}
+      <MarketSummaryCard
+        kindLabel={dict.nav.pool}
+        statusLabel={dict.pool.status.OPEN}
+        statusTone="yes"
+        title={sanitizeDisplayText(title).trim() || dict.terms.titlePlaceholder}
+        marketLabel={activeChainName}
+        oracleCondition={resolverPreview.condition}
+        badges={resolverPreview.badge ? [resolverPreview.badge] : []}
+        closeTime={bettingCloseTs}
+        expiry={expiryTs}
+        nowSec={chainNow !== null ? Number(chainNow) : null}
+        odds={{ numOutcomes: previewOutcomes.length, totalPoolLabel: dict.uiV2.noStakesYet }}
+        potLabel={symbol ? `0 ${symbol}` : null}
+        primaryLabel={dict.pool.creatorLabel}
+        primaryAddress={connected}
+      />
+      <StakeReadout
+        rows={[
+          {
+            label: dict.uiV2.escrowedLiquidityLabel,
+            value: `0 ${symbol}`.trim(),
+            strong: true,
+          },
+          {
+            label: dict.pool.maxStakePerUserLabel,
+            value:
+              maxStakePerUser === null || decimals === null
+                ? "—"
+                : maxStakePerUser === 0n
+                  ? "∞"
+                  : `${formatTokenAmount(maxStakePerUser, decimals)} ${symbol}`.trim(),
+          },
+        ]}
+      >
+        <OutcomeBadges labels={previewOutcomes} />
+      </StakeReadout>
+    </>
+  );
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.pool.createTitle}</h1>
-        <p className="mt-1 text-sm text-[var(--muted)]">{dict.pool.createDescription}</p>
+        <h1 className="text-3xl font-semibold tracking-tight">{dict.pool.createTitle}</h1>
+        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+          {dict.pool.createDescription}
+        </p>
       </div>
 
       {isConnected && walletChainMismatch ? (
@@ -463,7 +562,7 @@ export function PoolDesk() {
               type="button"
               disabled={switchingChain}
               onClick={() => void handleSwitchNetwork()}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+              className="rounded-lg border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
             >
               {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
             </button>
@@ -473,182 +572,8 @@ export function PoolDesk() {
 
       {!poolAddress ? <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert> : null}
 
-      <Card
-        title={dict.pool.numOutcomesLabel}
-        description={dict.pool.numOutcomesHint}
-        badge={
-          <span className="font-mono-tabular text-xs">{outcomeLabels.length.toString()}</span>
-        }
-      >
-        <div className="space-y-3">
-          {outcomeLabels.map((label, index) => (
-            <div key={index} className="flex items-end gap-2">
-              <Field
-                label={formatTemplate(dict.pool.outcomeLabel, { index: index + 1 })}
-                className="flex-1"
-              >
-                <input
-                  type="text"
-                  value={label}
-                  onChange={(event) => updateOutcome(index, event.target.value)}
-                  placeholder={dict.terms.outcomePlaceholder}
-                  maxLength={120}
-                  className={INPUT_CLASS}
-                />
-              </Field>
-              <button
-                type="button"
-                onClick={() => handleRemoveOutcome(index)}
-                disabled={outcomeLabels.length <= MIN_OUTCOMES}
-                aria-label={dict.terms.removeOutcome}
-                title={dict.terms.removeOutcome}
-                className={`${SMALL_BUTTON_CLASS} mb-1 px-2 py-2`}
-              >
-                <Trash2 aria-hidden className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
-          {outcomesError ? <p className="text-xs">{outcomesError}</p> : null}
-          <button
-            type="button"
-            onClick={handleAddOutcome}
-            disabled={outcomeLabels.length >= MAX_OUTCOMES}
-            className={SMALL_BUTTON_CLASS}
-          >
-            <Plus aria-hidden className="h-3.5 w-3.5" />
-            {dict.terms.addOutcome}
-          </button>
-        </div>
-      </Card>
-
-      <Card title={dict.terms.title} description={dict.terms.description}>
-        <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.common.token}
-              hint={
-                tokenReady && tokenInfo.symbol && decimals !== null
-                  ? `${tokenInfo.symbol} · ${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`
-                  : undefined
-              }
-              error={tokenError}
-            >
-              <input
-                type="text"
-                value={tokenInput}
-                onChange={(event) => setTokenInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <div className="space-y-2">
-              {supportedTokens.weth || supportedTokens.usdc || supportedTokens.usdt ? (
-                <div className="flex flex-wrap gap-2">
-                  {supportedTokens.weth ? (
-                    <button
-                      type="button"
-                      onClick={() => setTokenInput(supportedTokens.weth ?? "")}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "WETH9" : "ETH (WETH9)"} · ${supportedTokens.weth.slice(0, 6)}…${supportedTokens.weth.slice(-4)}`}
-                    </button>
-                  ) : null}
-                  {supportedTokens.usdc ? (
-                    <button
-                      type="button"
-                      onClick={() => setTokenInput(supportedTokens.usdc ?? "")}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "mUSDC" : "USDC"} · ${supportedTokens.usdc.slice(0, 6)}…${supportedTokens.usdc.slice(-4)}`}
-                    </button>
-                  ) : null}
-                  {supportedTokens.usdt ? (
-                    <button
-                      type="button"
-                      onClick={() => setTokenInput(supportedTokens.usdt ?? "")}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "mUSDT" : "USDT"} · ${supportedTokens.usdt.slice(0, 6)}…${supportedTokens.usdt.slice(-4)}`}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-              {tokenAddress && !tokenInfo.isError && (tokenInfo.isLoading || !tokenMatchesInput) ? (
-                <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                  <Spinner />
-                  {dict.common.loading}
-                </p>
-              ) : tokenAddress && tokenReady && decimals !== null && !tokenInfo.isError ? (
-                <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
-                  <p className="flex flex-wrap gap-3 font-mono-tabular">
-                    <span>{tokenInfo.symbol ?? ""}</span>
-                    <span>{`${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`}</span>
-                  </p>
-                  {connected && tokenInfo.balance !== null ? (
-                    <p className="font-mono-tabular">
-                      {`balanceOf: ${formatTokenAmount(tokenInfo.balance, decimals)} ${tokenInfo.symbol ?? ""}`}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.pool.maxStakePerUserLabel}
-              hint={dict.pool.maxStakePerUserHint}
-              error={maxStakeError}
-            >
-              <input
-                type="text"
-                inputMode="decimal"
-                value={maxStakeInput}
-                onChange={(event) => setMaxStakeInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field
-              label={dict.pool.gateSignerLabel}
-              hint={dict.pool.gateSignerHint}
-              error={gateSignerError}
-            >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-              {connected ? (
-                <button
-                  type="button"
-                  onClick={() => setGateSignerInput(connected)}
-                  className={`${SMALL_BUTTON_CLASS} mt-1`}
-                >
-                  {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
-                </button>
-              ) : null}
-            </Field>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-3">
-            <DeadlineInput
-              label={dict.pool.bettingCloseTimeLabel}
-              value={bettingCloseTime}
-              onChange={setBettingCloseTime}
-              error={timelineError}
-            />
-            <DeadlineInput label={dict.core.expiryLabel} value={expiry} onChange={setExpiry} />
-            <DeadlineInput
-              label={dict.core.resolveDeadlineLabel}
-              value={resolveDeadline}
-              onChange={setResolveDeadline}
-            />
-          </div>
-
+      <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
+        <StudioStep step={steps[0]}>
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -673,145 +598,199 @@ export function PoolDesk() {
             />
           </Field>
 
-          {termsPayload ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.terms.hashLabel}
-                </span>
-                <CopyButton
-                  value={termsPayload.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
-              {termsCid ? (
-                <div className="space-y-1 border-t border-[var(--border)] pt-2">
-                  <p className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                    {dict.v11.cidLabel}
-                  </p>
-                  <p className="break-all font-mono-tabular">{termsCid}</p>
-                </div>
-              ) : null}
-              {companionUrl ? (
-                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">
+          <StudioGroup
+            title={
+              <span className="flex items-center gap-2">
+                {dict.pool.numOutcomesLabel}
+                <StatusPill>{outcomeLabels.length.toString()}</StatusPill>
+              </span>
+            }
+          >
+            <div className="space-y-3">
+              {outcomeLabels.map((label, index) => (
+                <div key={index} className="flex items-end gap-2">
+                  <Field
+                    label={formatTemplate(dict.pool.outcomeLabel, { index: index + 1 })}
+                    className="flex-1"
+                  >
+                    <input
+                      type="text"
+                      value={label}
+                      onChange={(event) => updateOutcome(index, event.target.value)}
+                      placeholder={dict.terms.outcomePlaceholder}
+                      maxLength={120}
+                      className={INPUT_CLASS}
+                    />
+                  </Field>
                   <button
                     type="button"
-                    onClick={() =>
-                      void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
-                    }
-                    disabled={publishingTerms}
-                    className={SMALL_BUTTON_CLASS}
+                    onClick={() => handleRemoveOutcome(index)}
+                    disabled={outcomeLabels.length <= MIN_OUTCOMES}
+                    aria-label={dict.terms.removeOutcome}
+                    title={dict.terms.removeOutcome}
+                    className={`${SMALL_BUTTON_CLASS} h-[42px] w-[42px] shrink-0 px-0`}
                   >
-                    {publishingTerms ? <Spinner /> : null}
-                    {dict.v11.publishTermsAction}
+                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
                   </button>
-                  {termsPublishMessage ? (
-                    <span className="text-[var(--muted)]">{termsPublishMessage}</span>
-                  ) : null}
-                  {termsPublishError ? (
-                    <span className="text-[var(--muted)]">{termsPublishError}</span>
-                  ) : null}
                 </div>
-              ) : null}
+              ))}
             </div>
-          ) : null}
-        </div>
-      </Card>
-
-      <ResolverConfigForm
-        state={resolverState}
-        onChange={setResolverState}
-        numOutcomes={outcomeLabels.length}
-        expiry={expiryTs}
-        resolveDeadline={resolveDeadlineTs}
-        stakeTokenDecimals={decimals}
-        stakeTokenSymbol={tokenReady ? (tokenInfo.symbol ?? undefined) : undefined}
-        onResolutionChange={setResolverResolution}
-      />
-
-      <Card
-        title={dict.pool.createAction}
-        badge={
-          batchCapabilities.atomic || batchCapabilities.paymaster ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {batchCapabilities.atomic ? (
-                <StatusPill>{dict.v11.atomicBatchBadge}</StatusPill>
-              ) : null}
-              {batchCapabilities.paymaster ? (
-                <StatusPill>{dict.v11.paymasterActiveBadge}</StatusPill>
-              ) : null}
+            {outcomesError ? (
+              <p className="text-xs font-medium text-[var(--no-fg)]">{outcomesError}</p>
+            ) : null}
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={handleAddOutcome}
+                disabled={outcomeLabels.length >= MAX_OUTCOMES}
+                className={SMALL_BUTTON_CLASS}
+              >
+                <Plus aria-hidden className="h-3.5 w-3.5" />
+                {dict.terms.addOutcome}
+              </button>
+              <span className="text-xs text-[var(--muted)]">{dict.pool.numOutcomesHint}</span>
             </div>
-          ) : null
-        }
-      >
-        <div className="space-y-3">
-          {!connected ? (
-            <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => void handleSubmit()}
-            disabled={!canSubmit}
-            className={PRIMARY_BUTTON_CLASS}
-          >
-            {pending ? <Spinner /> : null}
-            {pending ? dict.common.loading : dict.pool.createAction}
-          </button>
-          {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
-        </div>
-      </Card>
+          </StudioGroup>
 
-      {created && shareUrl ? (
-        <Card
-          title={dict.pool.detailTitle}
-          badge={<span className="font-mono-tabular text-xs">#{created.poolId.toString()}</span>}
-        >
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.pool.poolIdLabel}>{created.poolId.toString()}</DataRow>
-              <DataRow label={dict.terms.hashLabel}>{created.termsHash}</DataRow>
-              <DataRow label={dict.v11.cidLabel}>{created.cid}</DataRow>
-            </dl>
-            {companionUrl ? (
-              <div className="flex flex-wrap items-center gap-2">
+          <StudioGroup>
+            <Field
+              label={dict.pool.gateSignerLabel}
+              hint={dict.pool.gateSignerHint}
+              error={gateSignerError}
+            >
+              <input
+                type="text"
+                value={gateSignerInput}
+                onChange={(event) => setGateSignerInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+              {connected ? (
                 <button
                   type="button"
-                  onClick={() => void handlePublishTerms(created.payload, created.termsHash)}
-                  disabled={publishingTerms}
-                  className={SMALL_BUTTON_CLASS}
+                  onClick={() => setGateSignerInput(connected)}
+                  className={`${SMALL_BUTTON_CLASS} mt-1`}
                 >
-                  {publishingTerms ? <Spinner /> : null}
-                  {dict.v11.publishTermsAction}
+                  {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
                 </button>
-                {termsPublishMessage ? (
-                  <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
+              ) : null}
+            </Field>
+          </StudioGroup>
+
+          {termsPayload ? (
+            <StudioGroup>
+              <ProvenanceDetails
+                entries={[
+                  {
+                    label: dict.terms.hashLabel,
+                    value: termsPayload.termsHash,
+                    copyLabel: dict.terms.copyHash,
+                  },
+                  ...(termsCid ? [{ label: dict.v11.cidLabel, value: termsCid }] : []),
+                ]}
+              />
+              {companionUrl ? (
+                <CompanionPublishRow
+                  onPublish={() =>
+                    void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
+                  }
+                  publishing={publishingTerms}
+                  message={termsPublishMessage}
+                  error={termsPublishError}
+                />
+              ) : null}
+            </StudioGroup>
+          ) : null}
+        </StudioStep>
+
+        <StudioStep step={steps[1]}>
+          <EvmCollateralField
+            label={dict.common.token}
+            value={tokenInput}
+            onChange={setTokenInput}
+            onSelectPreset={(token) => setTokenInput(token)}
+            tokens={supportedTokens}
+            tokenAddress={tokenAddress}
+            tokenInfo={tokenInfo}
+            tokenReady={tokenReady}
+            error={tokenError}
+            connected={connected !== null}
+          />
+          <Field
+            label={dict.pool.maxStakePerUserLabel}
+            hint={dict.pool.maxStakePerUserHint}
+            error={maxStakeError}
+          >
+            <input
+              type="text"
+              inputMode="decimal"
+              value={maxStakeInput}
+              onChange={(event) => setMaxStakeInput(event.target.value)}
+              className={`${INPUT_CLASS} font-mono-tabular`}
+            />
+          </Field>
+
+          <StudioGroup title={dict.common.deadline}>
+            <DeadlineTimeline
+              now={chainNow}
+              deadlines={[
+                {
+                  label: dict.pool.bettingCloseTimeLabel,
+                  value: bettingCloseTime,
+                  onChange: setBettingCloseTime,
+                },
+                { label: dict.core.expiryLabel, value: expiry, onChange: setExpiry },
+                {
+                  label: dict.core.resolveDeadlineLabel,
+                  value: resolveDeadline,
+                  onChange: setResolveDeadline,
+                },
+              ]}
+              error={timelineError}
+            />
+          </StudioGroup>
+        </StudioStep>
+
+        <StudioStep step={steps[2]}>
+          <ResolverConfigForm
+            state={resolverState}
+            onChange={setResolverState}
+            numOutcomes={outcomeLabels.length}
+            expiry={expiryTs}
+            resolveDeadline={resolveDeadlineTs}
+            stakeTokenDecimals={decimals}
+            stakeTokenSymbol={symbol || undefined}
+            onResolutionChange={setResolverResolution}
+          />
+
+          <StudioGroup>
+            {batchCapabilities.atomic || batchCapabilities.paymaster ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {batchCapabilities.atomic ? (
+                  <StatusPill tone="yes">{dict.v11.atomicBatchBadge}</StatusPill>
                 ) : null}
-                {termsPublishError ? (
-                  <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
+                {batchCapabilities.paymaster ? (
+                  <StatusPill tone="yes">{dict.v11.paymasterActiveBadge}</StatusPill>
                 ) : null}
               </div>
             ) : null}
-            <div className="space-y-1">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.nav.joinByLink}
-              </p>
-              <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                {shareUrl}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <CopyButton value={shareUrl} label={dict.common.copy} className={PRIMARY_BUTTON_CLASS} />
-                <CopyButton
-                  value={created.payload}
-                  label={dict.terms.copyPayload}
-                  className={SECONDARY_BUTTON_CLASS}
-                />
-              </div>
-            </div>
-          </div>
-        </Card>
-      ) : null}
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={!canSubmit}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3 text-base`}
+            >
+              {pending ? <Spinner /> : null}
+              {pending ? dict.common.loading : dict.pool.createAction}
+            </button>
+            {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
+          </StudioGroup>
+        </StudioStep>
+      </CreationStudioShell>
     </div>
   );
 }

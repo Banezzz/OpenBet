@@ -7,7 +7,9 @@ import {
   KNOWN_PYTH_PRICE_FEEDS,
   PYTH_SOLANA_RECEIVER_PROGRAM_ID,
   classifyPythFeed,
+  type SolanaCluster,
 } from "../../config/solana";
+import { getSupportedSolanaMints } from "../../config/tokens";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import { formatPythPrice } from "../../lib/links";
 import { parseTokenAmount } from "../../lib/math";
@@ -36,9 +38,16 @@ import {
 import { deriveWitnessSetPda } from "../../solana/pda";
 import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
+import {
+  CHECKBOX_CLASS,
+  READOUT_CLASS,
+  ResolverOptionCard,
+  TOGGLE_CLASS,
+  TokenPill,
+  type ResolverPreview,
+} from "../ResolverConfigForm";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
-  Card,
   Field,
   InlineAlert,
   INPUT_CLASS,
@@ -50,6 +59,7 @@ import {
 } from "../ui";
 import { useSolana } from "./SolanaProvider";
 import {
+  buildSolanaOutcomeLabels,
   formatPythFeedSymbol,
   isLegacyMarketProgram,
 } from "./solana-view-helpers";
@@ -743,6 +753,163 @@ export function resolveSolanaResolverForm(
   };
 }
 
+type ActiveResolverKind = "inline" | "set" | "pyth" | "optimistic";
+
+/** Resolver kind selected in the form, including legacy state aliases. */
+function activeResolverKind(value: SolanaResolverFormState): ActiveResolverKind {
+  return (
+    normalizeResolverKind(value.resolverKind) ??
+    (normalizePriceMode(value.mode) === null ? normalizeResolverKind(value.mode) : null) ??
+    normalizeResolverKind(value.kind) ??
+    "inline"
+  );
+}
+
+/**
+ * Preview counterpart of the explorer's resolver description. Pyth markets
+ * never fall back to creator-written outcome text, which could swap the two
+ * directions of the price condition.
+ */
+export function describeSolanaResolverPreview(
+  value: SolanaResolverFormState,
+  resolution: SolanaResolverResolution,
+  dict: TranslationDictionary,
+): ResolverPreview {
+  const kind = activeResolverKind(value);
+  if (kind !== "pyth") {
+    const label =
+      kind === "inline"
+        ? dict.solana.witness.inlineTitle
+        : kind === "set"
+          ? dict.solana.witness.setTitle
+          : dict.resolvers.optimisticBond.title;
+    return { badge: { label }, condition: null, outcomeLabels: null };
+  }
+  const resolver = resolution.ok ? resolution.resolver : null;
+  if (resolver?.kind !== "PythPrice") {
+    return {
+      badge: { label: dict.solana.pyth.title },
+      condition: null,
+      outcomeLabels: [
+        formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
+        formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
+      ],
+    };
+  }
+  const [outcome1, outcome2] = buildSolanaOutcomeLabels({ numOutcomes: 2, resolver, dict });
+  return {
+    badge: formatPythFeedSymbol(resolver.config.feedId).verified
+      ? { label: dict.uiV2.oracleProtectedBadge, tone: "yes" }
+      : { label: dict.solana.warnings.unverifiedPythBadge, tone: "warn" },
+    condition: outcome1,
+    outcomeLabels: [outcome1, outcome2],
+  };
+}
+
+/** Display symbol of an allowlisted mint, or an empty string. */
+export function solanaMintSymbol(mint: string | null, cluster: SolanaCluster): string {
+  if (mint === null) return "";
+  // Devnet programs accept both the devnet and the mainnet stablecoin mints.
+  for (const set of [getSupportedSolanaMints(cluster), getSupportedSolanaMints("mainnet-beta")]) {
+    if (mint === set.sol) return "SOL";
+    if (mint === set.usdc) return "USDC";
+    if (mint === set.usdt) return "USDT";
+  }
+  return "";
+}
+
+/** Mint quick-select pills, custom mint input, and live mint readout. */
+export function SolanaMintField({
+  value,
+  onChange,
+  onSelectNativeSol,
+  parsedMint,
+  cluster,
+  error,
+  isLoading,
+  decimals,
+  balance,
+  loadError,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  /** Runs after the wSOL mint was filled in by the native SOL pill. */
+  onSelectNativeSol?: () => void;
+  parsedMint: string | null;
+  cluster: SolanaCluster;
+  error?: string | null;
+  isLoading: boolean;
+  /** Live mint decimals; `null` hides the readout. */
+  decimals: number | null;
+  /** Formatted balance; `null` hides the balance entry. */
+  balance: string | null;
+  loadError?: string | null;
+}) {
+  const { dict } = useI18n();
+  const mints = getSupportedSolanaMints(cluster);
+  return (
+    <div className="space-y-2.5">
+      <Field
+        label={dict.solana.desks.common.mintLabel}
+        hint={dict.solana.desks.common.mintHint}
+        error={error}
+      >
+        <div className="flex flex-wrap gap-2 pb-1">
+          <TokenPill
+            active={parsedMint === mints.sol}
+            title={mints.sol}
+            ariaLabel={dict.v11.useNativeSolLabel}
+            onSelect={() => {
+              onChange(mints.sol);
+              onSelectNativeSol?.();
+            }}
+          >
+            Native SOL (wSOL)
+          </TokenPill>
+          <TokenPill
+            active={parsedMint === mints.usdc}
+            title={mints.usdc}
+            onSelect={() => onChange(mints.usdc)}
+          >
+            USDC
+          </TokenPill>
+          <TokenPill
+            active={parsedMint === mints.usdt}
+            title={mints.usdt}
+            onSelect={() => onChange(mints.usdt)}
+          >
+            USDT
+          </TokenPill>
+        </div>
+        <input
+          type="text"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          spellCheck={false}
+          autoComplete="off"
+          className={`${INPUT_CLASS} font-mono-tabular`}
+        />
+      </Field>
+      {isLoading ? (
+        <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
+          <Spinner />
+          {dict.solana.desks.common.mintLoading}
+        </p>
+      ) : parsedMint !== null && decimals !== null ? (
+        <div className={`${READOUT_CLASS} flex flex-wrap gap-x-5 gap-y-1 font-mono-tabular`}>
+          <span className="text-[var(--muted)]">
+            {`${dict.solana.desks.common.mintDecimalsLabel}: ${decimals}`}
+          </span>
+          {balance !== null ? (
+            <span>{`${dict.solana.desks.common.mintBalanceLabel}: ${balance}`}</span>
+          ) : null}
+        </div>
+      ) : null}
+      {loadError ? <InlineAlert tone="plain">{loadError}</InlineAlert> : null}
+    </div>
+  );
+}
+
 export interface SolanaResolverFormProps {
   value: SolanaResolverFormState;
   onChange: (next: SolanaResolverFormState) => void;
@@ -837,13 +1004,7 @@ export function SolanaResolverForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolutionKey]);
 
-  const resolverKind: "inline" | "set" | "pyth" | "optimistic" =
-    normalizeResolverKind(value.resolverKind) ??
-    (normalizePriceMode(value.mode) === null
-      ? normalizeResolverKind(value.mode)
-      : null) ??
-    normalizeResolverKind(value.kind) ??
-    "inline";
+  const resolverKind = activeResolverKind(value);
 
   const update = (patch: Partial<SolanaResolverFormState>) => {
     onChange({ ...value, ...patch });
@@ -1362,140 +1523,377 @@ export function SolanaResolverForm({
   const errorText = resolution.ok ? null : resolution.errorMessage;
 
   return (
-    <Card title={dict.common.resolver}>
-      <div className="space-y-4">
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          <button
-            type="button"
-            onClick={() => update({ kind: "inline" })}
-            className={`border p-3 text-left transition-colors ${
-              resolverKind === "inline"
-                ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                : "border-[var(--border)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <p className="text-sm font-semibold">
-              {dict.solana.witness.inlineTitle}
-            </p>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              {dict.solana.witness.inlineDescription}
-            </p>
-          </button>
-          <button
-            type="button"
-            onClick={() => update({ kind: "set" })}
-            className={`border p-3 text-left transition-colors ${
-              resolverKind === "set"
-                ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                : "border-[var(--border)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <p className="text-sm font-semibold">
-              {dict.solana.witness.setTitle}
-            </p>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              {dict.solana.witness.setDescription}
-            </p>
-          </button>
-          <button
-            type="button"
-            disabled={pythDisabled}
-            onClick={() => update({ kind: "pyth" })}
-            className={`border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              resolverKind === "pyth"
-                ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                : "border-[var(--border)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <p className="text-sm font-semibold">{dict.solana.pyth.title}</p>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              {pythDisabled
-                ? dict.errors.solana.UnsupportedOutcomeCount
-                : dict.solana.pyth.description}
-            </p>
-          </button>
-          <button
-            type="button"
-            disabled={optimisticDisabled}
-            onClick={() => update({ kind: "optimistic" })}
-            className={`border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              resolverKind === "optimistic"
-                ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                : "border-[var(--border)] hover:border-[var(--border-strong)]"
-            }`}
-          >
-            <p className="text-sm font-semibold">
-              {dict.resolvers.optimisticBond.title}
-            </p>
-            <p className="mt-1 text-xs text-[var(--muted)]">
-              {dict.resolvers.optimisticBond.description}
-            </p>
-          </button>
-        </div>
+    <div className="space-y-5">
+      <h3 className="text-sm font-semibold tracking-tight">{dict.common.resolver}</h3>
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        <ResolverOptionCard
+          icon="multisig"
+          title={dict.solana.witness.inlineTitle}
+          description={dict.solana.witness.inlineDescription}
+          active={resolverKind === "inline"}
+          onSelect={() => update({ kind: "inline" })}
+        />
+        <ResolverOptionCard
+          icon="frozenSet"
+          title={dict.solana.witness.setTitle}
+          description={dict.solana.witness.setDescription}
+          active={resolverKind === "set"}
+          onSelect={() => update({ kind: "set" })}
+        />
+        <ResolverOptionCard
+          icon="oracle"
+          title={dict.solana.pyth.title}
+          description={
+            pythDisabled
+              ? dict.errors.solana.UnsupportedOutcomeCount
+              : dict.solana.pyth.description
+          }
+          active={resolverKind === "pyth"}
+          disabled={pythDisabled}
+          onSelect={() => update({ kind: "pyth" })}
+        />
+        <ResolverOptionCard
+          icon="bond"
+          title={dict.resolvers.optimisticBond.title}
+          description={dict.resolvers.optimisticBond.description}
+          active={resolverKind === "optimistic"}
+          disabled={optimisticDisabled}
+          onSelect={() => update({ kind: "optimistic" })}
+        />
+      </div>
 
-        {resolverKind === "inline" || resolverKind === "set" ? (
-          <div className="space-y-4">
-            {resolverKind === "set" ? (
-              <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
-                <Field
-                  label={dict.solana.witness.witnessSetPdaLabel}
-                  hint={dict.solana.witness.setDescription}
+      {resolverKind === "inline" || resolverKind === "set" ? (
+        <div className="space-y-4">
+          {resolverKind === "set" ? (
+            <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+              <Field
+                label={dict.solana.witness.witnessSetPdaLabel}
+                hint={dict.solana.witness.setDescription}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={value.witnessSetPda}
+                    onChange={(event) =>
+                      update({ witnessSetPda: event.target.value })
+                    }
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleInspectWitnessSet()}
+                    disabled={inspectingSet}
+                    className={SECONDARY_BUTTON_CLASS}
+                  >
+                    {inspectingSet ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                    {dict.solana.witness.useSetAction}
+                  </button>
+                </div>
+              </Field>
+              <Field label={dict.solana.witness.witnessCountLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.witnessCount ?? "")}
+                  onChange={(event) =>
+                    update({ witnessCount: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              {setInspectError ? (
+                <InlineAlert tone="plain">{setInspectError}</InlineAlert>
+              ) : null}
+              {setInspectNotice ? (
+                <InlineAlert tone="plain">{setInspectNotice}</InlineAlert>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="space-y-2">
+            <p className="text-[13px] font-medium">
+              {dict.solana.witness.witnessListLabel}
+            </p>
+            <div className="space-y-2">
+              {witnesses.map((witness, index) => (
+                <div key={index} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={witness}
+                    onChange={(event) => updateWitness(index, event.target.value)}
+                    placeholder={dict.solana.witness.witnessPlaceholder}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeWitness(index)}
+                    disabled={witnesses.length <= 1}
+                    aria-label={dict.solana.witness.removeWitness}
+                    title={dict.solana.witness.removeWitness}
+                    className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                  >
+                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={addWitness}
+              disabled={witnesses.length >= maxWitnesses}
+              className={SMALL_BUTTON_CLASS}
+            >
+              <Plus aria-hidden className="h-3.5 w-3.5" />
+              {dict.solana.witness.addWitness}
+            </button>
+          </div>
+
+          {resolverKind === "set" ? (
+            <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+              <div>
+                <p className="text-sm font-semibold">
+                  {dict.solana.witness.setBuilderTitle}
+                </p>
+                <p className="mt-1 text-xs text-[var(--muted)]">
+                  {dict.solana.witness.setBuilderDescription}
+                </p>
+              </div>
+              <Field label={dict.solana.witness.setSeedLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.setSeed ?? "")}
+                  onChange={(event) => update({ setSeed: event.target.value })}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleInitWitnessSet()}
+                  disabled={!writeAllowed || builderBusy}
+                  className={PRIMARY_BUTTON_CLASS}
                 >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={value.witnessSetPda}
-                      onChange={(event) =>
-                        update({ witnessSetPda: event.target.value })
-                      }
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleInspectWitnessSet()}
-                      disabled={inspectingSet}
-                      className={SECONDARY_BUTTON_CLASS}
-                    >
-                      {inspectingSet ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
-                      {dict.solana.witness.useSetAction}
-                    </button>
-                  </div>
+                  {builderBusy ? <Spinner /> : null}
+                  {dict.solana.witness.initAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleAppendWitnesses()}
+                  disabled={
+                    !writeAllowed ||
+                    builderBusy ||
+                    witnesses.length <= MAX_INLINE_WITNESSES
+                  }
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {dict.solana.witness.appendAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFreezeWitnessSet()}
+                  disabled={!writeAllowed || builderBusy}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {dict.solana.witness.freezeAction}
+                </button>
+              </div>
+              {builderError ? (
+                <InlineAlert tone="plain">{builderError}</InlineAlert>
+              ) : null}
+              {builderNotice ? (
+                <InlineAlert tone="plain">{builderNotice}</InlineAlert>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label={dict.solana.witness.thresholdLabel}
+              hint={dict.solana.witness.thresholdHint}
+            >
+              <select
+                value={thresholdValue}
+                onChange={(event) =>
+                  update({ threshold: Number(event.target.value) })
+                }
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              >
+                {Array.from({ length: thresholdMax }, (_, index) => index + 1).map(
+                  (threshold) => (
+                    <option key={threshold} value={threshold}>
+                      {threshold}
+                    </option>
+                  ),
+                )}
+              </select>
+            </Field>
+            <div className="space-y-3 pt-1">
+              <label className={TOGGLE_CLASS}>
+                <input
+                  type="checkbox"
+                  checked={value.allowEarlyResolve}
+                  onChange={(event) =>
+                    update({ allowEarlyResolve: event.target.checked })
+                  }
+                  className={CHECKBOX_CLASS}
+                />
+                <span>
+                  <span className="block font-medium">
+                    {dict.solana.witness.allowEarlyResolveLabel}
+                  </span>
+                  <span className="block text-xs text-[var(--muted)]">
+                    {dict.solana.witness.allowEarlyResolveHint}
+                  </span>
+                </span>
+              </label>
+              <label className={TOGGLE_CLASS}>
+                <input
+                  type="checkbox"
+                  checked={value.forbidStakedWitness}
+                  onChange={(event) =>
+                    update({ forbidStakedWitness: event.target.checked })
+                  }
+                  className={CHECKBOX_CLASS}
+                />
+                <span>
+                  <span className="block font-medium">
+                    {dict.solana.witness.forbidStakedWitnessLabel}
+                  </span>
+                  <span className="block text-xs text-[var(--muted)]">
+                    {dict.solana.witness.forbidStakedWitnessHint}
+                  </span>
+                </span>
+              </label>
+            </div>
+          </div>
+        </div>
+      ) : resolverKind === "optimistic" ? (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Field label={dict.resolvers.optimisticBond.bondAmount}>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={String(value.optimisticBondAmount ?? "1")}
+                onChange={(event) =>
+                  update({ optimisticBondAmount: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.resolvers.optimisticBond.challengeWindow}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={String(value.optimisticChallengeWindow ?? "3600")}
+                onChange={(event) =>
+                  update({ optimisticChallengeWindow: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.resolvers.optimisticBond.settlementBuffer}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={String(value.optimisticSettlementBuffer ?? "3600")}
+                onChange={(event) =>
+                  update({ optimisticSettlementBuffer: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+          </div>
+
+          <div className="space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <div className="flex flex-wrap gap-2">
+              <TokenPill
+                active={arbiterMode === "inline"}
+                onSelect={() =>
+                  update({
+                    optimisticArbiterMode: "inline",
+                    optimisticArbiterThreshold: Math.min(
+                      Math.max(1, value.optimisticArbiterThreshold ?? 1),
+                      Math.max(1, optimisticArbiters.length),
+                    ),
+                  })
+                }
+              >
+                {dict.solana.witness.inlineTitle}
+              </TokenPill>
+              <TokenPill
+                active={arbiterMode === "set"}
+                onSelect={() =>
+                  update({
+                    optimisticArbiterMode: "set",
+                    optimisticArbiterThreshold: Math.min(
+                      Math.max(1, value.optimisticArbiterThreshold ?? 1),
+                      optimisticWitnessCountNumber,
+                    ),
+                  })
+                }
+              >
+                {dict.solana.witness.setTitle}
+              </TokenPill>
+            </div>
+
+            {arbiterMode === "set" ? (
+              <div className="space-y-3">
+                <Field label={dict.solana.witness.witnessSetPdaLabel}>
+                  <input
+                    type="text"
+                    value={String(value.optimisticWitnessSetPda ?? "")}
+                    onChange={(event) =>
+                      update({ optimisticWitnessSetPda: event.target.value })
+                    }
+                    placeholder={dict.solana.witness.witnessPlaceholder}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} font-mono-tabular`}
+                  />
                 </Field>
                 <Field label={dict.solana.witness.witnessCountLabel}>
                   <input
                     type="text"
                     inputMode="numeric"
-                    value={String(value.witnessCount ?? "")}
+                    value={String(value.optimisticWitnessCount ?? "1")}
                     onChange={(event) =>
-                      update({ witnessCount: event.target.value })
+                      update({ optimisticWitnessCount: event.target.value })
                     }
                     spellCheck={false}
                     autoComplete="off"
                     className={`${INPUT_CLASS} font-mono-tabular`}
                   />
                 </Field>
-                {setInspectError ? (
-                  <InlineAlert tone="plain">{setInspectError}</InlineAlert>
-                ) : null}
-                {setInspectNotice ? (
-                  <InlineAlert tone="plain">{setInspectNotice}</InlineAlert>
-                ) : null}
               </div>
-            ) : null}
-
-            <div className="space-y-2">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.solana.witness.witnessListLabel}
-              </p>
+            ) : (
               <div className="space-y-2">
-                {witnesses.map((witness, index) => (
+                <p className="text-[13px] font-medium">
+                  {dict.resolvers.optimisticBond.arbiters}
+                </p>
+                {optimisticArbiters.map((arbiter, index) => (
                   <div key={index} className="flex items-center gap-2">
                     <input
                       type="text"
-                      value={witness}
-                      onChange={(event) => updateWitness(index, event.target.value)}
+                      value={arbiter}
+                      onChange={(event) =>
+                        updateOptimisticArbiter(index, event.target.value)
+                      }
                       placeholder={dict.solana.witness.witnessPlaceholder}
                       spellCheck={false}
                       autoComplete="off"
@@ -1503,567 +1901,282 @@ export function SolanaResolverForm({
                     />
                     <button
                       type="button"
-                      onClick={() => removeWitness(index)}
-                      disabled={witnesses.length <= 1}
-                      aria-label={dict.solana.witness.removeWitness}
-                      title={dict.solana.witness.removeWitness}
+                      onClick={() => removeOptimisticArbiter(index)}
+                      disabled={optimisticArbiters.length <= 1}
+                      aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                      title={dict.resolvers.optimisticBond.removeArbiter}
                       className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
                     >
                       <Trash2 aria-hidden className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 ))}
+                <button
+                  type="button"
+                  onClick={addOptimisticArbiter}
+                  disabled={optimisticArbiters.length >= MAX_INLINE_ARBITERS}
+                  className={SMALL_BUTTON_CLASS}
+                >
+                  <Plus aria-hidden className="h-3.5 w-3.5" />
+                  {dict.resolvers.optimisticBond.addArbiter}
+                </button>
               </div>
+            )}
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={dict.resolvers.optimisticBond.arbiterThreshold}>
+              <select
+                value={optimisticThresholdValue}
+                onChange={(event) =>
+                  update({
+                    optimisticArbiterThreshold: Number(event.target.value),
+                  })
+                }
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              >
+                {Array.from(
+                  { length: optimisticThresholdMax },
+                  (_, index) => index + 1,
+                ).map((threshold) => (
+                  <option key={threshold} value={threshold}>
+                    {threshold}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <div className="space-y-3 pt-1">
+              <label className={TOGGLE_CLASS}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(value.allowEarlyPropose)}
+                  onChange={(event) =>
+                    update({ allowEarlyPropose: event.target.checked })
+                  }
+                  className={CHECKBOX_CLASS}
+                />
+                <span>{dict.resolvers.optimisticBond.allowEarlyPropose}</span>
+              </label>
+              <label className={TOGGLE_CLASS}>
+                <input
+                  type="checkbox"
+                  checked={
+                    value.forbidStakedArbiter === undefined
+                      ? true
+                      : Boolean(value.forbidStakedArbiter)
+                  }
+                  onChange={(event) =>
+                    update({ forbidStakedArbiter: event.target.checked })
+                  }
+                  className={CHECKBOX_CLASS}
+                />
+                <span>{dict.resolvers.optimisticBond.forbidStakedArbiter}</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <p className="text-[13px] font-medium">
+              {dict.solana.pyth.feedLabel}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {Object.entries(KNOWN_PYTH_PRICE_FEEDS).map(([feedId, pair]) => (
+                <TokenPill
+                  key={feedId}
+                  active={normalizedFeedId === feedId}
+                  onSelect={() => update({ feedId })}
+                >
+                  {pair}
+                </TokenPill>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={value.feedId}
+                onChange={(event) => update({ feedId: event.target.value })}
+                placeholder={dict.solana.pyth.feedPlaceholder}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+              />
+              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
+                {feedClassification.verified
+                  ? dict.solana.pyth.verifiedFeedBadge
+                  : dict.solana.pyth.unverifiedFeedBadge}
+              </StatusPill>
+            </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field
+              label={dict.solana.pyth.modeLabel}
+              hint={dict.solana.pyth.modeDescriptions[priceMode]}
+            >
+              <select
+                value={priceMode}
+                onChange={(event) => {
+                  const nextMode =
+                    normalizePriceMode(event.target.value) ?? "ExpiryGte";
+                  const nextIsTouch = isTouchMode(nextMode);
+                  const currentWindow = parseUintBigInt(value.touchChallengeWindow);
+                  update({
+                    mode: nextMode,
+                    ...(nextIsTouch &&
+                    (currentWindow === null || currentWindow < 3600n)
+                      ? { touchChallengeWindow: "3600" }
+                      : {}),
+                  });
+                }}
+                className={INPUT_CLASS}
+              >
+                {PRICE_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {dict.solana.pyth.modes[mode]}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field
+              label={dict.solana.pyth.expectedExpoLabel}
+              hint={dict.solana.pyth.targetPriceHint}
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                value={String(value.expectedExpo ?? "")}
+                onChange={(event) =>
+                  update({ expectedExpo: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.solana.pyth.targetPriceLabel}>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={String(value.targetPrice ?? "")}
+                onChange={(event) =>
+                  update({ targetPrice: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field
+              label={dict.solana.pyth.maxConfLabel}
+              hint={dict.solana.pyth.maxConfHint}
+            >
+              <input
+                type="text"
+                inputMode="numeric"
+                value={String(value.maxConf ?? "")}
+                onChange={(event) => update({ maxConf: event.target.value })}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.solana.pyth.maxStalenessLabel}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={String(value.maxStaleness ?? "")}
+                onChange={(event) =>
+                  update({ maxStaleness: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.solana.pyth.touchChallengeWindowLabel}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={touchMode ? String(value.touchChallengeWindow ?? "") : "0"}
+                disabled={!touchMode}
+                onChange={(event) =>
+                  update({ touchChallengeWindow: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+          </div>
+
+          <Field
+            label={dict.solana.pyth.priceUpdateAccountLabel}
+            hint={dict.solana.pyth.priceUpdateAccountHint}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={value.pythPriceAccount}
+                onChange={(event) =>
+                  update({ pythPriceAccount: event.target.value })
+                }
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+              />
               <button
                 type="button"
-                onClick={addWitness}
-                disabled={witnesses.length >= maxWitnesses}
-                className={SMALL_BUTTON_CLASS}
+                onClick={() => void handleInspectPythAccount()}
+                disabled={inspectingPyth}
+                className={SECONDARY_BUTTON_CLASS}
               >
-                <Plus aria-hidden className="h-3.5 w-3.5" />
-                {dict.solana.witness.addWitness}
+                {inspectingPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                {inspectingPyth
+                  ? dict.solana.pyth.inspecting
+                  : dict.solana.pyth.inspectAction}
               </button>
             </div>
-
-            {resolverKind === "set" ? (
-              <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
-                <div>
-                  <p className="text-sm font-semibold">
-                    {dict.solana.witness.setBuilderTitle}
-                  </p>
-                  <p className="mt-1 text-xs text-[var(--muted)]">
-                    {dict.solana.witness.setBuilderDescription}
-                  </p>
-                </div>
-                <Field label={dict.solana.witness.setSeedLabel}>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    value={String(value.setSeed ?? "")}
-                    onChange={(event) => update({ setSeed: event.target.value })}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void handleInitWitnessSet()}
-                    disabled={!writeAllowed || builderBusy}
-                    className={PRIMARY_BUTTON_CLASS}
-                  >
-                    {builderBusy ? <Spinner /> : null}
-                    {dict.solana.witness.initAction}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleAppendWitnesses()}
-                    disabled={
-                      !writeAllowed ||
-                      builderBusy ||
-                      witnesses.length <= MAX_INLINE_WITNESSES
-                    }
-                    className={SECONDARY_BUTTON_CLASS}
-                  >
-                    {dict.solana.witness.appendAction}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleFreezeWitnessSet()}
-                    disabled={!writeAllowed || builderBusy}
-                    className={SECONDARY_BUTTON_CLASS}
-                  >
-                    {dict.solana.witness.freezeAction}
-                  </button>
-                </div>
-                {builderError ? (
-                  <InlineAlert tone="plain">{builderError}</InlineAlert>
-                ) : null}
-                {builderNotice ? (
-                  <InlineAlert tone="plain">{builderNotice}</InlineAlert>
-                ) : null}
-              </div>
-            ) : null}
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field
-                label={dict.solana.witness.thresholdLabel}
-                hint={dict.solana.witness.thresholdHint}
+          </Field>
+          {normalizedFeedId !== null ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleDiscoverPythAccount()}
+                disabled={discoveringPyth}
+                className={SECONDARY_BUTTON_CLASS}
               >
-                <select
-                  value={thresholdValue}
-                  onChange={(event) =>
-                    update({ threshold: Number(event.target.value) })
-                  }
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                >
-                  {Array.from({ length: thresholdMax }, (_, index) => index + 1).map(
-                    (threshold) => (
-                      <option key={threshold} value={threshold}>
-                        {threshold}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </Field>
-              <div className="space-y-3 pt-1">
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={value.allowEarlyResolve}
-                    onChange={(event) =>
-                      update({ allowEarlyResolve: event.target.checked })
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>
-                    <span className="block font-medium">
-                      {dict.solana.witness.allowEarlyResolveLabel}
-                    </span>
-                    <span className="block text-xs text-[var(--muted)]">
-                      {dict.solana.witness.allowEarlyResolveHint}
-                    </span>
-                  </span>
-                </label>
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={value.forbidStakedWitness}
-                    onChange={(event) =>
-                      update({ forbidStakedWitness: event.target.checked })
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>
-                    <span className="block font-medium">
-                      {dict.solana.witness.forbidStakedWitnessLabel}
-                    </span>
-                    <span className="block text-xs text-[var(--muted)]">
-                      {dict.solana.witness.forbidStakedWitnessHint}
-                    </span>
-                  </span>
-                </label>
-              </div>
-            </div>
-          </div>
-        ) : resolverKind === "optimistic" ? (
-          <div className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-3">
-              <Field label={dict.resolvers.optimisticBond.bondAmount}>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={String(value.optimisticBondAmount ?? "1")}
-                  onChange={(event) =>
-                    update({ optimisticBondAmount: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field label={dict.resolvers.optimisticBond.challengeWindow}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={String(value.optimisticChallengeWindow ?? "3600")}
-                  onChange={(event) =>
-                    update({ optimisticChallengeWindow: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field label={dict.resolvers.optimisticBond.settlementBuffer}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={String(value.optimisticSettlementBuffer ?? "3600")}
-                  onChange={(event) =>
-                    update({ optimisticSettlementBuffer: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-            </div>
-
-            <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    update({
-                      optimisticArbiterMode: "inline",
-                      optimisticArbiterThreshold: Math.min(
-                        Math.max(1, value.optimisticArbiterThreshold ?? 1),
-                        Math.max(1, optimisticArbiters.length),
-                      ),
-                    })
-                  }
-                  className={
-                    arbiterMode === "inline"
-                      ? PRIMARY_BUTTON_CLASS
-                      : SECONDARY_BUTTON_CLASS
-                  }
-                >
-                  {dict.solana.witness.inlineTitle}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    update({
-                      optimisticArbiterMode: "set",
-                      optimisticArbiterThreshold: Math.min(
-                        Math.max(1, value.optimisticArbiterThreshold ?? 1),
-                        optimisticWitnessCountNumber,
-                      ),
-                    })
-                  }
-                  className={
-                    arbiterMode === "set"
-                      ? PRIMARY_BUTTON_CLASS
-                      : SECONDARY_BUTTON_CLASS
-                  }
-                >
-                  {dict.solana.witness.setTitle}
-                </button>
-              </div>
-
-              {arbiterMode === "set" ? (
-                <div className="space-y-3">
-                  <Field label={dict.solana.witness.witnessSetPdaLabel}>
-                    <input
-                      type="text"
-                      value={String(value.optimisticWitnessSetPda ?? "")}
-                      onChange={(event) =>
-                        update({ optimisticWitnessSetPda: event.target.value })
-                      }
-                      placeholder={dict.solana.witness.witnessPlaceholder}
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
-                  <Field label={dict.solana.witness.witnessCountLabel}>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={String(value.optimisticWitnessCount ?? "1")}
-                      onChange={(event) =>
-                        update({ optimisticWitnessCount: event.target.value })
-                      }
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
-                    />
-                  </Field>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                    {dict.resolvers.optimisticBond.arbiters}
-                  </p>
-                  {optimisticArbiters.map((arbiter, index) => (
-                    <div key={index} className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={arbiter}
-                        onChange={(event) =>
-                          updateOptimisticArbiter(index, event.target.value)
-                        }
-                        placeholder={dict.solana.witness.witnessPlaceholder}
-                        spellCheck={false}
-                        autoComplete="off"
-                        className={`${INPUT_CLASS} font-mono-tabular`}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeOptimisticArbiter(index)}
-                        disabled={optimisticArbiters.length <= 1}
-                        aria-label={dict.resolvers.optimisticBond.removeArbiter}
-                        title={dict.resolvers.optimisticBond.removeArbiter}
-                        className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
-                      >
-                        <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={addOptimisticArbiter}
-                    disabled={optimisticArbiters.length >= MAX_INLINE_ARBITERS}
-                    className={SMALL_BUTTON_CLASS}
-                  >
-                    <Plus aria-hidden className="h-3.5 w-3.5" />
-                    {dict.resolvers.optimisticBond.addArbiter}
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label={dict.resolvers.optimisticBond.arbiterThreshold}>
-                <select
-                  value={optimisticThresholdValue}
-                  onChange={(event) =>
-                    update({
-                      optimisticArbiterThreshold: Number(event.target.value),
-                    })
-                  }
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                >
-                  {Array.from(
-                    { length: optimisticThresholdMax },
-                    (_, index) => index + 1,
-                  ).map((threshold) => (
-                    <option key={threshold} value={threshold}>
-                      {threshold}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <div className="space-y-3 pt-1">
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(value.allowEarlyPropose)}
-                    onChange={(event) =>
-                      update({ allowEarlyPropose: event.target.checked })
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.resolvers.optimisticBond.allowEarlyPropose}</span>
-                </label>
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={
-                      value.forbidStakedArbiter === undefined
-                        ? true
-                        : Boolean(value.forbidStakedArbiter)
-                    }
-                    onChange={(event) =>
-                      update({ forbidStakedArbiter: event.target.checked })
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.resolvers.optimisticBond.forbidStakedArbiter}</span>
-                </label>
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.solana.pyth.feedLabel}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {Object.entries(KNOWN_PYTH_PRICE_FEEDS).map(([feedId, pair]) => (
-                  <button
-                    key={feedId}
-                    type="button"
-                    onClick={() => update({ feedId })}
-                    className={
-                      normalizedFeedId === feedId
-                        ? PRIMARY_BUTTON_CLASS
-                        : SECONDARY_BUTTON_CLASS
-                    }
-                  >
-                    {pair}
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={value.feedId}
-                  onChange={(event) => update({ feedId: event.target.value })}
-                  placeholder={dict.solana.pyth.feedPlaceholder}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <StatusPill>
-                  {feedClassification.verified
-                    ? dict.solana.pyth.verifiedFeedBadge
-                    : dict.solana.pyth.unverifiedFeedBadge}
-                </StatusPill>
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field
-                label={dict.solana.pyth.modeLabel}
-                hint={dict.solana.pyth.modeDescriptions[priceMode]}
+                {discoveringPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
+                {dict.v11.discoverPythAction}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCheckHermes()}
+                disabled={hermesChecking}
+                className={SECONDARY_BUTTON_CLASS}
               >
-                <select
-                  value={priceMode}
-                  onChange={(event) => {
-                    const nextMode =
-                      normalizePriceMode(event.target.value) ?? "ExpiryGte";
-                    const nextIsTouch = isTouchMode(nextMode);
-                    const currentWindow = parseUintBigInt(value.touchChallengeWindow);
-                    update({
-                      mode: nextMode,
-                      ...(nextIsTouch &&
-                      (currentWindow === null || currentWindow < 3600n)
-                        ? { touchChallengeWindow: "3600" }
-                        : {}),
-                    });
-                  }}
-                  className={INPUT_CLASS}
-                >
-                  {PRICE_MODES.map((mode) => (
-                    <option key={mode} value={mode}>
-                      {dict.solana.pyth.modes[mode]}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field
-                label={dict.solana.pyth.expectedExpoLabel}
-                hint={dict.solana.pyth.targetPriceHint}
-              >
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={String(value.expectedExpo ?? "")}
-                  onChange={(event) =>
-                    update({ expectedExpo: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field label={dict.solana.pyth.targetPriceLabel}>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={String(value.targetPrice ?? "")}
-                  onChange={(event) =>
-                    update({ targetPrice: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field
-                label={dict.solana.pyth.maxConfLabel}
-                hint={dict.solana.pyth.maxConfHint}
-              >
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={String(value.maxConf ?? "")}
-                  onChange={(event) => update({ maxConf: event.target.value })}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field label={dict.solana.pyth.maxStalenessLabel}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={String(value.maxStaleness ?? "")}
-                  onChange={(event) =>
-                    update({ maxStaleness: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <Field label={dict.solana.pyth.touchChallengeWindowLabel}>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={touchMode ? String(value.touchChallengeWindow ?? "") : "0"}
-                  disabled={!touchMode}
-                  onChange={(event) =>
-                    update({ touchChallengeWindow: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
+                {hermesChecking ? <Spinner /> : null}
+                {dict.v11.checkHermesAction}
+              </button>
             </div>
+          ) : null}
+          {pythInspectError ? (
+            <InlineAlert tone="plain">{pythInspectError}</InlineAlert>
+          ) : null}
+          {pythInspectNotice ? (
+            <InlineAlert tone="plain">{pythInspectNotice}</InlineAlert>
+          ) : null}
+          {hermesError ? (
+            <InlineAlert tone="plain">{hermesError}</InlineAlert>
+          ) : null}
+          {hermesNotice ? (
+            <InlineAlert tone="plain">{hermesNotice}</InlineAlert>
+          ) : null}
+        </div>
+      )}
 
-            <Field
-              label={dict.solana.pyth.priceUpdateAccountLabel}
-              hint={dict.solana.pyth.priceUpdateAccountHint}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={value.pythPriceAccount}
-                  onChange={(event) =>
-                    update({ pythPriceAccount: event.target.value })
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleInspectPythAccount()}
-                  disabled={inspectingPyth}
-                  className={SECONDARY_BUTTON_CLASS}
-                >
-                  {inspectingPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
-                  {inspectingPyth
-                    ? dict.solana.pyth.inspecting
-                    : dict.solana.pyth.inspectAction}
-                </button>
-              </div>
-            </Field>
-            {normalizedFeedId !== null ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleDiscoverPythAccount()}
-                  disabled={discoveringPyth}
-                  className={SECONDARY_BUTTON_CLASS}
-                >
-                  {discoveringPyth ? <Spinner /> : <Search aria-hidden className="h-4 w-4" />}
-                  {dict.v11.discoverPythAction}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleCheckHermes()}
-                  disabled={hermesChecking}
-                  className={SECONDARY_BUTTON_CLASS}
-                >
-                  {hermesChecking ? <Spinner /> : null}
-                  {dict.v11.checkHermesAction}
-                </button>
-              </div>
-            ) : null}
-            {pythInspectError ? (
-              <InlineAlert tone="plain">{pythInspectError}</InlineAlert>
-            ) : null}
-            {pythInspectNotice ? (
-              <InlineAlert tone="plain">{pythInspectNotice}</InlineAlert>
-            ) : null}
-            {hermesError ? (
-              <InlineAlert tone="plain">{hermesError}</InlineAlert>
-            ) : null}
-            {hermesNotice ? (
-              <InlineAlert tone="plain">{hermesNotice}</InlineAlert>
-            ) : null}
-          </div>
-        )}
-
-        {errorText ? <InlineAlert tone="plain">{errorText}</InlineAlert> : null}
-      </div>
-    </Card>
+      {errorText ? <InlineAlert tone="warn">{errorText}</InlineAlert> : null}
+    </div>
   );
 }

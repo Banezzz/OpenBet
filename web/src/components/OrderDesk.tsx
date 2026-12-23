@@ -17,6 +17,7 @@ import {
   formatTokenAmount,
   marketStorageKey,
   parseTokenAmount,
+  sanitizeDisplayText,
   type MarketRef,
 } from "../lib";
 import {
@@ -49,8 +50,11 @@ import {
 } from "./guards";
 import { waitForSuccessfulReceipt } from "./tx";
 import {
+  CreationStepRail,
+  CreationStudioShell,
+  formatPotLabel,
+  MarketSummaryCard,
   SlippageSimulatorCard,
-  ShareLinkCard,
 } from "./shared";
 import {
   checkNativeRouterBinding,
@@ -58,17 +62,26 @@ import {
   sendPlannedCall,
   signEip2612Permit,
 } from "./shared/native-router";
-import { ResolverConfigForm } from "./ResolverConfigForm";
 import {
-  Card,
-  CopyButton,
-  DataRow,
-  DeadlineInput,
+  CHECKBOX_CLASS,
+  CompanionPublishRow,
+  CreationReceipt,
+  DeadlineTimeline,
+  EvmCollateralField,
+  ProvenanceDetails,
+  ResolverConfigForm,
+  StakeReadout,
+  StudioGroup,
+  StudioStep,
+  TOGGLE_CLASS,
+  buildCreationSteps,
+  describeEvmResolverPreview,
+} from "./ResolverConfigForm";
+import {
   Field,
   InlineAlert,
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
-  SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
@@ -655,11 +668,113 @@ export function OrderDesk() {
     }
   };
 
+  const symbol = tokenReady ? (tokenInfo.symbol ?? "") : "";
+  const resolverPreview = describeEvmResolverPreview(
+    resolverState,
+    resolverResolution,
+    activeChainId,
+    resolvedDeployment,
+    dict,
+  );
+  const [side1Label, side2Label] =
+    resolverPreview.outcomeLabels ??
+    [outcome1, outcome2].map(
+      (label, index) =>
+        sanitizeDisplayText(label).trim() ||
+        formatTemplate(dict.pool.outcomeLabel, { index: index + 1 }),
+    );
+  const stakesReady =
+    totalMakerStake !== null &&
+    totalTakerStake !== null &&
+    totalMakerStake > 0n &&
+    totalTakerStake > 0n;
+  const formatStake = (amount: bigint | null): string =>
+    amount !== null && decimals !== null
+      ? `${formatTokenAmount(amount, decimals)} ${symbol}`.trim()
+      : "—";
+  const steps = buildCreationSteps(dict, [
+    termsPayload !== null && gateSigner !== null,
+    tokenReady &&
+      tokenSupported &&
+      !tokenInfo.isError &&
+      stakesReady &&
+      fillLimitsValid &&
+      timeline.valid,
+    resolverResolution?.ok === true,
+  ]);
+
+  const preview = (
+    <>
+      {created ? (
+        <CreationReceipt
+          title={dict.order.detailTitle}
+          badge={<StatusPill tone="yes">{`#${created.orderId.toString()}`}</StatusPill>}
+          rows={[
+            { label: dict.order.orderIdLabel, value: created.orderId.toString() },
+            { label: dict.terms.hashLabel, value: created.termsHash },
+            { label: dict.v11.cidLabel, value: created.cid },
+          ]}
+          query={created.query}
+          payload={created.payload}
+          companionUrl={companionUrl}
+          publish={{
+            onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
+            publishing: publishingTerms,
+            message: termsPublishMessage,
+            error: termsPublishError,
+          }}
+        />
+      ) : null}
+      <MarketSummaryCard
+        kindLabel={dict.order.title}
+        statusLabel={dict.order.status.OPEN}
+        statusTone="yes"
+        title={sanitizeDisplayText(title).trim() || dict.terms.titlePlaceholder}
+        marketLabel={activeChainName}
+        oracleCondition={resolverPreview.condition}
+        badges={resolverPreview.badge ? [resolverPreview.badge] : []}
+        closeTime={fillCloseTs}
+        expiry={expiryTs}
+        nowSec={chainNow !== null ? Number(chainNow) : null}
+        odds={{
+          sideAStake: stakesReady ? totalMakerStake : 0n,
+          sideBStake: stakesReady ? totalTakerStake : 0n,
+          sideALabel: side1Label,
+          sideBLabel: side2Label,
+          fillRatioBps: 0,
+        }}
+        potLabel={
+          stakesReady && decimals !== null
+            ? formatPotLabel(totalMakerStake + totalTakerStake, decimals, symbol)
+            : null
+        }
+        primaryLabel={dict.order.makerLabel}
+        primaryAddress={connected}
+      />
+      <StakeReadout
+        rows={[
+          {
+            label: `${dict.uiV2.escrowedLiquidityLabel} · ${dict.order.makerLabel}`,
+            value: formatStake(totalMakerStake),
+            strong: true,
+          },
+          { label: dict.order.totalTakerStake, value: formatStake(totalTakerStake) },
+          {
+            label: `${dict.uiV2.totalPotLabel} · ${dict.uiV2.fillProgressLabel} 100%`,
+            value: formatStake(stakesReady ? totalMakerStake + totalTakerStake : null),
+          },
+        ]}
+      />
+    </>
+  );
+
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
-        <p className="mt-1 text-sm text-[var(--muted)]">{dict.order.createDescription}</p>
+        <h1 className="text-3xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
+        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+          {dict.order.createDescription}
+        </p>
       </div>
 
       {isConnected && walletChainMismatch ? (
@@ -682,7 +797,7 @@ export function OrderDesk() {
               type="button"
               disabled={switchingChain}
               onClick={() => void handleSwitchNetwork()}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+              className="rounded-lg border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
             >
               {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
             </button>
@@ -692,201 +807,8 @@ export function OrderDesk() {
 
       {!orderAddress ? <InlineAlert tone="plain">{dict.common.notFound}</InlineAlert> : null}
 
-      <Card title={dict.terms.title} description={dict.terms.description}>
-        <div className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.order.tokenLabel}
-              hint={
-                tokenReady && tokenInfo.symbol && decimals !== null
-                  ? `${tokenInfo.symbol} · ${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`
-                  : undefined
-              }
-              error={tokenError}
-            >
-              <input
-                type="text"
-                value={tokenInput}
-                onChange={(event) => setTokenInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <div className="space-y-2">
-              {supportedTokens.weth || supportedTokens.usdc || supportedTokens.usdt ? (
-                <div className="flex flex-wrap gap-2">
-                  {supportedTokens.weth ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTokenInput(supportedTokens.weth ?? "");
-                        setUseNativeEth(true);
-                      }}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "WETH9" : "ETH (WETH9)"} · ${supportedTokens.weth.slice(0, 6)}…${supportedTokens.weth.slice(-4)}`}
-                    </button>
-                  ) : null}
-                  {supportedTokens.usdc ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTokenInput(supportedTokens.usdc ?? "");
-                        setUseNativeEth(false);
-                      }}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "mUSDC" : "USDC"} · ${supportedTokens.usdc.slice(0, 6)}…${supportedTokens.usdc.slice(-4)}`}
-                    </button>
-                  ) : null}
-                  {supportedTokens.usdt ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTokenInput(supportedTokens.usdt ?? "");
-                        setUseNativeEth(false);
-                      }}
-                      className={SMALL_BUTTON_CLASS}
-                    >
-                      {`${supportedTokens.isLocalMocks ? "mUSDT" : "USDT"} · ${supportedTokens.usdt.slice(0, 6)}…${supportedTokens.usdt.slice(-4)}`}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-              {tokenAddress && !tokenInfo.isError && (tokenInfo.isLoading || !tokenMatchesInput) ? (
-                <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
-                  <Spinner />
-                  {dict.common.loading}
-                </p>
-              ) : tokenAddress && tokenReady && decimals !== null && !tokenInfo.isError ? (
-                <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
-                  <p className="flex flex-wrap gap-3 font-mono-tabular">
-                    <span>{tokenInfo.symbol ?? ""}</span>
-                    <span>{`${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`}</span>
-                  </p>
-                  {connected && tokenInfo.balance !== null ? (
-                    <p className="font-mono-tabular">
-                      {`balanceOf: ${formatTokenAmount(tokenInfo.balance, decimals)} ${tokenInfo.symbol ?? ""}`}
-                    </p>
-                  ) : null}
-                  {connected && orderAddress && tokenInfo.allowance !== null ? (
-                    <p className="font-mono-tabular">
-                      {`allowance: ${formatTokenAmount(tokenInfo.allowance, decimals)} ${tokenInfo.symbol ?? ""}`}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
-
-          {tokenIsWeth9 ? (
-            <label className="flex items-start gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={useNativeEth}
-                onChange={(event) => setUseNativeEth(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.v11.useNativeEthLabel}</span>
-            </label>
-          ) : null}
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label={dict.order.totalMakerStake} error={makerStakeError}>
-              <input
-                type="text"
-                inputMode="decimal"
-                value={totalMakerStakeInput}
-                onChange={(event) => setTotalMakerStakeInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field label={dict.order.totalTakerStake} error={takerStakeError}>
-              <input
-                type="text"
-                inputMode="decimal"
-                value={totalTakerStakeInput}
-                onChange={(event) => setTotalTakerStakeInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.order.minFillAmount}
-              hint={`0 · ${dict.common.none}`}
-              error={minFillError}
-            >
-              <input
-                type="text"
-                inputMode="decimal"
-                value={minFillInput}
-                onChange={(event) => setMinFillInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field
-              label={dict.order.maxFillPerUser}
-              hint={`0 · ${dict.common.optional}`}
-              error={maxFillError}
-            >
-              <input
-                type="text"
-                inputMode="decimal"
-                value={maxFillPerUserInput}
-                onChange={(event) => setMaxFillPerUserInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-          </div>
-
-          {fillLimitsError ? <InlineAlert tone="plain">{fillLimitsError}</InlineAlert> : null}
-
-          <Field
-            label={dict.order.gateSignerLabel}
-            hint={dict.order.gateSignerHint}
-            error={gateSignerError}
-          >
-            <input
-              type="text"
-              value={gateSignerInput}
-              onChange={(event) => setGateSignerInput(event.target.value)}
-              spellCheck={false}
-              autoComplete="off"
-              className={`${INPUT_CLASS} font-mono-tabular`}
-            />
-            {connected ? (
-              <button
-                type="button"
-                onClick={() => setGateSignerInput(connected)}
-                className={`${SMALL_BUTTON_CLASS} mt-1`}
-              >
-                {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
-              </button>
-            ) : null}
-          </Field>
-
-          <div className="grid gap-4 sm:grid-cols-3">
-            <DeadlineInput
-              label={dict.order.fillCloseTime}
-              value={fillCloseTime}
-              onChange={setFillCloseTime}
-              error={timelineError}
-            />
-            <DeadlineInput
-              label={dict.order.expiryLabel}
-              value={expiry}
-              onChange={setExpiry}
-            />
-            <DeadlineInput
-              label={dict.order.resolveDeadlineLabel}
-              value={resolveDeadline}
-              onChange={setResolveDeadline}
-            />
-          </div>
-
+      <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
+        <StudioStep step={steps[0]}>
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -940,173 +862,223 @@ export function OrderDesk() {
             </Field>
           </div>
 
-          {termsPayload ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.terms.hashLabel}
-                </span>
-                <CopyButton
-                  value={termsPayload.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
-              {termsCid ? (
-                <div className="space-y-1 border-t border-[var(--border)] pt-2">
-                  <p className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                    {dict.v11.cidLabel}
-                  </p>
-                  <p className="break-all font-mono-tabular">{termsCid}</p>
-                </div>
-              ) : null}
-              {companionUrl ? (
-                <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
-                    }
-                    disabled={publishingTerms}
-                    className={SMALL_BUTTON_CLASS}
-                  >
-                    {publishingTerms ? <Spinner /> : null}
-                    {dict.v11.publishTermsAction}
-                  </button>
-                  {termsPublishMessage ? (
-                    <span className="text-[var(--muted)]">{termsPublishMessage}</span>
-                  ) : null}
-                  {termsPublishError ? (
-                    <span className="text-[var(--muted)]">{termsPublishError}</span>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      </Card>
-
-      {totalMakerStake !== null &&
-      totalTakerStake !== null &&
-      totalMakerStake > 0n &&
-      totalTakerStake > 0n ? (
-        <SlippageSimulatorCard
-          mode="order"
-          decimals={decimals}
-          symbol={tokenReady ? (tokenInfo.symbol ?? "") : ""}
-          fillAmount={totalTakerStake}
-          totalMakerStake={totalMakerStake}
-          totalTakerStake={totalTakerStake}
-          title={dict.order.impliedOdds}
-        />
-      ) : null}
-
-      <ResolverConfigForm
-        state={resolverState}
-        onChange={setResolverState}
-        numOutcomes={2}
-        expiry={expiryTs}
-        resolveDeadline={resolveDeadlineTs}
-        stakeTokenDecimals={decimals}
-        stakeTokenSymbol={tokenReady ? (tokenInfo.symbol ?? undefined) : undefined}
-        onResolutionChange={setResolverResolution}
-      />
-
-      <Card title={dict.order.createTitle}>
-        <div className="space-y-3">
-          {connected &&
-          insufficientBalance &&
-          decimals !== null &&
-          tokenInfo.balance !== null &&
-          totalMakerStake !== null ? (
-            <InlineAlert tone="plain">
-              {formatTemplate(dict.errors.ERC20InsufficientBalance, {
-                sender: connected,
-                balance: formatTokenAmount(tokenInfo.balance, decimals),
-                needed: formatTokenAmount(totalMakerStake, decimals),
-              })}
-            </InlineAlert>
-          ) : null}
-          {insufficientAllowance &&
-          decimals !== null &&
-          tokenInfo.allowance !== null &&
-          totalMakerStake !== null &&
-          orderAddress ? (
-            <InlineAlert tone="plain">
-              {formatTemplate(dict.errors.ERC20InsufficientAllowance, {
-                spender: orderAddress,
-                allowance: formatTokenAmount(tokenInfo.allowance, decimals),
-                needed: formatTokenAmount(totalMakerStake, decimals),
-              })}
-            </InlineAlert>
-          ) : null}
-          {!connected ? (
-            <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => void handleSubmit()}
-            disabled={!canSubmit}
-            className={PRIMARY_BUTTON_CLASS}
-          >
-            {pending ? <Spinner /> : null}
-            {pending ? dict.common.loading : dict.order.createTitle}
-          </button>
-          {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
-        </div>
-      </Card>
-
-      {created ? (
-        <Card
-          title={dict.order.detailTitle}
-          badge={
-            <span className="font-mono-tabular text-xs">
-              #{created.orderId.toString()}
-            </span>
-          }
-        >
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.order.orderIdLabel}>{created.orderId.toString()}</DataRow>
-              <DataRow label={dict.terms.hashLabel}>{created.termsHash}</DataRow>
-              <DataRow label={dict.v11.cidLabel}>{created.cid}</DataRow>
-            </dl>
-            {companionUrl ? (
-              <div className="flex flex-wrap items-center gap-2">
+          <StudioGroup>
+            <Field
+              label={dict.order.gateSignerLabel}
+              hint={dict.order.gateSignerHint}
+              error={gateSignerError}
+            >
+              <input
+                type="text"
+                value={gateSignerInput}
+                onChange={(event) => setGateSignerInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+              {connected ? (
                 <button
                   type="button"
-                  onClick={() => void handlePublishTerms(created.payload, created.termsHash)}
-                  disabled={publishingTerms}
-                  className={SMALL_BUTTON_CLASS}
+                  onClick={() => setGateSignerInput(connected)}
+                  className={`${SMALL_BUTTON_CLASS} mt-1`}
                 >
-                  {publishingTerms ? <Spinner /> : null}
-                  {dict.v11.publishTermsAction}
+                  {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
                 </button>
-                {termsPublishMessage ? (
-                  <span className="text-xs text-[var(--muted)]">{termsPublishMessage}</span>
-                ) : null}
-                {termsPublishError ? (
-                  <span className="text-xs text-[var(--muted)]">{termsPublishError}</span>
-                ) : null}
-              </div>
-            ) : null}
-            <ShareLinkCard
-              query={created.query}
-              companionUrl={companionUrl}
-              syncStatus="disabled"
-            />
-            <div className="flex flex-wrap gap-2">
-              <CopyButton
-                value={created.payload}
-                label={dict.terms.copyPayload}
-                className={SECONDARY_BUTTON_CLASS}
+              ) : null}
+            </Field>
+          </StudioGroup>
+
+          {termsPayload ? (
+            <StudioGroup>
+              <ProvenanceDetails
+                entries={[
+                  {
+                    label: dict.terms.hashLabel,
+                    value: termsPayload.termsHash,
+                    copyLabel: dict.terms.copyHash,
+                  },
+                  ...(termsCid ? [{ label: dict.v11.cidLabel, value: termsCid }] : []),
+                ]}
               />
-              <StatusPill>{dict.order.title}</StatusPill>
-            </div>
+              {companionUrl ? (
+                <CompanionPublishRow
+                  onPublish={() =>
+                    void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
+                  }
+                  publishing={publishingTerms}
+                  message={termsPublishMessage}
+                  error={termsPublishError}
+                />
+              ) : null}
+            </StudioGroup>
+          ) : null}
+        </StudioStep>
+
+        <StudioStep step={steps[1]}>
+          <EvmCollateralField
+            label={dict.order.tokenLabel}
+            value={tokenInput}
+            onChange={setTokenInput}
+            onSelectPreset={(token, isWeth) => {
+              setTokenInput(token);
+              setUseNativeEth(isWeth);
+            }}
+            tokens={supportedTokens}
+            tokenAddress={tokenAddress}
+            tokenInfo={tokenInfo}
+            tokenReady={tokenReady}
+            error={tokenError}
+            connected={connected !== null}
+            showAllowance={orderAddress !== null}
+          />
+          {tokenIsWeth9 ? (
+            <label className={TOGGLE_CLASS}>
+              <input
+                type="checkbox"
+                checked={useNativeEth}
+                onChange={(event) => setUseNativeEth(event.target.checked)}
+                className={CHECKBOX_CLASS}
+              />
+              <span>{dict.v11.useNativeEthLabel}</span>
+            </label>
+          ) : null}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={dict.order.totalMakerStake} hint={symbol} error={makerStakeError}>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={totalMakerStakeInput}
+                onChange={(event) => setTotalMakerStakeInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field label={dict.order.totalTakerStake} hint={symbol} error={takerStakeError}>
+              <input
+                type="text"
+                inputMode="decimal"
+                value={totalTakerStakeInput}
+                onChange={(event) => setTotalTakerStakeInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field
+              label={dict.order.minFillAmount}
+              hint={`0 · ${dict.common.none}`}
+              error={minFillError}
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                value={minFillInput}
+                onChange={(event) => setMinFillInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <Field
+              label={dict.order.maxFillPerUser}
+              hint={`0 · ${dict.common.optional}`}
+              error={maxFillError}
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                value={maxFillPerUserInput}
+                onChange={(event) => setMaxFillPerUserInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
           </div>
-        </Card>
-      ) : null}
+
+          {fillLimitsError ? <InlineAlert tone="strong">{fillLimitsError}</InlineAlert> : null}
+          {stakesReady ? (
+            <SlippageSimulatorCard
+              mode="order"
+              decimals={decimals}
+              symbol={symbol}
+              fillAmount={totalTakerStake}
+              totalMakerStake={totalMakerStake}
+              totalTakerStake={totalTakerStake}
+              title={dict.order.impliedOdds}
+            />
+          ) : null}
+
+          <StudioGroup title={dict.common.deadline}>
+            <DeadlineTimeline
+              now={chainNow}
+              deadlines={[
+                {
+                  label: dict.order.fillCloseTime,
+                  value: fillCloseTime,
+                  onChange: setFillCloseTime,
+                },
+                { label: dict.order.expiryLabel, value: expiry, onChange: setExpiry },
+                {
+                  label: dict.order.resolveDeadlineLabel,
+                  value: resolveDeadline,
+                  onChange: setResolveDeadline,
+                },
+              ]}
+              error={timelineError}
+            />
+          </StudioGroup>
+        </StudioStep>
+
+        <StudioStep step={steps[2]}>
+          <ResolverConfigForm
+            state={resolverState}
+            onChange={setResolverState}
+            numOutcomes={2}
+            expiry={expiryTs}
+            resolveDeadline={resolveDeadlineTs}
+            stakeTokenDecimals={decimals}
+            stakeTokenSymbol={symbol || undefined}
+            onResolutionChange={setResolverResolution}
+          />
+
+          <StudioGroup>
+            {connected &&
+            insufficientBalance &&
+            decimals !== null &&
+            tokenInfo.balance !== null &&
+            totalMakerStake !== null ? (
+              <InlineAlert tone="warn">
+                {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+                  sender: connected,
+                  balance: formatTokenAmount(tokenInfo.balance, decimals),
+                  needed: formatTokenAmount(totalMakerStake, decimals),
+                })}
+              </InlineAlert>
+            ) : null}
+            {insufficientAllowance &&
+            decimals !== null &&
+            tokenInfo.allowance !== null &&
+            totalMakerStake !== null &&
+            orderAddress ? (
+              <InlineAlert tone="plain">
+                {formatTemplate(dict.errors.ERC20InsufficientAllowance, {
+                  spender: orderAddress,
+                  allowance: formatTokenAmount(tokenInfo.allowance, decimals),
+                  needed: formatTokenAmount(totalMakerStake, decimals),
+                })}
+              </InlineAlert>
+            ) : null}
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={!canSubmit}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3 text-base`}
+            >
+              {pending ? <Spinner /> : null}
+              {pending ? dict.common.loading : dict.order.createTitle}
+            </button>
+            {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
+          </StudioGroup>
+        </StudioStep>
+      </CreationStudioShell>
     </div>
   );
 }
