@@ -1,29 +1,86 @@
 @import "tailwindcss";
 
+/*
+ * The theme is driven by the `.dark` class that the inline init script and
+ * ThemeProvider toggle on <html>, never by the OS media query directly, so a
+ * manual Light/Dark choice always wins over `prefers-color-scheme`.
+ */
+@custom-variant dark (&:where(.dark, .dark *));
+
 :root {
-  --bg: #ffffff;
-  --fg: #0a0a0a;
-  --surface: #f7f7f7;
+  --bg: #f8f9fa;
+  --surface: #f1f3f5;
   --surface-elevated: #ffffff;
-  --muted: #666666;
-  --border: #e5e5e5;
-  --border-strong: #0a0a0a;
-  --accent: #0a0a0a;
+  --fg: #09090b;
+  --muted: #52525b;
+  --border: #e4e4e7;
+  --border-subtle: #f0f0f2;
+  --border-strong: #18181b;
+  --accent: #09090b;
   --accent-fg: #ffffff;
+
+  /* Outcome 1 / positive / open. */
+  --yes: #10b981;
+  --yes-soft: rgba(16, 185, 129, 0.1);
+  --yes-border: rgba(16, 185, 129, 0.35);
+  --yes-fg: #047857;
+
+  /* Outcome 2 / negative / error. */
+  --no: #f43f5e;
+  --no-soft: rgba(244, 63, 94, 0.08);
+  --no-border: rgba(244, 63, 94, 0.35);
+  --no-fg: #be123c;
+
+  /* Pending / countdown / unverified. */
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.1);
+  --warn-border: rgba(245, 158, 11, 0.4);
+  --warn-fg: #b45309;
+
   color-scheme: light;
 }
 
 html.dark {
-  --bg: #090909;
-  --fg: #f5f5f5;
-  --surface: #121212;
-  --surface-elevated: #171717;
-  --muted: #999999;
-  --border: #262626;
-  --border-strong: #f5f5f5;
-  --accent: #f5f5f5;
-  --accent-fg: #090909;
+  --bg: #09090b;
+  --surface: #121215;
+  --surface-elevated: #17171c;
+  --fg: #fafafa;
+  --muted: #a1a1aa;
+  --border: #27272a;
+  --border-subtle: #1f1f23;
+  --border-strong: #f4f4f5;
+  --accent: #fafafa;
+  --accent-fg: #09090b;
+
+  --yes: #10b981;
+  --yes-soft: rgba(16, 185, 129, 0.14);
+  --yes-border: rgba(16, 185, 129, 0.35);
+  --yes-fg: #34d399;
+
+  --no: #f43f5e;
+  --no-soft: rgba(244, 63, 94, 0.14);
+  --no-border: rgba(244, 63, 94, 0.38);
+  --no-fg: #fb7185;
+
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(245, 158, 11, 0.38);
+  --warn-fg: #fbbf24;
+
   color-scheme: dark;
+}
+
+@layer base {
+  html {
+    /* Keeps anchor jumps (creation step rail) clear of the sticky header. */
+    scroll-padding-top: 7rem;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
 }
 
 body {
@@ -33,7 +90,23 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+::selection {
+  background-color: var(--accent);
+  color: var(--accent-fg);
+}
+
 .font-mono-tabular {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
