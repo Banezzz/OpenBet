@@ -72,6 +72,7 @@ import {
   planWsolFundingInstructions,
   WSOL_DECIMALS,
 } from "../../solana/wsol";
+import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
@@ -86,6 +87,7 @@ import {
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
+  type StatusPillTone,
 } from "../ui";
 import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
@@ -95,6 +97,11 @@ import {
   reduceSolanaRecipientAtaState,
   selectSplFundingTokenAccount,
 } from "./solana-view-helpers";
+import {
+  SOLANA_PANEL_CLASS,
+  SolanaToggleRow,
+  SolanaVoteMeter,
+} from "./SolanaWitnessStudio";
 
 const ARBITRATE_VOTES_PER_BATCH = 2;
 
@@ -1061,6 +1068,15 @@ export function SolanaOptimisticStudio({
     return status.ARBITRATED;
   })();
 
+  const statusTone: StatusPillTone =
+    optimisticState === null
+      ? "neutral"
+      : optimisticState.status === "Proposed"
+        ? "warn"
+        : optimisticState.status === "Challenged"
+          ? "no"
+          : "yes";
+
   const refreshAll = () => {
     setRefreshKey((value) => value + 1);
     if (typeof refreshClock === "function") void refreshClock();
@@ -1781,9 +1797,11 @@ export function SolanaOptimisticStudio({
       description={dict.resolvers.optimisticBond.description}
       badge={
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
+          <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
           {optimisticState?.status === "Challenged" ? (
-            <StatusPill>{`${totalCollected}/${threshold}`}</StatusPill>
+            <StatusPill tone={totalCollected >= threshold ? "yes" : "warn"}>
+              {`${totalCollected}/${threshold}`}
+            </StatusPill>
           ) : null}
         </div>
       }
@@ -1801,14 +1819,28 @@ export function SolanaOptimisticStudio({
         ) : null}
         {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
         {actionSuccess ? (
-          <InlineAlert tone="plain">{actionSuccess}</InlineAlert>
+          <InlineAlert tone="success">{actionSuccess}</InlineAlert>
+        ) : null}
+
+        {optimisticState === null && !marketUnresolved && !marketTerminal ? (
+          <dl>
+            <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
+              {formatBond(config.bondAmount)}
+            </DataRow>
+            <DataRow label={dict.resolvers.optimisticBond.challengeWindow}>
+              {config.challengeWindow.toString()}
+            </DataRow>
+            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+              {config.arbiterThreshold.toString()}
+            </DataRow>
+          </dl>
         ) : null}
 
         {optimisticState === null &&
         stateError === null &&
         marketUnresolved &&
         !stateLoading ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <Field label={dict.resolvers.optimisticBond.proposedOutcomeLabel}>
               <select
                 value={proposedOutcome}
@@ -1827,17 +1859,11 @@ export function SolanaOptimisticStudio({
               </select>
             </Field>
             {isNativeMint ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={proposeUseNativeSol}
-                  onChange={(event) =>
-                    setProposeUseNativeSol(event.target.checked)
-                  }
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.useNativeSolLabel}</span>
-              </label>
+              <SolanaToggleRow
+                label={dict.v11.useNativeSolLabel}
+                checked={proposeUseNativeSol}
+                onChange={setProposeUseNativeSol}
+              />
             ) : null}
             <dl>
               <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
@@ -1860,7 +1886,7 @@ export function SolanaOptimisticStudio({
               type="button"
               onClick={() => void handlePropose()}
               disabled={!canProposeNow}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full`}
             >
               {actionPending === "propose" ? <Spinner /> : null}
               {dict.resolvers.optimisticBond.proposeAction}
@@ -1869,7 +1895,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {optimisticState !== null ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <dl>
               <DataRow
                 label={
@@ -1897,8 +1923,8 @@ export function SolanaOptimisticStudio({
                 </span>
               </DataRow>
               {optimisticState.status === "Proposed" ? (
-                <DataRow label={dict.solana.coreDetail.resolveDeadlineLabel}>
-                  {`${optimisticState.challengeDeadline.toString()}`}
+                <DataRow label={dict.resolvers.optimisticBond.challengeWindow}>
+                  {`${formatUtcTimestamp(optimisticState.challengeDeadline)} · ${optimisticState.challengeDeadline.toString()}`}
                 </DataRow>
               ) : null}
             </dl>
@@ -1906,17 +1932,11 @@ export function SolanaOptimisticStudio({
             {optimisticState.status === "Proposed" && marketUnresolved ? (
               <div className="space-y-3">
                 {isNativeMint ? (
-                  <label className="flex items-start gap-2 text-sm">
-                    <input
-                      type="checkbox"
-                      checked={challengeUseNativeSol}
-                      onChange={(event) =>
-                        setChallengeUseNativeSol(event.target.checked)
-                      }
-                      className="mt-0.5 accent-[var(--accent)]"
-                    />
-                    <span>{dict.v11.useNativeSolLabel}</span>
-                  </label>
+                  <SolanaToggleRow
+                    label={dict.v11.useNativeSolLabel}
+                    checked={challengeUseNativeSol}
+                    onChange={setChallengeUseNativeSol}
+                  />
                 ) : null}
                 {connected !== null &&
                 connected === optimisticState.proposer ? (
@@ -1934,7 +1954,7 @@ export function SolanaOptimisticStudio({
                   type="button"
                   onClick={() => void handleChallenge()}
                   disabled={!canChallengeNow}
-                  className={PRIMARY_BUTTON_CLASS}
+                  className={`${PRIMARY_BUTTON_CLASS} w-full`}
                 >
                   {actionPending === "challenge" ? <Spinner /> : null}
                   {dict.resolvers.optimisticBond.challengeAction}
@@ -1945,7 +1965,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {canFinalizeProposal && resolvedOutcome !== null ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <dl>
               <DataRow label={dict.solana.coreDetail.finalOutcomeLabel}>
                 {`${resolvedOutcome} · ${outcomeLabelAt(resolvedOutcome)}`}
@@ -1955,7 +1975,7 @@ export function SolanaOptimisticStudio({
               type="button"
               onClick={() => void handleFinalize()}
               disabled={finalizeDisabled}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full`}
             >
               {actionPending === "finalize" ? <Spinner /> : null}
               {dict.solana.witness.resolveAction}
@@ -1964,7 +1984,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {optimisticState?.status === "Challenged" && marketUnresolved ? (
-          <div className="space-y-4 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label={dict.resolvers.optimisticBond.rulingOutcomeLabel}>
                 <select
@@ -1984,18 +2004,12 @@ export function SolanaOptimisticStudio({
                   ))}
                 </select>
               </Field>
-              <div className="space-y-3 pt-2">
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={refundBothBonds}
-                    onChange={(event) =>
-                      setRefundBothBonds(event.target.checked)
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.resolvers.optimisticBond.refundBothBondsLabel}</span>
-                </label>
+              <div className="self-end">
+                <SolanaToggleRow
+                  label={dict.resolvers.optimisticBond.refundBothBondsLabel}
+                  checked={refundBothBonds}
+                  onChange={setRefundBothBonds}
+                />
               </div>
             </div>
 
@@ -2011,12 +2025,7 @@ export function SolanaOptimisticStudio({
                   {`${seenCount} / ${arbiterList.length}`}
                 </DataRow>
               </dl>
-              <p className="text-sm">
-                {formatTemplate(dict.solana.witness.collectedLabel, {
-                  collected: totalCollected,
-                  threshold,
-                })}
-              </p>
+              <SolanaVoteMeter collected={totalCollected} threshold={threshold} />
               {tallyLoading ? (
                 <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
                   <Spinner />
@@ -2026,19 +2035,19 @@ export function SolanaOptimisticStudio({
               {tallyError ? (
                 <InlineAlert tone="plain">{tallyError}</InlineAlert>
               ) : null}
-              <ul className="space-y-1">
+              <ul className="space-y-1.5">
                 {arbiterList.map((arbiter, index) => {
                   const recorded = bitSet32(seenMask, index);
                   return (
                     <li
                       key={arbiter}
-                      className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-2 py-1"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2"
                     >
                       <span className="break-all font-mono-tabular text-xs">
                         {arbiter}
                       </span>
                       {recorded ? (
-                        <StatusPill>{dict.solana.witness.seenVotesLabel}</StatusPill>
+                        <StatusPill tone="yes">{dict.solana.witness.seenVotesLabel}</StatusPill>
                       ) : null}
                     </li>
                   );
@@ -2060,16 +2069,16 @@ export function SolanaOptimisticStudio({
               </button>
             </div>
             {connected !== null && !connectedIsArbiter && arbiterDataReady ? (
-              <p className="text-xs">{dict.errors.solana.NotAWitness}</p>
+              <p className="text-xs font-medium text-[var(--warn-fg)]">{dict.errors.solana.NotAWitness}</p>
             ) : null}
             {connectedAlreadyRecorded ? (
-              <p className="text-xs">{dict.errors.solana.DuplicateSigner}</p>
+              <p className="text-xs font-medium text-[var(--warn-fg)]">{dict.errors.solana.DuplicateSigner}</p>
             ) : null}
 
             {signedTicketJson ? (
-              <div className="space-y-2 border border-[var(--border)] bg-[var(--bg)] p-3">
+              <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                  <p className="text-[13px] font-medium text-[var(--fg)]">
                     {dict.resolvers.optimisticBond.ticketLabel}
                   </p>
                   <CopyButton
@@ -2109,11 +2118,11 @@ export function SolanaOptimisticStudio({
             ) : null}
 
             {collectedTickets.length > 0 ? (
-              <ul className="space-y-1">
+              <ul className="space-y-1.5">
                 {collectedTickets.map((ticket) => (
                   <li
                     key={`${ticket.signer}:${ticket.rulingOutcome}`}
-                    className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-2 py-1"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2"
                   >
                     <span className="break-all font-mono-tabular text-xs">
                       {ticket.signer}
@@ -2132,8 +2141,8 @@ export function SolanaOptimisticStudio({
               </ul>
             ) : null}
 
-            <div className="space-y-2 border border-[var(--border)] p-2">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+            <div className="space-y-3 rounded-xl border border-dashed border-[var(--border)] p-3.5">
+              <p className="text-[13px] font-medium text-[var(--fg)]">
                 {dict.resolvers.optimisticBond.ticketRelayLabel}
               </p>
               <div className="flex flex-wrap items-center gap-2">
@@ -2193,7 +2202,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {optimisticState !== null || marketTerminal ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <p className="text-sm font-semibold">
               {dict.resolvers.optimisticBond.claimBondAction}
             </p>
@@ -2243,24 +2252,18 @@ export function SolanaOptimisticStudio({
               </div>
             </Field>
             {isNativeMint ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={effectiveClaimUnwrap}
-                  disabled={!claimRecipientIsOwnWsolAta || claimDisabled}
-                  onChange={(event) =>
-                    setClaimUnwrapWsol(event.target.checked)
-                  }
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.unwrapWsolLabel}</span>
-              </label>
+              <SolanaToggleRow
+                label={dict.v11.unwrapWsolLabel}
+                checked={effectiveClaimUnwrap}
+                disabled={!claimRecipientIsOwnWsolAta || claimDisabled}
+                onChange={setClaimUnwrapWsol}
+              />
             ) : null}
             <button
               type="button"
               onClick={() => void handleClaimBond()}
               disabled={claimDisabled}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full`}
             >
               {actionPending === "claim-bond" ? <Spinner /> : null}
               {dict.resolvers.optimisticBond.claimBondAction}
@@ -2269,7 +2272,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {showCloseState ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <p className="text-sm font-semibold">
               {dict.resolvers.optimisticBond.closeStateAction}
             </p>
@@ -2298,7 +2301,7 @@ export function SolanaOptimisticStudio({
         ) : null}
 
         {showCloseTallyCard ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <p className="text-sm font-semibold">
               {dict.solana.rent.closeTallyAction}
             </p>

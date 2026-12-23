@@ -3,7 +3,9 @@
 import React, { useEffect, useState } from "react";
 import { ArrowRight, RefreshCw } from "lucide-react";
 
+import type { SolanaCluster } from "../../config/solana";
 import { buildSolanaMarketQuery } from "../../lib/links";
+import { formatTokenAmount } from "../../lib/math";
 import { parseSolanaPubkey } from "../../solana/base58";
 import {
   buildCloseClaimedPositionInstruction,
@@ -22,6 +24,7 @@ import {
   type SolanaInstruction,
 } from "../../solana";
 import {
+  CLOSED_MARKET_TOMBSTONE_LEN,
   decodeBetAccount,
   decodeOptimisticStateAccount,
   decodeOptimisticTallyAccount,
@@ -43,11 +46,14 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   Card,
   InlineAlert,
+  SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
   useNavigateQuery,
+  type StatusPillTone,
 } from "../ui";
+import { rentExemptLamports, resolveSolanaCollateral } from "./SolanaCoreBetDetail";
 import {
   buildMainMarketCloseInstructions,
   isBetCloseSettled,
@@ -754,6 +760,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: stake.toString(),
           accountType: "",
           lamports: "",
+          mint: bet.mint,
         });
       }
 
@@ -769,6 +776,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: bet.takerStake.toString(),
           accountType: "",
           lamports: "",
+          mint: bet.mint,
         });
       }
 
@@ -784,6 +792,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: "",
           accountType: "",
           lamports: "",
+          mint: bet.mint,
         });
       }
 
@@ -802,6 +811,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
               amount: payout.toString(),
               accountType: "",
               lamports: "",
+              mint: bet.mint,
             });
           }
         }
@@ -819,6 +829,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
               amount: payout.toString(),
               accountType: "",
               lamports: "",
+              mint: bet.mint,
             });
           }
         }
@@ -858,6 +869,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: "",
             accountType: "",
             lamports: "",
+            mint: pool.mint,
           });
         }
         if (nowSeconds > pool.resolveDeadline) {
@@ -872,6 +884,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: "",
             accountType: "",
             lamports: "",
+            mint: pool.mint,
           });
         }
       }
@@ -919,6 +932,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: order.totalMakerStake.toString(),
           accountType: "",
           lamports: "",
+          mint: order.mint,
         });
       }
 
@@ -935,6 +949,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: "",
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
         if (nowSeconds > order.resolveDeadline) {
@@ -949,6 +964,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: "",
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
         if (
@@ -967,6 +983,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: "",
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
         if (isMaker && order.filledTakerStake === 0n) {
@@ -981,6 +998,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: order.totalMakerStake.toString(),
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
         if (
@@ -1002,6 +1020,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: unmatched.toString(),
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
       }
@@ -1025,6 +1044,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: payout.toString(),
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
       }
@@ -1082,6 +1102,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: fill.takerStake.toString(),
           accountType: "",
           lamports: "",
+          mint: order.mint,
         });
       }
 
@@ -1099,6 +1120,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
             amount: payout.toString(),
             accountType: "",
             lamports: "",
+            mint: order.mint,
           });
         }
       }
@@ -1153,6 +1175,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: position.totalStake.toString(),
           accountType: "",
           lamports: "",
+          mint: pool.mint,
         });
       }
 
@@ -1169,6 +1192,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: payout.toString(),
           accountType: "",
           lamports: "",
+          mint: pool.mint,
         });
       }
 
@@ -1244,6 +1268,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: "",
           accountType: "",
           lamports: "",
+          mint: marketMint,
         });
       }
 
@@ -1269,6 +1294,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: entitlements.proposer.toString(),
           accountType: "",
           lamports: "",
+          mint: marketMint,
         });
         pushUnique(claimablePayouts, {
           key: `payout:${kind}:${program}:${state.market}:claimBondProposer`,
@@ -1281,6 +1307,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: entitlements.proposer.toString(),
           accountType: "",
           lamports: "",
+          mint: marketMint,
         });
       } else if (
         walletPublicKey === state.proposer &&
@@ -1300,6 +1327,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: state.bondAmount.toString(),
           accountType: "optimistic_bond",
           lamports: "",
+          mint: marketMint,
         });
       }
       if (
@@ -1319,6 +1347,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: entitlements.challenger.toString(),
           accountType: "",
           lamports: "",
+          mint: marketMint,
         });
         pushUnique(claimablePayouts, {
           key: `payout:${kind}:${program}:${state.market}:claimBondChallenger`,
@@ -1331,6 +1360,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: entitlements.challenger.toString(),
           accountType: "",
           lamports: "",
+          mint: marketMint,
         });
       } else if (
         state.challenger !== SYSTEM_PROGRAM_ID &&
@@ -1351,6 +1381,7 @@ async function loadDirectRpcSolanaPortfolio(params: {
           amount: state.bondAmount.toString(),
           accountType: "optimistic_bond",
           lamports: "",
+          mint: marketMint,
         });
       }
 
@@ -1545,6 +1576,114 @@ async function loadDirectRpcSolanaPortfolio(params: {
     claimablePayouts,
     reclaimableRent,
   };
+}
+
+const LAMPORT_DECIMALS = 9;
+
+function formatLamports(lamports: bigint): string {
+  return `${formatTokenAmount(lamports, LAMPORT_DECIMALS, 6)} SOL`;
+}
+
+/** Token amount for allowlisted mints, raw base units for anything else. */
+function formatPortfolioAmount(
+  amount: bigint,
+  mint: string | undefined,
+  cluster: SolanaCluster,
+): string {
+  const collateral = resolveSolanaCollateral(mint, cluster);
+  if (collateral) {
+    return `${formatTokenAmount(amount, collateral.decimals)} ${collateral.symbol}`;
+  }
+  return mint ? `${amount.toString()} (${shortenAddress(mint)})` : amount.toString();
+}
+
+interface PortfolioMintTotals {
+  readonly byMint: ReadonlyMap<string, bigint>;
+  /** Rows with an amount whose mint the data source did not report. */
+  readonly unknownCount: number;
+}
+
+/** Never adds amounts across mints: their decimals and value differ. */
+function sumAmountsByMint(items: readonly SolanaPortfolioItem[]): PortfolioMintTotals {
+  const byMint = new Map<string, bigint>();
+  let unknownCount = 0;
+  for (const item of items) {
+    const amount = readBigInt(item.amount);
+    if (amount <= 0n) continue;
+    if (item.mint) byMint.set(item.mint, (byMint.get(item.mint) ?? 0n) + amount);
+    else unknownCount += 1;
+  }
+  return { byMint, unknownCount };
+}
+
+/**
+ * Lamports `item` releases: a closed main market keeps the rent of its 9-byte
+ * tombstone. SPL vault rent is not reported per row, so it is not included.
+ */
+function reclaimableLamports(item: SolanaPortfolioItem): bigint {
+  const lamports = readBigInt(item.lamports);
+  const isMainMarket =
+    item.accountType === "bet_main" ||
+    item.accountType === "pool_main" ||
+    item.accountType === "order_main";
+  if (!isMainMarket) return lamports;
+  const retained = rentExemptLamports(CLOSED_MARKET_TOMBSTONE_LEN);
+  return lamports > retained ? lamports - retained : 0n;
+}
+
+const PORTFOLIO_STATUS_TONES: Readonly<Record<string, StatusPillTone>> = {
+  OPEN: "yes",
+  LOCKED: "warn",
+  PROPOSED: "warn",
+  CHALLENGED: "no",
+  CANCELLED: "no",
+};
+
+function PortfolioKpiCard({
+  label,
+  value,
+  details = [],
+  tone,
+}: {
+  label: string;
+  value: string;
+  details?: readonly string[];
+  tone: "yes" | "warn" | "neutral";
+}) {
+  return (
+    <div
+      className={`flex min-w-0 flex-col justify-between gap-4 rounded-2xl border p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] ${
+        tone === "yes"
+          ? "border-[var(--yes-border)] bg-[var(--yes-soft)]"
+          : tone === "warn"
+            ? "border-[var(--warn-border)] bg-[var(--warn-soft)]"
+            : "border-[var(--border)] bg-[var(--surface-elevated)]"
+      }`}
+    >
+      <dt className="text-sm font-medium text-[var(--muted)]">{label}</dt>
+      <dd className="min-w-0">
+        <span
+          className={`block break-words font-mono-tabular text-3xl font-semibold tracking-tight ${
+            tone === "yes"
+              ? "text-[var(--yes-fg)]"
+              : tone === "warn"
+                ? "text-[var(--warn-fg)]"
+                : ""
+          }`}
+        >
+          {value}
+        </span>
+        {details.map((detail) => (
+          <span
+            key={detail}
+            className="mt-1 block break-words font-mono-tabular text-xs text-[var(--muted)]"
+          >
+            {detail}
+          </span>
+        ))}
+      </dd>
+    </div>
+  );
 }
 
 export function SolanaPortfolioDashboard() {
@@ -1934,114 +2073,164 @@ export function SolanaPortfolioDashboard() {
     return action;
   };
 
+  const describeTotals = (items: readonly SolanaPortfolioItem[]): string[] => {
+    const { byMint, unknownCount } = sumAmountsByMint(items);
+    const lines = Array.from(byMint, ([mint, amount]) =>
+      formatPortfolioAmount(amount, mint, activeCluster),
+    );
+    if (unknownCount > 0) lines.push(`${dict.common.unknown}: ${unknownCount}`);
+    return lines;
+  };
+  // Closing someone else's optimistic state refunds its proposer, not the caller.
+  const ownRentItems = snapshot.reclaimableRent.filter(
+    (item) =>
+      item.optimisticStateProposer === undefined ||
+      item.optimisticStateProposer === walletPublicKey,
+  );
+  const totalReclaimable = ownRentItems.reduce(
+    (sum, item) => sum + reclaimableLamports(item),
+    0n,
+  );
+
+  const renderItem = (
+    item: SolanaPortfolioItem,
+    index: number,
+    allowReclaim: boolean,
+  ) => {
+    const status = statusLabel(item);
+    const action = actionLabel(item);
+    const kindLabel =
+      item.kind === "core"
+        ? dict.solana.program.kindCore
+        : item.kind === "pool"
+          ? dict.solana.program.kindPool
+          : item.kind === "order"
+            ? dict.nav.orderDesk
+            : "";
+    const openable = canOpenMarket(item);
+    const canReclaim =
+      allowReclaim &&
+      item.executable === true &&
+      item.accountType !== "" &&
+      walletPublicKey !== null &&
+      item.program !== null;
+    const amount = readBigInt(item.amount);
+    const lamports = reclaimableLamports(item);
+    const headline =
+      lamports > 0n
+        ? formatLamports(lamports)
+        : amount > 0n
+          ? formatPortfolioAmount(amount, item.mint, activeCluster)
+          : null;
+    const content = (
+      <>
+        <span className="flex w-full flex-wrap items-center gap-2">
+          {kindLabel ? (
+            <span className="text-xs font-semibold text-[var(--muted)]">{kindLabel}</span>
+          ) : null}
+          {status ? (
+            <StatusPill tone={PORTFOLIO_STATUS_TONES[item.status.trim().toUpperCase()]}>
+              {status}
+            </StatusPill>
+          ) : null}
+          {openable ? (
+            <ArrowRight
+              aria-hidden
+              className="ml-auto h-4 w-4 shrink-0 text-[var(--muted)] transition-transform group-hover:translate-x-0.5"
+            />
+          ) : null}
+        </span>
+        <span className="block w-full min-w-0">
+          {headline ? (
+            <span
+              title={lamports > 0n ? `${item.lamports} lamports` : item.amount}
+              className={`block break-all font-mono-tabular text-xl font-semibold tracking-tight ${
+                allowReclaim ? "text-[var(--yes-fg)]" : ""
+              }`}
+            >
+              {headline}
+            </span>
+          ) : null}
+          {action ? <span className="mt-1 block text-sm font-medium">{action}</span> : null}
+        </span>
+        <span className="flex w-full flex-wrap gap-x-4 gap-y-1 font-mono-tabular text-xs text-[var(--muted)]">
+          <span title={item.market}>{shortenAddress(item.market)}</span>
+          {item.account && item.account !== item.market ? (
+            <span title={item.account}>{shortenAddress(item.account)}</span>
+          ) : null}
+          {item.program ? (
+            <span title={item.program}>{shortenAddress(item.program)}</span>
+          ) : null}
+        </span>
+      </>
+    );
+    const bodyClass = "flex w-full flex-1 flex-col items-start gap-3 p-4 text-left";
+    return (
+      <li
+        key={`${item.key}:${index}`}
+        className={`group flex min-w-0 flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)] transition ${
+          openable
+            ? "focus-within:border-[var(--border-strong)] hover:border-[var(--border-strong)] hover:shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+            : ""
+        }`}
+      >
+        {openable ? (
+          <button
+            type="button"
+            onClick={() => openMarket(item)}
+            className={`${bodyClass} rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]`}
+          >
+            {content}
+          </button>
+        ) : (
+          <div className={bodyClass}>{content}</div>
+        )}
+        {canReclaim ? (
+          <div className="border-t border-[var(--border)] p-3">
+            <button
+              type="button"
+              onClick={() => void handleReclaimRent(item)}
+              disabled={reclaimingKey !== null}
+              className={`${SECONDARY_BUTTON_CLASS} w-full`}
+            >
+              {reclaimingKey === item.key ? <Spinner /> : null}
+              {dict.rentReclaim.action}
+            </button>
+          </div>
+        ) : null}
+      </li>
+    );
+  };
+
   const renderSection = (
     title: string,
     items: readonly SolanaPortfolioItem[],
-    options: { allowReclaim?: boolean } = {},
+    allowReclaim = false,
   ) => (
-    <Card title={title}>
+    <Card title={title} badge={<StatusPill>{items.length.toString()}</StatusPill>}>
       {items.length === 0 ? (
-        <p className="text-sm text-[var(--muted)]">{dict.portfolio.emptySection}</p>
+        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted)]">
+          {dict.portfolio.emptySection}
+        </p>
       ) : (
-        <div className="space-y-2">
-          {items.map((item, index) => {
-            const status = statusLabel(item);
-            const action = actionLabel(item);
-            const kindLabel =
-              item.kind === "core"
-                ? dict.solana.program.kindCore
-                : item.kind === "pool"
-                  ? dict.solana.program.kindPool
-                  : item.kind === "order"
-                    ? dict.nav.orderDesk
-                    : "";
-            const openable = canOpenMarket(item);
-            const canReclaim =
-              options.allowReclaim === true &&
-              item.executable === true &&
-              item.accountType !== "" &&
-              walletPublicKey !== null &&
-              item.program !== null;
-            const content = (
-              <>
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono-tabular text-sm font-semibold">
-                      {kindLabel
-                        ? `${kindLabel} · ${shortenAddress(item.market)}`
-                        : shortenAddress(item.market)}
-                    </span>
-                    {status ? <StatusPill>{status}</StatusPill> : null}
-                    {action ? <span className="text-xs">{action}</span> : null}
-                  </div>
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
-                    {item.program ? (
-                      <span className="font-mono-tabular">{shortenAddress(item.program)}</span>
-                    ) : null}
-                    {item.account ? (
-                      <span className="font-mono-tabular">{shortenAddress(item.account)}</span>
-                    ) : null}
-                    {item.amount ? (
-                      <span className="font-mono-tabular">
-                        {`${dict.common.amount}: ${item.amount}`}
-                      </span>
-                    ) : null}
-                    {item.lamports ? (
-                      <span className="font-mono-tabular">{`lamports: ${item.lamports}`}</span>
-                    ) : null}
-                  </div>
-                </div>
-                {openable && !canReclaim ? (
-                  <ArrowRight aria-hidden className="h-4 w-4 shrink-0 text-[var(--muted)]" />
-                ) : null}
-              </>
-            );
-            return (
-              <div
-                key={`${item.key}:${index}`}
-                className="flex w-full flex-wrap items-center justify-between gap-2 border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-left"
-              >
-                {openable ? (
-                  <button
-                    type="button"
-                    onClick={() => openMarket(item)}
-                    className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left transition-colors hover:border-[var(--border-strong)]"
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <div className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left">
-                    {content}
-                  </div>
-                )}
-                {canReclaim ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleReclaimRent(item)}
-                    disabled={reclaimingKey !== null}
-                    className={SMALL_BUTTON_CLASS}
-                  >
-                    {reclaimingKey === item.key ? <Spinner /> : null}
-                    {dict.rentReclaim.action}
-                  </button>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
+        <ul className="grid gap-3 sm:grid-cols-2">
+          {items.map((item, index) => renderItem(item, index, allowReclaim))}
+        </ul>
       )}
     </Card>
   );
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">{dict.portfolio.title}</h1>
-          <p className="mt-1 text-sm text-[var(--muted)]">{dict.portfolio.subtitle}</p>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="max-w-2xl">
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.portfolio.title}</h1>
+          <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">
+            {dict.portfolio.subtitle}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>
+          <StatusPill tone={source === "indexer" ? "yes" : "neutral"}>
             {source === "indexer"
               ? dict.portfolio.sourceIndexer
               : dict.portfolio.sourceDirectRpc}
@@ -2051,37 +2240,63 @@ export function SolanaPortfolioDashboard() {
             onClick={() => setRefreshKey((value) => value + 1)}
             className={SMALL_BUTTON_CLASS}
           >
-            <RefreshCw aria-hidden className="h-3.5 w-3.5" />
+            <RefreshCw
+              aria-hidden
+              className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
+            />
             {dict.portfolio.refreshAction}
           </button>
         </div>
       </div>
 
+      {!walletPublicKey ? (
+        <InlineAlert tone="plain">{dict.solana.wallet.connect}</InlineAlert>
+      ) : null}
+      {loadError ? <InlineAlert tone="strong">{dict.common.rpcError}</InlineAlert> : null}
+      {reclaimError ? <InlineAlert tone="strong">{reclaimError}</InlineAlert> : null}
+      {reclaimNotice ? <InlineAlert tone="success">{reclaimNotice}</InlineAlert> : null}
+
+      <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <PortfolioKpiCard
+          label={dict.uiV2.kpiActiveCount}
+          value={snapshot.activePositions.length.toString()}
+          details={describeTotals(snapshot.activePositions)}
+          tone="neutral"
+        />
+        <PortfolioKpiCard
+          label={dict.uiV2.kpiPendingCount}
+          value={snapshot.pendingActions.length.toString()}
+          tone={snapshot.pendingActions.length > 0 ? "warn" : "neutral"}
+        />
+        <PortfolioKpiCard
+          label={dict.uiV2.kpiClaimableCount}
+          value={snapshot.claimablePayouts.length.toString()}
+          details={describeTotals(snapshot.claimablePayouts)}
+          tone={snapshot.claimablePayouts.length > 0 ? "yes" : "neutral"}
+        />
+        <PortfolioKpiCard
+          label={dict.uiV2.kpiRentReclaimable}
+          value={formatLamports(totalReclaimable)}
+          tone={totalReclaimable > 0n ? "yes" : "neutral"}
+        />
+      </dl>
+
       {isLoading ? (
-        <div className="flex items-center gap-2 text-sm text-[var(--muted)]">
+        <div
+          role="status"
+          className="flex items-center gap-2 text-sm text-[var(--muted)]"
+        >
           <Spinner />
           {dict.common.loading}
         </div>
       ) : null}
 
-      {loadError ? <InlineAlert tone="strong">{dict.common.rpcError}</InlineAlert> : null}
-      {reclaimError ? <InlineAlert tone="strong">{reclaimError}</InlineAlert> : null}
-      {reclaimNotice ? (
-        <InlineAlert tone="plain">{reclaimNotice}</InlineAlert>
-      ) : null}
-
-      {!walletPublicKey ? (
-        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-          {dict.solana.wallet.connect}
-        </p>
-      ) : null}
-
-      {renderSection(dict.portfolio.activePositions, snapshot.activePositions)}
-      {renderSection(dict.portfolio.pendingActions, snapshot.pendingActions)}
-      {renderSection(dict.portfolio.claimablePayouts, snapshot.claimablePayouts)}
-      {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent, {
-        allowReclaim: true,
-      })}
+      <div className="grid items-start gap-6 lg:grid-cols-2">
+        {renderSection(dict.portfolio.activePositions, snapshot.activePositions)}
+        {renderSection(dict.portfolio.pendingActions, snapshot.pendingActions)}
+        {renderSection(dict.portfolio.claimablePayouts, snapshot.claimablePayouts)}
+        {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent, true)}
+      </div>
     </div>
   );
 }

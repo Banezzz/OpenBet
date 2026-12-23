@@ -1,7 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
-import { AlertTriangle } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useState,
+  type ReactNode,
+} from "react";
+import { AlertTriangle, ArrowRight, Check } from "lucide-react";
 
 import {
   classifyPythFeed,
@@ -10,7 +17,9 @@ import {
   verifySolanaProgram,
   type SolanaCluster,
 } from "../../config/solana";
+import { getSupportedSolanaMints } from "../../config/tokens";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
+import type { CompanionSseStatus } from "../../lib/companion-sse";
 import {
   solanaMarketStorageKey,
   verifyTermsPayload,
@@ -28,6 +37,8 @@ import {
   publishTicketToRelay,
 } from "../../lib/ticket-relay";
 import {
+  BET_ACCOUNT_LEN,
+  CLOSED_MARKET_TOMBSTONE_LEN,
   MUTUAL_OUTCOME_NONE,
   SYS_PROGRAM_ID,
   WSOL_DECIMALS,
@@ -59,18 +70,33 @@ import {
   SolanaRpcClient,
   type BetAccountData,
   type OptimisticStateAccountData,
+  type ResolverSpec,
   type SolanaInstruction,
   type SolanaMarketTombstone,
   type SolanaMutualSignatureTicket,
 } from "../../solana/index";
 import {
+  formatBpsDecimal,
+  formatBpsPercent,
   formatUtcTimestamp,
   parseDateTimeLocalToTimestamp,
+  shortenAddress,
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "../guards";
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
+import {
+  ChallengeCountdownBanner,
+  LiveSyncBadge,
+  OddsSplitBar,
+  ShareLinkCard,
+  StickyBetSlipLayout,
+  TermsVerificationCard,
+  computeBinaryOdds,
+  formatCompactDuration,
+  type OddsSplitBarProps,
+} from "../shared";
 import {
   Card,
   CopyButton,
@@ -84,6 +110,8 @@ import {
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
+  useNavigateQuery,
+  type StatusPillTone,
 } from "../ui";
 import * as SolanaProviderModule from "./SolanaProvider";
 import { programImmutabilityKey, useSolana } from "./SolanaProvider";
@@ -91,6 +119,7 @@ import { SolanaOptimisticStudio } from "./SolanaOptimisticStudio";
 import { SolanaPythStudio } from "./SolanaPythStudio";
 import {
   buildMainMarketCloseInstructions,
+  buildSolanaDeepLinkQuery,
   buildSolanaOutcomeLabels,
   buildSolanaSocialShareUrlForMarket,
   canWriteAgainstSolanaMarket,
@@ -98,8 +127,6 @@ import {
   computePythTouchChallengeCountdown,
   computeSolanaMarketWriteAllowed,
   createSolanaRecipientAtaState,
-  formatCountdownRemaining,
-  formatSolanaLiveSyncLabel,
   isBetCloseSettled,
   isLegacyMarketProgram,
   readWsolFundingContext,
@@ -107,8 +134,13 @@ import {
   selectSplFundingTokenAccount,
   useSolanaLiveSync,
   useSplMintState,
+  type SolanaLiveSyncStatus,
 } from "./solana-view-helpers";
-import { SolanaWitnessStudio } from "./SolanaWitnessStudio";
+import {
+  SOLANA_PANEL_CLASS,
+  SolanaToggleRow,
+  SolanaWitnessStudio,
+} from "./SolanaWitnessStudio";
 
 interface LoadedBetState {
   status: "loading" | "ready" | "error" | "tombstone";
@@ -282,6 +314,839 @@ function useRecipientAtaState(connectedWallet: string | null, mint: string | nul
     setRecipientTokenAccount,
     resetRecipientToDerived,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Detail chrome shared with the Pool and Order details                       */
+/*                                                                            */
+/* Everything in this block must stay free of `useState`: SSR tests feed the  */
+/* state of the detail views through a positional queue.                      */
+/* -------------------------------------------------------------------------- */
+
+export const SOLANA_STATUS_TONES: Readonly<Record<string, StatusPillTone>> = {
+  Open: "yes",
+  Locked: "warn",
+  Resolved: "neutral",
+  Cancelled: "no",
+};
+
+/** In-page target of the challenge banners. */
+export const SOLANA_RESOLUTION_ANCHOR = "solana-resolution";
+
+const LIVE_SYNC_BADGE_STATUS: Readonly<Record<SolanaLiveSyncStatus, CompanionSseStatus>> = {
+  live: "connected",
+  reconnecting: "reconnecting",
+  polling: "polling-fallback",
+};
+
+/** Symbol and decimals of allowlisted collateral; `null` for any other mint. */
+export function resolveSolanaCollateral(
+  mint: string | null | undefined,
+  cluster: SolanaCluster,
+): { symbol: string; decimals: number } | null {
+  if (!mint) return null;
+  // Devnet programs accept both the devnet and the mainnet stablecoin mints.
+  for (const set of [getSupportedSolanaMints(cluster), getSupportedSolanaMints("mainnet-beta")]) {
+    if (mint === set.sol) return { symbol: "SOL", decimals: WSOL_DECIMALS };
+    if (mint === set.usdc) return { symbol: "USDC", decimals: 6 };
+    if (mint === set.usdt) return { symbol: "USDT", decimals: 6 };
+  }
+  return null;
+}
+
+const RENT_LAMPORTS_PER_BYTE = 6_960n;
+const ACCOUNT_STORAGE_OVERHEAD = 128;
+const SPL_TOKEN_ACCOUNT_LEN = 165;
+
+/** Rent-exempt minimum for `dataLength` bytes at the default cluster rate. */
+export function rentExemptLamports(dataLength: number): bigint {
+  return BigInt(ACCOUNT_STORAGE_OVERHEAD + dataLength) * RENT_LAMPORTS_PER_BYTE;
+}
+
+/** Vault rent plus the market rent above what the 9-byte tombstone retains. */
+export function estimateMarketCloseLamports(marketAccountLength: number): bigint {
+  return (
+    rentExemptLamports(SPL_TOKEN_ACCOUNT_LEN) +
+    rentExemptLamports(marketAccountLength) -
+    rentExemptLamports(CLOSED_MARKET_TOMBSTONE_LEN)
+  );
+}
+
+/** Localized countdown to `deadline`, or `null` once it has passed. */
+export function describeSolanaCountdown(
+  template: string,
+  deadline: bigint,
+  clockNow: bigint | null,
+): string | null {
+  if (clockNow === null || deadline <= clockNow) return null;
+  return formatTemplate(template, {
+    remaining: formatCompactDuration(Number(deadline - clockNow)),
+  });
+}
+
+export function SolanaDetailHero({
+  title,
+  market,
+  liveStatus,
+  pills,
+  children,
+}: {
+  title: string;
+  market: ParsedSolanaMarketQuery;
+  liveStatus: SolanaLiveSyncStatus;
+  pills: ReactNode;
+  children?: ReactNode;
+}) {
+  const { dict } = useI18n();
+  const navigateQuery = useNavigateQuery();
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => navigateQuery("family=solana")}
+            className={SMALL_BUTTON_CLASS}
+          >
+            <ArrowRight aria-hidden className="h-3.5 w-3.5 rotate-180" />
+            {dict.common.back}
+          </button>
+          <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
+          <span
+            title={market.market}
+            className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 font-mono-tabular text-xs text-[var(--muted)]"
+          >
+            {shortenAddress(market.market)}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {pills}
+          <LiveSyncBadge status={LIVE_SYNC_BADGE_STATUS[liveStatus]} />
+        </div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+export function SolanaChallengeBanners({
+  clockNow,
+  optimisticState,
+  resolver,
+  expiry,
+  outcomeLabels,
+}: {
+  clockNow: bigint | null;
+  optimisticState: OptimisticStateAccountData | null;
+  resolver: ResolverSpec;
+  expiry: bigint;
+  outcomeLabels: readonly string[];
+}) {
+  const { dict } = useI18n();
+  const actionHref = `#${SOLANA_RESOLUTION_ANCHOR}`;
+  const touchActive = computePythTouchChallengeCountdown(resolver, expiry, clockNow) !== null;
+  const optimisticActive =
+    computeOptimisticChallengeCountdown(optimisticState, clockNow) !== null;
+  return (
+    <>
+      {optimisticActive && optimisticState !== null ? (
+        <ChallengeCountdownBanner
+          variant="optimistic"
+          now={clockNow}
+          proposedOutcome={optimisticState.proposedOutcome}
+          proposedOutcomeLabel={
+            optimisticState.proposedOutcome === 0
+              ? dict.solana.coreDetail.outcomes.Void
+              : outcomeLabels[optimisticState.proposedOutcome - 1]
+          }
+          proposer={optimisticState.proposer}
+          challengeDeadline={optimisticState.challengeDeadline}
+          actionHref={actionHref}
+        />
+      ) : null}
+      {touchActive && resolver.kind === "PythPrice" ? (
+        <ChallengeCountdownBanner
+          variant="touch"
+          now={clockNow}
+          expiry={expiry}
+          touchChallengeWindow={resolver.config.touchChallengeWindow}
+          actionHref={actionHref}
+        />
+      ) : null}
+    </>
+  );
+}
+
+export function SolanaClusterMismatchAlert({
+  marketCluster,
+  activeCluster,
+  onSwitch,
+}: {
+  marketCluster: SolanaCluster;
+  activeCluster: SolanaCluster;
+  onSwitch: (cluster: SolanaCluster) => void;
+}) {
+  const { dict } = useI18n();
+  if (activeCluster === marketCluster) return null;
+  return (
+    <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
+      <div className="space-y-2">
+        <p>
+          {formatTemplate(dict.wallet.networkMismatchDescription, {
+            chain: dict.solana.clusters[marketCluster],
+          })}
+        </p>
+        <p className="font-mono-tabular text-xs">
+          {`${dict.wallet.networkMismatchExpected}: ${dict.solana.clusters[marketCluster]}`}
+        </p>
+        <p className="font-mono-tabular text-xs">
+          {`${dict.wallet.networkMismatchConnected}: ${dict.solana.clusters[activeCluster]}`}
+        </p>
+        <button
+          type="button"
+          onClick={() => onSwitch(marketCluster)}
+          className={SMALL_BUTTON_CLASS}
+        >
+          {dict.wallet.switchNetwork}
+        </button>
+      </div>
+    </InlineAlert>
+  );
+}
+
+/** Fail-closed risk warning; `acknowledgement` adds the opt-in checkbox. */
+export function SolanaRiskGateCard({
+  title,
+  description,
+  rows = [],
+  acknowledgement,
+}: {
+  title: string;
+  description: string;
+  rows?: ReadonlyArray<{ label: string; value: ReactNode }>;
+  acknowledgement?: {
+    label: string;
+    checked: boolean;
+    onChange: (checked: boolean) => void;
+  };
+}) {
+  return (
+    <section className="space-y-3 rounded-2xl border border-[var(--no-border)] bg-[var(--no-soft)] p-5 text-sm">
+      <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+        <AlertTriangle aria-hidden className="h-4 w-4 shrink-0 text-[var(--no-fg)]" />
+        {title}
+      </h2>
+      <p className="leading-relaxed">{description}</p>
+      {rows.length > 0 ? (
+        <dl>
+          {rows.map((row) => (
+            <DataRow key={row.label} label={row.label}>
+              {row.value}
+            </DataRow>
+          ))}
+        </dl>
+      ) : null}
+      {acknowledgement ? (
+        <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--no-border)] bg-[var(--surface-elevated)] px-3.5 py-3 font-medium">
+          <input
+            type="checkbox"
+            checked={acknowledgement.checked}
+            onChange={(event) => acknowledgement.onChange(event.target.checked)}
+            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--no)]"
+          />
+          <span>{acknowledgement.label}</span>
+        </label>
+      ) : null}
+    </section>
+  );
+}
+
+export function SolanaActionFeedback({
+  error,
+  success,
+}: {
+  error: string | null;
+  success: string | null;
+}) {
+  return (
+    <>
+      {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
+      {success ? <InlineAlert tone="success">{success}</InlineAlert> : null}
+    </>
+  );
+}
+
+/** Current lifecycle node: 1 open for entry, 2 stakes locked, 3 settled. */
+export type SolanaLifecycleStage = 1 | 2 | 3;
+
+export interface SolanaLifecycleRailProps {
+  stage: SolanaLifecycleStage;
+  /** Cancelled markets settle without ever reaching the locked node. */
+  cancelledLabel?: string | null;
+  createdDetail?: string | null;
+  openDetail?: string | null;
+  lockedDetail?: string | null;
+  settledDetail?: string | null;
+}
+
+export function SolanaLifecycleRail({
+  stage,
+  cancelledLabel = null,
+  createdDetail,
+  openDetail,
+  lockedDetail,
+  settledDetail,
+}: SolanaLifecycleRailProps) {
+  const { dict } = useI18n();
+  const cancelled = cancelledLabel !== null;
+  const nodes = [
+    { label: dict.uiV2.lifecycleCreated, detail: createdDetail },
+    { label: dict.uiV2.lifecycleOpen, detail: openDetail },
+    { label: dict.uiV2.lifecycleLocked, detail: lockedDetail },
+    { label: cancelledLabel ?? dict.uiV2.lifecycleResolved, detail: settledDetail },
+  ];
+  return (
+    <ol className="isolate grid grid-cols-4">
+      {nodes.map((node, index) => {
+        const skipped = cancelled && index === 2;
+        const current = index === stage;
+        const done = !skipped && (index < stage || (current && index === 3 && !cancelled));
+        const reached = !skipped && index <= stage;
+        return (
+          <li
+            key={index}
+            aria-current={current ? "step" : undefined}
+            className="relative min-w-0 px-1 text-center"
+          >
+            {index > 0 ? (
+              <span
+                aria-hidden
+                className={`absolute right-1/2 top-[11px] h-0.5 w-full ${
+                  reached && !(cancelled && index === 3)
+                    ? "bg-[var(--yes)]"
+                    : "bg-[var(--border)]"
+                }`}
+              />
+            ) : null}
+            <span
+              aria-hidden
+              className={`relative z-10 mx-auto flex h-6 w-6 items-center justify-center rounded-full border-2 ${
+                done
+                  ? "border-[var(--yes)] bg-[var(--yes)] text-white"
+                  : current
+                    ? "border-[var(--border-strong)] bg-[var(--surface-elevated)]"
+                    : "border-[var(--border)] bg-[var(--surface-elevated)]"
+              }`}
+            >
+              {done ? (
+                <Check aria-hidden className="h-3 w-3" />
+              ) : current ? (
+                <span className="h-2 w-2 rounded-full bg-[var(--border-strong)]" />
+              ) : null}
+            </span>
+            <p
+              className={`mt-2 break-words text-xs font-medium leading-tight ${
+                reached ? "text-[var(--fg)]" : "text-[var(--muted)]"
+              }`}
+            >
+              {node.label}
+            </p>
+            {node.detail ? (
+              <p className="mt-1 break-words text-[11px] leading-snug text-[var(--muted)]">
+                {node.detail}
+              </p>
+            ) : null}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+export interface SolanaStat {
+  label: string;
+  value: ReactNode;
+  detail?: ReactNode;
+  /** Raw base units for hover inspection. */
+  title?: string;
+}
+
+export function SolanaStatGrid({ stats }: { stats: ReadonlyArray<SolanaStat> }) {
+  return (
+    <dl className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+      {stats.map((stat) => (
+        <div
+          key={stat.label}
+          className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3.5 py-3"
+        >
+          <dt className="text-xs font-medium text-[var(--muted)]">{stat.label}</dt>
+          <dd
+            title={stat.title}
+            className="mt-1 break-words font-mono-tabular text-sm font-semibold"
+          >
+            {stat.value}
+            {stat.detail ? (
+              <span className="mt-0.5 block text-xs font-normal text-[var(--muted)]">
+                {stat.detail}
+              </span>
+            ) : null}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function SolanaMarketHeroCard({
+  kindLabel,
+  resolverLabel,
+  potLabel,
+  potValue,
+  potTitle,
+  odds,
+  lifecycle,
+  stats,
+}: {
+  kindLabel: string;
+  resolverLabel: string;
+  potLabel: string;
+  potValue: string;
+  potTitle?: string;
+  odds: OddsSplitBarProps;
+  lifecycle: SolanaLifecycleRailProps;
+  stats: ReadonlyArray<SolanaStat>;
+}) {
+  return (
+    <section className="space-y-6 rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-xs font-medium text-[var(--muted)]">{potLabel}</p>
+          <p
+            title={potTitle}
+            className="mt-1 break-all font-mono-tabular text-3xl font-semibold tracking-tight"
+          >
+            {potValue}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <StatusPill>{kindLabel}</StatusPill>
+          <StatusPill>{resolverLabel}</StatusPill>
+        </div>
+      </div>
+      <OddsSplitBar {...odds} />
+      <div className="border-t border-[var(--border-subtle)] pt-5">
+        <SolanaLifecycleRail {...lifecycle} />
+      </div>
+      <SolanaStatGrid stats={stats} />
+    </section>
+  );
+}
+
+/** Elevated right-column card behind both the bet slip and the settlement slip. */
+export function SolanaSlipCard({
+  title,
+  badge,
+  children,
+}: {
+  title: string;
+  badge?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] shadow-[0_12px_32px_rgba(0,0,0,0.08)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-4">
+        <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
+        {badge}
+      </div>
+      <div className="space-y-6 p-5">{children}</div>
+    </section>
+  );
+}
+
+export function SolanaSlipSection({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="space-y-4 border-t border-[var(--border-subtle)] pt-6 first:border-t-0 first:pt-0">
+      <div>
+        <h3 className="text-sm font-semibold tracking-tight">{title}</h3>
+        {description ? (
+          <p className="mt-1 text-xs leading-relaxed text-[var(--muted)]">{description}</p>
+        ) : null}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** Outcome 1 is emerald, outcome 2 crimson, every further outcome neutral. */
+export function SolanaOutcomeTile({
+  outcome,
+  label,
+  probability,
+  multiplier,
+  caption,
+  selected = false,
+  onSelect,
+}: {
+  outcome: number;
+  label: string;
+  probability: string;
+  multiplier: string;
+  caption?: ReactNode;
+  selected?: boolean;
+  onSelect?: () => void;
+}) {
+  const { dict } = useI18n();
+  const tone =
+    outcome === 1
+      ? { active: "border-[var(--yes)] bg-[var(--yes-soft)]", text: "text-[var(--yes-fg)]" }
+      : outcome === 2
+        ? { active: "border-[var(--no)] bg-[var(--no-soft)]", text: "text-[var(--no-fg)]" }
+        : { active: "border-[var(--border-strong)] bg-[var(--surface)]", text: "text-[var(--fg)]" };
+  const className = `block w-full min-w-0 rounded-xl border-2 p-3.5 text-left outline-none transition focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] ${
+    selected
+      ? tone.active
+      : `border-[var(--border)] bg-[var(--surface-elevated)] ${
+          onSelect ? "hover:border-[var(--muted)] active:scale-[0.99]" : "opacity-75"
+        }`
+  }`;
+  const content = (
+    <>
+      <span className={`flex items-start justify-between gap-2 text-sm font-semibold ${tone.text}`}>
+        <span className="line-clamp-2 min-w-0 break-words">{label}</span>
+        {selected ? <Check aria-hidden className="mt-0.5 h-4 w-4 shrink-0" /> : null}
+      </span>
+      <span className="mt-2 flex items-baseline justify-between gap-2 font-mono-tabular">
+        <span title={dict.uiV2.impliedProbability} className="text-lg font-semibold">
+          {probability}
+        </span>
+        <span title={dict.uiV2.payoutMultiplier} className="text-xs text-[var(--muted)]">
+          {multiplier}
+        </span>
+      </span>
+      {caption ? (
+        <span className="mt-1 block break-words text-xs text-[var(--muted)]">{caption}</span>
+      ) : null}
+    </>
+  );
+  return onSelect ? (
+    <button type="button" aria-pressed={selected} onClick={onSelect} className={className}>
+      {content}
+    </button>
+  ) : (
+    <div className={className}>{content}</div>
+  );
+}
+
+/** The two fixed-odds sides of a Core bet or an Order. */
+export function SolanaDuelTiles({
+  makerStake,
+  takerStake,
+  outcomeLabels,
+  selected,
+  formatStake,
+}: {
+  makerStake: bigint;
+  takerStake: bigint;
+  outcomeLabels: readonly string[];
+  selected: 1 | 2 | null;
+  formatStake: (amount: bigint) => string;
+}) {
+  const { dict } = useI18n();
+  const odds = computeBinaryOdds(makerStake, takerStake);
+  const multiplier = (bps: bigint | null | undefined): string =>
+    bps === null || bps === undefined ? "—" : formatBpsDecimal(bps, "×");
+  return (
+    <div className="grid grid-cols-2 gap-2.5">
+      <SolanaOutcomeTile
+        outcome={1}
+        label={outcomeLabels[0] ?? dict.solana.coreDetail.outcome1Label}
+        probability={odds ? formatBpsPercent(BigInt(odds.sideABps)) : "—"}
+        multiplier={multiplier(odds?.sideAMultiplierBps)}
+        caption={`${dict.solana.coreDetail.makerLabel} · ${formatStake(makerStake)}`}
+        selected={selected === 1}
+      />
+      <SolanaOutcomeTile
+        outcome={2}
+        label={outcomeLabels[1] ?? dict.solana.coreDetail.outcome2Label}
+        probability={odds ? formatBpsPercent(BigInt(odds.sideBBps)) : "—"}
+        multiplier={multiplier(odds?.sideBMultiplierBps)}
+        caption={`${dict.solana.coreDetail.takerLabel} · ${formatStake(takerStake)}`}
+        selected={selected === 2}
+      />
+    </div>
+  );
+}
+
+export function SolanaPayoutHighlight({
+  label,
+  value,
+  title,
+  positive,
+}: {
+  label: string;
+  value: string;
+  title?: string;
+  positive: boolean;
+}) {
+  return (
+    <div
+      className={`flex flex-wrap items-baseline justify-between gap-2 rounded-xl border px-4 py-3.5 ${
+        positive
+          ? "border-[var(--yes-border)] bg-[var(--yes-soft)]"
+          : "border-[var(--border)] bg-[var(--surface)]"
+      }`}
+    >
+      <span className="text-xs font-medium text-[var(--muted)]">{label}</span>
+      <span
+        title={title}
+        className={`min-w-0 break-all font-mono-tabular text-xl font-semibold tracking-tight ${
+          positive ? "text-[var(--yes-fg)]" : ""
+        }`}
+      >
+        {value}
+      </span>
+    </div>
+  );
+}
+
+export function SolanaRentCallout({ lamports }: { lamports: bigint }) {
+  const { dict } = useI18n();
+  return (
+    <SolanaPayoutHighlight
+      label={dict.rentReclaim.estimatedSolRecoverable}
+      value={`≈ ${formatTokenAmount(lamports, WSOL_DECIMALS, 6)} SOL`}
+      title={`${lamports.toString()} lamports`}
+      positive
+    />
+  );
+}
+
+export function SolanaRecipientField({
+  label,
+  hint,
+  value,
+  derivedAta,
+  error,
+  onChange,
+  onReset,
+}: {
+  label: string;
+  hint?: string;
+  value: string;
+  derivedAta: string | null;
+  error: string | null;
+  onChange: (value: string) => void;
+  onReset: () => void;
+}) {
+  const { dict } = useI18n();
+  return (
+    <div className="space-y-2">
+      <Field label={label} hint={hint} error={error ?? undefined}>
+        <input
+          type="text"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          spellCheck={false}
+          autoComplete="off"
+          className={`${INPUT_CLASS} font-mono-tabular`}
+        />
+      </Field>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 flex-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
+          {`${dict.solana.wallet.derivedAta}: ${derivedAta ?? dict.common.none}`}
+        </p>
+        <button type="button" onClick={onReset} className={`${SMALL_BUTTON_CLASS} shrink-0`}>
+          {dict.solana.coreDetail.resetDerivedAta}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function SolanaLamportDestinationField({
+  value,
+  error,
+  onChange,
+}: {
+  value: string;
+  error: string | null;
+  onChange: (value: string) => void;
+}) {
+  const { dict } = useI18n();
+  return (
+    <Field
+      label={dict.solana.rent.destinationLabel}
+      hint={dict.solana.rent.destinationHint}
+      error={error ?? undefined}
+    >
+      <input
+        type="text"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        spellCheck={false}
+        autoComplete="off"
+        className={`${INPUT_CLASS} font-mono-tabular`}
+      />
+    </Field>
+  );
+}
+
+/** Canonical deep link plus the Companion preview; never carries invite fields. */
+export function SolanaShareCard({
+  market,
+  payload,
+  companionUrl,
+  liveStatus,
+}: {
+  market: ParsedSolanaMarketQuery;
+  payload: string | null;
+  companionUrl: string | null;
+  liveStatus: SolanaLiveSyncStatus;
+}) {
+  const query = buildSolanaDeepLinkQuery(market, { payload, cid: market.cid ?? null });
+  if (query === null) return null;
+  return (
+    <ShareLinkCard
+      query={query}
+      companionUrl={companionUrl}
+      syncStatus={LIVE_SYNC_BADGE_STATUS[liveStatus]}
+    />
+  );
+}
+
+export function SolanaProvenanceCard({
+  market,
+  vault,
+  mint,
+  createdSlot,
+  seed,
+  children,
+}: {
+  market: ParsedSolanaMarketQuery;
+  vault: string;
+  mint: string;
+  createdSlot: bigint;
+  seed: bigint;
+  children?: ReactNode;
+}) {
+  const { dict } = useI18n();
+  return (
+    <Card title={dict.uiV2.technicalProvenanceTitle}>
+      <dl>
+        <DataRow label={dict.solana.program.clusterLabel}>{market.cluster}</DataRow>
+        <DataRow label={dict.solana.program.programIdLabel}>{market.program}</DataRow>
+        <DataRow label={dict.solana.program.marketPdaLabel}>{market.market}</DataRow>
+        <DataRow label={dict.solana.program.vaultPdaLabel}>{vault}</DataRow>
+        <DataRow label={dict.solana.program.splMintLabel}>{mint}</DataRow>
+        <DataRow label={dict.solana.program.createdSlotLabel}>{createdSlot.toString()}</DataRow>
+        <DataRow label={dict.solana.program.marketSeedLabel}>{seed.toString()}</DataRow>
+        {children}
+      </dl>
+    </Card>
+  );
+}
+
+export function SolanaTallyCloseRow({
+  label,
+  actionLabel,
+  pending,
+  disabled,
+  onClose,
+}: {
+  label: string;
+  actionLabel: string;
+  pending: boolean;
+  disabled: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3">
+      <span className="min-w-0 flex-1 break-all font-mono-tabular text-xs">{label}</span>
+      <button type="button" onClick={onClose} disabled={disabled} className={SMALL_BUTTON_CLASS}>
+        {pending ? <Spinner /> : null}
+        {actionLabel}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * Page frame for a market whose PDA is only the 9-byte `OBCLOSED` tombstone.
+ * `children` hold the rent actions for child accounts that are still open. The
+ * single `CopyButton` stays last so no hook moves ahead of the view's own.
+ */
+export function SolanaTombstoneShell({
+  title,
+  market,
+  kindLabel,
+  liveStatus,
+  companionUrl,
+  connected,
+  actionError,
+  actionSuccess,
+  children,
+}: {
+  title: string;
+  market: ParsedSolanaMarketQuery;
+  kindLabel: string;
+  liveStatus: SolanaLiveSyncStatus;
+  companionUrl: string | null;
+  connected: boolean;
+  actionError: string | null;
+  actionSuccess: string | null;
+  children: ReactNode;
+}) {
+  const { dict } = useI18n();
+  const shareUrl = buildSolanaSocialShareUrlForMarket(companionUrl, market);
+  return (
+    <div className="space-y-6">
+      <SolanaDetailHero
+        title={title}
+        market={market}
+        liveStatus={liveStatus}
+        pills={<StatusPill>{dict.rentReclaim.tombstonedBadge}</StatusPill>}
+      />
+      <SolanaActionFeedback error={actionError} success={actionSuccess} />
+      <div className="mx-auto max-w-3xl space-y-6">
+        <Card
+          title={dict.rentReclaim.tombstonedBadge}
+          description={dict.rentReclaim.description}
+        >
+          <dl>
+            <DataRow label={dict.solana.program.programIdLabel}>{market.program}</DataRow>
+            <DataRow label={dict.solana.program.marketPdaLabel}>{market.market}</DataRow>
+            <DataRow label={dict.solana.program.marketKindLabel}>{kindLabel}</DataRow>
+          </dl>
+        </Card>
+        {connected ? (
+          children
+        ) : (
+          <InlineAlert tone="plain">{dict.solana.tx.notConnected}</InlineAlert>
+        )}
+        {shareUrl ? (
+          <Card title={dict.socialShare.title}>
+            <div className="space-y-3">
+              <p className="break-all rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 font-mono-tabular text-xs leading-relaxed">
+                {shareUrl}
+              </p>
+              <CopyButton value={shareUrl} label={dict.socialShare.copyPreviewLink} />
+              <p className="text-xs leading-relaxed text-[var(--muted)]">
+                {dict.socialShare.privacyNote}
+              </p>
+            </div>
+          </Card>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 export function SolanaCoreBetDetail({
@@ -628,13 +1493,14 @@ function SolanaCoreBetDetailContent({
     program: market.program,
     market: market.market,
   });
-  const recoveryNotice =
+  const recoverySource =
     recoveredTerms !== null && effectivePayload === recoveredTerms.payload
-      ? recoveredTerms.source === "cache"
-        ? dict.v11.termsRecoveredFromCache
-        : recoveredTerms.source === "companion"
-          ? dict.v11.termsRecoveredFromCompanion
-          : dict.v11.termsRecoveredFromIpfs
+      ? recoveredTerms.source
+      : null;
+  // A payload that fails the on-chain commitment must not travel further.
+  const shareablePayload =
+    termsVerification.status === "verified" || termsVerification.status === "uncommitted"
+      ? effectivePayload
       : null;
 
   useEffect(() => {
@@ -690,23 +1556,6 @@ function SolanaCoreBetDetailContent({
     rawUrlPayload,
   ]);
 
-  const termsStatusLabel =
-    termsVerification.status === "verified"
-      ? dict.terms.verificationStates.verified
-      : termsVerification.status === "mismatch"
-        ? dict.terms.verificationStates.mismatch
-        : termsVerification.status === "uncommitted"
-          ? dict.terms.verificationStates.uncommitted
-          : dict.terms.verificationStates.missingPayload;
-  const termsStatusDescription =
-    termsVerification.status === "verified"
-      ? dict.terms.verificationDescriptions.verified
-      : termsVerification.status === "mismatch"
-        ? dict.terms.verificationDescriptions.mismatch
-        : termsVerification.status === "uncommitted"
-          ? dict.terms.verificationDescriptions.uncommitted
-          : dict.terms.verificationDescriptions.missingPayload;
-
   const verifiedTermsOutcomes =
     termsVerification.envelope &&
     (termsVerification.status === "verified" || termsVerification.status === "uncommitted") &&
@@ -760,6 +1609,12 @@ function SolanaCoreBetDetailContent({
     }
     return amount.toString();
   };
+  const collateralSymbol = resolveSolanaCollateral(bet.mint, market.cluster)?.symbol ?? null;
+  // Raw base units never carry a symbol, so they cannot pass for a token amount.
+  const formatStakeWithSymbol = (amount: bigint): string =>
+    liveDecimals !== null && collateralSymbol !== null
+      ? `${formatStake(amount)} ${collateralSymbol}`
+      : formatStake(amount);
 
   const isMaker = connected !== null && connected === bet.maker;
   const isOpen = bet.status === "Open";
@@ -771,20 +1626,6 @@ function SolanaCoreBetDetailContent({
     (optimisticChecked && optimisticState === null);
   const showCloseBet =
     isMaker && isBetCloseSettled(bet) && optimisticClosed;
-  const optimisticChallenge = computeOptimisticChallengeCountdown(
-    optimisticState,
-    clockNow,
-  );
-  const touchChallenge = computePythTouchChallengeCountdown(
-    bet.resolver,
-    bet.expiry,
-    clockNow,
-  );
-  const socialShareUrl = buildSolanaSocialShareUrlForMarket(
-    companionUrl,
-    market,
-    effectivePayload,
-  );
   const multisigResolver =
     bet.resolver.kind === "SocialMultisigInline" ||
     bet.resolver.kind === "SocialMultisigSet"
@@ -1522,510 +2363,423 @@ function SolanaCoreBetDetailContent({
     }
   };
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {dict.solana.coreDetail.title}
-          </h1>
-          <p className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
-            {market.program}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
-            liveSync.status,
-            dict,
-          )}`}</StatusPill>
+  const winningOutcome = !isResolved
+    ? null
+    : bet.finalOutcome === "MakerWins"
+      ? 1
+      : bet.finalOutcome === "TakerWins"
+        ? 2
+        : 0;
+  const totalPot = bet.makerStake + bet.takerStake;
+  const connectedSide = claimRole === "maker" ? 1 : claimRole === "taker" ? 2 : null;
+
+  const hero = (
+    <SolanaDetailHero
+      title={dict.solana.coreDetail.title}
+      market={market}
+      liveStatus={liveSync.status}
+      pills={
+        <>
+          <StatusPill tone={SOLANA_STATUS_TONES[bet.status]}>{statusLabel}</StatusPill>
           {unverifiedProgram ? (
-            <StatusPill>{dict.solana.warnings.unverifiedProgramBadge}</StatusPill>
+            <StatusPill tone="no">{dict.solana.warnings.unverifiedProgramBadge}</StatusPill>
           ) : null}
           {showUpgradeableProgramGate ? (
-            <StatusPill>{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
+            <StatusPill tone="warn">{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
           ) : null}
           {pythConfig && !pythFeedVerified ? (
-            <StatusPill>{dict.solana.warnings.unverifiedPythBadge}</StatusPill>
+            <StatusPill tone="warn">{dict.solana.warnings.unverifiedPythBadge}</StatusPill>
           ) : null}
           {pythConfig && pythFeedVerified && !unverifiedProgram ? (
-            <StatusPill>{dict.solana.pyth.verifiedFeedBadge}</StatusPill>
+            <StatusPill tone="yes">{dict.solana.pyth.verifiedFeedBadge}</StatusPill>
           ) : null}
-        </div>
-      </div>
-
-      {optimisticChallenge ? (
-        <InlineAlert
-          tone="strong"
-          title={
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
-              {dict.challengeAlert.optimisticTitle}
-            </span>
-          }
-        >
-          {formatTemplate(dict.challengeAlert.optimisticDescription, {
-            remaining: formatCountdownRemaining(optimisticChallenge.remainingSeconds),
-          })}
-        </InlineAlert>
-      ) : null}
-      {touchChallenge ? (
-        <InlineAlert
-          tone="strong"
-          title={
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
-              {dict.challengeAlert.touchTitle}
-            </span>
-          }
-        >
-          {formatTemplate(dict.challengeAlert.touchDescription, {
-            remaining: formatCountdownRemaining(touchChallenge.remainingSeconds),
-          })}
-        </InlineAlert>
-      ) : null}
-
-      {activeCluster !== market.cluster ? (
-        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-          <div className="space-y-2">
-            <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: dict.solana.clusters[market.cluster],
-              })}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${dict.solana.clusters[market.cluster]}`}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${dict.solana.clusters[activeCluster]}`}
-            </p>
-            <button
-              type="button"
-              onClick={() => setActiveCluster(market.cluster)}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-            >
-              {dict.wallet.switchNetwork}
-            </button>
-          </div>
-        </InlineAlert>
-      ) : null}
-
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
-
+        </>
+      }
+    >
+      <SolanaChallengeBanners
+        clockNow={clockNow}
+        optimisticState={optimisticState}
+        resolver={bet.resolver}
+        expiry={bet.expiry}
+        outcomeLabels={outcomeLabels}
+      />
+      <SolanaClusterMismatchAlert
+        marketCluster={market.cluster}
+        activeCluster={activeCluster}
+        onSwitch={setActiveCluster}
+      />
+      <SolanaActionFeedback error={actionError} success={actionSuccess} />
       {unverifiedProgram ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.program.programIdLabel}>
-                <span className="break-all font-mono-tabular">{market.program}</span>
-              </DataRow>
-              <DataRow label={dict.solana.warnings.unverifiedProgramCanonicalLabel}>
-                <span className="break-all font-mono-tabular">
-                  {marketDeployment.programId ??
-                    dict.solana.warnings.unverifiedProgramNoCanonical}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedProgramAck}
-                onChange={(event) => setUnverifiedProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      {showUpgradeableProgramGate && immutability ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.upgradeableProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.upgradeableProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.upgradeableProgramAuthorityLabel}>
-                <span className="break-all font-mono-tabular">
-                  {immutability.upgradeAuthority}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={upgradeableProgramAck}
-                onChange={(event) => setUpgradeableProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.upgradeableProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      {showUnverifiedPythGate && pythConfig ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedPythTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedPythDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.unverifiedPythFeedIdLabel}>
-                <span className="break-all font-mono-tabular">{pythConfig.feedId}</span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedPythAck}
-                onChange={(event) => setUnverifiedPythAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedPythCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      <Card
-        title={dict.solana.coreDetail.termsTitle}
-        description={dict.solana.coreDetail.termsDescription}
-        badge={
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusPill>{termsStatusLabel}</StatusPill>
-            {recoveryNotice ? <StatusPill>{recoveryNotice}</StatusPill> : null}
-          </div>
-        }
-      >
-        <div className="space-y-3">
-          <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
-          {companionUrl &&
-          effectivePayload &&
-          termsVerification.status === "verified" ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handlePublishTerms()}
-                disabled={termsPublishBusy}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {termsPublishBusy ? <Spinner /> : null}
-                {dict.v11.publishTermsAction}
-              </button>
-              {termsPublishNotice ? (
-                <span className="text-xs">{termsPublishNotice}</span>
-              ) : null}
-            </div>
-          ) : null}
-          {showPayloadInput ? (
-            <Field label={dict.solana.coreDetail.manualPayloadLabel}>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={userPayload}
-                  onChange={(event) => setUserPayload(event.target.value)}
-                  placeholder={dict.solana.coreDetail.manualPayloadPlaceholder}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setUserPayload("")}
-                  className={`${SMALL_BUTTON_CLASS} shrink-0`}
-                >
-                  {dict.solana.coreDetail.clearPayload}
-                </button>
-              </div>
-            </Field>
-          ) : null}
-          {termsVerification.envelope &&
-          (termsVerification.status === "verified" ||
-            termsVerification.status === "uncommitted") ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
-              <p className="text-sm font-semibold">{termsVerification.envelope.title}</p>
-              {termsVerification.envelope.description ? (
-                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
-                  {termsVerification.envelope.description}
-                </p>
-              ) : null}
-              {bet.resolver.kind !== "PythPrice" &&
-              termsVerification.envelope.outcomes &&
-              termsVerification.envelope.outcomes.length > 0 ? (
-                <div className="space-y-1">
-                  <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                    {dict.solana.coreDetail.externalOutcomesLabel}
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {termsVerification.envelope.outcomes.map((outcome, index) => (
-                      <span
-                        key={index}
-                        className="border border-[var(--border)] px-2 py-0.5 text-xs"
-                      >
-                        {outcome}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          <dl>
-            <DataRow label={dict.terms.hashLabel}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span>{bet.termsHash}</span>
-                <CopyButton
-                  value={bet.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-            </DataRow>
-          </dl>
-        </div>
-      </Card>
-
-      {socialShareUrl ? (
-        <Card title={dict.socialShare.title}>
-          <div className="space-y-2">
-            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-              {socialShareUrl}
-            </p>
-            <CopyButton
-              value={socialShareUrl}
-              label={dict.socialShare.copyPreviewLink}
-              className={SECONDARY_BUTTON_CLASS}
-            />
-            <p className="text-xs text-[var(--muted)]">
-              {dict.socialShare.privacyNote}
-            </p>
-          </div>
-        </Card>
-      ) : null}
-
-      <Card title={dict.solana.coreDetail.title}>
-        <dl>
-          <DataRow label={dict.solana.program.clusterLabel}>{market.cluster}</DataRow>
-          <DataRow label={dict.solana.program.programIdLabel}>
-            <span className="break-all font-mono-tabular">{market.program}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketPdaLabel}>
-            <span className="break-all font-mono-tabular">{market.market}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.vaultPdaLabel}>
-            <span className="break-all font-mono-tabular">{bet.vault}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.splMintLabel}>
-            <span className="break-all font-mono-tabular">{bet.mint}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.createdSlotLabel}>
-            {bet.createdSlot.toString()}
-          </DataRow>
-          <DataRow label={dict.solana.program.marketSeedLabel}>
-            {bet.betSeed.toString()}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.makerLabel}>
-            <span className="break-all font-mono-tabular">{bet.maker}</span>
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.takerLabel}>
-            <span className="break-all font-mono-tabular">
-              {bet.taker === SYS_PROGRAM_ID ? dict.core.openLinkLabel : bet.taker}
-            </span>
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.makerStakeLabel}>
-            {formatStake(bet.makerStake)}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.takerStakeLabel}>
-            {formatStake(bet.takerStake)}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.statusLabel}>{statusLabel}</DataRow>
-          <DataRow label={dict.solana.coreDetail.acceptDeadlineLabel}>
-            {`${formatUtcTimestamp(bet.acceptDeadline)} · ${bet.acceptDeadline.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.expiryLabel}>
-            {`${formatUtcTimestamp(bet.expiry)} · ${bet.expiry.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.resolveDeadlineLabel}>
-            {`${formatUtcTimestamp(bet.resolveDeadline)} · ${bet.resolveDeadline.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.finalOutcomeLabel}>
-            {finalOutcomeLabel}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.resolverLabel}>
-            {`${resolverDisplayLabel} (${bet.resolver.kind})`}
-          </DataRow>
-        </dl>
-      </Card>
-
-      <Card
-        title={dict.solana.coreDetail.outcomeLabelsLabel}
-        description={dict.solana.coreDetail.derivedOutcomesLabel}
-      >
-        <dl>
-          <DataRow label={dict.solana.coreDetail.outcome1Label}>
-            {outcomeLabels[0]}
-          </DataRow>
-          <DataRow label={dict.solana.coreDetail.outcome2Label}>
-            {outcomeLabels[1]}
-          </DataRow>
-        </dl>
-      </Card>
-
-      {optimisticResolver ? (
-        <SolanaOptimisticStudio
-          cluster={market.cluster}
-          programId={market.program}
-          marketKind="Core"
-          marketPda={market.market}
-          marketVaultPda={bet.vault}
-          maker={bet.maker}
-          taker={bet.taker}
-          createdSlot={bet.createdSlot}
-          marketStatus={bet.status}
-          mint={bet.mint}
-          mintDecimals={liveDecimals}
-          numOutcomes={2}
-          outcomeLabels={outcomeLabels}
-          observationStart={bet.lockedAt}
-          expiry={bet.expiry}
-          resolveDeadline={bet.resolveDeadline}
-          config={optimisticResolver.config}
-          writeAllowed={writeAllowed && !legacyProgram}
-          onUpdated={refreshBet}
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.unverifiedProgramTitle}
+          description={dict.solana.warnings.unverifiedProgramDescription}
+          rows={[
+            { label: dict.solana.program.programIdLabel, value: market.program },
+            {
+              label: dict.solana.warnings.unverifiedProgramCanonicalLabel,
+              value:
+                marketDeployment.programId ??
+                dict.solana.warnings.unverifiedProgramNoCanonical,
+            },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.unverifiedProgramCheckbox,
+            checked: unverifiedProgramAck,
+            onChange: setUnverifiedProgramAck,
+          }}
         />
       ) : null}
-
-      {isOpen && isMaker ? (
-        <Card
-          title={dict.solana.coreDetail.cancelTitle}
-          description={dict.solana.coreDetail.cancelDescription}
-        >
-          <div className="space-y-3">
-            <Field
-              label={dict.solana.coreDetail.recipientLabel}
-              hint={dict.solana.coreDetail.recipientHint}
-              error={cancelRecipientCheck.error ?? undefined}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={cancelRecipient.recipientTokenAccount}
-                  onChange={(event) =>
-                    cancelRecipient.setRecipientTokenAccount(event.target.value)
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button
-                  type="button"
-                  onClick={() => cancelRecipient.resetRecipientToDerived()}
-                  className={SECONDARY_BUTTON_CLASS}
-                >
-                  {dict.solana.coreDetail.resetDerivedAta}
-                </button>
-              </div>
-            </Field>
-            <p className="break-all font-mono-tabular text-xs text-[var(--muted)]">
-              {`${dict.solana.wallet.derivedAta}: ${
-                cancelRecipient.derivedAta ?? dict.common.none
-              }`}
-            </p>
-            {isNativeMint ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={effectiveCancelUnwrap}
-                  disabled={!cancelRecipientIsOwnWsolAta}
-                  onChange={(event) =>
-                    setCancelUnwrapWsol(event.target.checked)
-                  }
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.unwrapWsolLabel}</span>
-              </label>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleCancel()}
-              disabled={cancelDisabled}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "cancel" ? <Spinner /> : null}
-              {dict.solana.coreDetail.cancelAction}
-            </button>
-          </div>
-        </Card>
+      {showUpgradeableProgramGate && immutability ? (
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.upgradeableProgramTitle}
+          description={dict.solana.warnings.upgradeableProgramDescription}
+          rows={[
+            {
+              label: dict.solana.warnings.upgradeableProgramAuthorityLabel,
+              value: immutability.upgradeAuthority,
+            },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.upgradeableProgramCheckbox,
+            checked: upgradeableProgramAck,
+            onChange: setUpgradeableProgramAck,
+          }}
+        />
       ) : null}
+      {showUnverifiedPythGate && pythConfig ? (
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.unverifiedPythTitle}
+          description={dict.solana.warnings.unverifiedPythDescription}
+          rows={[
+            {
+              label: dict.solana.warnings.unverifiedPythFeedIdLabel,
+              value: pythConfig.feedId,
+            },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.unverifiedPythCheckbox,
+            checked: unverifiedPythAck,
+            onChange: setUnverifiedPythAck,
+          }}
+        />
+      ) : null}
+    </SolanaDetailHero>
+  );
 
-      {isOpen && !isMaker ? (
-        <Card
-          title={dict.solana.coreDetail.acceptTitle}
-          description={dict.solana.coreDetail.acceptDescription}
-        >
-          <div className="space-y-3">
+  const activeSlip =
+    isOpen || isLocked ? (
+      <SolanaSlipCard
+        title={dict.uiV2.betSlipTitle}
+        badge={
+          <StatusPill tone={SOLANA_STATUS_TONES[bet.status]}>{statusLabel}</StatusPill>
+        }
+      >
+        <div className="space-y-4">
+          <SolanaDuelTiles
+            makerStake={bet.makerStake}
+            takerStake={bet.takerStake}
+            outcomeLabels={outcomeLabels}
+            selected={isOpen && !isMaker ? 2 : connectedSide}
+            formatStake={formatStakeWithSymbol}
+          />
+          <dl>
+            <DataRow label={dict.uiV2.totalPotLabel}>
+              <span title={totalPot.toString()}>{formatStakeWithSymbol(totalPot)}</span>
+            </DataRow>
+            {isOpen && !isMaker ? (
+              <>
+                <DataRow label={dict.solana.coreDetail.takerStakeLabel}>
+                  <span title={bet.takerStake.toString()}>
+                    {formatStakeWithSymbol(bet.takerStake)}
+                  </span>
+                </DataRow>
+                <DataRow label={dict.v11.projectedNetProfitLabel}>
+                  <span
+                    title={bet.makerStake.toString()}
+                    className="font-semibold text-[var(--yes-fg)]"
+                  >
+                    {`+${formatStakeWithSymbol(bet.makerStake)}`}
+                  </span>
+                </DataRow>
+              </>
+            ) : null}
+          </dl>
+        </div>
+
+        {isOpen && !isMaker ? (
+          <SolanaSlipSection
+            title={dict.solana.coreDetail.acceptTitle}
+            description={dict.solana.coreDetail.acceptDescription}
+          >
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
             ) : null}
             {acceptDeadlinePassed ? (
-              <InlineAlert tone="plain">{dict.errors.solana.AcceptDeadlinePassed}</InlineAlert>
+              <InlineAlert tone="warn">{dict.errors.solana.AcceptDeadlinePassed}</InlineAlert>
             ) : null}
             {designatedMismatch ? (
-              <InlineAlert tone="plain">{dict.core.accept.designatedOnlyHint}</InlineAlert>
+              <InlineAlert tone="warn">{dict.core.accept.designatedOnlyHint}</InlineAlert>
             ) : null}
             {takerInsufficientBalanceMessage ? (
-              <InlineAlert tone="plain">{takerInsufficientBalanceMessage}</InlineAlert>
+              <InlineAlert tone="warn">{takerInsufficientBalanceMessage}</InlineAlert>
             ) : null}
             {isNativeMint ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={acceptNativeSol}
-                  onChange={(event) => setAcceptNativeSol(event.target.checked)}
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.useNativeSolLabel}</span>
-              </label>
+              <SolanaToggleRow
+                label={dict.v11.useNativeSolLabel}
+                checked={acceptNativeSol}
+                onChange={setAcceptNativeSol}
+              />
             ) : null}
             <button
               type="button"
               onClick={() => void handleAccept()}
               disabled={acceptDisabled}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
             >
               {pendingAction === "accept" ? <Spinner /> : null}
               {dict.solana.coreDetail.acceptAction}
             </button>
-          </div>
-        </Card>
-      ) : null}
+          </SolanaSlipSection>
+        ) : null}
 
-      {isLocked ? (
-        <div className="space-y-6">
+        {isOpen && isMaker ? (
+          <SolanaSlipSection
+            title={dict.solana.coreDetail.cancelTitle}
+            description={dict.solana.coreDetail.cancelDescription}
+          >
+            <SolanaRecipientField
+              label={dict.solana.coreDetail.recipientLabel}
+              hint={dict.solana.coreDetail.recipientHint}
+              value={cancelRecipient.recipientTokenAccount}
+              derivedAta={cancelRecipient.derivedAta}
+              error={cancelRecipientCheck.error}
+              onChange={cancelRecipient.setRecipientTokenAccount}
+              onReset={cancelRecipient.resetRecipientToDerived}
+            />
+            {isNativeMint ? (
+              <SolanaToggleRow
+                label={dict.v11.unwrapWsolLabel}
+                checked={effectiveCancelUnwrap}
+                disabled={!cancelRecipientIsOwnWsolAta}
+                onChange={setCancelUnwrapWsol}
+              />
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleCancel()}
+              disabled={cancelDisabled}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+            >
+              {pendingAction === "cancel" ? <Spinner /> : null}
+              {dict.solana.coreDetail.cancelAction}
+            </button>
+          </SolanaSlipSection>
+        ) : null}
+
+        {isLocked && resolveDeadlinePassed ? (
+          <SolanaSlipSection
+            title={dict.solana.coreDetail.timeoutVoidTitle}
+            description={dict.solana.coreDetail.timeoutVoidDescription}
+          >
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleTimeoutVoid()}
+              disabled={timeoutDisabled}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+            >
+              {pendingAction === "timeout" ? <Spinner /> : null}
+              {dict.solana.coreDetail.timeoutVoidAction}
+            </button>
+          </SolanaSlipSection>
+        ) : null}
+      </SolanaSlipCard>
+    ) : null;
+
+  const main = (
+    <>
+      <SolanaMarketHeroCard
+        kindLabel={dict.solana.program.kindCore}
+        resolverLabel={resolverDisplayLabel}
+        potLabel={dict.uiV2.totalPotLabel}
+        potValue={formatStakeWithSymbol(totalPot)}
+        potTitle={totalPot.toString()}
+        odds={{
+          sideAStake: bet.makerStake,
+          sideBStake: bet.takerStake,
+          sideALabel: outcomeLabels[0] ?? dict.solana.coreDetail.outcome1Label,
+          sideBLabel: outcomeLabels[1] ?? dict.solana.coreDetail.outcome2Label,
+          winningOutcome,
+        }}
+        lifecycle={{
+          stage: isOpen ? 1 : isLocked ? 2 : 3,
+          cancelledLabel: isCancelled ? statusLabel : null,
+          createdDetail: formatUtcTimestamp(bet.createdAt),
+          openDetail: isOpen
+            ? acceptDeadlinePassed
+              ? dict.uiV2.closedLabel
+              : describeSolanaCountdown(dict.uiV2.closesIn, bet.acceptDeadline, clockNow)
+            : null,
+          lockedDetail: isLocked
+            ? describeSolanaCountdown(dict.uiV2.expiresIn, bet.expiry, clockNow)
+            : null,
+          settledDetail: isResolved ? finalOutcomeLabel : null,
+        }}
+        stats={[
+          {
+            label: dict.solana.coreDetail.makerStakeLabel,
+            value: formatStakeWithSymbol(bet.makerStake),
+            title: bet.makerStake.toString(),
+            detail: shortenAddress(bet.maker),
+          },
+          {
+            label: dict.solana.coreDetail.takerStakeLabel,
+            value: formatStakeWithSymbol(bet.takerStake),
+            title: bet.takerStake.toString(),
+            detail:
+              bet.taker === SYS_PROGRAM_ID
+                ? dict.core.openLinkLabel
+                : shortenAddress(bet.taker),
+          },
+          {
+            label: dict.solana.coreDetail.finalOutcomeLabel,
+            value: isResolved ? finalOutcomeLabel : dict.common.none,
+          },
+          {
+            label: dict.solana.coreDetail.acceptDeadlineLabel,
+            value: formatUtcTimestamp(bet.acceptDeadline),
+            title: bet.acceptDeadline.toString(),
+          },
+          {
+            label: dict.solana.coreDetail.expiryLabel,
+            value: formatUtcTimestamp(bet.expiry),
+            title: bet.expiry.toString(),
+          },
+          {
+            label: dict.solana.coreDetail.resolveDeadlineLabel,
+            value: formatUtcTimestamp(bet.resolveDeadline),
+            title: bet.resolveDeadline.toString(),
+          },
+        ]}
+      />
+
+      <TermsVerificationCard
+        title={dict.solana.coreDetail.termsTitle}
+        termsHash={bet.termsHash}
+        status={termsVerification.status}
+        envelope={termsVerification.envelope}
+        recoverySource={recoverySource}
+        hideOutcomes={bet.resolver.kind === "PythPrice"}
+        showManualInput={showPayloadInput}
+        manualPayload={userPayload}
+        onManualPayloadChange={setUserPayload}
+        onClearManualPayload={() => setUserPayload("")}
+        payloadFieldLabel={dict.solana.coreDetail.manualPayloadLabel}
+        companionUrl={companionUrl}
+        canPublish={Boolean(effectivePayload) && termsVerification.status === "verified"}
+        publishing={termsPublishBusy}
+        publishMessage={termsPublishNotice}
+        onPublish={handlePublishTerms}
+      />
+
+      <div id={SOLANA_RESOLUTION_ANCHOR} className="scroll-mt-28 space-y-6 empty:hidden">
+        {optimisticResolver ? (
+          <SolanaOptimisticStudio
+            cluster={market.cluster}
+            programId={market.program}
+            marketKind="Core"
+            marketPda={market.market}
+            marketVaultPda={bet.vault}
+            maker={bet.maker}
+            taker={bet.taker}
+            createdSlot={bet.createdSlot}
+            marketStatus={bet.status}
+            mint={bet.mint}
+            mintDecimals={liveDecimals}
+            numOutcomes={2}
+            outcomeLabels={outcomeLabels}
+            observationStart={bet.lockedAt}
+            expiry={bet.expiry}
+            resolveDeadline={bet.resolveDeadline}
+            config={optimisticResolver.config}
+            writeAllowed={writeAllowed && !legacyProgram}
+            onUpdated={refreshBet}
+          />
+        ) : null}
+
+        {isLocked &&
+        (pythConfig !== null || multisigResolver !== null) &&
+        clockNow !== null &&
+        !resolveDeadlinePassed ? (
+          <div className="space-y-3">
+            <div>
+              <h2 className="text-base font-semibold tracking-tight">
+                {dict.solana.coreDetail.resolveTitle}
+              </h2>
+              <p className="mt-1 text-sm text-[var(--muted)]">
+                {dict.solana.coreDetail.resolveDescription}
+              </p>
+            </div>
+            {pythConfig !== null ? (
+              <SolanaPythStudio
+                programId={market.program}
+                marketKind="Core"
+                marketPda={market.market}
+                observationStart={bet.lockedAt}
+                expiry={bet.expiry}
+                resolveDeadline={bet.resolveDeadline}
+                config={pythConfig}
+                outcomeLabels={{
+                  outcome1: outcomeLabels[0] ?? dict.common.outcome,
+                  outcome2: outcomeLabels[1] ?? dict.common.outcome,
+                }}
+                writeAllowed={writeAllowed}
+                onResolved={refreshBet}
+                cluster={market.cluster}
+              />
+            ) : multisigResolver !== null ? (
+              <SolanaWitnessStudio
+                programId={market.program}
+                marketKind="Core"
+                marketPda={market.market}
+                createdSlot={bet.createdSlot}
+                numOutcomes={2}
+                expiry={bet.expiry}
+                resolveDeadline={bet.resolveDeadline}
+                resolver={multisigResolver}
+                coreParticipants={{ maker: bet.maker, taker: bet.taker }}
+                outcomeLabels={outcomeLabels}
+                writeAllowed={writeAllowed}
+                onResolved={refreshBet}
+                cluster={market.cluster}
+                marketStatus={bet.status}
+              />
+            ) : null}
+          </div>
+        ) : null}
+
+        {(isResolved || isCancelled) && multisigResolver !== null ? (
+          <SolanaWitnessStudio
+            programId={market.program}
+            marketKind="Core"
+            marketPda={market.market}
+            createdSlot={bet.createdSlot}
+            numOutcomes={2}
+            expiry={bet.expiry}
+            resolveDeadline={bet.resolveDeadline}
+            resolver={multisigResolver}
+            coreParticipants={{ maker: bet.maker, taker: bet.taker }}
+            outcomeLabels={outcomeLabels}
+            writeAllowed={writeAllowed}
+            onResolved={refreshBet}
+            cluster={market.cluster}
+            marketStatus={bet.status}
+          />
+        ) : null}
+
+        {isLocked ? (
           <Card
             title={dict.solana.coreDetail.mutualTitle}
             description={dict.solana.coreDetail.mutualDescription}
@@ -2066,7 +2820,7 @@ function SolanaCoreBetDetailContent({
                 </DataRow>
               </dl>
 
-              <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className={SOLANA_PANEL_CLASS}>
                 <p className="text-sm font-semibold">
                   {dict.solana.coreDetail.mutualApproveAction}
                 </p>
@@ -2084,7 +2838,7 @@ function SolanaCoreBetDetailContent({
                 </button>
               </div>
 
-              <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+              <div className={SOLANA_PANEL_CLASS}>
                 <button
                   type="button"
                   onClick={() => void handleSignMutual()}
@@ -2097,10 +2851,10 @@ function SolanaCoreBetDetailContent({
 
                 {mutualMessage ? (
                   <div className="space-y-1">
-                    <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                    <p className="text-[13px] font-medium">
                       {dict.solana.coreDetail.mutualMessageLabel}
                     </p>
-                    <pre className="overflow-x-auto whitespace-pre-wrap break-all border border-[var(--border)] bg-[var(--bg)] p-2 font-mono-tabular text-[11px]">
+                    <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3 font-mono-tabular text-[11px]">
                       {mutualMessage}
                     </pre>
                   </div>
@@ -2109,7 +2863,7 @@ function SolanaCoreBetDetailContent({
                 {signedTicketJson ? (
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                      <p className="text-[13px] font-medium">
                         {dict.solana.coreDetail.mutualTicketLabel}
                       </p>
                       <CopyButton
@@ -2117,7 +2871,7 @@ function SolanaCoreBetDetailContent({
                         className={SMALL_BUTTON_CLASS}
                       />
                     </div>
-                    <pre className="overflow-x-auto whitespace-pre-wrap break-all border border-[var(--border)] bg-[var(--bg)] p-2 font-mono-tabular text-[11px]">
+                    <pre className="overflow-x-auto whitespace-pre-wrap break-all rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3 font-mono-tabular text-[11px]">
                       {signedTicketJson}
                     </pre>
                   </div>
@@ -2152,7 +2906,7 @@ function SolanaCoreBetDetailContent({
                   </button>
                 </div>
                 {ticketError ? <InlineAlert tone="plain">{ticketError}</InlineAlert> : null}
-                <div className="space-y-2 border border-[var(--border)] p-2">
+                <div className="space-y-3 rounded-xl border border-dashed border-[var(--border)] p-3.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -2200,158 +2954,83 @@ function SolanaCoreBetDetailContent({
               </div>
             </div>
           </Card>
+        ) : null}
+      </div>
 
-          {(bet.resolver.kind === "PythPrice" ||
-            bet.resolver.kind === "SocialMultisigInline" ||
-            bet.resolver.kind === "SocialMultisigSet") &&
-          clockNow !== null &&
-          clockNow <= bet.resolveDeadline ? (
-            <div className="space-y-3">
-              <div>
-                <h2 className="text-base font-semibold tracking-tight">
-                  {dict.solana.coreDetail.resolveTitle}
-                </h2>
-                <p className="mt-1 text-sm text-[var(--muted)]">
-                  {dict.solana.coreDetail.resolveDescription}
-                </p>
-              </div>
-              {bet.resolver.kind === "PythPrice" ? (
-                <SolanaPythStudio
-                  programId={market.program}
-                  marketKind="Core"
-                  marketPda={market.market}
-                  observationStart={bet.lockedAt}
-                  expiry={bet.expiry}
-                  resolveDeadline={bet.resolveDeadline}
-                  config={bet.resolver.config}
-                  outcomeLabels={{
-                    outcome1: outcomeLabels[0] ?? dict.common.outcome,
-                    outcome2: outcomeLabels[1] ?? dict.common.outcome,
-                  }}
-                  writeAllowed={writeAllowed}
-                  onResolved={refreshBet}
-                  cluster={market.cluster}
-                />
-              ) : bet.resolver.kind === "SocialMultisigInline" ||
-                bet.resolver.kind === "SocialMultisigSet" ? (
-                <SolanaWitnessStudio
-                  programId={market.program}
-                  marketKind="Core"
-                  marketPda={market.market}
-                  createdSlot={bet.createdSlot}
-                  numOutcomes={2}
-                  expiry={bet.expiry}
-                  resolveDeadline={bet.resolveDeadline}
-                  resolver={bet.resolver}
-                  coreParticipants={{ maker: bet.maker, taker: bet.taker }}
-                  outcomeLabels={outcomeLabels}
-                  writeAllowed={writeAllowed}
-                  onResolved={refreshBet}
-                  cluster={market.cluster}
-                  marketStatus={bet.status}
-                />
-              ) : null}
-            </div>
-          ) : null}
+      <SolanaShareCard
+        market={market}
+        payload={shareablePayload}
+        companionUrl={companionUrl}
+        liveStatus={liveSync.status}
+      />
 
-          {resolveDeadlinePassed ? (
-            <Card
-              title={dict.solana.coreDetail.timeoutVoidTitle}
-              description={dict.solana.coreDetail.timeoutVoidDescription}
-            >
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleTimeoutVoid()}
-                  disabled={timeoutDisabled}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "timeout" ? <Spinner /> : null}
-                  {dict.solana.coreDetail.timeoutVoidAction}
-                </button>
-                {!connected ? (
-                  <p className="text-sm text-[var(--muted)]">
-                    {dict.solana.tx.notConnected}
-                  </p>
-                ) : null}
-              </div>
-            </Card>
-          ) : null}
-        </div>
-      ) : null}
+      <SolanaProvenanceCard
+        market={market}
+        vault={bet.vault}
+        mint={bet.mint}
+        createdSlot={bet.createdSlot}
+        seed={bet.betSeed}
+      >
+        <DataRow label={dict.solana.coreDetail.makerLabel}>{bet.maker}</DataRow>
+        <DataRow label={dict.solana.coreDetail.takerLabel}>
+          {bet.taker === SYS_PROGRAM_ID ? dict.core.openLinkLabel : bet.taker}
+        </DataRow>
+        <DataRow label={dict.solana.coreDetail.resolverLabel}>
+          {`${resolverDisplayLabel} (${bet.resolver.kind})`}
+        </DataRow>
+        <DataRow label={dict.solana.coreDetail.outcome1Label}>{outcomeLabels[0]}</DataRow>
+        <DataRow label={dict.solana.coreDetail.outcome2Label}>{outcomeLabels[1]}</DataRow>
+      </SolanaProvenanceCard>
+    </>
+  );
 
-      {isResolved ? (
-        <Card
-          title={dict.solana.coreDetail.claimTitle}
-          description={dict.solana.coreDetail.claimDescription}
-        >
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.solana.coreDetail.finalOutcomeLabel}>
-                {finalOutcomeLabel}
-              </DataRow>
-              <DataRow label={dict.core.claim.payoutLabel}>
-                {claimPayout !== null && claimPayout > 0n
-                  ? formatStake(claimPayout)
-                  : dict.common.none}
-              </DataRow>
-            </dl>
+  const postResolutionSlip =
+    isResolved || showCloseBet ? (
+      <SolanaSlipCard
+        title={dict.uiV2.settlementSlipTitle}
+        badge={
+          isResolved ? <StatusPill>{finalOutcomeLabel}</StatusPill> : null
+        }
+      >
+        {isResolved ? (
+          <SolanaSlipSection
+            title={dict.solana.coreDetail.claimTitle}
+            description={dict.solana.coreDetail.claimDescription}
+          >
+            <SolanaPayoutHighlight
+              label={dict.core.claim.payoutLabel}
+              value={
+                claimPayout !== null && claimPayout > 0n
+                  ? formatStakeWithSymbol(claimPayout)
+                  : dict.common.none
+              }
+              title={claimPayout !== null ? claimPayout.toString() : undefined}
+              positive={claimPayout !== null && claimPayout > 0n && !connectedAlreadyClaimed}
+            />
             {connectedAlreadyClaimed ? (
               <InlineAlert tone="plain">{dict.errors.solana.AlreadyClaimed}</InlineAlert>
             ) : null}
             {connected !== null &&
             !connectedAlreadyClaimed &&
-            claimRole !== null &&
-            claimPayout !== null &&
-            claimPayout === 0n ? (
+            (claimRole === null || claimPayout === 0n) ? (
               <InlineAlert tone="plain">{dict.errors.solana.NothingToClaim}</InlineAlert>
             ) : null}
-            {connected !== null && claimRole === null ? (
-              <InlineAlert tone="plain">{dict.errors.solana.NothingToClaim}</InlineAlert>
-            ) : null}
-            <Field
+            <SolanaRecipientField
               label={dict.solana.coreDetail.recipientLabel}
               hint={dict.solana.coreDetail.recipientHint}
-              error={claimRecipientCheck.error ?? undefined}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  value={claimRecipient.recipientTokenAccount}
-                  onChange={(event) =>
-                    claimRecipient.setRecipientTokenAccount(event.target.value)
-                  }
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button
-                  type="button"
-                  onClick={() => claimRecipient.resetRecipientToDerived()}
-                  className={SECONDARY_BUTTON_CLASS}
-                >
-                  {dict.solana.coreDetail.resetDerivedAta}
-                </button>
-              </div>
-            </Field>
-            <p className="break-all font-mono-tabular text-xs text-[var(--muted)]">
-              {`${dict.solana.wallet.derivedAta}: ${
-                claimRecipient.derivedAta ?? dict.common.none
-              }`}
-            </p>
+              value={claimRecipient.recipientTokenAccount}
+              derivedAta={claimRecipient.derivedAta}
+              error={claimRecipientCheck.error}
+              onChange={claimRecipient.setRecipientTokenAccount}
+              onReset={claimRecipient.resetRecipientToDerived}
+            />
             {isNativeMint ? (
-              <label className="flex items-start gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={effectiveClaimUnwrap}
-                  disabled={!claimRecipientIsOwnWsolAta}
-                  onChange={(event) =>
-                    setClaimUnwrapWsol(event.target.checked)
-                  }
-                  className="mt-0.5 accent-[var(--accent)]"
-                />
-                <span>{dict.v11.unwrapWsolLabel}</span>
-              </label>
+              <SolanaToggleRow
+                label={dict.v11.unwrapWsolLabel}
+                checked={effectiveClaimUnwrap}
+                disabled={!claimRecipientIsOwnWsolAta}
+                onChange={setClaimUnwrapWsol}
+              />
             ) : null}
             {!connected ? (
               <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
@@ -2360,47 +3039,36 @@ function SolanaCoreBetDetailContent({
               type="button"
               onClick={() => void handleClaim()}
               disabled={claimDisabled}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
             >
               {pendingAction === "claim" ? <Spinner /> : null}
               {dict.solana.coreDetail.claimAction}
             </button>
-          </div>
-        </Card>
-      ) : null}
+          </SolanaSlipSection>
+        ) : null}
 
-      {showCloseBet ? (
-        <CoreCloseBetCard
-          market={market}
-          bet={bet}
-          writeAllowed={writeAllowed}
-          onClosed={refreshBet}
-        />
-      ) : null}
+        {showCloseBet ? (
+          <CoreCloseBetSection
+            market={market}
+            bet={bet}
+            writeAllowed={writeAllowed}
+            onClosed={refreshBet}
+          />
+        ) : null}
+      </SolanaSlipCard>
+    ) : null;
 
-      {(isResolved || isCancelled) && multisigResolver !== null ? (
-        <SolanaWitnessStudio
-          programId={market.program}
-          marketKind="Core"
-          marketPda={market.market}
-          createdSlot={bet.createdSlot}
-          numOutcomes={2}
-          expiry={bet.expiry}
-          resolveDeadline={bet.resolveDeadline}
-          resolver={multisigResolver}
-          coreParticipants={{ maker: bet.maker, taker: bet.taker }}
-          outcomeLabels={outcomeLabels}
-          writeAllowed={writeAllowed}
-          onResolved={refreshBet}
-          cluster={market.cluster}
-          marketStatus={bet.status}
-        />
-      ) : null}
-    </div>
+  return (
+    <StickyBetSlipLayout
+      hero={hero}
+      activeSlip={activeSlip}
+      main={main}
+      postResolutionSlip={postResolutionSlip}
+    />
   );
 }
 
-function CoreCloseBetCard({
+function CoreCloseBetSection({
   market,
   bet,
   writeAllowed,
@@ -2469,38 +3137,27 @@ function CoreCloseBetCard({
   };
 
   return (
-    <Card
-      title={dict.rentReclaim.closeBet}
+    <SolanaSlipSection
+      title={dict.rentReclaim.title}
       description={dict.rentReclaim.description}
     >
-      <div className="space-y-3">
-        <Field
-          label={dict.solana.rent.destinationLabel}
-          hint={dict.solana.rent.destinationHint}
-          error={destinationError ?? undefined}
-        >
-          <input
-            type="text"
-            value={destinationValue}
-            onChange={(event) => setDestinationInput(event.target.value)}
-            spellCheck={false}
-            autoComplete="off"
-            className={`${INPUT_CLASS} font-mono-tabular`}
-          />
-        </Field>
-        <button
-          type="button"
-          onClick={() => void handleCloseBet()}
-          disabled={disabled}
-          className={SECONDARY_BUTTON_CLASS}
-        >
-          {pending ? <Spinner /> : null}
-          {dict.rentReclaim.closeBet}
-        </button>
-        {error ? <InlineAlert tone="plain">{error}</InlineAlert> : null}
-        {success ? <InlineAlert tone="plain">{success}</InlineAlert> : null}
-      </div>
-    </Card>
+      <SolanaRentCallout lamports={estimateMarketCloseLamports(BET_ACCOUNT_LEN)} />
+      <SolanaLamportDestinationField
+        value={destinationValue}
+        error={destinationError}
+        onChange={setDestinationInput}
+      />
+      <button
+        type="button"
+        onClick={() => void handleCloseBet()}
+        disabled={disabled}
+        className={`${SECONDARY_BUTTON_CLASS} w-full`}
+      >
+        {pending ? <Spinner /> : null}
+        {dict.rentReclaim.closeBet}
+      </button>
+      <SolanaActionFeedback error={error} success={success} />
+    </SolanaSlipSection>
   );
 }
 
@@ -2705,142 +3362,65 @@ function SolanaCoreTombstoneView({
     }
   };
 
-  const shareUrl = buildSolanaSocialShareUrlForMarket(companionUrl, market);
-
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {dict.solana.coreDetail.title}
-          </h1>
-          <p className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
-            {market.market}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{dict.rentReclaim.tombstonedBadge}</StatusPill>
-          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
-            liveSync.status,
-            dict,
-          )}`}</StatusPill>
-        </div>
-      </div>
-
-      <Card
-        title={dict.rentReclaim.tombstonedBadge}
-        description={dict.rentReclaim.description}
-      >
-        <dl>
-          <DataRow label={dict.solana.program.programIdLabel}>
-            <span className="break-all font-mono-tabular">{market.program}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketPdaLabel}>
-            <span className="break-all font-mono-tabular">{market.market}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketKindLabel}>
-            {tombstone.kindName === "core"
-              ? dict.solana.program.kindCore
-              : tombstone.kindName === "pool"
-                ? dict.solana.program.kindPool
-                : dict.nav.orderDesk}
-          </DataRow>
-        </dl>
-      </Card>
-
-      {!connected ? (
-        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-          {dict.solana.tx.notConnected}
-        </p>
-      ) : (
-        <Card title={dict.rentReclaim.title}>
-          <div className="space-y-3">
-            {loadingTallies ? (
-              <p className="flex items-center gap-2 text-sm text-[var(--muted)]">
-                <Spinner />
-                {dict.common.loading}
-              </p>
-            ) : null}
-            {talliesError ? (
-              <InlineAlert tone="plain">{talliesError}</InlineAlert>
-            ) : null}
-            {!loadingTallies &&
-            voteTallies.length === 0 &&
-            optimisticTallies.length === 0 ? (
-              <p className="text-sm text-[var(--muted)]">{dict.common.none}</p>
-            ) : null}
-            {voteTallies.map((tally) => (
-              <div
-                key={tally.address}
-                className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2"
-              >
-                <span className="break-all font-mono-tabular text-xs">
-                  {`${tally.address} · #${tally.outcome}`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleCloseVoteTally(tally.address)}
-                  disabled={!writeAllowed || closingKey !== null}
-                  className={SMALL_BUTTON_CLASS}
-                >
-                  {closingKey === tally.address ? <Spinner /> : null}
-                  {dict.solana.witness.closeTallyAction}
-                </button>
-              </div>
-            ))}
-            {optimisticTallies.map((tally) => (
-              <div
-                key={tally.address}
-                className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2"
-              >
-                <span className="break-all font-mono-tabular text-xs">
-                  {`${tally.address} · ${tally.rulingOutcome} · ${
-                    tally.refundBothBonds ? "refund" : "winner"
-                  }`}
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void handleCloseOptimisticTally(
-                      tally.address,
-                      tally.rulingOutcome,
-                      tally.refundBothBonds,
-                    )
-                  }
-                  disabled={!writeAllowed || closingKey !== null}
-                  className={SMALL_BUTTON_CLASS}
-                >
-                  {closingKey === tally.address ? <Spinner /> : null}
-                  {dict.solana.witness.closeTallyAction}
-                </button>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
-
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? (
-        <InlineAlert tone="plain">{actionSuccess}</InlineAlert>
-      ) : null}
-
-      {shareUrl ? (
-        <Card title={dict.socialShare.title}>
-          <div className="space-y-2">
-            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-              {shareUrl}
+    <SolanaTombstoneShell
+      title={dict.solana.coreDetail.title}
+      market={market}
+      kindLabel={
+        tombstone.kindName === "core"
+          ? dict.solana.program.kindCore
+          : tombstone.kindName === "pool"
+            ? dict.solana.program.kindPool
+            : dict.nav.orderDesk
+      }
+      liveStatus={liveSync.status}
+      companionUrl={companionUrl}
+      connected={connected !== null}
+      actionError={actionError}
+      actionSuccess={actionSuccess}
+    >
+      <Card title={dict.rentReclaim.title}>
+        <div className="space-y-3">
+          {loadingTallies ? (
+            <p className="flex items-center gap-2 text-sm text-[var(--muted)]">
+              <Spinner />
+              {dict.common.loading}
             </p>
-            <CopyButton
-              value={shareUrl}
-              label={dict.socialShare.copyPreviewLink}
-              className={SECONDARY_BUTTON_CLASS}
+          ) : null}
+          {talliesError ? <InlineAlert tone="strong">{talliesError}</InlineAlert> : null}
+          {!loadingTallies && voteTallies.length === 0 && optimisticTallies.length === 0 ? (
+            <p className="text-sm text-[var(--muted)]">{dict.common.none}</p>
+          ) : null}
+          {voteTallies.map((tally) => (
+            <SolanaTallyCloseRow
+              key={tally.address}
+              label={`${tally.address} · #${tally.outcome}`}
+              actionLabel={dict.solana.witness.closeTallyAction}
+              pending={closingKey === tally.address}
+              disabled={!writeAllowed || closingKey !== null}
+              onClose={() => void handleCloseVoteTally(tally.address)}
             />
-            <p className="text-xs text-[var(--muted)]">
-              {dict.socialShare.privacyNote}
-            </p>
-          </div>
-        </Card>
-      ) : null}
-    </div>
+          ))}
+          {optimisticTallies.map((tally) => (
+            <SolanaTallyCloseRow
+              key={tally.address}
+              label={`${tally.address} · ${tally.rulingOutcome} · ${
+                tally.refundBothBonds ? "refund" : "winner"
+              }`}
+              actionLabel={dict.solana.witness.closeTallyAction}
+              pending={closingKey === tally.address}
+              disabled={!writeAllowed || closingKey !== null}
+              onClose={() =>
+                void handleCloseOptimisticTally(
+                  tally.address,
+                  tally.rulingOutcome,
+                  tally.refundBothBonds,
+                )
+              }
+            />
+          ))}
+        </div>
+      </Card>
+    </SolanaTombstoneShell>
   );
 }

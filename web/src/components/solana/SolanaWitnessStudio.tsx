@@ -61,6 +61,72 @@ import {
 import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 
+/* Leaf primitives shared with the other Solana studios and details. They must
+ * stay free of `useState`: SSR tests feed component state positionally. */
+
+export const SOLANA_PANEL_CLASS =
+  "space-y-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5";
+
+/** Full-width checkbox row whose accessible name is exactly `label`. */
+export function SolanaToggleRow({
+  label,
+  checked,
+  disabled = false,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label
+      className={`flex items-center gap-3 rounded-xl border px-3.5 py-3 text-sm font-medium transition-colors ${
+        checked
+          ? "border-[var(--yes-border)] bg-[var(--yes-soft)]"
+          : "border-[var(--border)] bg-[var(--surface-elevated)]"
+      } ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:border-[var(--border-strong)]"}`}
+    >
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+        className="h-4 w-4 shrink-0 accent-[var(--yes)]"
+      />
+      <span>{label}</span>
+    </label>
+  );
+}
+
+/** Votes collected against the M-of-N threshold. */
+export function SolanaVoteMeter({
+  collected,
+  threshold,
+}: {
+  collected: number;
+  threshold: number;
+}) {
+  const { dict } = useI18n();
+  const reached = threshold > 0 && collected >= threshold;
+  const percent = threshold > 0 ? Math.min(100, (collected / threshold) * 100) : 0;
+  return (
+    <div className="space-y-2">
+      <p className="text-sm font-medium">
+        {formatTemplate(dict.solana.witness.collectedLabel, { collected, threshold })}
+      </p>
+      <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--border)]" aria-hidden>
+        <div
+          className={`h-full rounded-full transition-[width] ${
+            reached ? "bg-[var(--yes)]" : "bg-[var(--warn)]"
+          }`}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export interface SolanaWitnessStudioProps {
   programId: string;
   marketKind: "Core" | "Pool" | "Order";
@@ -1085,7 +1151,9 @@ export function SolanaWitnessStudio({
       title={dict.solana.witness.studioTitle}
       description={dict.solana.witness.studioDescription}
       badge={
-        <StatusPill>{`${totalCollected}/${threshold}`}</StatusPill>
+        <StatusPill tone={totalCollected >= threshold ? "yes" : "warn"}>
+          {`${totalCollected}/${threshold}`}
+        </StatusPill>
       }
     >
       <div className="space-y-5">
@@ -1116,7 +1184,8 @@ export function SolanaWitnessStudio({
           </InlineAlert>
         ) : null}
 
-        <div className="space-y-2">
+        <div className="space-y-3">
+          <SolanaVoteMeter collected={totalCollected} threshold={threshold} />
           <dl>
             <DataRow label={dict.solana.witness.tallyLabel}>
               <span className="font-mono-tabular text-xs">
@@ -1127,12 +1196,6 @@ export function SolanaWitnessStudio({
               {`${effectiveSeenCount} / ${witnesses.length}`}
             </DataRow>
           </dl>
-          <p className="text-sm">
-            {formatTemplate(dict.solana.witness.collectedLabel, {
-              collected: totalCollected,
-              threshold,
-            })}
-          </p>
           {missingVotes > 0 ? (
             <p className="text-xs text-[var(--muted)]">
               {formatTemplate(dict.solana.witness.missingVotes, {
@@ -1150,7 +1213,7 @@ export function SolanaWitnessStudio({
         </div>
 
         <div className="space-y-2">
-          <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+          <p className="text-[13px] font-medium text-[var(--fg)]">
             {dict.solana.witness.witnessListLabel}
           </p>
           {witnessesLoading ? (
@@ -1162,19 +1225,19 @@ export function SolanaWitnessStudio({
           {witnessesError ? (
             <InlineAlert tone="plain">{witnessesError}</InlineAlert>
           ) : null}
-          <ul className="space-y-1">
+          <ul className="space-y-1.5">
             {witnesses.map((witness, index) => {
               const recorded = bitSet(effectiveSeenMask, index);
               return (
                 <li
                   key={witness}
-                  className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-2 py-1"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2"
                 >
                   <span className="break-all font-mono-tabular text-xs">
                     {witness}
                   </span>
                   {recorded ? (
-                    <StatusPill>{dict.solana.witness.seenVotesLabel}</StatusPill>
+                    <StatusPill tone="yes">{dict.solana.witness.seenVotesLabel}</StatusPill>
                   ) : null}
                 </li>
               );
@@ -1183,7 +1246,7 @@ export function SolanaWitnessStudio({
         </div>
 
         {!isTerminalMarket ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <div>
               <p className="text-sm font-semibold">
                 {dict.solana.witness.directTitle}
@@ -1196,175 +1259,175 @@ export function SolanaWitnessStudio({
               type="button"
               onClick={() => void handleDirectVote()}
               disabled={directDisabled}
-              className={PRIMARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full`}
             >
               {submitting ? <Spinner /> : null}
               {dict.solana.witness.directAction}
             </button>
             {connected !== null && connectedIndex < 0 && witnessDataReady ? (
-              <p className="text-xs">{dict.errors.solana.NotAWitness}</p>
+              <p className="text-xs font-medium text-[var(--warn-fg)]">{dict.errors.solana.NotAWitness}</p>
             ) : null}
             {connected !== null && connectedRecorded ? (
-              <p className="text-xs">{dict.errors.solana.DuplicateSigner}</p>
+              <p className="text-xs font-medium text-[var(--warn-fg)]">{dict.errors.solana.DuplicateSigner}</p>
             ) : null}
             {connected !== null && stakedParticipantConflict ? (
-              <p className="text-xs">{dict.errors.solana.StakedWitnessForbidden}</p>
+              <p className="text-xs font-medium text-[var(--warn-fg)]">{dict.errors.solana.StakedWitnessForbidden}</p>
             ) : null}
           </div>
         ) : null}
 
         {!isTerminalMarket ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
-          <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-            {dict.solana.witness.batchingHint}
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleSignTicket()}
-              disabled={
-                !writeAllowed ||
-                signing ||
-                busy ||
-                connected === null ||
-                !witnessDataReady ||
-                connectedIndex < 0 ||
-                connectedRecorded ||
-                stakedParticipantConflict
-              }
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {signing ? <Spinner /> : null}
-              {signing
-                ? dict.solana.witness.signing
-                : dict.solana.witness.signTicketAction}
-            </button>
-          </div>
-          {signError ? <InlineAlert tone="plain">{signError}</InlineAlert> : null}
-
-          {signedTicketJson ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--bg)] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.solana.witness.ticketLabel}
-                </p>
-                <CopyButton
-                  value={signedTicketJson}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
-                {signedTicketJson}
-              </pre>
-            </div>
-          ) : null}
-
-          <Field label={dict.solana.witness.importLabel}>
-            <textarea
-              value={pastedVotes}
-              onChange={(event) => setPastedVotes(event.target.value)}
-              placeholder={dict.solana.witness.importPlaceholder}
-              spellCheck={false}
-              rows={3}
-              className={`${INPUT_CLASS} font-mono-tabular`}
-            />
-          </Field>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleImportVotes()}
-              disabled={importError !== null && pastedVotes.trim().length === 0}
-              className={SECONDARY_BUTTON_CLASS}
-            >
-              {dict.solana.witness.importAction}
-            </button>
-          </div>
-          {importError ? <InlineAlert tone="plain">{importError}</InlineAlert> : null}
-
-          <div className="space-y-2 border border-[var(--border)] p-2">
+          <div className={SOLANA_PANEL_CLASS}>
+            <p className="text-[13px] font-medium text-[var(--fg)]">
+              {dict.solana.witness.batchingHint}
+            </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handlePublishWitnessTicket()}
+                onClick={() => void handleSignTicket()}
                 disabled={
-                  relayBusy ||
-                  companionUrl === null ||
-                  (signedTicketJson === null && collectedTickets.length === 0)
+                  !writeAllowed ||
+                  signing ||
+                  busy ||
+                  connected === null ||
+                  !witnessDataReady ||
+                  connectedIndex < 0 ||
+                  connectedRecorded ||
+                  stakedParticipantConflict
                 }
-                className={SECONDARY_BUTTON_CLASS}
+                className={PRIMARY_BUTTON_CLASS}
               >
-                {relayBusy ? <Spinner /> : null}
-                {dict.v11.publishToRelayAction}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleFetchWitnessTickets()}
-                disabled={
-                  relayBusy || companionUrl === null || !witnessDataReady
-                }
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {dict.v11.fetchFromRelayAction}
+                {signing ? <Spinner /> : null}
+                {signing
+                  ? dict.solana.witness.signing
+                  : dict.solana.witness.signTicketAction}
               </button>
             </div>
-            {relayNotice ? (
-              <InlineAlert tone="plain">{relayNotice}</InlineAlert>
-            ) : null}
-            {relayError ? (
-              <InlineAlert tone="plain">{relayError}</InlineAlert>
-            ) : null}
-          </div>
+            {signError ? <InlineAlert tone="plain">{signError}</InlineAlert> : null}
 
-          {collectedTickets.length > 0 ? (
-            <ul className="space-y-1">
-              {collectedTickets.map((ticket) => (
-                <li
-                  key={`${ticket.signer}:${ticket.outcome}`}
-                  className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-2 py-1"
-                >
-                  <span className="break-all font-mono-tabular text-xs">
-                    {ticket.signer}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveTicket(ticket.signer)}
-                    aria-label={dict.solana.witness.removeWitness}
-                    title={dict.solana.witness.removeWitness}
-                    className={`${SMALL_BUTTON_CLASS} px-2 py-1`}
-                  >
-                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
+            {signedTicketJson ? (
+              <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[13px] font-medium text-[var(--fg)]">
+                    {dict.solana.witness.ticketLabel}
+                  </p>
+                  <CopyButton
+                    value={signedTicketJson}
+                    className={SMALL_BUTTON_CLASS}
+                  />
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap break-all font-mono-tabular text-[11px]">
+                  {signedTicketJson}
+                </pre>
+              </div>
+            ) : null}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleRecordVotes()}
-              disabled={!canSubmitBatch}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {submitting ? <Spinner /> : null}
-              {dict.solana.witness.recordAction}
-            </button>
-            {onChainThresholdReached && !resolvedLocally ? (
+            <Field label={dict.solana.witness.importLabel}>
+              <textarea
+                value={pastedVotes}
+                onChange={(event) => setPastedVotes(event.target.value)}
+                placeholder={dict.solana.witness.importPlaceholder}
+                spellCheck={false}
+                rows={3}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => void handleResolveExisting()}
-                disabled={!canResolveExisting}
+                onClick={() => void handleImportVotes()}
+                disabled={importError !== null && pastedVotes.trim().length === 0}
                 className={SECONDARY_BUTTON_CLASS}
               >
-                {dict.solana.witness.resolveAction}
+                {dict.solana.witness.importAction}
               </button>
+            </div>
+            {importError ? <InlineAlert tone="plain">{importError}</InlineAlert> : null}
+
+            <div className="space-y-3 rounded-xl border border-dashed border-[var(--border)] p-3.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handlePublishWitnessTicket()}
+                  disabled={
+                    relayBusy ||
+                    companionUrl === null ||
+                    (signedTicketJson === null && collectedTickets.length === 0)
+                  }
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {relayBusy ? <Spinner /> : null}
+                  {dict.v11.publishToRelayAction}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFetchWitnessTickets()}
+                  disabled={
+                    relayBusy || companionUrl === null || !witnessDataReady
+                  }
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {dict.v11.fetchFromRelayAction}
+                </button>
+              </div>
+              {relayNotice ? (
+                <InlineAlert tone="plain">{relayNotice}</InlineAlert>
+              ) : null}
+              {relayError ? (
+                <InlineAlert tone="plain">{relayError}</InlineAlert>
+              ) : null}
+            </div>
+
+            {collectedTickets.length > 0 ? (
+              <ul className="space-y-1.5">
+                {collectedTickets.map((ticket) => (
+                  <li
+                    key={`${ticket.signer}:${ticket.outcome}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2"
+                  >
+                    <span className="break-all font-mono-tabular text-xs">
+                      {ticket.signer}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveTicket(ticket.signer)}
+                      aria-label={dict.solana.witness.removeWitness}
+                      title={dict.solana.witness.removeWitness}
+                      className={`${SMALL_BUTTON_CLASS} px-2 py-1`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
             ) : null}
-          </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRecordVotes()}
+                disabled={!canSubmitBatch}
+                className={PRIMARY_BUTTON_CLASS}
+              >
+                {submitting ? <Spinner /> : null}
+                {dict.solana.witness.recordAction}
+              </button>
+              {onChainThresholdReached && !resolvedLocally ? (
+                <button
+                  type="button"
+                  onClick={() => void handleResolveExisting()}
+                  disabled={!canResolveExisting}
+                  className={SECONDARY_BUTTON_CLASS}
+                >
+                  {dict.solana.witness.resolveAction}
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
 
         {showCloseTally ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <div>
               <p className="text-sm font-semibold">
                 {dict.solana.witness.closeTallyTitle}
@@ -1405,8 +1468,8 @@ export function SolanaWitnessStudio({
           </div>
         ) : null}
 
-        {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
-        {txSuccess ? <InlineAlert tone="plain">{txSuccess}</InlineAlert> : null}
+        {txError ? <InlineAlert tone="strong">{txError}</InlineAlert> : null}
+        {txSuccess ? <InlineAlert tone="success">{txSuccess}</InlineAlert> : null}
       </div>
     </Card>
   );

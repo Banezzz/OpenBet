@@ -47,6 +47,7 @@ import {
 import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 import { formatPythFeedSymbol } from "./solana-view-helpers";
+import { SOLANA_PANEL_CLASS } from "./SolanaWitnessStudio";
 
 const MAX_INT64 = (1n << 63n) - 1n;
 
@@ -564,7 +565,7 @@ export function SolanaPythStudio({
       title={dict.solana.pyth.title}
       description={dict.solana.pyth.description}
       badge={
-        <StatusPill>
+        <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
           {feedClassification.verified
             ? dict.solana.pyth.verifiedFeedBadge
             : dict.solana.pyth.unverifiedFeedBadge}
@@ -594,11 +595,11 @@ export function SolanaPythStudio({
 
         {isTouchMode ? (
           <div className="space-y-2">
-            <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+            <p className="text-[13px] font-medium text-[var(--fg)]">
               {dict.solana.pyth.touchClaimLabel}
             </p>
-            <div className="flex flex-wrap gap-3 text-sm">
-              <label className="flex items-center gap-2">
+            <div className="grid gap-2 text-sm sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-3 font-medium transition-colors hover:border-[var(--border-strong)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface)]">
                 <input
                   type="radio"
                   name="pyth-touch-claim"
@@ -608,11 +609,11 @@ export function SolanaPythStudio({
                     setTxError(null);
                     setTxSuccess(false);
                   }}
-                  className="accent-[var(--accent)]"
+                  className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                 />
                 {dict.solana.pyth.touchClaimTrue}
               </label>
-              <label className="flex items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface-elevated)] px-3.5 py-3 font-medium transition-colors hover:border-[var(--border-strong)] has-[:checked]:border-[var(--border-strong)] has-[:checked]:bg-[var(--surface)]">
                 <input
                   type="radio"
                   name="pyth-touch-claim"
@@ -622,7 +623,7 @@ export function SolanaPythStudio({
                     setTxError(null);
                     setTxSuccess(false);
                   }}
-                  className="accent-[var(--accent)]"
+                  className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                 />
                 {dict.solana.pyth.touchClaimFalse}
               </label>
@@ -702,7 +703,7 @@ export function SolanaPythStudio({
         ) : null}
 
         {activeInspected ? (
-          <div className="space-y-3 border border-[var(--border)] bg-[var(--surface)] p-3">
+          <div className={SOLANA_PANEL_CLASS}>
             <dl>
               <DataRow label={dict.solana.pyth.observedPriceLabel}>
                 {canFormatInspected
@@ -740,7 +741,7 @@ export function SolanaPythStudio({
               </InlineAlert>
             ) : isExpiryMode ? (
               <div className="space-y-2">
-                <InlineAlert tone="plain">
+                <InlineAlert tone={expiryStalenessValid && crossingAnchorValid ? "success" : "warn"}>
                   {!expiryStalenessValid
                     ? dict.errors.solana.InvalidPythConfig
                     : crossingAnchorValid
@@ -755,7 +756,7 @@ export function SolanaPythStudio({
               </div>
             ) : isTouchClaim ? (
               <div className="space-y-2">
-                <InlineAlert tone="plain">
+                <InlineAlert tone={touchConditionMet ? "success" : "warn"}>
                   {touchConditionMet
                     ? dict.solana.pyth.touchConditionMet
                     : dict.solana.pyth.touchConditionNotMet}
@@ -785,14 +786,14 @@ export function SolanaPythStudio({
           type="button"
           onClick={() => void handleSubmit()}
           disabled={!canSubmit}
-          className={PRIMARY_BUTTON_CLASS}
+          className={`${PRIMARY_BUTTON_CLASS} w-full`}
         >
           {submitting ? <Spinner /> : null}
           {dict.solana.pyth.resolveAction}
         </button>
-        {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
+        {txError ? <InlineAlert tone="strong">{txError}</InlineAlert> : null}
         {txSuccess ? (
-          <InlineAlert tone="plain">
+          <InlineAlert tone="success">
             {dict.solana.pyth.resolveSuccess}
           </InlineAlert>
         ) : null}
