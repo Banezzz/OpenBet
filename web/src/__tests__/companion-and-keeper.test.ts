@@ -7518,7 +7518,7 @@ describe("companion EVM indexer and share card regressions", () => {
 
   it("persists cold-start Solana OBCLOSED tombstones, supersedes stale-slot WS with snapshot tombstones, derives WS URLs, and isolates SSE clusters", async () => {
     expect(deriveSolanaWsUrl("https://api.devnet.solana.com")).toBe("wss://api.devnet.solana.com");
-    expect(deriveSolanaWsUrl("http://127.0.0.1:8899")).toBe("ws://127.0.0.1:8899");
+    expect(deriveSolanaWsUrl("http://127.0.0.1:8899")).toBe("ws://127.0.0.1:8900");
 
     const solProgram = makeSolanaKey(141).pubkey;
     const solMarket = makeSolanaKey(142).pubkey;
@@ -7629,5 +7629,23 @@ describe("companion EVM indexer and share card regressions", () => {
       .get(solMarket2) as any;
     expect(coldRow).toEqual({ is_tombstoned: 1, status: "Resolved" });
     expect(supersededRow).toEqual({ is_tombstoned: 1, status: "Resolved" });
+
+    // TombstoneAntiResurrection: same-slot or later-slot out-of-order live WS must NOT resurrect tombstoned rows.
+    const resurrectionAttempt = companion.solanaIndexer.applyProgramNotification({
+      cluster: "localnet",
+      programId: solProgram,
+      pubkey: solMarket,
+      account: {
+        owner: solProgram,
+        data: [Buffer.from(liveOrderBytes).toString("base64"), "base64"],
+        lamports: 2_000_000,
+      },
+      slot: 105,
+    });
+    expect(resurrectionAttempt.changed).toBe(false);
+    const stillTombstoned = companion.db
+      .prepare("SELECT is_tombstoned, status FROM solana_orders WHERE address = ?")
+      .get(solMarket) as any;
+    expect(stillTombstoned).toEqual({ is_tombstoned: 1, status: "Resolved" });
   });
 });

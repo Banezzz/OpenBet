@@ -225,11 +225,30 @@ export function deriveSolanaWsUrl(httpUrl) {
     return null;
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-  if (!parsed.host) return null;
-  const schemeSeparator = trimmed.indexOf("://");
-  if (schemeSeparator < 0) return null;
+  if (!parsed.hostname) return null;
   const scheme = parsed.protocol === "https:" ? "wss" : "ws";
-  return `${scheme}://${trimmed.slice(schemeSeparator + 3)}`;
+  // Match Agave / web3.js PubSub convention: when an explicit non-default HTTP
+  // RPC port is configured (for example :8899 on localnet or self-hosted nodes),
+  // derive the WebSocket PubSub port as rpc_port + 1 (:8900).
+  let hostPart = parsed.host;
+  if (parsed.port !== "") {
+    const portNum = Number(parsed.port);
+    if (
+      Number.isInteger(portNum) &&
+      portNum > 0 &&
+      portNum < 65535 &&
+      portNum !== 80 &&
+      portNum !== 443
+    ) {
+      hostPart = `${parsed.hostname}:${portNum + 1}`;
+    }
+  }
+  const auth =
+    parsed.username || parsed.password
+      ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ""}@`
+      : "";
+  const pathAndQuery = `${parsed.pathname === "/" && !trimmed.slice(trimmed.indexOf("://") + 3).includes("/") ? "" : parsed.pathname}${parsed.search}`;
+  return `${scheme}://${auth}${hostPart}${pathAndQuery}`;
 }
 
 export class SolanaWsManager {
@@ -601,7 +620,7 @@ export function createSolanaIndexer({
           members_json=excluded.members_json, lamports=excluded.lamports,
           sync_generation=excluded.sync_generation, updated_at=excluded.updated_at,
           updated_slot=excluded.updated_slot, is_tombstoned=0, rent_reclaimed=0
-        WHERE excluded.updated_slot >= solana_bets.updated_slot`,
+        WHERE excluded.updated_slot >= solana_bets.updated_slot AND solana_bets.is_tombstoned = 0`,
       )
       .run(
         cluster,
@@ -662,7 +681,7 @@ export function createSolanaIndexer({
           claimed_eligible_stake=excluded.claimed_eligible_stake,
           lamports=excluded.lamports, sync_generation=excluded.sync_generation, updated_at=excluded.updated_at,
           updated_slot=excluded.updated_slot, is_tombstoned=0, rent_reclaimed=0
-        WHERE excluded.updated_slot >= solana_pools.updated_slot`,
+        WHERE excluded.updated_slot >= solana_pools.updated_slot AND solana_pools.is_tombstoned = 0`,
       )
       .run(
         cluster,
@@ -728,7 +747,7 @@ export function createSolanaIndexer({
           members_json=excluded.members_json, lamports=excluded.lamports,
           sync_generation=excluded.sync_generation, updated_at=excluded.updated_at,
           updated_slot=excluded.updated_slot, is_tombstoned=0, rent_reclaimed=0
-        WHERE excluded.updated_slot >= solana_orders.updated_slot`,
+        WHERE excluded.updated_slot >= solana_orders.updated_slot AND solana_orders.is_tombstoned = 0`,
       )
       .run(
         cluster,
@@ -1714,20 +1733,45 @@ export function createSolanaIndexer({
     return syncSolanaOnce(cluster, programId);
   }
 
-  let reconcileInFlight = null;
+  const reconcileByKey = new Map();
   async function handleLogsNotification({ cluster, programId, slot, logs, signature }) {
     // Close instructions (CloseBet/ClosePool/CloseOrder/CloseOrderFill/
     // CloseClaimedPosition/CloseVoteTally/CloseOptimisticTally/CloseOptimisticState)
-    // shrink or delete child accounts; re-fetch and prune closed children.
-    if (reconcileInFlight) return reconcileInFlight;
-    reconcileInFlight = (async () => {
+    // shrink or delete child accounts; re-fetch and prune closed children per
+    // (cluster, programId) and rerun once if an overlapping log arrives mid-scan.
+    const key = `${String(cluster ?? "")}:${String(programId ?? "")}`;
+    const existing = reconcileByKey.get(key);
+    if (existing) {
+      existing.rerun = true;
+      existing.nextArgs = { cluster, programId, slot, logs, signature };
+      return existing.promise;
+    }
+    const state = {
+      rerun: false,
+      nextArgs: { cluster, programId, slot, logs, signature },
+      promise: null,
+    };
+    state.promise = (async () => {
+      let lastResult;
       try {
-        return await reconcileClosedChildAccounts(cluster, programId, slot, logs, signature);
+        do {
+          state.rerun = false;
+          const args = state.nextArgs;
+          lastResult = await reconcileClosedChildAccounts(
+            args.cluster,
+            args.programId,
+            args.slot,
+            args.logs,
+            args.signature,
+          );
+        } while (state.rerun);
+        return lastResult;
       } finally {
-        reconcileInFlight = null;
+        reconcileByKey.delete(key);
       }
     })();
-    return reconcileInFlight;
+    reconcileByKey.set(key, state);
+    return state.promise;
   }
 
   return {

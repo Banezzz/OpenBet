@@ -1017,7 +1017,17 @@ export function createCompanionServer(options = {}) {
           reconnectBaseMs: options.wsReconnectBaseMs,
           reconnectMaxMs: options.wsReconnectMaxMs,
           onOpen: ({ isReconnect }) => {
-            if (!isReconnect) return;
+            if (!isReconnect) {
+              if (pollMs > 0) return;
+              // In WS-only mode (--poll-ms 0), seed the cold-start snapshot on first WS open.
+              try {
+                const initial = solanaIndexer.syncSolanaOnce?.(cluster, programId);
+                if (initial && typeof initial.catch === "function") initial.catch(() => {});
+              } catch {
+                // Best-effort initial snapshot.
+              }
+              return;
+            }
             const lastSignature = lastLogSignatureByCluster.get(logSignatureKey) ?? null;
             try {
               const pending = solanaIndexer.catchUpReconnect?.(cluster, programId, lastSignature);

@@ -87,6 +87,15 @@ export function ensureEvmIndexerSchema(db) {
   } catch {
     // Ignore schema inspection failures on read-only fixtures.
   }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS evm_order_fillers (
+      chain_id INTEGER NOT NULL,
+      contract_address TEXT NOT NULL,
+      order_id TEXT NOT NULL,
+      filler TEXT NOT NULL,
+      PRIMARY KEY (chain_id, contract_address, order_id, filler)
+    );
+  `);
 }
 
 function withTransaction(db, fn) {
@@ -547,12 +556,6 @@ export function createEvmIndexer({
       };
     }
 
-    if (reorgAncestor !== null) {
-      db.prepare(
-        "DELETE FROM evm_block_hashes WHERE chain_id = ? AND block_number > ?",
-      ).run(chainId, Number(reorgAncestor));
-    }
-
     async function readOptimisticProposalAt(marketKind, marketResolver, targetContract, id, prevMap) {
       const blockTag = callBlockTag();
       try {
@@ -614,6 +617,19 @@ export function createEvmIndexer({
           persistedOrderFillers.set(row.market_id, new Set());
         }
         persistedOrderFillers.get(row.market_id).add(String(row.user_address).toLowerCase());
+      }
+      if (reorgAncestor === null) {
+        const cachedFillerRows = db
+          .prepare(
+            "SELECT order_id, filler FROM evm_order_fillers WHERE chain_id = ? AND contract_address = ?",
+          )
+          .all(chainId, orderAddress.toLowerCase());
+        for (const row of cachedFillerRows) {
+          if (!persistedOrderFillers.has(row.order_id)) {
+            persistedOrderFillers.set(row.order_id, new Set());
+          }
+          persistedOrderFillers.get(row.order_id).add(String(row.filler).toLowerCase());
+        }
       }
     }
 
@@ -730,7 +746,6 @@ export function createEvmIndexer({
         }
       };
 
-      const configuredStart = BigInt(deployment?.startBlock ?? 0);
       let logsFromBlock;
       if (reorgAncestor !== null) {
         logsFromBlock =
@@ -739,8 +754,12 @@ export function createEvmIndexer({
             : reorgAncestor;
       } else if (storedOrderLogsCursor !== null) {
         logsFromBlock = storedOrderLogsCursor + 1n;
+      } else if (deployment?.startBlock !== undefined) {
+        logsFromBlock = BigInt(deployment.startBlock);
+      } else if (nextOrderId <= 1n) {
+        logsFromBlock = toBlockNum ?? 0n;
       } else {
-        logsFromBlock = configuredStart;
+        logsFromBlock = 0n;
       }
 
       if (toBlockNum === null) {
@@ -754,11 +773,21 @@ export function createEvmIndexer({
           for (const item of fullOrderLogs) orderLogs.push(item);
         }
       } else if (logsFromBlock <= toBlockNum) {
+        const checkpointNowMs = resolveNowMs();
+        const insertChunkFiller = db.prepare(
+          "INSERT OR IGNORE INTO evm_order_fillers (chain_id, contract_address, order_id, filler) VALUES (?, ?, ?, ?)",
+        );
+        const upsertChunkCursor = db.prepare(
+          `INSERT INTO sync_cursors (cursor_key, chain_or_cluster, cursor_value, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(cursor_key) DO UPDATE SET cursor_value=excluded.cursor_value, updated_at=excluded.updated_at`,
+        );
         for (let fromBlock = logsFromBlock; fromBlock <= toBlockNum; fromBlock += maxLogChunk) {
           const toBlock =
             fromBlock + maxLogChunk - 1n < toBlockNum
               ? fromBlock + maxLogChunk - 1n
               : toBlockNum;
+          const chunkAccum = [];
           for (const topic of [ORDER_FILLED_TOPIC, ORDER_CLAIMED_TOPIC]) {
             const chunkOrderLogs = await fetchOrderLogs({
               address: orderAddress,
@@ -766,7 +795,35 @@ export function createEvmIndexer({
               toBlock: `0x${toBlock.toString(16)}`,
               topics: [topic],
             });
-            for (const item of chunkOrderLogs) orderLogs.push(item);
+            for (const item of chunkOrderLogs) {
+              orderLogs.push(item);
+              chunkAccum.push(item);
+            }
+          }
+          if (reorgAncestor === null && orderLogsCursorKey) {
+            withTransaction(db, () => {
+              for (const log of chunkAccum) {
+                if (!log || !Array.isArray(log.topics) || log.topics.length < 3) continue;
+                try {
+                  const oid = BigInt(log.topics[1]).toString();
+                  const rawTopic = String(log.topics[2]);
+                  if (/^0x[0-9a-fA-F]{64}$/.test(rawTopic)) {
+                    const addr = `0x${rawTopic.slice(-40)}`.toLowerCase();
+                    if (/^0x[0-9a-f]{40}$/.test(addr)) {
+                      insertChunkFiller.run(chainId, orderAddress.toLowerCase(), oid, addr);
+                    }
+                  }
+                } catch {
+                  // Ignore malformed log topics.
+                }
+              }
+              upsertChunkCursor.run(
+                orderLogsCursorKey,
+                String(chainId),
+                toBlock.toString(),
+                checkpointNowMs,
+              );
+            });
           }
         }
       }
@@ -1332,6 +1389,30 @@ export function createEvmIndexer({
             insertPoolBettor.run(chainId, poolAddress.toLowerCase(), position.marketId, position.account);
           }
         }
+      }
+
+      if (orderAddress) {
+        db.prepare("DELETE FROM evm_order_fillers WHERE chain_id = ? AND contract_address = ?").run(
+          chainId,
+          orderAddress.toLowerCase(),
+        );
+        const insertOrderFiller = db.prepare(
+          "INSERT OR IGNORE INTO evm_order_fillers (chain_id, contract_address, order_id, filler) VALUES (?, ?, ?, ?)",
+        );
+        for (const position of orderPositions) {
+          insertOrderFiller.run(
+            chainId,
+            orderAddress.toLowerCase(),
+            position.marketId,
+            position.account,
+          );
+        }
+      }
+
+      if (reorgAncestor !== null) {
+        db.prepare(
+          "DELETE FROM evm_block_hashes WHERE chain_id = ? AND block_number > ?",
+        ).run(chainId, Number(reorgAncestor));
       }
 
       if (orderedBlocks.length > 0) {
