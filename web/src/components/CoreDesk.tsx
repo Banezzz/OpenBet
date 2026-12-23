@@ -162,6 +162,8 @@ export function CoreDesk() {
     paymaster: false,
   });
   const deadlinesInitialized = useRef(false);
+  /** Terms hash `termsPublishMessage` is about; edits to the draft change its hash. */
+  const publishedTermsHashRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (deadlinesInitialized.current || chainNow === null) return;
@@ -397,6 +399,7 @@ export function CoreDesk() {
     try {
       const ok = await publishTermsToCompanion({ companionUrl, payload, termsHash });
       if (!ok) throw new Error("publish-rejected");
+      publishedTermsHashRef.current = termsHash;
       setTermsPublishMessage(dict.terms.verificationStates.verified);
     } catch (err) {
       setTermsPublishError(decodeOpenBetError(err, "core", dict));
@@ -819,7 +822,8 @@ export function CoreDesk() {
           publish={{
             onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
             publishing: publishingTerms,
-            message: termsPublishMessage,
+            message:
+              publishedTermsHashRef.current === created.termsHash ? termsPublishMessage : null,
             error: termsPublishError,
           }}
         />
@@ -1008,7 +1012,11 @@ export function CoreDesk() {
                     void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
                   }
                   publishing={publishingTerms}
-                  message={termsPublishMessage}
+                  message={
+                    publishedTermsHashRef.current === termsPayload.termsHash
+                      ? termsPublishMessage
+                      : null
+                  }
                   error={termsPublishError}
                 >
                   <label className="flex items-center gap-2 text-[var(--muted)]">

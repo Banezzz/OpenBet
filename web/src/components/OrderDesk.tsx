@@ -52,10 +52,10 @@ import { waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
-  formatPotLabel,
   MarketSummaryCard,
   SlippageSimulatorCard,
 } from "./shared";
+import { formatOrderPotLabel } from "./shared/MarketSummaryCard";
 import {
   checkNativeRouterBinding,
   getPermitDeadline,
@@ -145,6 +145,8 @@ export function OrderDesk() {
   const [termsPublishMessage, setTermsPublishMessage] = useState<string | null>(null);
   const [termsPublishError, setTermsPublishError] = useState<string | null>(null);
   const deadlinesInitialized = useRef(false);
+  /** Terms hash `termsPublishMessage` is about; edits to the draft change its hash. */
+  const publishedTermsHashRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (deadlinesInitialized.current || chainNow === null) return;
@@ -371,6 +373,7 @@ export function OrderDesk() {
     try {
       const ok = await publishTermsToCompanion({ companionUrl, payload, termsHash });
       if (!ok) throw new Error("publish-rejected");
+      publishedTermsHashRef.current = termsHash;
       setTermsPublishMessage(dict.terms.verificationStates.verified);
     } catch (err) {
       setTermsPublishError(decodeOpenBetError(err, "order", dict));
@@ -692,6 +695,21 @@ export function OrderDesk() {
     amount !== null && decimals !== null
       ? `${formatTokenAmount(amount, decimals)} ${symbol}`.trim()
       : "—";
+  // Nothing is matched before the order exists, so the draft pot is `0 / target`.
+  const draftPotLabel =
+    stakesReady && decimals !== null
+      ? formatOrderPotLabel(
+          {
+            totalMakerStake,
+            totalTakerStake,
+            filledTakerStake: 0n,
+            matchedMakerStake: 0n,
+          },
+          true,
+          (amount) => formatTokenAmount(amount, decimals),
+          symbol,
+        )
+      : null;
   const steps = buildCreationSteps(dict, [
     termsPayload !== null && gateSigner !== null,
     tokenReady &&
@@ -720,7 +738,8 @@ export function OrderDesk() {
           publish={{
             onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
             publishing: publishingTerms,
-            message: termsPublishMessage,
+            message:
+              publishedTermsHashRef.current === created.termsHash ? termsPublishMessage : null,
             error: termsPublishError,
           }}
         />
@@ -741,13 +760,9 @@ export function OrderDesk() {
           sideBStake: stakesReady ? totalTakerStake : 0n,
           sideALabel: side1Label,
           sideBLabel: side2Label,
-          fillRatioBps: 0,
+          fillRatioBps: null,
         }}
-        potLabel={
-          stakesReady && decimals !== null
-            ? formatPotLabel(totalMakerStake + totalTakerStake, decimals, symbol)
-            : null
-        }
+        potLabel={draftPotLabel}
         primaryLabel={dict.order.makerLabel}
         primaryAddress={connected}
       />
@@ -760,8 +775,8 @@ export function OrderDesk() {
           },
           { label: dict.order.totalTakerStake, value: formatStake(totalTakerStake) },
           {
-            label: `${dict.uiV2.totalPotLabel} · ${dict.uiV2.fillProgressLabel} 100%`,
-            value: formatStake(stakesReady ? totalMakerStake + totalTakerStake : null),
+            label: dict.uiV2.totalPotLabel,
+            value: draftPotLabel ?? "—",
           },
         ]}
       />
@@ -906,7 +921,11 @@ export function OrderDesk() {
                     void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
                   }
                   publishing={publishingTerms}
-                  message={termsPublishMessage}
+                  message={
+                    publishedTermsHashRef.current === termsPayload.termsHash
+                      ? termsPublishMessage
+                      : null
+                  }
                   error={termsPublishError}
                 />
               ) : null}

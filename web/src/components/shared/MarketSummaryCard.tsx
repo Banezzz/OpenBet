@@ -41,14 +41,19 @@ type SummaryTermsCacheEntry =
    * The Companion had no usable terms. An expired miss is retryable but stays in
    * the cache, so it queues behind hashes that were never answered.
    */
-  | { kind: "miss"; expiresAt: number; lastTriedAt: number };
+  | { kind: "miss"; expiresAt: number; lastTriedAt: number }
+  /**
+   * The last attempt failed without an answer. Always retryable, but queued like
+   * an expired miss so a failing run cannot starve hashes that were never tried.
+   */
+  | { kind: "transient"; lastTriedAt: number };
 
 const summaryTermsCache = new Map<string, SummaryTermsCacheEntry>();
 let missesCompanionUrl: string | null = null;
 /** Bumped by every forget, so a 404 already in flight cannot restore a miss. */
 let missGeneration = 0;
 /** Logical clock for `lastTriedAt`: unlike `Date.now()` it never ties. */
-let missClock = 0;
+let attemptClock = 0;
 
 /** Canonical cache key, or `null` for malformed and uncommitted (zero) hashes. */
 export function normalizeSummaryTermsHash(value: string | null | undefined): `0x${string}` | null {
@@ -126,8 +131,8 @@ async function readBoundedText(response: Response): Promise<string | null> {
 /**
  * `"miss"` means the Companion definitively has no usable terms: a 404 or an
  * oversized body. Everything else that yields no verified terms (abort, timeout,
- * network, 429, 5xx, bad payload) is `null` and must stay uncached so the next
- * pass retries it.
+ * network, 429, 5xx, bad payload) is `null` and must stay retryable on the next
+ * pass.
  */
 async function fetchCompanionTerms(
   companionUrl: string,
@@ -171,8 +176,8 @@ export interface LoadSummaryTermsParams {
 /**
  * Resolves hash-verified terms for visible summary cards: in-memory cache,
  * then a read-only localStorage lookup, then bounded Companion requests. Hashes
- * without an answer go first and past misses rotate oldest first, so a long run
- * of unpublished terms starves neither.
+ * that were never tried go first; past misses and transient failures rotate
+ * oldest first, so a long run of either starves nothing.
  */
 export async function loadSummaryTerms({
   termsHashes,
@@ -193,7 +198,7 @@ export async function loadSummaryTerms({
   }
 
   const unseenHashes: Array<`0x${string}`> = [];
-  const retryMisses: Array<{ hash: `0x${string}`; lastTriedAt: number }> = [];
+  const retryHashes: Array<{ hash: `0x${string}`; lastTriedAt: number }> = [];
   let stored: Record<string, unknown> | null = null;
   for (const hash of hashes) {
     const cached = summaryTermsCache.get(hash);
@@ -212,14 +217,14 @@ export async function loadSummaryTerms({
       onTerms(hash, local);
     } else if (cached === undefined) {
       unseenHashes.push(hash);
-    } else if (cached.expiresAt <= Date.now()) {
-      retryMisses.push({ hash, lastTriedAt: cached.lastTriedAt });
+    } else if (cached.kind === "transient" || cached.expiresAt <= Date.now()) {
+      retryHashes.push({ hash, lastTriedAt: cached.lastTriedAt });
     }
   }
 
   if (!base || typeof fetch !== "function") return;
-  retryMisses.sort((a, b) => a.lastTriedAt - b.lastTriedAt);
-  const queue = [...unseenHashes, ...retryMisses.map(({ hash }) => hash)].slice(
+  retryHashes.sort((a, b) => a.lastTriedAt - b.lastTriedAt);
+  const queue = [...unseenHashes, ...retryHashes.map(({ hash }) => hash)].slice(
     0,
     MAX_TERMS_REQUESTS,
   );
@@ -227,19 +232,26 @@ export async function loadSummaryTerms({
     for (let hash = queue.shift(); hash !== undefined; hash = queue.shift()) {
       const generation = missGeneration;
       const result = await fetchCompanionTerms(base, hash, signal);
-      if (result === "miss") {
-        // An overlapping pass may already have found the terms.
-        if (summaryTermsCache.get(hash)?.kind !== "terms") {
-          missClock += 1;
-          summaryTermsCache.set(hash, {
-            kind: "miss",
-            expiresAt: generation === missGeneration ? Date.now() + TERMS_MISS_TTL_MS : 0,
-            lastTriedAt: missClock,
-          });
-        }
-      } else if (result !== null) {
+      if (result !== null && result !== "miss") {
         summaryTermsCache.set(hash, { kind: "terms", envelope: result });
         if (!signal.aborted) onTerms(hash, result);
+      } else if (
+        // A caller abort says nothing about the hash, so it stays untried.
+        (result === "miss" || !signal.aborted) &&
+        // An overlapping pass may already have found the terms.
+        summaryTermsCache.get(hash)?.kind !== "terms"
+      ) {
+        attemptClock += 1;
+        summaryTermsCache.set(
+          hash,
+          result === "miss"
+            ? {
+                kind: "miss",
+                expiresAt: generation === missGeneration ? Date.now() + TERMS_MISS_TTL_MS : 0,
+                lastTriedAt: attemptClock,
+              }
+            : { kind: "transient", lastTriedAt: attemptClock },
+        );
       }
       if (signal.aborted) return;
     }
@@ -492,6 +504,44 @@ export function formatOrderPotLabel(
     ? `${matched} / ${formatNumber(order.totalMakerStake + order.totalTakerStake)}`
     : matched;
   return `${pot} ${symbol}`.trim();
+}
+
+/**
+ * Pot of a 1v1 Core bet. The taker only deposits on acceptance and a cancelled
+ * bet refunds the maker, so the full pot is escrowed only once the bet is locked:
+ * open bets read `funded / full` (`1 / 1.5 ETH`) and cancelled ones read `0`.
+ */
+export function formatCorePotLabel(
+  bet: { makerStake: bigint; takerStake: bigint },
+  state: "open" | "funded" | "cancelled",
+  formatNumber: (amount: bigint) => string,
+  symbol: string,
+): string {
+  const full = formatNumber(bet.makerStake + bet.takerStake);
+  const pot =
+    state === "cancelled"
+      ? formatNumber(0n)
+      : state === "open"
+        ? `${formatNumber(bet.makerStake)} / ${full}`
+        : full;
+  return `${pot} ${symbol}`.trim();
+}
+
+/**
+ * Largest stake a pool bettor can still place: the spendable balance capped by
+ * the remaining per-user limit. A `null` (unknown) balance leaves only the limit,
+ * and `0n` means there is nothing to derive a quick stake from.
+ */
+export function computePoolStakeBudget(params: {
+  balance: bigint | null;
+  /** `0n` means the pool has no per-user limit. */
+  maxStakePerUser: bigint;
+  userTotalStake: bigint;
+}): bigint {
+  const { balance, maxStakePerUser, userTotalStake } = params;
+  if (maxStakePerUser <= 0n) return balance ?? 0n;
+  const remaining = maxStakePerUser > userTotalStake ? maxStakePerUser - userTotalStake : 0n;
+  return balance !== null && balance < remaining ? balance : remaining;
 }
 
 /* -------------------------------------------------------------------------- */

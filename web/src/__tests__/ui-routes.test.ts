@@ -55,13 +55,19 @@ import {
 } from "../components/guards";
 import { resolveMarketRoute } from "../components/market-routing";
 import { CoreBetDetail } from "../components/CoreBetDetail";
+import { CoreDesk } from "../components/CoreDesk";
 import { OrderDesk } from "../components/OrderDesk";
 import { OrderDetail, computeQuickFillAmount } from "../components/OrderDetail";
+import { PoolDesk } from "../components/PoolDesk";
 import { PoolDetail } from "../components/PoolDetail";
 import { PortfolioDashboard } from "../components/PortfolioDashboard";
 import { ChainlinkProofStudio } from "../components/ChainlinkProofStudio";
 import { MarketExplorer, parseCompanionMarkets } from "../components/MarketExplorer";
-import { describeEvmResolverPreview } from "../components/ResolverConfigForm";
+import {
+  CompanionPublishRow,
+  CreationReceipt,
+  describeEvmResolverPreview,
+} from "../components/ResolverConfigForm";
 import {
   advanceChainClockTick,
   reconcilePolledChainClock,
@@ -83,9 +89,13 @@ import {
   loadSummaryTerms,
   normalizeSummaryTermsHash,
 } from "../components/shared";
-import { formatOrderPotLabel } from "../components/shared/MarketSummaryCard";
+import {
+  computePoolStakeBudget,
+  formatOrderPotLabel,
+} from "../components/shared/MarketSummaryCard";
 import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
+import { SolanaMarketExplorer } from "../components/solana/SolanaMarketExplorer";
 import { SolanaOrderDesk } from "../components/solana/SolanaOrderDesk";
 import { SolanaOrderDetail } from "../components/solana/SolanaOrderDetail";
 import { SolanaPoolDesk } from "../components/solana/SolanaPoolDesk";
@@ -194,6 +204,7 @@ const mockState = vi.hoisted(() => ({
   chainTimestampCalls: [] as Array<number | undefined>,
   publicClient: {} as unknown,
   walletClient: {} as unknown,
+  supportedUsdc: null as Address | null,
   coreBet: { bet: null as unknown, isLoading: false, isError: false, refresh: () => {} },
   coreClaimed: { claimed: false, refresh: () => {} },
   poolData: {
@@ -345,22 +356,43 @@ const solanaMock = vi.hoisted(() => {
 
 const reactStateOverrides = vi.hoisted(() => ({
   queue: null as unknown[] | null,
+  /** Observes every `setState` value, e.g. from a captured click handler. */
+  onSet: null as ((value: unknown) => void) | null,
+  /** Positional `useRef` store that keeps refs alive between static renders. */
+  refs: null as Array<{ current: unknown }> | null,
+  refCursor: 0,
 }));
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
   const mockedUseState = ((initialState: unknown) => {
+    let initial = initialState;
     if (reactStateOverrides.queue !== null && reactStateOverrides.queue.length > 0) {
       const next = reactStateOverrides.queue.shift();
-      return actual.useState(next === undefined ? initialState : next);
+      if (next !== undefined) initial = next;
     }
-    return actual.useState(initialState);
+    const [value, setValue] = actual.useState(initial);
+    return [
+      value,
+      (next: unknown) => {
+        reactStateOverrides.onSet?.(next);
+        setValue(next);
+      },
+    ];
   }) as typeof actual.useState;
+  const mockedUseRef = ((initialValue: unknown) => {
+    const ref = actual.useRef(initialValue);
+    if (reactStateOverrides.refs === null) return ref;
+    const slot = reactStateOverrides.refCursor;
+    reactStateOverrides.refCursor += 1;
+    return (reactStateOverrides.refs[slot] ??= ref);
+  }) as typeof actual.useRef;
   const actualRecord = actual as unknown as Record<string, unknown>;
   return {
     ...actualRecord,
     default: actualRecord.default ?? actual,
     useState: mockedUseState,
+    useRef: mockedUseRef,
   };
 });
 
@@ -449,7 +481,7 @@ vi.mock("../components/hooks", () => ({
   useChainlinkFeed: () => mockState.chainlinkFeed,
   useContractSupportedEvmTokens: () => ({
     weth: null,
-    usdc: null,
+    usdc: mockState.supportedUsdc,
     usdt: null,
     isLocalMocks: false,
   }),
@@ -5780,5 +5812,828 @@ describe("UI v2 round-1 acceptance regressions", () => {
       describeSolanaResolverPreview(solanaState, unresolved, dict, numOutcomes);
     expect(solana().outcomeLabels).toEqual(["Outcome 1", "Outcome 2"]);
     expect(solana(3).outcomeLabels).toBeNull();
+  });
+});
+
+describe("UI v2 round-3 convergence regressions", () => {
+  const dict = getDictionary("en");
+  const TOKEN = addr("aa");
+  const ORDER_CONTRACT = addr("ab");
+  const WSOL_MINT = "So11111111111111111111111111111111111111112";
+  const CHIPS = [dict.uiV2.quickFill25, dict.uiV2.quickFill50, dict.uiV2.quickFillMax];
+
+  beforeEach(() => {
+    resetSolanaMock();
+    reactStateOverrides.queue = null;
+    mockState.locale = "en";
+    mockState.account = { address: BETTOR, isConnected: true, chainId: 8453 };
+    mockState.chainNow = 500n;
+    mockState.publicClient = {};
+    mockState.walletClient = {};
+    mockState.deploymentOverride.activeChainId = 8453;
+    mockState.deploymentOverride.walletChainId = 8453;
+    mockState.deploymentOverride.resolvedDeployment = {
+      chainId: 8453,
+      contracts: {
+        core: CORE,
+        pool: POOL,
+        order: ORDER_CONTRACT,
+        socialMultisigResolver: SOCIAL,
+        chainlinkPriceResolver: CHAINLINK,
+        optimisticBondResolver: addr("99"),
+      },
+      source: "registry",
+      isCustomOverride: false,
+    };
+    setTokenBalance(500_000_000n);
+  });
+
+  afterEach(() => {
+    reactStateOverrides.queue = null;
+    mockState.supportedUsdc = null;
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    forgetSummaryTermsMisses();
+  });
+
+  function setTokenBalance(balance: bigint | null) {
+    mockState.tokenInfo = {
+      token: TOKEN,
+      symbol: "USDC",
+      decimals: 6,
+      balance: balance as bigint,
+      allowance: 500_000_000n,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+  }
+
+  function renderWithState(element: React.ReactElement, queue: unknown[] | null = null): string {
+    reactStateOverrides.queue = queue;
+    try {
+      return renderToStaticMarkup(element);
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+  }
+
+  /** The chip group is the only `role="group"` with exactly these three buttons. */
+  function chipGroup(html: string): string {
+    const group = (html.match(/<div role="group"[^>]*>[\s\S]*?<\/div>/g) ?? []).find((entry) =>
+      CHIPS.every((label) => entry.includes(`>${label}</button>`)),
+    );
+    expect(group, "quick amount chips").toBeDefined();
+    return group!;
+  }
+  const chipsDisabled = (html: string): boolean[] =>
+    CHIPS.map((label) => isButtonDisabled(findButton(html, label)));
+
+  function setSolanaMint(mint: string, amounts: bigint[] | null, decimals = 6) {
+    solanaMock.state.mintStateOverride = {
+      parsedMint: mint,
+      mint,
+      decimals,
+      totalAmount: amounts === null ? null : amounts.reduce((sum, amount) => sum + amount, 0n),
+      primaryTokenAccount: null,
+      accounts: (amounts ?? []).map((amount, index) => ({
+        tokenAccount: index === 0 ? SOLANA_WALLET_A : SOLANA_CREATOR,
+        owner: SOLANA_WALLET_B,
+        mint,
+        amount,
+      })),
+      isLoading: false,
+      error: null,
+      refresh: () => {},
+    };
+  }
+
+  const inlineResolver: ResolverSpec = {
+    kind: "SocialMultisigInline",
+    config: {
+      witnesses: [SOLANA_WITNESS],
+      threshold: 1,
+      allowEarlyResolve: false,
+      forbidStakedWitness: true,
+    },
+  };
+
+  describe("R3-1: inline rent reclamation trusts only the resolved deployment", () => {
+    const LEGACY_PROGRAM = SOLANA_WITNESS;
+
+    /** Renders one Companion rent row; `isImmutable: null` means no report yet. */
+    function renderRentRow(params: {
+      program: string;
+      cluster?: "devnet" | "mainnet-beta";
+      immutability?: Partial<MockSolanaImmutability> | null;
+    }): string {
+      const cluster = params.cluster ?? "devnet";
+      const state = solanaMock.state;
+      state.activeCluster = cluster;
+      state.resolvedSolanaDeployment = Object.assign(
+        { ...state.resolvedSolanaDeployment, cluster },
+        { legacyProgramIds: [LEGACY_PROGRAM] },
+      );
+      state.programImmutability = params.immutability
+        ? {
+            programId: SOLANA_PROGRAM,
+            exists: true,
+            executable: true,
+            owner: BPF_UPGRADEABLE_LOADER_ID,
+            programDataAddress: null,
+            upgradeAuthority: null,
+            isImmutable: true,
+            rpcError: null,
+            checking: false,
+            ...params.immutability,
+          }
+        : null;
+      const snapshot = parseCompanionSolanaSnapshot(
+        {
+          reclaimableRent: [
+            {
+              family: "solana",
+              cluster,
+              programId: params.program,
+              kind: "pool",
+              marketId: SOLANA_POOL_PDA,
+              marketKey: `solana:${params.program}:${SOLANA_POOL_PDA}`,
+              address: SOLANA_WALLET_A,
+              accountType: "optimistic_state",
+              lamports: "2039280",
+              mint: SOLANA_MINT,
+              proposer: SOLANA_WALLET_B,
+            },
+          ],
+        },
+        cluster,
+      );
+      expect(snapshot.reclaimableRent).toHaveLength(1);
+      expect(snapshot.reclaimableRent[0].executable).toBe(true);
+      const html = renderWithState(React.createElement(SolanaPortfolioDashboard), [
+        "indexer",
+        snapshot,
+      ]);
+      // The row itself always stays reachable through its detail link.
+      expect(findButton(html, `title="${params.program}"`)).toContain(
+        `title="${SOLANA_POOL_PDA}"`,
+      );
+      return html;
+    }
+
+    const offersReclaim = (html: string): boolean =>
+      (html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? []).some((button) =>
+        button.endsWith(`>${dict.rentReclaim.action}</button>`),
+      );
+
+    it("hides the inline action for a rogue Companion programId", () => {
+      expect(offersReclaim(renderRentRow({ program: SOLANA_PROGRAM }))).toBe(true);
+      expect(offersReclaim(renderRentRow({ program: LEGACY_PROGRAM }))).toBe(true);
+      expect(offersReclaim(renderRentRow({ program: SOLANA_ROGUE_PROGRAM }))).toBe(false);
+    });
+
+    it("fails closed on mainnet until the canonical program is proven immutable", () => {
+      const mainnet = (
+        immutability: Partial<MockSolanaImmutability> | null,
+        program = SOLANA_PROGRAM,
+      ) => offersReclaim(renderRentRow({ program, cluster: "mainnet-beta", immutability }));
+      expect(mainnet({})).toBe(true);
+      expect(mainnet(null)).toBe(false);
+      expect(mainnet({ checking: true })).toBe(false);
+      expect(mainnet({ rpcError: "RPC down" })).toBe(false);
+      expect(mainnet({ exists: false })).toBe(false);
+      expect(
+        mainnet({ isImmutable: false, upgradeAuthority: SOLANA_UPGRADE_AUTHORITY }),
+      ).toBe(false);
+      // A report about another program proves nothing about this one.
+      expect(mainnet({ programId: SOLANA_ROGUE_PROGRAM })).toBe(false);
+      expect(mainnet({}, LEGACY_PROGRAM)).toBe(false);
+      expect(mainnet({}, SOLANA_ROGUE_PROGRAM)).toBe(false);
+    });
+  });
+
+  describe("R3-2: transient failures never starve unseen hashes", () => {
+    async function runPass(
+      terms: ReadonlyArray<{ termsHash: string; payload: string }>,
+      respond: (position: number) => Response | Promise<Response>,
+      controller = new AbortController(),
+    ): Promise<{ requested: number[]; titles: string[] }> {
+      const requested: number[] = [];
+      const titles: string[] = [];
+      vi.stubGlobal("fetch", async (url: string) => {
+        const position = terms.findIndex((entry) => url.endsWith(entry.termsHash)) + 1;
+        requested.push(position);
+        return respond(position);
+      });
+      await loadSummaryTerms({
+        termsHashes: terms.map((entry) => entry.termsHash),
+        companionUrl: "http://companion.test",
+        signal: controller.signal,
+        onTerms: (_hash, envelope) => titles.push(envelope.title),
+      });
+      return { requested, titles };
+    }
+    const makeTerms = (label: string, length: number) =>
+      Array.from({ length }, (_, index) =>
+        encodeTermsPayload({ v: 1, title: `R3-2 ${label} ${index + 1}` }),
+      );
+    const unavailable = () => new Response("{}", { status: 503 });
+
+    it("requests hash 26 ahead of 25 hashes that keep returning 503", async () => {
+      const terms = makeTerms("starved", 26);
+      const respond = (position: number) =>
+        position === 26 ? Response.json({ payload: terms[25].payload }) : unavailable();
+      const first = await runPass(terms, respond);
+      expect([...first.requested].sort((a, b) => a - b)).toEqual(
+        Array.from({ length: 24 }, (_, index) => index + 1),
+      );
+      expect(first.titles).toEqual([]);
+
+      const second = await runPass(terms, respond);
+      expect(second.requested.slice(0, 2)).toEqual([25, 26]);
+      expect(second.requested).toHaveLength(24);
+      expect(second.titles).toEqual(["R3-2 starved 26"]);
+
+      // The two hashes left out of the second pass are now the oldest attempts.
+      const third = await runPass(terms, respond);
+      expect([...third.requested.slice(0, 2)].sort((a, b) => a - b)).toEqual([23, 24]);
+    });
+
+    it("retries a single 503 hash on every back-to-back call", async () => {
+      const terms = makeTerms("single", 1);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        expect((await runPass(terms, unavailable)).requested).toEqual([1]);
+      }
+      const last = await runPass(terms, () => Response.json({ payload: terms[0].payload }));
+      expect(last.titles).toEqual(["R3-2 single 1"]);
+    });
+
+    it("keeps hashes of an aborted pass unseen", async () => {
+      const [aborted, failed] = makeTerms("aborted", 2);
+      await runPass([failed], unavailable);
+      const controller = new AbortController();
+      await runPass(
+        [aborted],
+        () => {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        },
+        controller,
+      );
+      // `failed` was tried first, so only an unrecorded abort can overtake it.
+      expect((await runPass([failed, aborted], unavailable)).requested).toEqual([2, 1]);
+    });
+  });
+
+  describe("R3-3: Solana quick fills", () => {
+    function renderOrder(overrides: Partial<OrderAccountData>): string {
+      setSolanaMint(SOLANA_MINT, [1_000n]);
+      const initialOrder: OrderAccountData = {
+        bump: 255,
+        authBump: 254,
+        vaultBump: 253,
+        status: "Open",
+        finalOutcome: "Void",
+        makerClaimed: false,
+        unmatchedWithdrawn: false,
+        fillerCount: 0,
+        orderSeed: 1n,
+        createdSlot: 1n,
+        createdAt: SOLANA_SSR_NOW - 10n,
+        maker: SOLANA_MAKER,
+        mint: SOLANA_MINT,
+        vault: SOLANA_WALLET_A,
+        gateSigner: SYS_PROGRAM_ID,
+        totalMakerStake: 100n,
+        totalTakerStake: 100n,
+        filledTakerStake: 0n,
+        matchedMakerStake: 0n,
+        claimedFillerStake: 0n,
+        minFillAmount: 0n,
+        maxFillPerUser: 0n,
+        fillCloseTime: SOLANA_SSR_NOW + 10n,
+        expiry: SOLANA_SSR_NOW + 20n,
+        resolveDeadline: SOLANA_SSR_NOW + 30n,
+        termsHash: zeroHash,
+        resolver: inlineResolver,
+        ...overrides,
+      };
+      return renderWithState(
+        React.createElement(SolanaOrderDetail, {
+          market: {
+            family: "solana",
+            cluster: "devnet",
+            kind: "order",
+            program: SOLANA_PROGRAM,
+            market: SOLANA_POOL_PDA,
+          },
+          initialOrder,
+          initialFill: null,
+        }),
+      );
+    }
+
+    it("disables shares below the minimum fill instead of raising them", () => {
+      expect(chipsDisabled(renderOrder({}))).toEqual([false, false, false]);
+      expect(chipsDisabled(renderOrder({ minFillAmount: 40n }))).toEqual([true, false, false]);
+      expect(chipsDisabled(renderOrder({ minFillAmount: 60n }))).toEqual([true, true, false]);
+      // A per-user cap below the minimum fill leaves nothing to fill.
+      expect(
+        chipsDisabled(renderOrder({ minFillAmount: 60n, maxFillPerUser: 50n })),
+      ).toEqual([true, true, true]);
+      // 25 * 2 / 100 matches no maker unit.
+      expect(chipsDisabled(renderOrder({ totalMakerStake: 2n }))).toEqual([true, false, false]);
+    });
+  });
+
+  describe("R3-4: 1v1 Core pots follow the escrowed stakes", () => {
+    const EVM_POTS = [
+      [1, "100 / 150 USDC"],
+      [2, "150 USDC"],
+      [3, "0 USDC"],
+      [4, "150 USDC"],
+    ] as const;
+    const SOLANA_POTS = [
+      ["Open", "100 / 150 USDC"],
+      ["Locked", "150 USDC"],
+      ["Cancelled", "0 USDC"],
+      ["Resolved", "150 USDC"],
+    ] as const;
+    /** Text of the element that follows the "Total pot" label, tags removed. */
+    const potsIn = (html: string): string[] =>
+      html
+        .split(dict.uiV2.totalPotLabel)
+        .slice(1)
+        .map((rest) => rest.replace(/<[^>]*>/g, "\n").trim().split("\n")[0]);
+
+    it.each(EVM_POTS)("EVM explorer and detail, status %i", (status, pot) => {
+      const row = {
+        chainId: 8453,
+        kind: "core",
+        id: 41n,
+        status,
+        token: TOKEN,
+        resolver: SOCIAL,
+        primary: OTHER,
+        contract: CORE,
+        makerStake: 100_000_000n,
+        takerStake: 50_000_000n,
+        closeTime: 900n,
+        expiry: 1_000n,
+        finalOutcome: 0,
+      };
+      mockState.supportedUsdc = TOKEN;
+      const explorer = renderWithState(React.createElement(MarketExplorer), [
+        "all", // filter
+        0, // page
+        { bets: 1n, pools: 0n }, // counts
+        true, // countsLoaded
+        false, // countsError
+        [row], // items
+      ]);
+      expect(potsIn(explorer)).toEqual([pot]);
+
+      mockState.coreBet = {
+        bet: {
+          maker: OTHER,
+          taker: zeroAddress,
+          token: TOKEN,
+          resolver: SOCIAL,
+          makerStake: 100_000_000n,
+          takerStake: 50_000_000n,
+          acceptDeadline: 900n,
+          lockedAt: 0n,
+          expiry: 1_000n,
+          resolveDeadline: 2_000n,
+          status,
+          finalOutcome: 0,
+          termsHash: zeroHash,
+          resolverData: encodeMultisigConfig({
+            witnesses: [OTHER],
+            threshold: 1,
+            allowEarlyResolve: false,
+            forbidStakedWitness: true,
+          }),
+        },
+        isLoading: false,
+        isError: false,
+        refresh: () => {},
+      };
+      const detail = renderWithState(
+        React.createElement(CoreBetDetail, {
+          market: { chainId: 8453, kind: "core", contract: CORE, id: 41n },
+        }),
+      );
+      expect(potsIn(detail)).toEqual([pot]);
+    });
+
+    it.each(SOLANA_POTS)("Solana explorer and detail, status %s", (status, pot) => {
+      setSolanaMint(SOLANA_MINT, null);
+      const stakes = { makerStake: 100_000_000n, takerStake: 50_000_000n };
+      const explorer = renderWithState(React.createElement(SolanaMarketExplorer), [
+        "all", // filter
+        [
+          {
+            kind: "core",
+            address: SOLANA_POOL_PDA,
+            status,
+            mint: SOLANA_MINT,
+            primary: SOLANA_MAKER,
+            createdSlot: 1n,
+            createdAt: 1n,
+            ...stakes,
+          },
+        ],
+      ]);
+      expect(potsIn(explorer)).toEqual([pot]);
+
+      const initialBet: BetAccountData = {
+        bump: 255,
+        authBump: 254,
+        vaultBump: 253,
+        status,
+        finalOutcome: "Void",
+        makerClaimed: false,
+        takerClaimed: false,
+        betSeed: 1n,
+        createdSlot: 1n,
+        createdAt: SOLANA_SSR_NOW - 10n,
+        maker: SOLANA_MAKER,
+        taker: SYS_PROGRAM_ID,
+        mint: SOLANA_MINT,
+        vault: SOLANA_WALLET_A,
+        ...stakes,
+        acceptDeadline: SOLANA_SSR_NOW + 10n,
+        lockedAt: 0n,
+        expiry: SOLANA_SSR_NOW + 20n,
+        resolveDeadline: SOLANA_SSR_NOW + 30n,
+        termsHash: zeroHash,
+        makerMutualOutcome: 255,
+        makerMutualDeadline: 0n,
+        takerMutualOutcome: 255,
+        takerMutualDeadline: 0n,
+        resolver: inlineResolver,
+      };
+      const pots = potsIn(
+        renderWithState(
+          React.createElement(SolanaCoreBetDetail, {
+            market: {
+              family: "solana",
+              cluster: "devnet",
+              kind: "core",
+              program: SOLANA_PROGRAM,
+              market: SOLANA_POOL_PDA,
+            },
+            initialBet,
+          }),
+        ),
+      );
+      // The hero and, while the slip is shown, its summary row agree.
+      expect(pots).toEqual(status === "Open" || status === "Locked" ? [pot, pot] : [pot]);
+    });
+  });
+
+  describe("R3-5: pool quick stakes", () => {
+    it("derives the budget from the balance and the remaining user limit", () => {
+      const budget = (balance: bigint | null, maxStakePerUser = 0n, userTotalStake = 0n) =>
+        computePoolStakeBudget({ balance, maxStakePerUser, userTotalStake });
+      expect(budget(100n)).toBe(100n);
+      expect(budget(100n, 80n, 30n)).toBe(50n);
+      expect(budget(40n, 80n, 30n)).toBe(40n);
+      expect(budget(null, 80n, 30n)).toBe(50n);
+      expect(budget(100n, 80n, 90n)).toBe(0n);
+      expect(budget(null)).toBe(0n);
+    });
+
+    function renderEvmPool(maxStakePerUser: bigint, queue: unknown[] | null = null): string {
+      mockState.poolData = {
+        pool: {
+          creator: OTHER,
+          token: TOKEN,
+          resolver: SOCIAL,
+          gateSigner: ZERO,
+          bettingCloseTime: 900n,
+          expiry: 1_000n,
+          resolveDeadline: 2_000n,
+          numOutcomes: 2,
+          activeOutcomesCount: 2,
+          finalOutcome: 0,
+          status: 1,
+          maxStakePerUser,
+          totalPool: 100n,
+          termsHash: zeroHash,
+          resolverData: encodeMultisigConfig({
+            witnesses: [OTHER],
+            threshold: 1,
+            allowEarlyResolve: false,
+            forbidStakedWitness: true,
+          }),
+        },
+        outcomePools: [50n, 50n],
+        userStakes: [30n, 0n],
+        userTotalStake: 30n,
+        claimed: false,
+        isLoading: false,
+        isError: false,
+        refresh: () => {},
+      };
+      return renderWithState(
+        React.createElement(PoolDetail, {
+          market: { chainId: 8453, kind: "pool", contract: POOL, id: 9n },
+        }),
+        queue,
+      );
+    }
+
+    function renderSolanaPool(params: {
+      mint?: string;
+      maxStakePerUser?: bigint;
+      queue?: unknown[];
+    }): string {
+      const pad = (values: bigint[]) => Array.from({ length: 32 }, (_, i) => values[i] ?? 0n);
+      const initialPool: PoolAccountData = {
+        bump: 255,
+        authBump: 254,
+        vaultBump: 253,
+        status: "Open",
+        numOutcomes: 2,
+        activeOutcomesCount: 2,
+        finalOutcome: 0,
+        poolSeed: 7n,
+        createdSlot: 1n,
+        createdAt: SOLANA_SSR_NOW - 10n,
+        creator: SOLANA_CREATOR,
+        mint: params.mint ?? SOLANA_MINT,
+        vault: SOLANA_WALLET_A,
+        gateSigner: SYS_PROGRAM_ID,
+        bettingCloseTime: SOLANA_SSR_NOW + 10n,
+        expiry: SOLANA_SSR_NOW + 20n,
+        resolveDeadline: SOLANA_SSR_NOW + 30n,
+        maxStakePerUser: params.maxStakePerUser ?? 0n,
+        totalPool: 100n,
+        outcomePools: pad([50n, 50n]),
+        termsHash: zeroHash,
+        resolver: inlineResolver,
+      };
+      const initialPosition: PoolPositionAccountData = {
+        bump: 255,
+        claimed: false,
+        pool: SOLANA_POOL_PDA,
+        bettor: SOLANA_WALLET_B,
+        totalStake: 30n,
+        outcomeStakes: pad([30n]),
+      };
+      return renderWithState(
+        React.createElement(SolanaPoolDetail, {
+          market: {
+            family: "solana",
+            cluster: "devnet",
+            kind: "pool",
+            program: SOLANA_PROGRAM,
+            market: SOLANA_POOL_PDA,
+          },
+          initialPool,
+          initialPosition,
+        }),
+        params.queue ?? null,
+      );
+    }
+
+    /** Clicks every chip of `render` and returns the amounts written to the input. */
+    function clickChips(render: () => string): unknown[] {
+      const written: unknown[] = [];
+      const createElement = vi.spyOn(React, "createElement");
+      try {
+        render();
+        for (const [type, props, ...children] of createElement.mock.calls as unknown as Array<
+          [unknown, { onClick?: () => void; children?: unknown } | null, ...unknown[]]
+        >) {
+          const label = children.length > 0 ? children[0] : props?.children;
+          if (type !== "button" || !CHIPS.includes(label as string)) continue;
+          reactStateOverrides.onSet = (value) => written.push(value);
+          props?.onClick?.();
+          reactStateOverrides.onSet = null;
+        }
+      } finally {
+        reactStateOverrides.onSet = null;
+        createElement.mockRestore();
+      }
+      return written;
+    }
+
+    it("renders EVM chips from the token balance and the user limit", () => {
+      expect(chipsDisabled(chipGroup(renderEvmPool(0n)))).toEqual([false, false, false]);
+      expect(clickChips(() => renderEvmPool(0n))).toEqual(["125", "250", "500"]);
+      expect(clickChips(() => renderEvmPool(200_000_030n))).toEqual(["50", "100", "200"]);
+
+      setTokenBalance(null);
+      expect(chipsDisabled(renderEvmPool(0n))).toEqual([true, true, true]);
+      expect(clickChips(() => renderEvmPool(200_000_030n))).toEqual(["50", "100", "200"]);
+      expect(chipsDisabled(renderEvmPool(30n))).toEqual([true, true, true]);
+
+      setTokenBalance(500_000_000n);
+      mockState.chainNow = 900n;
+      expect(chipsDisabled(renderEvmPool(0n))).toEqual([true, true, true]);
+    });
+
+    it("renders Solana chips from one token account and the user limit", () => {
+      setSolanaMint(SOLANA_MINT, [300_000_000n, 400_000_000n]);
+      expect(chipsDisabled(chipGroup(renderSolanaPool({})))).toEqual([false, false, false]);
+      // Both accounts hold 700 in total, but a stake is funded by one of them.
+      expect(clickChips(() => renderSolanaPool({}))).toEqual(["100", "200", "400"]);
+      expect(clickChips(() => renderSolanaPool({ maxStakePerUser: 200_000_030n }))).toEqual([
+        "50",
+        "100",
+        "200",
+      ]);
+
+      setSolanaMint(SOLANA_MINT, null);
+      expect(chipsDisabled(renderSolanaPool({}))).toEqual([true, true, true]);
+      expect(chipsDisabled(renderSolanaPool({ maxStakePerUser: 1_030n }))).toEqual([
+        false,
+        false,
+        false,
+      ]);
+
+      // Native staking is on by default and the wSOL balance says nothing about SOL.
+      setSolanaMint(WSOL_MINT, [5_000_000_000n], 9);
+      expect(chipsDisabled(renderSolanaPool({ mint: WSOL_MINT }))).toEqual([true, true, true]);
+    });
+
+    it("keeps the positional state slots of both pool details", () => {
+      const amountInput = (html: string, label: string) =>
+        inputValue(html.slice(html.indexOf(label)).match(/<input\b[^>]*>/)?.[0] ?? "");
+      const evm = renderEvmPool(0n, [
+        null, // cachedPayload
+        "", // userPayload
+        false, // customResolverAck
+        false, // unverifiedContractAck
+        false, // unverifiedFeedAck
+        null, // pendingAction
+        null, // actionError
+        null, // actionSuccess
+        2, // selectedOutcome
+        "12.5", // betAmountInput
+      ]);
+      expect(amountInput(evm, `>${dict.pool.betAmountLabel}<`)).toBe("12.5");
+
+      setSolanaMint(SOLANA_MINT, [400_000_000n]);
+      const solana = renderSolanaPool({
+        queue: [
+          undefined, // pool
+          undefined, // position
+          false, // isLoading
+          null, // fetchError
+          0, // refreshNonce
+          false, // unverifiedProgramAck
+          false, // upgradeableProgramAck
+          false, // unverifiedPythAck
+          null, // cachedPayload
+          "", // userPayload
+          2, // selectedOutcome
+          "12.5", // betAmountInput
+        ],
+      });
+      expect(amountInput(solana, `>${dict.solana.poolDetail.betAmountLabel}<`)).toBe("12.5");
+    });
+  });
+
+  describe("R3-6: order draft previews and publish notices", () => {
+    const inlineResolverState = {
+      ...createInitialSolanaResolverFormState(),
+      kind: "inline",
+      witnesses: [SOLANA_WITNESS],
+      threshold: 1,
+    };
+
+    it("shows an unmatched pot and no fill progress on order drafts", () => {
+      const evm = renderWithState(React.createElement(OrderDesk), [TOKEN, "100", "50"]);
+      setSolanaMint(SOLANA_MINT, null);
+      const solana = renderWithState(React.createElement(SolanaOrderDesk), [
+        SOLANA_MINT, // mintInput
+        "1", // orderSeedInput
+        "", // gateSignerInput
+        "100", // totalMakerStakeInput
+        "50", // totalTakerStakeInput
+      ]);
+      for (const html of [evm, solana]) {
+        expect(html).toContain(dict.uiV2.totalPotLabel);
+        expect(html).not.toContain(dict.uiV2.fillProgressLabel);
+        // Card and readout agree.
+        expect(html.split("0 / 150 USDC")).toHaveLength(3);
+      }
+    });
+
+    const NOTICE = "R3-6 publish notice";
+    const RECEIPT_TERMS = encodeTermsPayload({ v: 1, title: "R3-6 created" });
+    const created = {
+      ref: { chainId: 8453, kind: "core", contract: CORE, id: 1n },
+      query: "?view=core",
+      payload: RECEIPT_TERMS.payload,
+      termsHash: RECEIPT_TERMS.termsHash,
+      cid: "cid",
+      betId: 1n,
+      poolId: 1n,
+      orderId: 1n,
+      betPda: SOLANA_POOL_PDA,
+      vaultPda: SOLANA_WALLET_A,
+      orderPda: SOLANA_POOL_PDA,
+      orderAuthPda: SOLANA_WALLET_A,
+      orderVaultPda: SOLANA_CREATOR,
+      program: SOLANA_PROGRAM,
+      market: SOLANA_POOL_PDA,
+    };
+    /** `[component, title slot, created slot, notice slot, resolver slot]`. */
+    const DESKS: Array<[string, React.ComponentType, number, number, number, number | null]> = [
+      ["CoreDesk", CoreDesk, 8, 14, 17, null],
+      ["PoolDesk", PoolDesk, 7, 13, 15, null],
+      ["OrderDesk", OrderDesk, 9, 17, 20, null],
+      ["SolanaCoreDesk", SolanaCoreDesk, 8, 18, 21, 12],
+      ["SolanaPoolDesk", SolanaPoolDesk, 9, 17, 19, 11],
+      ["SolanaOrderDesk", SolanaOrderDesk, 10, 20, 23, 14],
+    ];
+
+    it.each(DESKS)(
+      "%s scopes the publish notice to the published hash",
+      async (name, component, titleSlot, createdSlot, noticeSlot, resolverSlot) => {
+        vi.stubEnv("NEXT_PUBLIC_OPENBET_COMPANION_URL", "http://companion.test");
+        setSolanaMint(SOLANA_MINT, null);
+        let ok = true;
+        const published: string[] = [];
+        vi.stubGlobal("fetch", async (url: string) => {
+          published.push(url.slice(url.lastIndexOf("/") + 1));
+          return new Response("{}", { status: ok ? 200 : 503 });
+        });
+        // Refs survive from render to render exactly like in a mounted desk.
+        const refs: Array<{ current: unknown }> = [];
+
+        type Publish = { onPublish: () => void; message: string | null };
+        const render = (title: string): { receipt: Publish; draft: Publish } => {
+          const queue: unknown[] = Array.from({ length: noticeSlot + 1 }, () => undefined);
+          queue[titleSlot] = title;
+          queue[createdSlot] = created;
+          queue[noticeSlot] = NOTICE;
+          if (resolverSlot !== null) queue[resolverSlot] = inlineResolverState;
+          if (name === "PoolDesk") queue[0] = ["Yes", "No"];
+          if (name === "SolanaPoolDesk") queue[3] = ["Yes", "No"];
+          if (name === "OrderDesk") queue.splice(11, 2, "Yes", "No");
+          reactStateOverrides.refs = refs;
+          reactStateOverrides.refCursor = 0;
+          const createElement = vi.spyOn(React, "createElement");
+          try {
+            const html = renderWithState(React.createElement(component), queue);
+            const calls = createElement.mock.calls as unknown as Array<
+              [unknown, Record<string, unknown>]
+            >;
+            const receipt = calls.find(([type]) => type === CreationReceipt)?.[1].publish as Publish;
+            // The receipt renders its own row, so the draft row is matched by handler.
+            const draft = calls.find(
+              ([type, props]) =>
+                type === CompanionPublishRow && props.onPublish !== receipt.onPublish,
+            )?.[1] as unknown as Publish;
+            expect(draft, "draft publish row").toBeDefined();
+            const shown = [receipt, draft].filter((row) => row.message === NOTICE).length;
+            expect(html.split(NOTICE)).toHaveLength(shown + 1);
+            return { receipt, draft };
+          } finally {
+            createElement.mockRestore();
+            reactStateOverrides.refs = null;
+          }
+        };
+        const messages = (title: string) => {
+          const { receipt, draft } = render(title);
+          return [receipt.message, draft.message];
+        };
+        const publish = async (row: Publish) => {
+          row.onPublish();
+          await vi.waitFor(() => expect(published.length).toBe(expectedPublishes));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        };
+        let expectedPublishes = 0;
+
+        expect(messages("Draft A")).toEqual([null, null]);
+
+        expectedPublishes = 1;
+        await publish(render("Draft A").receipt);
+        expect(published[0]).toBe(RECEIPT_TERMS.termsHash);
+        expect(messages("Draft A")).toEqual([NOTICE, null]);
+
+        expectedPublishes = 2;
+        await publish(render("Draft A").draft);
+        expect(published[1]).not.toBe(RECEIPT_TERMS.termsHash);
+        expect(messages("Draft A")).toEqual([null, NOTICE]);
+        // Editing the draft changes its hash, so it is unpublished again.
+        expect(messages("Draft B")).toEqual([null, null]);
+        expect(messages("Draft A")).toEqual([null, NOTICE]);
+
+        ok = false;
+        expectedPublishes = 3;
+        await publish(render("Draft A").receipt);
+        // Solana desks report failures through the notice; EVM desks have an error slot.
+        expect(messages("Draft A")).toEqual(
+          name.startsWith("Solana") ? [NOTICE, null] : [null, NOTICE],
+        );
+      },
+    );
   });
 });

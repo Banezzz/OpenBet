@@ -185,6 +185,15 @@ export function SolanaCoreDesk() {
     null,
   );
   const deadlinesInitialized = useRef(false);
+  /**
+   * Terms hash `termsPublishNotice` is about; edits to the draft change its hash.
+   * The notice also carries failures, so every outcome records its hash.
+   */
+  const publishedTermsHashRef = useRef<string | null>(null);
+  const showTermsPublishNotice = (termsHash: string, notice: string) => {
+    publishedTermsHashRef.current = termsHash;
+    setTermsPublishNotice(notice);
+  };
 
   const mintState = useSplMintState(mintInput, solanaPublicKey);
 
@@ -557,13 +566,15 @@ export function SolanaCoreDesk() {
         solanaMarketStorageKey(storageRef),
       );
       if (companionUrl && autoPublishTerms) {
+        // Drop another draft's notice so that an equal one re-renders for this hash.
+        if (publishedTermsHashRef.current !== termsPayload.termsHash) setTermsPublishNotice(null);
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,
           termsHash: termsPayload.termsHash,
         })
           .then((ok) => {
-            if (ok) setTermsPublishNotice(dict.solana.tx.success);
+            if (ok) showTermsPublishNotice(termsPayload.termsHash, dict.solana.tx.success);
           })
           .catch(() => {});
       }
@@ -600,11 +611,10 @@ export function SolanaCoreDesk() {
         payload,
         termsHash,
       });
-      setTermsPublishNotice(
-        ok ? dict.solana.tx.success : dict.common.rpcError,
-      );
+      showTermsPublishNotice(termsHash, ok ? dict.solana.tx.success : dict.common.rpcError);
     } catch (error) {
-      setTermsPublishNotice(
+      showTermsPublishNotice(
+        termsHash,
         error instanceof Error ? error.message : dict.common.rpcError,
       );
     } finally {
@@ -658,7 +668,8 @@ export function SolanaCoreDesk() {
           publish={{
             onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
             publishing: publishingTerms,
-            message: termsPublishNotice,
+            message:
+              publishedTermsHashRef.current === created.termsHash ? termsPublishNotice : null,
           }}
           actions={
             <button
@@ -831,7 +842,11 @@ export function SolanaCoreDesk() {
                     void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
                   }
                   publishing={publishingTerms}
-                  message={termsPublishNotice}
+                  message={
+                    publishedTermsHashRef.current === termsPayload.termsHash
+                      ? termsPublishNotice
+                      : null
+                  }
                 />
               ) : null}
             </StudioGroup>

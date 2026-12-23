@@ -61,9 +61,9 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
-  formatPotLabel,
   MarketSummaryCard,
 } from "../shared";
+import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
 import {
   Card,
   DataRow,
@@ -204,6 +204,15 @@ export function SolanaOrderDesk() {
   );
   const [previewFillAmountInput, setPreviewFillAmountInput] = useState("");
   const deadlinesInitialized = useRef(false);
+  /**
+   * Terms hash `termsPublishNotice` is about; edits to the draft change its hash.
+   * The notice also carries failures, so every outcome records its hash.
+   */
+  const publishedTermsHashRef = useRef<string | null>(null);
+  const showTermsPublishNotice = (termsHash: string, notice: string) => {
+    publishedTermsHashRef.current = termsHash;
+    setTermsPublishNotice(notice);
+  };
 
   const mintState = useSplMintState(mintInput, solanaPublicKey);
 
@@ -680,13 +689,15 @@ export function SolanaOrderDesk() {
         solanaMarketStorageKey(storageRef),
       );
       if (companionUrl && autoPublishTerms) {
+        // Drop another draft's notice so that an equal one re-renders for this hash.
+        if (publishedTermsHashRef.current !== termsPayload.termsHash) setTermsPublishNotice(null);
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,
           termsHash: termsPayload.termsHash,
         })
           .then((ok) => {
-            if (ok) setTermsPublishNotice(dict.solana.tx.success);
+            if (ok) showTermsPublishNotice(termsPayload.termsHash, dict.solana.tx.success);
           })
           .catch(() => {});
       }
@@ -725,12 +736,11 @@ export function SolanaOrderDesk() {
         payload,
         termsHash,
       });
-      setTermsPublishNotice(ok ? dict.solana.tx.success : dict.common.rpcError);
+      showTermsPublishNotice(termsHash, ok ? dict.solana.tx.success : dict.common.rpcError);
     } catch (publishError) {
-      setTermsPublishNotice(
-        publishError instanceof Error
-          ? publishError.message
-          : dict.common.rpcError,
+      showTermsPublishNotice(
+        termsHash,
+        publishError instanceof Error ? publishError.message : dict.common.rpcError,
       );
     } finally {
       setPublishingTerms(false);
@@ -755,6 +765,21 @@ export function SolanaOrderDesk() {
     amount !== null && liveDecimals !== null
       ? `${formatTokenAmount(amount, liveDecimals)} ${symbol}`.trim()
       : "—";
+  // Nothing is matched before the order exists, so the draft pot is `0 / target`.
+  const draftPotLabel =
+    stakesReady && liveDecimals !== null
+      ? formatOrderPotLabel(
+          {
+            totalMakerStake: makerStake,
+            totalTakerStake: takerStake,
+            filledTakerStake: 0n,
+            matchedMakerStake: 0n,
+          },
+          true,
+          (amount) => formatTokenAmount(amount, liveDecimals),
+          symbol,
+        )
+      : null;
   const steps = buildCreationSteps(dict, [
     termsPayload !== null && gateSigner !== null,
     parsedMint !== null &&
@@ -788,7 +813,8 @@ export function SolanaOrderDesk() {
           publish={{
             onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
             publishing: publishingTerms,
-            message: termsPublishNotice,
+            message:
+              publishedTermsHashRef.current === created.termsHash ? termsPublishNotice : null,
           }}
           actions={
             <button
@@ -817,13 +843,9 @@ export function SolanaOrderDesk() {
           sideBStake: stakesReady ? takerStake : 0n,
           sideALabel: side1Label,
           sideBLabel: side2Label,
-          fillRatioBps: 0,
+          fillRatioBps: null,
         }}
-        potLabel={
-          stakesReady && liveDecimals !== null
-            ? formatPotLabel(makerStake + takerStake, liveDecimals, symbol)
-            : null
-        }
+        potLabel={draftPotLabel}
         primaryLabel={dict.order.makerLabel}
         primaryAddress={makerPubkey}
       />
@@ -836,8 +858,8 @@ export function SolanaOrderDesk() {
           },
           { label: dict.order.totalTakerStake, value: formatStakeLabel(takerStake) },
           {
-            label: `${dict.uiV2.totalPotLabel} · ${dict.uiV2.fillProgressLabel} 100%`,
-            value: formatStakeLabel(stakesReady ? makerStake + takerStake : null),
+            label: dict.uiV2.totalPotLabel,
+            value: draftPotLabel ?? "—",
           },
         ]}
       />
@@ -957,7 +979,11 @@ export function SolanaOrderDesk() {
                     void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
                   }
                   publishing={publishingTerms}
-                  message={termsPublishNotice}
+                  message={
+                    publishedTermsHashRef.current === termsPayload.termsHash
+                      ? termsPublishNotice
+                      : null
+                  }
                 />
               ) : null}
             </StudioGroup>
