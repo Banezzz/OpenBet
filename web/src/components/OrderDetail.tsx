@@ -161,10 +161,11 @@ function greatestCommonDivisor(a: bigint, b: bigint): bigint {
 }
 
 /**
- * Quick-fill amount in base units, or `null` when this share of the capacity is
- * not a clean fill. Shares are snapped down to the smallest step that matches a
- * whole number of maker units, so a chip never hits `FillTooSmall` and never
- * loses a fraction of the maker slice to rounding.
+ * Quick-fill amount in base units, or `null` when `fillOrder` would revert with
+ * `BelowMinFill` or `FillTooSmall`. Max is always the exact capacity, so it never
+ * strands an unfillable remainder. Partial shares are snapped down to a whole
+ * number of maker units when that still meets the minimum fill, so they lose no
+ * fraction of the maker slice to the contract's floor division.
  */
 export function computeQuickFillAmount(params: {
   fillCapacity: bigint;
@@ -175,18 +176,15 @@ export function computeQuickFillAmount(params: {
 }): bigint | null {
   const { fillCapacity, effectiveMinFill, totalMakerStake, totalTakerStake, percent } = params;
   if (fillCapacity <= 0n || totalMakerStake <= 0n || totalTakerStake <= 0n) return null;
-  // Prefer exact step multiples when available so zero maker-slice dust is lost,
-  // and fall back to the raw share on coprime ratios when floor mulDiv still > 0.
-  const step = totalTakerStake / greatestCommonDivisor(totalMakerStake, totalTakerStake);
-  const share = (fillCapacity * percent) / 100n;
-  const snapped = (share / step) * step;
-  const amount =
-    snapped > 0n
-      ? snapped
-      : (share * totalMakerStake) / totalTakerStake > 0n
-        ? share
-        : 0n;
-  return amount > 0n && amount >= effectiveMinFill && amount <= fillCapacity ? amount : null;
+  let amount = fillCapacity;
+  if (percent < 100n) {
+    const share = (fillCapacity * percent) / 100n;
+    const step = totalTakerStake / greatestCommonDivisor(totalMakerStake, totalTakerStake);
+    const snapped = (share / step) * step;
+    amount = snapped > 0n && snapped >= effectiveMinFill ? snapped : share;
+  }
+  const matchedSlice = (amount * totalMakerStake) / totalTakerStake;
+  return amount >= effectiveMinFill && matchedSlice > 0n ? amount : null;
 }
 
 export function OrderDetail({ market }: { market: ParsedMarketQuery }) {

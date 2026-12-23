@@ -32,17 +32,23 @@ const TERMS_TIMEOUT_MS = 3_500;
 /** Terms are often published right after creation, so a 404 is only a hint. */
 const TERMS_MISS_TTL_MS = 10_000;
 /** Base64url of the 32 KiB terms cap plus the Companion JSON envelope. */
-const MAX_TERMS_RESPONSE_CHARS = 48_000;
+const MAX_TERMS_RESPONSE_BYTES = 48_000;
 const ZERO_HASH_PATTERN = /^0x0{64}$/;
 
 type SummaryTermsCacheEntry =
   | { kind: "terms"; envelope: TermsEnvelopeV1 }
-  | { kind: "miss"; expiresAt: number };
+  /**
+   * The Companion had no usable terms. An expired miss is retryable but stays in
+   * the cache, so it queues behind hashes that were never answered.
+   */
+  | { kind: "miss"; expiresAt: number; lastTriedAt: number };
 
 const summaryTermsCache = new Map<string, SummaryTermsCacheEntry>();
 let missesCompanionUrl: string | null = null;
 /** Bumped by every forget, so a 404 already in flight cannot restore a miss. */
 let missGeneration = 0;
+/** Logical clock for `lastTriedAt`: unlike `Date.now()` it never ties. */
+let missClock = 0;
 
 /** Canonical cache key, or `null` for malformed and uncommitted (zero) hashes. */
 export function normalizeSummaryTermsHash(value: string | null | undefined): `0x${string}` | null {
@@ -56,7 +62,7 @@ export function normalizeSummaryTermsHash(value: string | null | undefined): `0x
 export function forgetSummaryTermsMisses(): void {
   missGeneration += 1;
   for (const [hash, entry] of summaryTermsCache) {
-    if (entry.kind === "miss") summaryTermsCache.delete(hash);
+    if (entry.kind === "miss") summaryTermsCache.set(hash, { ...entry, expiresAt: 0 });
   }
 }
 
@@ -85,9 +91,43 @@ function readStoredPayloads(): Record<string, unknown> {
 }
 
 /**
- * `"miss"` means the Companion definitively answered 404. Everything else that
- * yields no verified terms (abort, timeout, network, 429, 5xx, bad payload) is
- * `null` and must stay uncached so the next pass retries it.
+ * Decoded body, or `null` once it exceeds `MAX_TERMS_RESPONSE_BYTES`. Chunked
+ * responses declare no length, so the cap is enforced while streaming.
+ */
+async function readBoundedText(response: Response): Promise<string | null> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    return new TextEncoder().encode(text).byteLength > MAX_TERMS_RESPONSE_BYTES ? null : text;
+  }
+  if (Number(response.headers.get("content-length") ?? 0) > MAX_TERMS_RESPONSE_BYTES) {
+    await reader.cancel().catch(() => {});
+    return null;
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (let read = await reader.read(); !read.done; read = await reader.read()) {
+    totalBytes += read.value.byteLength;
+    if (totalBytes > MAX_TERMS_RESPONSE_BYTES) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+/**
+ * `"miss"` means the Companion definitively has no usable terms: a 404 or an
+ * oversized body. Everything else that yields no verified terms (abort, timeout,
+ * network, 429, 5xx, bad payload) is `null` and must stay uncached so the next
+ * pass retries it.
  */
 async function fetchCompanionTerms(
   companionUrl: string,
@@ -107,11 +147,8 @@ async function fetchCompanionTerms(
     });
     if (response.status === 404) return "miss";
     if (!response.ok) return null;
-    if (Number(response.headers.get("content-length") ?? 0) > MAX_TERMS_RESPONSE_CHARS) {
-      return null;
-    }
-    const text = await response.text();
-    if (text.length > MAX_TERMS_RESPONSE_CHARS) return null;
+    const text = await readBoundedText(response);
+    if (text === null) return "miss";
     const body: unknown = JSON.parse(text);
     if (!body || typeof body !== "object") return null;
     return verifyEnvelope((body as Record<string, unknown>).payload, termsHash);
@@ -133,7 +170,9 @@ export interface LoadSummaryTermsParams {
 
 /**
  * Resolves hash-verified terms for visible summary cards: in-memory cache,
- * then a read-only localStorage lookup, then bounded Companion requests.
+ * then a read-only localStorage lookup, then bounded Companion requests. Hashes
+ * without an answer go first and past misses rotate oldest first, so a long run
+ * of unpublished terms starves neither.
  */
 export async function loadSummaryTerms({
   termsHashes,
@@ -153,7 +192,8 @@ export async function loadSummaryTerms({
     if (hash) hashes.add(hash);
   }
 
-  const pending: Array<`0x${string}`> = [];
+  const unseenHashes: Array<`0x${string}`> = [];
+  const retryMisses: Array<{ hash: `0x${string}`; lastTriedAt: number }> = [];
   let stored: Record<string, unknown> | null = null;
   for (const hash of hashes) {
     const cached = summaryTermsCache.get(hash);
@@ -170,22 +210,31 @@ export async function loadSummaryTerms({
     if (local) {
       summaryTermsCache.set(hash, { kind: "terms", envelope: local });
       onTerms(hash, local);
-    } else if (cached === undefined || cached.expiresAt <= Date.now()) {
-      pending.push(hash);
+    } else if (cached === undefined) {
+      unseenHashes.push(hash);
+    } else if (cached.expiresAt <= Date.now()) {
+      retryMisses.push({ hash, lastTriedAt: cached.lastTriedAt });
     }
   }
 
   if (!base || typeof fetch !== "function") return;
-  const queue = pending.slice(0, MAX_TERMS_REQUESTS);
+  retryMisses.sort((a, b) => a.lastTriedAt - b.lastTriedAt);
+  const queue = [...unseenHashes, ...retryMisses.map(({ hash }) => hash)].slice(
+    0,
+    MAX_TERMS_REQUESTS,
+  );
   const worker = async () => {
     for (let hash = queue.shift(); hash !== undefined; hash = queue.shift()) {
       const generation = missGeneration;
       const result = await fetchCompanionTerms(base, hash, signal);
       if (result === "miss") {
-        if (generation === missGeneration) {
+        // An overlapping pass may already have found the terms.
+        if (summaryTermsCache.get(hash)?.kind !== "terms") {
+          missClock += 1;
           summaryTermsCache.set(hash, {
             kind: "miss",
-            expiresAt: Date.now() + TERMS_MISS_TTL_MS,
+            expiresAt: generation === missGeneration ? Date.now() + TERMS_MISS_TTL_MS : 0,
+            lastTriedAt: missClock,
           });
         }
       } else if (result !== null) {
@@ -478,6 +527,48 @@ export interface MarketExplorerShellProps<Kind extends string, Filter extends st
   children: ReactNode;
 }
 
+export interface FilterPillsProps<Filter extends string> {
+  filter: Filter;
+  filters: ReadonlyArray<{ value: Filter; label: string; count?: string }>;
+  onFilterChange: (filter: Filter) => void;
+  /** Accessible name of the pill group. */
+  label?: string;
+}
+
+/** Stateless single-choice pill bar shared by the explorers and portfolios. */
+export function FilterPills<Filter extends string>({
+  filter,
+  filters,
+  onFilterChange,
+  label,
+}: FilterPillsProps<Filter>) {
+  return (
+    <div role={label ? "group" : undefined} aria-label={label} className="flex flex-wrap gap-1.5">
+      {filters.map((item) => {
+        const active = filter === item.value;
+        return (
+          <button
+            key={item.value}
+            type="button"
+            onClick={() => onFilterChange(item.value)}
+            aria-pressed={active}
+            className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] ${
+              active
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]"
+                : "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
+            }`}
+          >
+            {item.label}
+            {item.count !== undefined ? (
+              <span className="font-mono-tabular text-xs opacity-70">{item.count}</span>
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /** Stateless discovery chrome shared by the EVM and Solana explorers. */
 export function MarketExplorerShell<Kind extends string, Filter extends string>({
   title,
@@ -568,29 +659,7 @@ export function MarketExplorerShell<Kind extends string, Filter extends string>(
       </section>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5">
-          {filters.map((item) => {
-            const active = filter === item.value;
-            return (
-              <button
-                key={item.value}
-                type="button"
-                onClick={() => onFilterChange(item.value)}
-                aria-pressed={active}
-                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] ${
-                  active
-                    ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)]"
-                    : "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--muted)] hover:border-[var(--border-strong)] hover:text-[var(--fg)]"
-                }`}
-              >
-                {item.label}
-                {item.count !== undefined ? (
-                  <span className="font-mono-tabular text-xs opacity-70">{item.count}</span>
-                ) : null}
-              </button>
-            );
-          })}
-        </div>
+        <FilterPills filter={filter} filters={filters} onFilterChange={onFilterChange} />
         <button type="button" onClick={onRefresh} className={SMALL_BUTTON_CLASS}>
           <RefreshCw
             aria-hidden

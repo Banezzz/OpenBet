@@ -43,6 +43,7 @@ import type { SolanaRpcClient, SolanaUserPositionsAndDuties } from "../../solana
 import { useI18n, useSolana } from "../Providers";
 import { shortenAddress } from "../guards";
 import { useRuntimeEndpoints } from "../runtime-settings";
+import { FilterPills } from "../shared/MarketSummaryCard";
 import {
   Card,
   InlineAlert,
@@ -1870,6 +1871,9 @@ export function SolanaPortfolioDashboard() {
     clockReady,
   ]);
 
+  // SSR tests feed the hooks above through a positional queue: append only.
+  const [kindFilter, setKindFilter] = useState<"all" | SolanaPortfolioKind>("all");
+
   const openMarket = (item: SolanaPortfolioItem) => {
     const kind = item.kind;
     const program = item.program ?? programId;
@@ -2292,23 +2296,29 @@ export function SolanaPortfolioDashboard() {
     );
   };
 
+  // KPI cards stay account-wide; the kind filter only narrows the lists.
   const renderSection = (
     title: string,
-    items: readonly SolanaPortfolioItem[],
+    sectionItems: readonly SolanaPortfolioItem[],
     allowReclaim = false,
-  ) => (
-    <Card title={title} badge={<StatusPill>{items.length.toString()}</StatusPill>}>
-      {items.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted)]">
-          {dict.portfolio.emptySection}
-        </p>
-      ) : (
-        <ul className="grid gap-3 sm:grid-cols-2">
-          {items.map((item, index) => renderItem(item, index, allowReclaim))}
-        </ul>
-      )}
-    </Card>
-  );
+  ) => {
+    const items = sectionItems.filter(
+      (item) => kindFilter === "all" || item.kind === kindFilter,
+    );
+    return (
+      <Card title={title} badge={<StatusPill>{items.length.toString()}</StatusPill>}>
+        {items.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-[var(--border)] px-4 py-8 text-center text-sm text-[var(--muted)]">
+            {dict.portfolio.emptySection}
+          </p>
+        ) : (
+          <ul className="grid gap-3 sm:grid-cols-2">
+            {items.map((item, index) => renderItem(item, index, allowReclaim))}
+          </ul>
+        )}
+      </Card>
+    );
+  };
 
   return (
     <div className="space-y-6">
@@ -2380,6 +2390,18 @@ export function SolanaPortfolioDashboard() {
           {dict.common.loading}
         </div>
       ) : null}
+
+      <FilterPills
+        label={dict.solana.program.marketKindLabel}
+        filter={kindFilter}
+        filters={[
+          { value: "all", label: dict.uiV2.allMarketsTab },
+          { value: "core", label: dict.nav.core },
+          { value: "pool", label: dict.nav.pool },
+          { value: "order", label: dict.order.title },
+        ]}
+        onFilterChange={setKindFilter}
+      />
 
       <div className="grid items-start gap-6 lg:grid-cols-2">
         {renderSection(dict.portfolio.activePositions, snapshot.activePositions)}

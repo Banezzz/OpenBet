@@ -21,6 +21,7 @@ import {
   type TrackedEvmMarketRef,
 } from "./runtime-settings";
 import { LiveSyncBadge, useCompanionLiveSync } from "./shared";
+import { FilterPills } from "./shared/MarketSummaryCard";
 import {
   Card,
   InlineAlert,
@@ -1318,6 +1319,9 @@ export function PortfolioDashboard() {
     clockReady,
   ]);
 
+  // SSR tests feed the hooks above through a positional queue: append only.
+  const [kindFilter, setKindFilter] = useState<"all" | PortfolioKind>("all");
+
   const openMarket = (item: EvmPortfolioItem) => {
     try {
       navigateQuery(
@@ -1479,6 +1483,11 @@ export function PortfolioDashboard() {
     },
   ];
 
+  // KPI tiles stay account-wide; the kind filter only narrows the lists.
+  const visibleSections = sections.map((section) => ({
+    ...section,
+    items: section.items.filter((item) => kindFilter === "all" || item.kind === kindFilter),
+  }));
   const [activeSection, pendingSection, claimableSection] = sections;
   const kpiTiles = [
     { ...activeSection, label: dict.uiV2.kpiActiveCount, count: activeSection.items.length },
@@ -1571,8 +1580,20 @@ export function PortfolioDashboard() {
         </div>
       ) : null}
 
+      <FilterPills
+        label={dict.solana.program.marketKindLabel}
+        filter={kindFilter}
+        filters={[
+          { value: "all", label: dict.uiV2.allMarketsTab },
+          { value: "core", label: dict.nav.core },
+          { value: "pool", label: dict.nav.pool },
+          { value: "order", label: dict.order.title },
+        ]}
+        onFilterChange={setKindFilter}
+      />
+
       <div className="grid items-start gap-6 lg:grid-cols-2">
-        {sections.map((section) => (
+        {visibleSections.map((section) => (
           <div key={section.id} id={section.id} className="min-w-0 scroll-mt-28">
             <Card title={section.title}>
               {section.items.length === 0 ? (

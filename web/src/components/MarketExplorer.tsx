@@ -20,8 +20,10 @@ import { formatTemplate, type TranslationDictionary } from "../i18n";
 import {
   decodeChainlinkConfig,
   deriveChainlinkOutcomeLabels,
+  encodeChainlinkConfig,
   type ChainlinkConfig,
   type ChainlinkOutcomeLabels,
+  type PriceMode,
   type TermsEnvelopeV1,
 } from "../lib";
 import { buildMarketQuery, sanitizeDisplayText } from "../lib/links";
@@ -99,6 +101,7 @@ interface ExplorerItem {
   expiry?: bigint;
   finalOutcome?: number;
   termsHash?: Hex;
+  /** On-chain bytes, or the Companion's decoded Chainlink config re-encoded. */
   resolverData?: Hex;
 }
 
@@ -138,6 +141,39 @@ function parseOutcomePools(value: unknown): readonly bigint[] | undefined {
   return pools.every((pool): pool is bigint => pool !== undefined) ? pools : undefined;
 }
 
+/**
+ * The Companion serves resolver configs decoded. Re-encoding a Chainlink config
+ * validates it like the on-chain bytes and lets both sources share one path;
+ * anything else, including other resolver kinds, yields `undefined`.
+ */
+function encodeCompanionChainlinkConfig(value: unknown): Hex | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const targetPrice = parseUintValue(raw.targetPrice);
+  const mode = parseSmallUint(raw.mode);
+  const maxStaleness = parseUintValue(raw.maxStaleness);
+  const touchChallengeWindow = parseUintValue(raw.touchChallengeWindow);
+  if (
+    targetPrice === undefined ||
+    mode === undefined ||
+    maxStaleness === undefined ||
+    touchChallengeWindow === undefined
+  ) {
+    return undefined;
+  }
+  try {
+    return encodeChainlinkConfig({
+      priceFeed: parseAddressValue(raw.priceFeed),
+      targetPrice,
+      mode: mode as PriceMode,
+      maxStaleness,
+      touchChallengeWindow,
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 function itemKey(item: ExplorerItem): string {
   return `${item.chainId}:${item.kind}:${item.contract.toLowerCase()}:${item.id.toString()}`;
 }
@@ -160,7 +196,7 @@ function mergeExplorerItems(
   return Array.from(merged.values());
 }
 
-function parseCompanionMarkets(payload: unknown, chainId: number): ExplorerItem[] {
+export function parseCompanionMarkets(payload: unknown, chainId: number): ExplorerItem[] {
   if (!payload || typeof payload !== "object") return [];
   const record = payload as Record<string, unknown>;
   if (record.ok !== true || !Array.isArray(record.markets)) return [];
@@ -194,6 +230,7 @@ function parseCompanionMarkets(payload: unknown, chainId: number): ExplorerItem[
     const termsHash = normalizeSummaryTermsHash(
       typeof entry.termsHash === "string" ? entry.termsHash : null,
     );
+    const resolverData = encodeCompanionChainlinkConfig(entry.resolverConfig);
     items.push({
       chainId,
       kind,
@@ -222,6 +259,7 @@ function parseCompanionMarkets(payload: unknown, chainId: number): ExplorerItem[
       expiry: parseUintValue(entry.expiry),
       finalOutcome: parseSmallUint(entry.finalOutcome),
       ...(termsHash ? { termsHash } : {}),
+      ...(resolverData ? { resolverData } : {}),
     });
   }
   return items;
@@ -290,6 +328,7 @@ function decodeItemChainlinkConfig(item: ExplorerItem): ChainlinkConfig | null {
 }
 
 interface ChainlinkDescription {
+  /** `null` while the protocol threshold is unknown. */
   condition: string | null;
   badge: MarketSummaryBadge;
   /** Protocol names of outcomes 1 and 2; generic until the feed is readable. */
@@ -313,7 +352,7 @@ function describeChainlink(
   ] as const;
   const config = decodeItemChainlinkConfig(item);
   if (!config) {
-    // Companion-only rows carry no raw config, so the feed cannot be vouched for.
+    // Without a valid config the feed cannot be vouched for.
     return {
       condition: null,
       badge: item.resolverData
@@ -343,7 +382,7 @@ function describeChainlink(
   if (!derived) {
     const mode = copy.modes[CHAINLINK_MODE_KEYS[config.mode]];
     return {
-      condition: `${symbol} · ${mode} · raw targetPrice: ${config.targetPrice.toString()}`,
+      condition: `${symbol} · ${mode} · ${copy.targetPriceLabel}: ${config.targetPrice.toString()}`,
       badge,
       outcomeLabels: genericLabels,
     };
@@ -466,6 +505,9 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
       : item.kind === "pool"
         ? dict.pool.poolIdLabel
         : dict.order.orderIdLabel;
+  // A creator title must not pass for the proposition of an oracle market whose
+  // protocol threshold cannot be shown next to it.
+  const title = chainlink && chainlink.condition === null ? null : (terms?.title ?? null);
   return {
     kindLabel:
       item.kind === "core"
@@ -475,7 +517,7 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
           : dict.order.title,
     statusLabel: status.label,
     statusTone: status.tone,
-    title: terms?.title ?? null,
+    title,
     marketLabel: `${idLabel} #${item.id.toString()}`,
     awaitingTerms: terms === null && normalizeSummaryTermsHash(item.termsHash) !== null,
     oracleCondition: chainlink?.condition ?? null,
