@@ -40,7 +40,9 @@ import {
   InlineAlert,
   PRIMARY_BUTTON_CLASS,
   SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
   Spinner,
+  StatusPill,
 } from "./ui";
 
 const LOCAL_DEV_ERC20_ABI = [
@@ -462,7 +464,7 @@ export function ContractSettingsModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 p-4 sm:items-center"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 backdrop-blur-sm sm:items-center"
       role="dialog"
       aria-modal="true"
       aria-label={dict.nav.settings}
@@ -470,8 +472,9 @@ export function ContractSettingsModal({
         if (event.currentTarget === event.target) onClose();
       }}
     >
-      <div className="my-auto w-full max-w-3xl border border-[var(--border-strong)] bg-[var(--bg)]">
-        <header className="flex items-center justify-between border-b border-[var(--border)] px-4 py-3">
+      <div className="my-auto w-full max-w-3xl rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] shadow-[0_24px_64px_rgba(0,0,0,0.24)]">
+        {/* A plain div: a <header> here would add a second banner landmark. */}
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold tracking-tight">{dict.nav.settings}</h2>
             <p className="font-mono-tabular text-xs text-[var(--muted)]">
@@ -482,15 +485,15 @@ export function ContractSettingsModal({
             type="button"
             onClick={onClose}
             aria-label={dict.common.close}
-            className="border border-[var(--border)] p-1.5 hover:border-[var(--border-strong)]"
+            className="rounded-full border border-[var(--border)] p-2 text-[var(--muted)] outline-none transition hover:border-[var(--border-strong)] hover:text-[var(--fg)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]"
           >
             <X aria-hidden className="h-4 w-4" />
           </button>
-        </header>
+        </div>
 
-        <div className="space-y-6 p-4">
+        <div className="space-y-6 p-5">
           <div
-            className="flex w-fit items-center border border-[var(--border)]"
+            className="flex w-fit items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--surface)] p-0.5"
             role="group"
             aria-label={dict.family.label}
           >
@@ -502,9 +505,9 @@ export function ContractSettingsModal({
                   type="button"
                   aria-pressed={active}
                   onClick={() => setSettingsFamily(family)}
-                  className={`px-3 py-1.5 text-xs font-medium tracking-wide transition-colors ${
+                  className={`rounded-full px-4 py-1.5 text-xs font-medium outline-none transition focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] ${
                     active
-                      ? "bg-[var(--accent)] text-[var(--accent-fg)]"
+                      ? "bg-[var(--surface-elevated)] text-[var(--fg)] shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-[var(--border)]"
                       : "text-[var(--muted)] hover:text-[var(--fg)]"
                   }`}
                 >
@@ -518,12 +521,10 @@ export function ContractSettingsModal({
             <>
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold uppercase tracking-wide">
+                  <h3 className="text-sm font-semibold tracking-tight">
                     {dict.wallet.chain}
                   </h3>
-                  <span className="border border-[var(--border-strong)] px-2 py-0.5 font-mono-tabular text-xs">
-                    {resolvedDeployment.source}
-                  </span>
+                  <StatusPill>{resolvedDeployment.source}</StatusPill>
                 </div>
                 <dl>
                   {DISPLAY_CONTRACT_KEYS.map((key) => {
@@ -537,9 +538,7 @@ export function ContractSettingsModal({
                           </span>
                           <div className="flex items-center gap-2">
                             {missing ? (
-                              <span className="border border-[var(--border-strong)] px-1.5 py-0.5 text-[10px] uppercase">
-                                {dict.common.notFound}
-                              </span>
+                              <StatusPill tone="no">{dict.common.notFound}</StatusPill>
                             ) : null}
                             {bytecodeStatus.checking ? (
                               <span className="text-[10px] text-[var(--muted)]">
@@ -550,7 +549,7 @@ export function ContractSettingsModal({
                               <CopyButton
                                 value={contractAddress}
                                 label={dict.common.copy}
-                                className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                                className={SMALL_BUTTON_CLASS}
                               />
                             ) : null}
                           </div>
@@ -565,7 +564,7 @@ export function ContractSettingsModal({
                         <CopyButton
                           value={samples.weth9}
                           label={dict.common.copy}
-                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                          className={SMALL_BUTTON_CLASS}
                         />
                       </div>
                     </DataRow>
@@ -573,8 +572,8 @@ export function ContractSettingsModal({
                 </dl>
               </section>
 
-              <section className="space-y-3 border-t border-[var(--border)] pt-4">
-                <h3 className="text-sm font-semibold uppercase tracking-wide">
+              <section className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
+                <h3 className="text-sm font-semibold tracking-tight">
                   {dict.resolvers.custom.addressLabel}
                 </h3>
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -676,10 +675,10 @@ export function ContractSettingsModal({
               </section>
 
               {showFaucet ? (
-                <section className="space-y-3 border-t border-[var(--border)] pt-4">
-                  <h3 className="text-sm font-semibold uppercase tracking-wide">LocalDevERC20</h3>
+                <section className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
+                  <h3 className="text-sm font-semibold tracking-tight">LocalDevERC20</h3>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-2 border border-[var(--border)] p-3">
+                    <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
                       <p className="font-mono-tabular text-xs font-semibold">mUSDC</p>
                       <Field label={`${dict.common.token} · ${dict.common.address}`}>
                         <input
@@ -717,7 +716,7 @@ export function ContractSettingsModal({
                       </button>
                     </div>
 
-                    <div className="space-y-2 border border-[var(--border)] p-3">
+                    <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
                       <p className="font-mono-tabular text-xs font-semibold">mWETH</p>
                       <Field label={`${dict.common.token} · ${dict.common.address}`}>
                         <input
@@ -756,8 +755,8 @@ export function ContractSettingsModal({
                     </div>
                   </div>
 
-                  <div className="space-y-2 border-t border-[var(--border)] pt-4">
-                    <h3 className="text-sm font-semibold uppercase tracking-wide">
+                  <div className="space-y-3 border-t border-[var(--border-subtle)] pt-5">
+                    <h3 className="text-sm font-semibold tracking-tight">
                       LocalDevAggregatorV3
                     </h3>
                     <Field label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
@@ -830,7 +829,7 @@ export function ContractSettingsModal({
                   ) : null}
                   {faucetError ? <InlineAlert tone="strong">{faucetError}</InlineAlert> : null}
                   {lastTxHash ? (
-                    <div className="flex flex-wrap items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs">
                       <span className="break-all font-mono-tabular">
                         {shortenAddress(lastTxHash, 12, 10)}
                       </span>
@@ -844,12 +843,10 @@ export function ContractSettingsModal({
             <>
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold uppercase tracking-wide">
+                  <h3 className="text-sm font-semibold tracking-tight">
                     {dict.solana.program.overrideTitle}
                   </h3>
-                  <span className="border border-[var(--border-strong)] px-2 py-0.5 font-mono-tabular text-xs">
-                    {resolvedSolanaDeployment.source}
-                  </span>
+                  <StatusPill>{resolvedSolanaDeployment.source}</StatusPill>
                 </div>
                 <p className="text-xs text-[var(--muted)]">
                   {dict.solana.program.overrideDescription}
@@ -868,7 +865,7 @@ export function ContractSettingsModal({
                         <CopyButton
                           value={resolvedSolanaDeployment.programId}
                           label={dict.common.copy}
-                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                          className={SMALL_BUTTON_CLASS}
                         />
                       ) : null}
                     </div>
@@ -886,7 +883,7 @@ export function ContractSettingsModal({
                         <CopyButton
                           value={(resolvedSolanaDeployment.legacyProgramIds ?? []).join(", ")}
                           label={dict.common.copy}
-                          className="inline-flex items-center gap-1 border border-[var(--border)] px-1.5 py-0.5 text-[10px] hover:border-[var(--border-strong)]"
+                          className={SMALL_BUTTON_CLASS}
                         />
                       </div>
                     </DataRow>
@@ -894,7 +891,7 @@ export function ContractSettingsModal({
                 </dl>
               </section>
 
-              <section className="space-y-3 border-t border-[var(--border)] pt-4">
+              <section className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
                 <Field
                   label={dict.solana.program.overrideProgramIdLabel}
                   error={solanaProgramError}
@@ -936,8 +933,8 @@ export function ContractSettingsModal({
             </>
           )}
 
-          <section className="space-y-3 border-t border-[var(--border)] pt-4">
-            <h3 className="text-sm font-semibold uppercase tracking-wide">v1.1 Service Endpoints</h3>
+          <section className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
+            <h3 className="text-sm font-semibold tracking-tight">v1.1 Service Endpoints</h3>
             <div className="grid gap-3 sm:grid-cols-2">
               <Field
                 label={dict.v11.companionUrlLabel}
@@ -1026,11 +1023,11 @@ export function ContractSettingsModal({
           </section>
         </div>
 
-        <footer className="flex justify-end border-t border-[var(--border)] px-4 py-3">
+        <div className="flex justify-end border-t border-[var(--border-subtle)] px-5 py-4">
           <button type="button" onClick={onClose} className={SECONDARY_BUTTON_CLASS}>
             {dict.common.close}
           </button>
-        </footer>
+        </div>
       </div>
     </div>
   );

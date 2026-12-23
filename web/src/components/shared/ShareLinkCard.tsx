@@ -32,12 +32,20 @@ export function LiveSyncBadge({ status, className = "" }: LiveSyncBadgeProps) {
   return (
     <span
       title={dict.liveSync.label}
-      className={`inline-flex items-center gap-1.5 border border-[var(--border)] px-2 py-0.5 text-xs font-medium uppercase tracking-wide text-[var(--muted)] ${className}`}
+      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium ${
+        status === "connected"
+          ? "border-[var(--yes-border)] bg-[var(--yes-soft)] text-[var(--yes-fg)]"
+          : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted)]"
+      } ${className}`}
     >
       <span
         aria-hidden
-        className={`inline-block h-1.5 w-1.5 ${
-          status === "connected" ? "bg-[var(--fg)]" : "bg-[var(--muted)]"
+        className={`inline-block h-1.5 w-1.5 rounded-full ${
+          status === "connected"
+            ? "animate-pulse bg-[var(--yes)]"
+            : status === "reconnecting"
+              ? "bg-[var(--warn)]"
+              : "bg-[var(--muted)]"
         }`}
       />
       <span>{label}</span>
@@ -84,49 +92,58 @@ export function ShareLinkCard({
       title={dict.socialShare.title}
       badge={<LiveSyncBadge status={syncStatus} />}
     >
-      <div className="space-y-4">
-        <div className="space-y-1">
-          <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-            {dict.nav.joinByLink}
-          </p>
-          <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+      <div className="space-y-5">
+        <div className="space-y-3">
+          <p className="text-[13px] font-medium">{dict.nav.joinByLink}</p>
+          {/* E2E parses this paragraph's full text as a URL: keep it the only child. */}
+          <p className="break-all rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 font-mono-tabular text-xs leading-relaxed">
             {canonicalUrl}
           </p>
-          <div className="flex flex-wrap gap-2">
-            <CopyButton value={canonicalUrl} label={dict.common.copy} className={PRIMARY_BUTTON_CLASS} />
-          </div>
+          <CopyButton value={canonicalUrl} label={dict.common.copy} className={PRIMARY_BUTTON_CLASS} />
         </div>
 
         {socialUrl && ogUrl ? (
-          <div className="space-y-2 border-t border-[var(--border)] pt-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.socialShare.ogCardPreview}
-              </p>
-              <StatusPill>OG PNG</StatusPill>
-            </div>
-            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-              {socialUrl}
-            </p>
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="space-y-3 border-t border-dashed border-[var(--border)] pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <CopyButton
                 value={socialUrl}
                 label={dict.socialShare.copyPreviewLink}
                 className={SMALL_BUTTON_CLASS}
               />
-              <a
-                href={ogUrl}
-                target="_blank"
-                rel="noreferrer"
-                className={SMALL_BUTTON_CLASS}
-              >
-                {dict.socialShare.ogCardPreview}
-              </a>
+              <StatusPill>OG PNG</StatusPill>
             </div>
-            <p className="break-all font-mono-tabular text-[10px] text-[var(--muted)]">
-              {ogUrl}
+            <p className="break-all font-mono-tabular text-xs leading-relaxed text-[var(--muted)]">
+              {socialUrl}
             </p>
-            <p className="text-xs text-[var(--muted)]">{dict.socialShare.privacyNote}</p>
+            <details className="group rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+              <summary className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs font-medium">
+                <span>{dict.socialShare.ogCardPreview}</span>
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.5"
+                  className="h-3.5 w-3.5 text-[var(--muted)] transition-transform group-open:rotate-180"
+                >
+                  <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </summary>
+              <div className="space-y-2 px-3.5 pb-3.5">
+                <a href={ogUrl} target="_blank" rel="noreferrer" className="block">
+                  <img
+                    src={ogUrl}
+                    alt={dict.socialShare.ogCardPreview}
+                    loading="lazy"
+                    className="aspect-[1200/630] w-full rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] object-cover"
+                  />
+                </a>
+                <p className="break-all font-mono-tabular text-[10px] text-[var(--muted)]">{ogUrl}</p>
+              </div>
+            </details>
+            <p className="text-xs leading-relaxed text-[var(--muted)]">
+              {dict.socialShare.privacyNote}
+            </p>
           </div>
         ) : null}
       </div>

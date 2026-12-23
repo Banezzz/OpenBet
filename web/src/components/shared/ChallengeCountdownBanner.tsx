@@ -5,6 +5,7 @@ import React from "react";
 import { formatTemplate } from "../../i18n";
 import { useI18n } from "../Providers";
 import { formatUtcTimestamp, shortenAddress } from "../guards";
+import { SMALL_BUTTON_CLASS, StatusPill } from "../ui";
 
 export interface ChallengeCountdownBannerProps {
   variant: "optimistic" | "touch";
@@ -43,7 +44,7 @@ function formatRemaining(totalSeconds: bigint): string {
 }
 
 /**
- * High-contrast monochrome challenge window alert for optimistic proposals
+ * Amber (crimson in the last hour) challenge window alert for optimistic proposals
  * (PROPOSED and now <= challengeDeadline) and post-expiry touch-price windows.
  */
 export function ChallengeCountdownBanner({
@@ -115,33 +116,43 @@ export function ChallengeCountdownBanner({
   return (
     <div
       role="alert"
-      className={`space-y-3 border-2 border-[var(--accent)] bg-[var(--accent)] p-4 text-[var(--accent-fg)] ${className}`}
+      className={`space-y-4 rounded-2xl border p-5 text-[var(--fg)] ${
+        urgent
+          ? "border-[var(--no-border)] bg-[var(--no-soft)]"
+          : "border-[var(--warn-border)] bg-[var(--warn-soft)]"
+      } ${className}`}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
-          <p className="text-sm font-semibold uppercase tracking-wide">{title}</p>
-          <p className="text-sm">{description}</p>
+          <p className="text-base font-semibold tracking-tight">{title}</p>
+          <p className="text-sm leading-relaxed">{description}</p>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {urgent ? (
-            <span className="border border-[var(--accent-fg)] bg-[var(--accent-fg)] px-2 py-0.5 text-xs font-semibold uppercase tracking-wide text-[var(--accent)]">
-              {dict.challengeAlert.urgentBadge}
-            </span>
+            <StatusPill tone="no">{dict.challengeAlert.urgentBadge}</StatusPill>
           ) : null}
-          <span className="font-mono-tabular text-sm font-semibold">
+          <span
+            className={`font-mono-tabular text-xl font-semibold tracking-tight ${
+              urgent ? "text-[var(--no-fg)]" : "text-[var(--warn-fg)]"
+            }`}
+          >
             {formatRemaining(remaining)}
           </span>
         </div>
       </div>
 
-      <dl className="grid gap-2 border-t border-current pt-3 text-xs sm:grid-cols-2">
+      <dl
+        className={`grid gap-3 border-t pt-4 text-xs sm:grid-cols-2 ${
+          urgent ? "border-[var(--no-border)]" : "border-[var(--warn-border)]"
+        }`}
+      >
         {variant === "optimistic" ? (
           <>
             <div className="min-w-0">
-              <dt className="font-medium uppercase tracking-wide">
+              <dt className="font-medium text-[var(--muted)]">
                 {dict.resolvers.optimisticBond.proposedOutcomeLabel}
               </dt>
-              <dd className="break-all font-mono-tabular">
+              <dd className="mt-0.5 break-all font-mono-tabular">
                 {proposedOutcome !== undefined
                   ? proposedOutcomeLabel
                     ? `${proposedOutcome} · ${proposedOutcomeLabel}`
@@ -150,16 +161,16 @@ export function ChallengeCountdownBanner({
               </dd>
             </div>
             <div className="min-w-0">
-              <dt className="font-medium uppercase tracking-wide">{dict.order.makerLabel}</dt>
-              <dd className="break-all font-mono-tabular">
+              <dt className="font-medium text-[var(--muted)]">{dict.order.makerLabel}</dt>
+              <dd className="mt-0.5 break-all font-mono-tabular">
                 {proposer ? shortenAddress(proposer) : dict.common.none}
               </dd>
             </div>
             <div className="min-w-0">
-              <dt className="font-medium uppercase tracking-wide">
+              <dt className="font-medium text-[var(--muted)]">
                 {dict.resolvers.optimisticBond.challengeWindow}
               </dt>
-              <dd className="break-all font-mono-tabular">
+              <dd className="mt-0.5 break-all font-mono-tabular">
                 {challengeDeadline !== undefined && challengeDeadline !== null
                   ? `${formatUtcTimestamp(challengeDeadline)} · ${challengeDeadline.toString()}`
                   : dict.common.none}
@@ -169,18 +180,18 @@ export function ChallengeCountdownBanner({
         ) : (
           <>
             <div className="min-w-0">
-              <dt className="font-medium uppercase tracking-wide">{dict.common.expiry}</dt>
-              <dd className="break-all font-mono-tabular">
+              <dt className="font-medium text-[var(--muted)]">{dict.common.expiry}</dt>
+              <dd className="mt-0.5 break-all font-mono-tabular">
                 {expiry !== undefined && expiry !== null
                   ? `${formatUtcTimestamp(expiry)} · ${expiry.toString()}`
                   : dict.common.none}
               </dd>
             </div>
             <div className="min-w-0">
-              <dt className="font-medium uppercase tracking-wide">
+              <dt className="font-medium text-[var(--muted)]">
                 {dict.resolvers.chainlinkPrice.touchChallengeWindowLabel}
               </dt>
-              <dd className="break-all font-mono-tabular">
+              <dd className="mt-0.5 break-all font-mono-tabular">
                 {unlockAt !== null
                   ? `${formatUtcTimestamp(unlockAt)} · ${unlockAt.toString()}`
                   : dict.common.none}
@@ -198,7 +209,7 @@ export function ChallengeCountdownBanner({
           {actionHref ? (
             <a
               href={actionHref}
-              className="inline-flex items-center border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+              className={SMALL_BUTTON_CLASS}
             >
               {dict.challengeAlert.action}
             </a>
@@ -206,7 +217,7 @@ export function ChallengeCountdownBanner({
             <button
               type="button"
               onClick={onAction}
-              className="inline-flex items-center border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
+              className={SMALL_BUTTON_CLASS}
             >
               {dict.challengeAlert.action}
             </button>

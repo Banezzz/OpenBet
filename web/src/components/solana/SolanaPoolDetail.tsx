@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle } from "lucide-react";
 import type { Hex } from "viem";
 
 import {
@@ -23,7 +22,6 @@ import {
 import {
   formatTokenAmount,
   parseTokenAmount,
-  simulatePariMutuelSlippage,
 } from "../../lib/math";
 import {
   getCachedTermsPayload,
@@ -37,6 +35,8 @@ import {
 } from "../../lib/ticket-relay";
 import {
   MAX_OUTCOMES,
+  POOL_ACCOUNT_LEN,
+  POOL_POSITION_ACCOUNT_LEN,
   SYS_PROGRAM_ID,
   WSOL_DECIMALS,
   SolanaBlockhashExpiredError,
@@ -74,6 +74,12 @@ import {
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  SlippageSimulatorCard,
+  StickyBetSlipLayout,
+  TermsVerificationCard,
+} from "../shared";
+import { computePoolStakeBudget } from "../shared/MarketSummaryCard";
+import {
   formatBpsDecimal,
   formatBpsPercent,
   formatUtcTimestamp,
@@ -96,22 +102,41 @@ import {
   StatusPill,
   buildShareUrl,
 } from "../ui";
+import {
+  SOLANA_RESOLUTION_ANCHOR,
+  SOLANA_STATUS_TONES,
+  SolanaActionFeedback,
+  SolanaChallengeBanners,
+  SolanaClusterMismatchAlert,
+  SolanaDetailHero,
+  SolanaLamportDestinationField,
+  SolanaMarketHeroCard,
+  SolanaOutcomeTile,
+  SolanaPayoutHighlight,
+  SolanaProvenanceCard,
+  SolanaRecipientField,
+  SolanaRentCallout,
+  SolanaRiskGateCard,
+  SolanaShareCard,
+  SolanaSlipCard,
+  SolanaSlipSection,
+  SolanaTombstoneShell,
+  describeSolanaCountdown,
+  estimateMarketCloseLamports,
+  rentExemptLamports,
+  resolveSolanaCollateral,
+} from "./SolanaCoreBetDetail";
 import { SolanaOptimisticStudio } from "./SolanaOptimisticStudio";
 import { SolanaPythStudio } from "./SolanaPythStudio";
 import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
-import { SolanaWitnessStudio } from "./SolanaWitnessStudio";
+import { SolanaToggleRow, SolanaWitnessStudio } from "./SolanaWitnessStudio";
 import {
   buildMainMarketCloseInstructions,
   buildSolanaOutcomeLabels,
-  buildSolanaSocialShareUrlForMarket,
   canWriteAgainstSolanaMarket,
-  computeOptimisticChallengeCountdown,
-  computePythTouchChallengeCountdown,
   computeSolanaMarketWriteAllowed,
   createSolanaRecipientAtaState,
-  formatCountdownRemaining,
-  formatSolanaLiveSyncLabel,
   isLegacyMarketProgram,
   isPoolCloseSettled,
   preValidateSolanaPoolInvite,
@@ -584,19 +609,6 @@ export function SolanaPoolDetail({
     connected === pool.creator &&
     isPoolCloseSettled(pool) &&
     optimisticClosed;
-  const optimisticChallenge = computeOptimisticChallengeCountdown(
-    optimisticState,
-    solanaClockNow,
-  );
-  const touchChallenge =
-    pool !== null
-      ? computePythTouchChallengeCountdown(
-          pool.resolver,
-          pool.expiry,
-          solanaClockNow,
-        )
-      : null;
-
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
   const effectivePayload =
@@ -614,13 +626,14 @@ export function SolanaPoolDetail({
     userPayload,
   });
   const legacyMarketKey = solanaMarketStorageKey(storageRef);
-  const recoveryNotice =
+  const recoverySource =
     recoveredTerms !== null && effectivePayload === recoveredTerms.payload
-      ? recoveredTerms.source === "cache"
-        ? dict.v11.termsRecoveredFromCache
-        : recoveredTerms.source === "companion"
-          ? dict.v11.termsRecoveredFromCompanion
-          : dict.v11.termsRecoveredFromIpfs
+      ? recoveredTerms.source
+      : null;
+  // A payload that fails the on-chain commitment must not travel further.
+  const shareablePayload =
+    termsVerification.status === "verified" || termsVerification.status === "uncommitted"
+      ? effectivePayload
       : null;
 
   useEffect(() => {
@@ -672,23 +685,6 @@ export function SolanaPoolDetail({
     companionUrl,
     ipfsGatewayUrl,
   ]);
-  const termsStatusLabel =
-    termsVerification.status === "verified"
-      ? dict.terms.verificationStates.verified
-      : termsVerification.status === "mismatch"
-        ? dict.terms.verificationStates.mismatch
-        : termsVerification.status === "uncommitted"
-          ? dict.terms.verificationStates.uncommitted
-          : dict.terms.verificationStates.missingPayload;
-  const termsStatusDescription =
-    termsVerification.status === "verified"
-      ? dict.terms.verificationDescriptions.verified
-      : termsVerification.status === "mismatch"
-        ? dict.terms.verificationDescriptions.mismatch
-        : termsVerification.status === "uncommitted"
-          ? dict.terms.verificationDescriptions.uncommitted
-          : dict.terms.verificationDescriptions.missingPayload;
-
   const termsOutcomes =
     pool !== null &&
     pool.resolver.kind !== "PythPrice" &&
@@ -709,12 +705,6 @@ export function SolanaPoolDetail({
   const outcomeLabelAt = (outcome: number): string =>
     outcomeLabels[outcome - 1] ??
     formatTemplate(dict.solana.poolDetail.outcomeLabel, { index: outcome });
-  const socialShareUrl = buildSolanaSocialShareUrlForMarket(
-    companionUrl,
-    market,
-    effectivePayload,
-  );
-
   useEffect(() => {
     let cancelled = false;
     if (pool === null || pool.resolver.kind !== "OptimisticBond") {
@@ -926,8 +916,12 @@ export function SolanaPoolDetail({
 
   const formatAmount = (amount: bigint): string =>
     decimals !== null ? formatTokenAmount(amount, decimals) : amount.toString();
-  const formatSignedAmount = (amount: bigint): string =>
-    amount < 0n ? `-${formatAmount(-amount)}` : formatAmount(amount);
+  const collateralSymbol = resolveSolanaCollateral(poolMint, market.cluster)?.symbol ?? null;
+  // Raw base units never carry a symbol, so they cannot pass for a token amount.
+  const formatAmountWithSymbol = (amount: bigint): string =>
+    decimals !== null && collateralSymbol !== null
+      ? `${formatAmount(amount)} ${collateralSymbol}`
+      : formatAmount(amount);
 
   const mintDecimals = mintState.decimals;
   const parsedBetAmount =
@@ -966,17 +960,6 @@ export function SolanaPoolDetail({
     pool !== null ? pool.outcomePools[selectedOutcomeIndex] ?? 0n : 0n;
   const currentUserOutcomeStake =
     position?.outcomeStakes[selectedOutcomeIndex] ?? 0n;
-  const slippage =
-    pool !== null && parsedBetAmount !== null && parsedBetAmount > 0n
-      ? simulatePariMutuelSlippage({
-          additionalStake: parsedBetAmount,
-          existingUserOutcomeStake: currentUserOutcomeStake,
-          existingUserTotalStake: position?.totalStake ?? 0n,
-          existingOutcomePool: currentOutcomePool,
-          existingTotalPool: pool.totalPool,
-        })
-      : null;
-
   const userTotalStake = position?.totalStake ?? 0n;
   const maxStakeRemaining =
     pool !== null && pool.maxStakePerUser !== 0n
@@ -989,6 +972,30 @@ export function SolanaPoolDetail({
     maxStakeRemaining !== null &&
     parsedBetAmount !== null &&
     (parsedBetAmount > maxStakeRemaining || parsedBetAmount > pool.maxStakePerUser);
+  // One token account funds the whole stake, so split balances do not add up.
+  // Native SOL is only read when the transaction is built, so it is unknown here.
+  const spendableBalance =
+    placeUseNativeSol || !mintMatchesPool || mintState.totalAmount === null
+      ? null
+      : mintState.accounts.length === 0
+        ? mintState.totalAmount
+        : mintState.accounts.reduce(
+            (highest, account) => (account.amount > highest ? account.amount : highest),
+            0n,
+          );
+  const stakeBudget =
+    pool !== null
+      ? computePoolStakeBudget({
+          balance: spendableBalance,
+          maxStakePerUser: pool.maxStakePerUser,
+          userTotalStake,
+        })
+      : 0n;
+  const quickStakes = [
+    { label: dict.uiV2.quickFill25, amount: (stakeBudget * 25n) / 100n },
+    { label: dict.uiV2.quickFill50, amount: (stakeBudget * 50n) / 100n },
+    { label: dict.uiV2.quickFillMax, amount: stakeBudget },
+  ];
   const betAmountError =
     betAmountInput.trim() === ""
       ? undefined
@@ -1661,10 +1668,10 @@ export function SolanaPoolDetail({
             ) : null}
             {inviteLink ? (
               <div className="space-y-1">
-                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                <p className="text-[13px] font-medium">
                   {dict.solana.desks.common.shareLinkLabel}
                 </p>
-                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                <p className="break-all rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 font-mono-tabular text-xs">
                   {inviteLink}
                 </p>
                 <CopyButton
@@ -1676,10 +1683,10 @@ export function SolanaPoolDetail({
             ) : null}
             {inviteTicketJson ? (
               <div className="space-y-1">
-                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                <p className="text-[13px] font-medium">
                   {dict.solana.poolDetail.inviteTicketLabel}
                 </p>
-                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                <p className="break-all rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 font-mono-tabular text-xs">
                   {inviteTicketJson}
                 </p>
                 <CopyButton
@@ -1689,7 +1696,7 @@ export function SolanaPoolDetail({
                 />
               </div>
             ) : null}
-            <div className="space-y-2 border border-[var(--border)] p-2">
+            <div className="space-y-3 rounded-xl border border-dashed border-[var(--border)] p-3.5">
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -1794,402 +1801,572 @@ export function SolanaPoolDetail({
     </Card>
   ) : null;
 
-  const outcomeCount = Math.min(Math.max(pool.numOutcomes, 0), MAX_OUTCOMES);
-  const outcomes = Array.from({ length: outcomeCount }, (_, index) => index);
+  const witnessStudio =
+    pool.resolver.kind === "SocialMultisigInline" ||
+    pool.resolver.kind === "SocialMultisigSet" ? (
+      <SolanaWitnessStudio
+        programId={market.program}
+        marketKind="Pool"
+        marketPda={market.market}
+        createdSlot={pool.createdSlot}
+        numOutcomes={pool.numOutcomes}
+        expiry={pool.expiry}
+        resolveDeadline={pool.resolveDeadline}
+        resolver={pool.resolver}
+        outcomeLabels={outcomeLabels}
+        writeAllowed={writeAllowed}
+        onResolved={refreshAfterTx}
+        cluster={market.cluster}
+        marketStatus={pool.status}
+      />
+    ) : null;
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {dict.solana.poolDetail.title}
-          </h1>
-          <p className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
-            {market.market}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
-          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
-            liveSync.status,
-            dict,
-          )}`}</StatusPill>
+  const outcomeCount = Math.min(Math.max(pool.numOutcomes, 0), MAX_OUTCOMES);
+  const outcomes = Array.from({ length: outcomeCount }, (_, index) => {
+    const outcome = index + 1;
+    const amount = pool.outcomePools[index] ?? 0n;
+    return {
+      index: outcome,
+      label: outcomeLabelAt(outcome),
+      amount,
+      userStake: position?.outcomeStakes[index] ?? 0n,
+      ...computeImpliedOdds(pool.totalPool, amount),
+    };
+  });
+  const resolverLabel = pythConfig
+    ? dict.solana.pyth.title
+    : inlineResolver
+      ? dict.solana.witness.inlineTitle
+      : setResolver
+        ? dict.solana.witness.setTitle
+        : dict.resolvers.optimisticBond.title;
+  const statusTone = SOLANA_STATUS_TONES[pool.status];
+
+  const hero = (
+    <SolanaDetailHero
+      title={dict.solana.poolDetail.title}
+      market={market}
+      liveStatus={liveSync.status}
+      pills={
+        <>
+          <StatusPill tone={statusTone}>{statusLabel}</StatusPill>
           {programUnverified ? (
-            <StatusPill>{dict.solana.warnings.unverifiedProgramBadge}</StatusPill>
+            <StatusPill tone="no">{dict.solana.warnings.unverifiedProgramBadge}</StatusPill>
           ) : null}
           {pythConfig && pythFeedVerified && !programUnverified ? (
-            <StatusPill>{dict.solana.pyth.verifiedFeedBadge}</StatusPill>
+            <StatusPill tone="yes">{dict.solana.pyth.verifiedFeedBadge}</StatusPill>
           ) : null}
           {pythConfig && !pythFeedVerified ? (
-            <StatusPill>{dict.solana.warnings.unverifiedPythBadge}</StatusPill>
+            <StatusPill tone="warn">{dict.solana.warnings.unverifiedPythBadge}</StatusPill>
           ) : null}
           {showUpgradeableProgramWarning ? (
-            <StatusPill>{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
+            <StatusPill tone="warn">{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
           ) : null}
-        </div>
-      </div>
-
-      {optimisticChallenge ? (
-        <InlineAlert
-          tone="strong"
-          title={
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
-              {dict.challengeAlert.optimisticTitle}
-            </span>
-          }
-        >
-          {formatTemplate(dict.challengeAlert.optimisticDescription, {
-            remaining: formatCountdownRemaining(optimisticChallenge.remainingSeconds),
-          })}
-        </InlineAlert>
-      ) : null}
-      {touchChallenge ? (
-        <InlineAlert
-          tone="strong"
-          title={
-            <span className="inline-flex flex-wrap items-center gap-2">
-              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
-              {dict.challengeAlert.touchTitle}
-            </span>
-          }
-        >
-          {formatTemplate(dict.challengeAlert.touchDescription, {
-            remaining: formatCountdownRemaining(touchChallenge.remainingSeconds),
-          })}
-        </InlineAlert>
-      ) : null}
-
-      {activeCluster !== market.cluster ? (
-        <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
-          <div className="space-y-2">
-            <p>
-              {formatTemplate(dict.wallet.networkMismatchDescription, {
-                chain: dict.solana.clusters[market.cluster],
-              })}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchExpected}: ${dict.solana.clusters[market.cluster]}`}
-            </p>
-            <p className="font-mono-tabular text-xs">
-              {`${dict.wallet.networkMismatchConnected}: ${dict.solana.clusters[activeCluster]}`}
-            </p>
-            <button
-              type="button"
-              onClick={() => setActiveCluster(market.cluster)}
-              className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)]"
-            >
-              {dict.wallet.switchNetwork}
-            </button>
-          </div>
-        </InlineAlert>
-      ) : null}
-
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? <InlineAlert tone="plain">{actionSuccess}</InlineAlert> : null}
-
+        </>
+      }
+    >
+      <SolanaChallengeBanners
+        clockNow={solanaClockNow}
+        optimisticState={optimisticState}
+        resolver={pool.resolver}
+        expiry={pool.expiry}
+        outcomeLabels={outcomeLabels}
+      />
+      <SolanaClusterMismatchAlert
+        marketCluster={market.cluster}
+        activeCluster={activeCluster}
+        onSwitch={setActiveCluster}
+      />
+      <SolanaActionFeedback error={actionError} success={actionSuccess} />
       {programUnverified ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.program.programIdLabel}>
-                <span className="break-all font-mono-tabular">{market.program}</span>
-              </DataRow>
-              <DataRow label={dict.solana.warnings.unverifiedProgramCanonicalLabel}>
-                {resolvedForMarket.programId ?? dict.solana.warnings.unverifiedProgramNoCanonical}
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedProgramAck}
-                onChange={(event) => setUnverifiedProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.unverifiedProgramTitle}
+          description={dict.solana.warnings.unverifiedProgramDescription}
+          rows={[
+            { label: dict.solana.program.programIdLabel, value: market.program },
+            {
+              label: dict.solana.warnings.unverifiedProgramCanonicalLabel,
+              value:
+                resolvedForMarket.programId ??
+                dict.solana.warnings.unverifiedProgramNoCanonical,
+            },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.unverifiedProgramCheckbox,
+            checked: unverifiedProgramAck,
+            onChange: setUnverifiedProgramAck,
+          }}
+        />
       ) : null}
-
       {showMissingProgramWarning && immutability ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
+        <SolanaRiskGateCard
           title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {immutability.exists
-                ? dict.solana.warnings.programNonExecutableTitle
-                : dict.solana.warnings.programMissingTitle}
-            </span>
+            immutability.exists
+              ? dict.solana.warnings.programNonExecutableTitle
+              : dict.solana.warnings.programMissingTitle
           }
-        >
-          <p className="text-sm">
-            {immutability.exists
+          description={
+            immutability.exists
               ? dict.solana.warnings.programNonExecutableDescription
-              : dict.solana.warnings.programMissingDescription}
-          </p>
-        </Card>
+              : dict.solana.warnings.programMissingDescription
+          }
+        />
       ) : null}
-
       {showUpgradeableProgramWarning && immutability ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.upgradeableProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.upgradeableProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.upgradeableProgramAuthorityLabel}>
-                <span className="break-all font-mono-tabular">
-                  {immutability.upgradeAuthority}
-                </span>
-              </DataRow>
-              <DataRow label={dict.solana.program.programIdLabel}>
-                <span className="break-all font-mono-tabular">{market.program}</span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={upgradeableProgramAck}
-                onChange={(event) => setUpgradeableProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.upgradeableProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.upgradeableProgramTitle}
+          description={dict.solana.warnings.upgradeableProgramDescription}
+          rows={[
+            {
+              label: dict.solana.warnings.upgradeableProgramAuthorityLabel,
+              value: immutability.upgradeAuthority,
+            },
+            { label: dict.solana.program.programIdLabel, value: market.program },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.upgradeableProgramCheckbox,
+            checked: upgradeableProgramAck,
+            onChange: setUpgradeableProgramAck,
+          }}
+        />
       ) : null}
-
       {showUnverifiedPythWarning && pythConfig ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedPythTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedPythDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.unverifiedPythFeedIdLabel}>
-                <span className="break-all font-mono-tabular">{pythConfig.feedId}</span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedPythAck}
-                onChange={(event) => setUnverifiedPythAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedPythCheckbox}</span>
-            </label>
-          </div>
-        </Card>
+        <SolanaRiskGateCard
+          title={dict.solana.warnings.unverifiedPythTitle}
+          description={dict.solana.warnings.unverifiedPythDescription}
+          rows={[
+            {
+              label: dict.solana.warnings.unverifiedPythFeedIdLabel,
+              value: pythConfig.feedId,
+            },
+          ]}
+          acknowledgement={{
+            label: dict.solana.warnings.unverifiedPythCheckbox,
+            checked: unverifiedPythAck,
+            onChange: setUnverifiedPythAck,
+          }}
+        />
       ) : null}
+    </SolanaDetailHero>
+  );
 
-      <Card
-        title={dict.terms.title}
+  const activeSlip = isOpen ? (
+    <>
+      <SolanaSlipCard
+        title={dict.uiV2.betSlipTitle}
         badge={
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusPill>{termsStatusLabel}</StatusPill>
-            {recoveryNotice ? <StatusPill>{recoveryNotice}</StatusPill> : null}
-          </div>
+          <StatusPill tone={bettingClosed ? "warn" : statusTone}>
+            {bettingClosed ? dict.uiV2.closedLabel : statusLabel}
+          </StatusPill>
         }
       >
-        <div className="space-y-3">
-          <p className="text-sm text-[var(--muted)]">{termsStatusDescription}</p>
-          {companionUrl &&
-          effectivePayload &&
-          termsVerification.status === "verified" ? (
-            <div className="flex flex-wrap items-center gap-2">
+        <SolanaSlipSection
+          title={dict.solana.poolDetail.placeBetTitle}
+          description={dict.solana.poolDetail.placeBetDescription}
+        >
+          {bettingClosed ? (
+            <InlineAlert tone="warn">{dict.errors.solana.BettingClosed}</InlineAlert>
+          ) : null}
+          {!connected ? (
+            <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
+          ) : null}
+          {gateRequired && inviteCheck?.ok !== true ? (
+            <InlineAlert tone="warn">
+              {inviteCheckText ?? dict.solana.poolDetail.inviteRequiredNotice}
+            </InlineAlert>
+          ) : null}
+          {!writeAllowed && writeBlockedNotice ? (
+            <p className="text-xs font-medium text-[var(--warn-fg)]">{writeBlockedNotice}</p>
+          ) : null}
+
+          <div className="space-y-2">
+            <p className="text-[13px] font-medium">{dict.uiV2.selectOutcomeLabel}</p>
+            <div
+              role="group"
+              aria-label={dict.uiV2.selectOutcomeLabel}
+              className={`grid gap-2.5 ${
+                outcomes.length === 2
+                  ? "grid-cols-2"
+                  : "max-h-96 grid-cols-1 overflow-y-auto pr-1 sm:grid-cols-2"
+              }`}
+            >
+              {outcomes.map((outcome) => (
+                <SolanaOutcomeTile
+                  key={outcome.index}
+                  outcome={outcome.index}
+                  label={outcome.label}
+                  probability={formatBpsPercent(outcome.probabilityBps)}
+                  multiplier={
+                    outcome.amount > 0n ? formatBpsDecimal(outcome.multiplierBps, "×") : "—"
+                  }
+                  caption={
+                    outcome.userStake > 0n
+                      ? `${dict.solana.poolDetail.yourStakeLabel}: ${formatAmountWithSymbol(
+                          outcome.userStake,
+                        )}`
+                      : undefined
+                  }
+                  selected={selectedOutcome === outcome.index}
+                  onSelect={() => setSelectedOutcome(outcome.index)}
+                />
+              ))}
+            </div>
+          </div>
+
+          <Field
+            label={dict.solana.poolDetail.betAmountLabel}
+            hint={
+              maxStakeRemaining !== null
+                ? `${dict.solana.desks.pool.maxStakePerUserLabel}: ${formatAmountWithSymbol(
+                    pool.maxStakePerUser,
+                  )}`
+                : undefined
+            }
+            error={betAmountError}
+          >
+            <input
+              type="text"
+              inputMode="decimal"
+              value={betAmountInput}
+              onChange={(event) => setBetAmountInput(event.target.value)}
+              placeholder="0"
+              spellCheck={false}
+              autoComplete="off"
+              className={`${INPUT_CLASS} py-3 font-mono-tabular text-lg font-semibold`}
+            />
+          </Field>
+          <div
+            role="group"
+            aria-label={dict.solana.poolDetail.betAmountLabel}
+            className="grid grid-cols-3 gap-2"
+          >
+            {quickStakes.map(({ label, amount }) => (
               <button
+                key={label}
                 type="button"
-                onClick={() => void handlePublishTerms()}
-                disabled={termsPublishBusy}
-                className={SECONDARY_BUTTON_CLASS}
+                disabled={
+                  amount <= 0n || decimals === null || !canPlaceBetNow || pendingAction !== null
+                }
+                onClick={() => {
+                  if (decimals === null) return;
+                  setBetAmountInput(formatTokenAmount(amount, decimals));
+                }}
+                className={`${SMALL_BUTTON_CLASS} py-2`}
               >
-                {termsPublishBusy ? <Spinner /> : null}
-                {dict.v11.publishTermsAction}
+                {label}
               </button>
-              {termsPublishNotice ? (
-                <span className="text-xs">{termsPublishNotice}</span>
-              ) : null}
-            </div>
-          ) : null}
-          {showPayloadInput ? (
-            <Field label={dict.terms.payloadLabel}>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={userPayload}
-                  onChange={(event) => setUserPayload(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-                {userPayload.length > 0 ? (
-                  <button
-                    type="button"
-                    onClick={() => setUserPayload("")}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0`}
-                  >
-                    {dict.terms.clearPayload}
-                  </button>
-                ) : null}
-              </div>
-            </Field>
-          ) : null}
-          {termsVerification.envelope &&
-          (termsVerification.status === "verified" ||
-            termsVerification.status === "uncommitted") ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
-              <p className="text-sm font-semibold">{termsVerification.envelope.title}</p>
-              {termsVerification.envelope.description ? (
-                <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
-                  {termsVerification.envelope.description}
-                </p>
-              ) : null}
-              {pool.resolver.kind !== "PythPrice" &&
-              termsVerification.envelope.outcomes &&
-              termsVerification.envelope.outcomes.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {termsVerification.envelope.outcomes.map((outcome, index) => (
-                    <span
-                      key={index}
-                      className="border border-[var(--border)] px-2 py-0.5 text-xs"
-                    >
-                      {outcome}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+            ))}
+          </div>
           <dl>
-            <DataRow label={dict.terms.hashLabel}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="break-all">{pool.termsHash}</span>
-                <CopyButton
-                  value={pool.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
+            <DataRow label={dict.solana.poolDetail.yourTotalStakeLabel}>
+              <span title={userTotalStake.toString()}>
+                {formatAmountWithSymbol(userTotalStake)}
+              </span>
             </DataRow>
           </dl>
+          {isNativeMint ? (
+            <SolanaToggleRow
+              label={dict.v11.useNativeSolLabel}
+              checked={placeNativeSol}
+              onChange={setPlaceNativeSol}
+            />
+          ) : null}
+          <SlippageSimulatorCard
+            decimals={decimals}
+            symbol={collateralSymbol ?? ""}
+            additionalStake={parsedBetAmount ?? 0n}
+            existingUserOutcomeStake={currentUserOutcomeStake}
+            existingUserTotalStake={userTotalStake}
+            existingOutcomePool={currentOutcomePool}
+            existingTotalPool={pool.totalPool}
+          />
+          {connected &&
+          !placeUseNativeSol &&
+          mintState.totalAmount !== null &&
+          parsedBetAmount !== null &&
+          parsedBetAmount > 0n &&
+          selectedBettorFundingAccount === null ? (
+            <InlineAlert tone="warn">
+              {formatTemplate(dict.errors.ERC20InsufficientBalance, {
+                sender: connected,
+                balance: formatAmount(mintState.totalAmount),
+                needed: formatAmount(parsedBetAmount),
+              })}
+            </InlineAlert>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => void handlePlaceBet()}
+            disabled={placeBetDisabled}
+            className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+          >
+            {pendingAction === "place-bet" ? <Spinner /> : null}
+            {dict.solana.poolDetail.placeBetAction}
+          </button>
+        </SolanaSlipSection>
+
+        {canVoidUnmatched ? (
+          <SolanaSlipSection
+            title={dict.solana.poolDetail.voidUnmatchedTitle}
+            description={dict.solana.poolDetail.voidUnmatchedDescription}
+          >
+            <button
+              type="button"
+              onClick={() => void handleVoidUnmatched()}
+              disabled={!writeAllowed || pendingAction !== null || !connected}
+              className={`${SECONDARY_BUTTON_CLASS} w-full`}
+            >
+              {pendingAction === "void-unmatched" ? <Spinner /> : null}
+              {dict.solana.poolDetail.voidUnmatchedAction}
+            </button>
+          </SolanaSlipSection>
+        ) : null}
+
+        {canTimeoutVoid ? (
+          <SolanaSlipSection
+            title={dict.solana.poolDetail.timeoutVoidTitle}
+            description={dict.solana.poolDetail.timeoutVoidDescription}
+          >
+            <button
+              type="button"
+              onClick={() => void handleTimeoutVoid()}
+              disabled={!writeAllowed || pendingAction !== null || !connected}
+              className={`${SECONDARY_BUTTON_CLASS} w-full`}
+            >
+              {pendingAction === "timeout-void" ? <Spinner /> : null}
+              {dict.solana.poolDetail.timeoutVoidAction}
+            </button>
+          </SolanaSlipSection>
+        ) : null}
+      </SolanaSlipCard>
+      {isGateSigner ? null : inviteStudioCard}
+    </>
+  ) : null;
+
+  const main = (
+    <>
+      <SolanaMarketHeroCard
+        kindLabel={dict.solana.program.kindPool}
+        resolverLabel={resolverLabel}
+        potLabel={dict.solana.poolDetail.totalPoolLabel}
+        potValue={formatAmountWithSymbol(pool.totalPool)}
+        potTitle={pool.totalPool.toString()}
+        odds={{
+          outcomes,
+          totalPool: pool.totalPool,
+          winningOutcome: isResolved ? pool.finalOutcome : null,
+        }}
+        lifecycle={{
+          stage: isResolved ? 3 : bettingClosed ? 2 : 1,
+          createdDetail: formatUtcTimestamp(pool.createdAt),
+          openDetail:
+            isOpen && !bettingClosed
+              ? describeSolanaCountdown(
+                  dict.uiV2.closesIn,
+                  pool.bettingCloseTime,
+                  solanaClockNow,
+                )
+              : null,
+          lockedDetail:
+            isOpen && bettingClosed
+              ? describeSolanaCountdown(dict.uiV2.expiresIn, pool.expiry, solanaClockNow)
+              : null,
+          settledDetail: isResolved ? finalOutcomeLabel : null,
+        }}
+        stats={[
+          {
+            label: dict.solana.poolDetail.activeOutcomesLabel,
+            value: `${pool.activeOutcomesCount} / ${pool.numOutcomes}`,
+          },
+          {
+            label: dict.solana.poolDetail.yourTotalStakeLabel,
+            value: formatAmountWithSymbol(userTotalStake),
+            title: userTotalStake.toString(),
+          },
+          {
+            label: dict.solana.desks.pool.maxStakePerUserLabel,
+            value:
+              pool.maxStakePerUser === 0n
+                ? dict.common.none
+                : formatAmountWithSymbol(pool.maxStakePerUser),
+            title: pool.maxStakePerUser.toString(),
+          },
+          {
+            label: dict.solana.desks.pool.bettingCloseTimeLabel,
+            value: formatUtcTimestamp(pool.bettingCloseTime),
+            title: pool.bettingCloseTime.toString(),
+          },
+          {
+            label: dict.solana.desks.pool.expiryLabel,
+            value: formatUtcTimestamp(pool.expiry),
+            title: pool.expiry.toString(),
+          },
+          {
+            label: dict.solana.desks.pool.resolveDeadlineLabel,
+            value: formatUtcTimestamp(pool.resolveDeadline),
+            title: pool.resolveDeadline.toString(),
+          },
+        ]}
+      />
+
+      <TermsVerificationCard
+        title={dict.terms.title}
+        termsHash={pool.termsHash}
+        status={termsVerification.status}
+        envelope={termsVerification.envelope}
+        recoverySource={recoverySource}
+        hideOutcomes={isPythResolver}
+        showManualInput={showPayloadInput}
+        manualPayload={userPayload}
+        onManualPayloadChange={setUserPayload}
+        onClearManualPayload={() => setUserPayload("")}
+        companionUrl={companionUrl}
+        canPublish={Boolean(effectivePayload) && termsVerification.status === "verified"}
+        publishing={termsPublishBusy}
+        publishMessage={termsPublishNotice}
+        onPublish={handlePublishTerms}
+      />
+
+      <Card
+        title={dict.solana.poolDetail.oddsTitle}
+        description={dict.solana.poolDetail.oddsDescription}
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          {outcomes.map((outcome) => {
+            const isWinner = isResolved && pool.finalOutcome === outcome.index;
+            return (
+              <div
+                key={outcome.index}
+                className={`space-y-3 rounded-xl border p-4 ${
+                  isWinner
+                    ? "border-[var(--yes-border)] bg-[var(--yes-soft)]"
+                    : "border-[var(--border)] bg-[var(--surface)]"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <p className="min-w-0 break-words text-sm font-semibold">
+                    {`${outcome.index} · ${outcome.label}`}
+                  </p>
+                  {isWinner ? (
+                    <StatusPill tone="yes">{dict.common.winner}</StatusPill>
+                  ) : null}
+                </div>
+                <div
+                  className="h-2 w-full overflow-hidden rounded-full bg-[var(--border)]"
+                  aria-hidden
+                >
+                  <div
+                    className={`h-full rounded-full ${
+                      outcome.index === 1
+                        ? "bg-[var(--yes)]"
+                        : outcome.index === 2
+                          ? "bg-[var(--no)]"
+                          : "bg-[var(--fg)]"
+                    }`}
+                    style={{ width: `${Math.min(100, Number(outcome.probabilityBps) / 100)}%` }}
+                  />
+                </div>
+                <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                  {[
+                    {
+                      label: dict.solana.poolDetail.shareLabel,
+                      value: formatBpsPercent(outcome.probabilityBps),
+                    },
+                    {
+                      label: dict.solana.poolDetail.multiplierLabel,
+                      value: outcome.amount > 0n ? formatBpsDecimal(outcome.multiplierBps) : "—",
+                    },
+                    {
+                      label: dict.solana.poolDetail.outcomePoolLabel,
+                      value: formatAmountWithSymbol(outcome.amount),
+                      title: outcome.amount.toString(),
+                    },
+                    {
+                      label: dict.solana.poolDetail.yourStakeLabel,
+                      value: formatAmountWithSymbol(outcome.userStake),
+                      title: outcome.userStake.toString(),
+                    },
+                  ].map((row) => (
+                    <div key={row.label} className="min-w-0">
+                      <dt className="text-[var(--muted)]">{row.label}</dt>
+                      <dd title={row.title} className="break-words font-mono-tabular font-medium">
+                        {row.value}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            );
+          })}
         </div>
       </Card>
 
-      {socialShareUrl ? (
-        <Card title={dict.socialShare.title}>
-          <div className="space-y-2">
-            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-              {socialShareUrl}
-            </p>
-            <CopyButton
-              value={socialShareUrl}
-              label={dict.socialShare.copyPreviewLink}
-              className={SECONDARY_BUTTON_CLASS}
-            />
-            <p className="text-xs text-[var(--muted)]">
-              {dict.socialShare.privacyNote}
-            </p>
-          </div>
-        </Card>
-      ) : null}
+      <div id={SOLANA_RESOLUTION_ANCHOR} className="scroll-mt-28 space-y-6 empty:hidden">
+        {optimisticResolver ? (
+          <SolanaOptimisticStudio
+            cluster={market.cluster}
+            programId={market.program}
+            marketKind="Pool"
+            marketPda={market.market}
+            marketVaultPda={pool.vault}
+            createdSlot={pool.createdSlot}
+            marketStatus={pool.status}
+            mint={pool.mint}
+            mintDecimals={decimals}
+            numOutcomes={pool.numOutcomes}
+            outcomeLabels={outcomeLabels}
+            observationStart={pool.bettingCloseTime}
+            expiry={pool.expiry}
+            resolveDeadline={pool.resolveDeadline}
+            config={optimisticResolver.config}
+            writeAllowed={writeAllowed && !legacyProgram}
+            onUpdated={refreshAfterTx}
+          />
+        ) : null}
 
-      <Card
-        title={dict.solana.poolDetail.title}
-        badge={<StatusPill>{statusLabel}</StatusPill>}
-      >
-        <dl>
-          <DataRow label={dict.solana.program.clusterLabel}>{market.cluster}</DataRow>
-          <DataRow label={dict.solana.program.programIdLabel}>
-            <span className="break-all font-mono-tabular">{market.program}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketPdaLabel}>
-            <span className="break-all font-mono-tabular">{market.market}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.vaultPdaLabel}>
-            <span className="break-all font-mono-tabular">{pool.vault}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.splMintLabel}>
-            <span className="break-all font-mono-tabular">{pool.mint}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketSeedLabel}>
-            {pool.poolSeed.toString()}
-          </DataRow>
-          <DataRow label={dict.solana.program.createdSlotLabel}>
-            {pool.createdSlot.toString()}
-          </DataRow>
-          <DataRow label={dict.solana.poolDetail.creatorLabel}>
-            <span className="break-all font-mono-tabular">{pool.creator}</span>
-          </DataRow>
-          <DataRow label={dict.solana.desks.pool.gateSignerLabel}>
-            <span className="break-all font-mono-tabular">
-              {pool.gateSigner === SYS_PROGRAM_ID
-                ? dict.common.none
-                : pool.gateSigner}
-            </span>
-          </DataRow>
-          <DataRow label={dict.solana.poolDetail.totalPoolLabel}>
-            <span title={pool.totalPool.toString()}>{formatAmount(pool.totalPool)}</span>
-          </DataRow>
-          <DataRow label={dict.solana.poolDetail.activeOutcomesLabel}>
-            {`${pool.activeOutcomesCount} / ${pool.numOutcomes}`}
-          </DataRow>
-          <DataRow label={dict.solana.poolDetail.numOutcomesLabel}>
-            {pool.numOutcomes.toString()}
-          </DataRow>
-          <DataRow label={dict.solana.desks.pool.maxStakePerUserLabel}>
-            {pool.maxStakePerUser === 0n ? (
-              "0"
+        {canResolveNow && optimisticResolver === null ? (
+          <div className="space-y-3">
+            <div>
+              <h2 className="text-base font-semibold tracking-tight">
+                {dict.solana.poolDetail.resolveTitle}
+              </h2>
+              <p className="mt-1 text-sm text-[var(--muted)]">
+                {dict.solana.poolDetail.resolveDescription}
+              </p>
+            </div>
+            {pythConfig ? (
+              <SolanaPythStudio
+                programId={market.program}
+                marketKind="Pool"
+                marketPda={market.market}
+                observationStart={pool.bettingCloseTime}
+                expiry={pool.expiry}
+                resolveDeadline={pool.resolveDeadline}
+                config={pythConfig}
+                outcomeLabels={{
+                  outcome1: outcomeLabelAt(1),
+                  outcome2: outcomeLabelAt(2),
+                }}
+                writeAllowed={writeAllowed}
+                onResolved={refreshAfterTx}
+                cluster={market.cluster}
+              />
             ) : (
-              <span title={pool.maxStakePerUser.toString()}>
-                {formatAmount(pool.maxStakePerUser)}
-              </span>
+              witnessStudio
             )}
-          </DataRow>
-          <DataRow label={dict.solana.desks.pool.bettingCloseTimeLabel}>
-            {`${formatUtcTimestamp(pool.bettingCloseTime)} · ${pool.bettingCloseTime.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.desks.pool.expiryLabel}>
-            {`${formatUtcTimestamp(pool.expiry)} · ${pool.expiry.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.desks.pool.resolveDeadlineLabel}>
-            {`${formatUtcTimestamp(pool.resolveDeadline)} · ${pool.resolveDeadline.toString()}`}
-          </DataRow>
-          <DataRow label={dict.solana.poolDetail.statusLabel}>{statusLabel}</DataRow>
-          <DataRow label={dict.solana.coreDetail.finalOutcomeLabel}>
-            {finalOutcomeLabel}
-          </DataRow>
-        </dl>
-      </Card>
+          </div>
+        ) : null}
+
+        {isResolved ? witnessStudio : null}
+      </div>
+
+      {isOpen && !isGateSigner ? null : inviteStudioCard}
 
       <Card
         title={dict.common.resolver}
         badge={
           pythConfig && !programUnverified ? (
-            <StatusPill>
+            <StatusPill tone={pythFeedVerified ? "yes" : "warn"}>
               {pythFeedVerified
                 ? dict.solana.pyth.verifiedFeedBadge
                 : dict.solana.warnings.unverifiedPythBadge}
@@ -2267,474 +2444,127 @@ export function SolanaPoolDetail({
         ) : null}
       </Card>
 
-      {optimisticResolver ? (
-        <SolanaOptimisticStudio
-          cluster={market.cluster}
-          programId={market.program}
-          marketKind="Pool"
-          marketPda={market.market}
-          marketVaultPda={pool.vault}
-          createdSlot={pool.createdSlot}
-          marketStatus={pool.status}
-          mint={pool.mint}
-          mintDecimals={decimals}
-          numOutcomes={pool.numOutcomes}
-          outcomeLabels={outcomeLabels}
-          observationStart={pool.bettingCloseTime}
-          expiry={pool.expiry}
-          resolveDeadline={pool.resolveDeadline}
-          config={optimisticResolver.config}
-          writeAllowed={writeAllowed && !legacyProgram}
-          onUpdated={refreshAfterTx}
-        />
-      ) : null}
+      <SolanaShareCard
+        market={market}
+        payload={shareablePayload}
+        companionUrl={companionUrl}
+        liveStatus={liveSync.status}
+      />
 
-      <Card
-        title={dict.solana.poolDetail.oddsTitle}
-        description={dict.solana.poolDetail.oddsDescription}
+      <SolanaProvenanceCard
+        market={market}
+        vault={pool.vault}
+        mint={pool.mint}
+        createdSlot={pool.createdSlot}
+        seed={pool.poolSeed}
       >
-        <div className="space-y-4">
-          <dl>
-            <DataRow label={dict.solana.poolDetail.totalPoolLabel}>
-              <span title={pool.totalPool.toString()}>{formatAmount(pool.totalPool)}</span>
-            </DataRow>
-            <DataRow label={dict.solana.poolDetail.activeOutcomesLabel}>
-              {`${pool.activeOutcomesCount} / ${pool.numOutcomes}`}
-            </DataRow>
-            <DataRow label={dict.solana.poolDetail.yourTotalStakeLabel}>
-              <span title={userTotalStake.toString()}>{formatAmount(userTotalStake)}</span>
-            </DataRow>
-          </dl>
-          <div className="space-y-3">
-            {outcomes.map((index) => {
-              const outcomeId = index + 1;
-              const outcomePool = pool.outcomePools[index] ?? 0n;
-              const userStake = position?.outcomeStakes[index] ?? 0n;
-              const odds = computeImpliedOdds(pool.totalPool, outcomePool);
-              const widthPercent = Number(odds.probabilityBps) / 100;
-              const isWinner = pool.status === "Resolved" && pool.finalOutcome === outcomeId;
-              return (
-                <div
-                  key={outcomeId}
-                  className={`space-y-1.5 border p-3 ${
-                    isWinner
-                      ? "border-[var(--border-strong)] bg-[var(--surface)]"
-                      : "border-[var(--border)]"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-sm font-medium">
-                      {`${outcomeId} · ${outcomeLabelAt(outcomeId)}`}
-                    </p>
-                    {isWinner ? <StatusPill>{dict.common.winner}</StatusPill> : null}
-                  </div>
-                  <div className="h-2 w-full bg-[var(--surface)]">
-                    <div
-                      className="h-2 bg-[var(--accent)]"
-                      style={{ width: `${Math.min(100, Math.max(0, widthPercent))}%` }}
-                    />
-                  </div>
-                  <div className="grid gap-1 text-xs sm:grid-cols-2">
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.solana.poolDetail.outcomePoolLabel}: `}</span>
-                      <span className="font-mono-tabular" title={outcomePool.toString()}>
-                        {formatAmount(outcomePool)}
-                      </span>
-                    </p>
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.solana.poolDetail.yourStakeLabel}: `}</span>
-                      <span className="font-mono-tabular" title={userStake.toString()}>
-                        {formatAmount(userStake)}
-                      </span>
-                    </p>
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.solana.poolDetail.shareLabel}: `}</span>
-                      <span className="font-mono-tabular">
-                        {formatBpsPercent(odds.probabilityBps)}
-                      </span>
-                    </p>
-                    <p>
-                      <span className="text-[var(--muted)]">{`${dict.solana.poolDetail.multiplierLabel}: `}</span>
-                      <span className="font-mono-tabular">
-                        {formatBpsDecimal(odds.multiplierBps)}
-                      </span>
-                    </p>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      </Card>
+        <DataRow label={dict.solana.poolDetail.creatorLabel}>{pool.creator}</DataRow>
+        <DataRow label={dict.solana.desks.pool.gateSignerLabel}>
+          {gateRequired ? pool.gateSigner : dict.common.none}
+        </DataRow>
+        <DataRow label={dict.solana.poolDetail.numOutcomesLabel}>
+          {pool.numOutcomes.toString()}
+        </DataRow>
+      </SolanaProvenanceCard>
+    </>
+  );
 
-      {isOpen ? (
-        <div className="space-y-6">
-          <Card
-            title={dict.solana.poolDetail.placeBetTitle}
-            description={dict.solana.poolDetail.placeBetDescription}
-          >
-            <div className="space-y-4">
-              {bettingClosed ? (
-                <InlineAlert tone="plain">{dict.errors.solana.BettingClosed}</InlineAlert>
-              ) : null}
-              {!connected ? (
-                <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
-              ) : null}
-              {gateRequired && inviteCheck?.ok !== true ? (
-                <InlineAlert tone="plain">
-                  {inviteCheckText ?? dict.solana.poolDetail.inviteRequiredNotice}
-                </InlineAlert>
-              ) : null}
-              {!writeAllowed && writeBlockedNotice ? (
-                <p className="text-xs text-[var(--muted)]">{writeBlockedNotice}</p>
-              ) : null}
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label={dict.common.outcome}>
-                  <select
-                    value={selectedOutcome}
-                    onChange={(event) => setSelectedOutcome(Number(event.target.value))}
-                    className={INPUT_CLASS}
-                  >
-                    {outcomes.map((index) => {
-                      const outcomeId = index + 1;
-                      return (
-                        <option key={outcomeId} value={outcomeId}>
-                          {`${outcomeId} · ${outcomeLabelAt(outcomeId)}`}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </Field>
-                <Field
-                  label={dict.solana.poolDetail.betAmountLabel}
-                  hint={
-                    maxStakeRemaining !== null
-                      ? `${dict.solana.desks.pool.maxStakePerUserLabel}: ${formatAmount(
-                          pool.maxStakePerUser,
-                        )}`
-                      : dict.solana.desks.pool.maxStakePerUserHint
-                  }
-                  error={betAmountError}
-                >
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={betAmountInput}
-                    onChange={(event) => setBetAmountInput(event.target.value)}
-                    className={`${INPUT_CLASS} font-mono-tabular`}
-                  />
-                </Field>
-              </div>
-              <dl className="border border-[var(--border)] px-3 py-2">
-                <DataRow label={dict.solana.poolDetail.casLabel}>
-                  <span title={userTotalStake.toString()}>{formatAmount(userTotalStake)}</span>
-                </DataRow>
-              </dl>
-              {isNativeMint ? (
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={placeNativeSol}
-                    onChange={(event) => setPlaceNativeSol(event.target.checked)}
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.v11.useNativeSolLabel}</span>
-                </label>
-              ) : null}
-              {slippage ? (
-                <>
-                  <dl className="border border-[var(--border)] px-3 py-2">
-                    <DataRow label={dict.v11.preBetMultiplierLabel}>
-                      {slippage.preBetMultiplierBps !== null
-                        ? formatBpsDecimal(slippage.preBetMultiplierBps)
-                        : dict.common.none}
-                    </DataRow>
-                    <DataRow label={dict.v11.postBetMultiplierLabel}>
-                      {slippage.postBetMultiplierBps !== null
-                        ? formatBpsDecimal(slippage.postBetMultiplierBps)
-                        : dict.common.none}
-                    </DataRow>
-                    <DataRow label={dict.v11.dilutionImpactLabel}>
-                      {slippage.dilutionImpactBps !== null
-                        ? formatBpsPercent(slippage.dilutionImpactBps)
-                        : dict.common.none}
-                    </DataRow>
-                    <DataRow label={dict.v11.projectedNetProfitLabel}>
-                      <span title={slippage.projectedNetProfit.toString()}>
-                        {formatSignedAmount(slippage.projectedNetProfit)}
-                      </span>
-                    </DataRow>
-                  </dl>
-                  {!slippage.hasCounterLiquidity ? (
-                    <InlineAlert tone="plain">
-                      {dict.v11.noCounterLiquidityWarning}
-                    </InlineAlert>
-                  ) : null}
-                </>
-              ) : null}
-              {connected &&
-              !placeUseNativeSol &&
-              mintState.totalAmount !== null &&
-              parsedBetAmount !== null &&
-              parsedBetAmount > 0n &&
-              selectedBettorFundingAccount === null ? (
-                <InlineAlert tone="plain">
-                  {formatTemplate(dict.errors.ERC20InsufficientBalance, {
-                    sender: connected,
-                    balance:
-                      decimals !== null
-                        ? formatTokenAmount(mintState.totalAmount, decimals)
-                        : mintState.totalAmount.toString(),
-                    needed:
-                      decimals !== null
-                        ? formatTokenAmount(parsedBetAmount, decimals)
-                        : parsedBetAmount.toString(),
-                  })}
-                </InlineAlert>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => void handlePlaceBet()}
-                disabled={placeBetDisabled}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "place-bet" ? <Spinner /> : null}
-                {dict.solana.poolDetail.placeBetAction}
-              </button>
-            </div>
-          </Card>
+  const postResolutionSlip = isResolved ? (
+    <SolanaSlipCard
+      title={dict.uiV2.settlementSlipTitle}
+      badge={<StatusPill>{finalOutcomeLabel}</StatusPill>}
+    >
+      <SolanaSlipSection
+        title={dict.solana.poolDetail.claimTitle}
+        description={dict.solana.poolDetail.claimDescription}
+      >
+        <SolanaPayoutHighlight
+          label={dict.pool.claim.payoutLabel}
+          value={connected ? formatAmountWithSymbol(claimPayout) : dict.common.none}
+          title={claimPayout.toString()}
+          positive={Boolean(connected) && claimPayout > 0n && position?.claimed !== true}
+        />
+        {position?.claimed === true ? (
+          <InlineAlert tone="plain">{dict.errors.solana.AlreadyClaimed}</InlineAlert>
+        ) : null}
+        {connected && position !== null && !position.claimed && claimPayout === 0n ? (
+          <InlineAlert tone="plain">{dict.errors.solana.NothingToClaim}</InlineAlert>
+        ) : null}
+        <SolanaRecipientField
+          label={dict.solana.wallet.recipientTokenAccount}
+          value={recipientTokenAccount}
+          derivedAta={derivedRecipientAta}
+          error={recipientError ?? null}
+          onChange={handleRecipientInput}
+          onReset={handleResetRecipient}
+        />
+        {isNativeMint ? (
+          <SolanaToggleRow
+            label={dict.v11.unwrapWsolLabel}
+            checked={effectiveClaimUnwrap}
+            disabled={!parsedRecipientIsOwnWsolAta}
+            onChange={setClaimUnwrapWsol}
+          />
+        ) : null}
+        {!connected ? (
+          <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
+        ) : null}
+        <button
+          type="button"
+          onClick={() => void handleClaim()}
+          disabled={claimDisabled}
+          className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+        >
+          {pendingAction === "claim" ? <Spinner /> : null}
+          {dict.solana.poolDetail.claimAction}
+        </button>
+      </SolanaSlipSection>
 
-          {canVoidUnmatched ? (
-            <Card
-              title={dict.solana.poolDetail.voidUnmatchedTitle}
-              description={dict.solana.poolDetail.voidUnmatchedDescription}
-            >
-              <button
-                type="button"
-                onClick={() => void handleVoidUnmatched()}
-                disabled={!writeAllowed || pendingAction !== null || !connected}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "void-unmatched" ? <Spinner /> : null}
-                {dict.solana.poolDetail.voidUnmatchedAction}
-              </button>
-            </Card>
-          ) : null}
-
-          {canResolveNow && pool.resolver.kind !== "OptimisticBond" ? (
-            <Card
-              title={dict.solana.poolDetail.resolveTitle}
-              description={dict.solana.poolDetail.resolveDescription}
-            >
-              {pool.resolver.kind === "PythPrice" ? (
-                <SolanaPythStudio
-                  programId={market.program}
-                  marketKind="Pool"
-                  marketPda={market.market}
-                  observationStart={pool.bettingCloseTime}
-                  expiry={pool.expiry}
-                  resolveDeadline={pool.resolveDeadline}
-                  config={pool.resolver.config}
-                  outcomeLabels={{
-                    outcome1: outcomeLabelAt(1),
-                    outcome2: outcomeLabelAt(2),
-                  }}
-                  writeAllowed={writeAllowed}
-                  onResolved={refreshAfterTx}
-                  cluster={market.cluster}
-                />
-              ) : pool.resolver.kind === "SocialMultisigInline" ||
-                pool.resolver.kind === "SocialMultisigSet" ? (
-                <SolanaWitnessStudio
-                  programId={market.program}
-                  marketKind="Pool"
-                  marketPda={market.market}
-                  createdSlot={pool.createdSlot}
-                  numOutcomes={pool.numOutcomes}
-                  expiry={pool.expiry}
-                  resolveDeadline={pool.resolveDeadline}
-                  resolver={pool.resolver}
-                  outcomeLabels={outcomeLabels}
-                  writeAllowed={writeAllowed}
-                  onResolved={refreshAfterTx}
-                  cluster={market.cluster}
-                  marketStatus={pool.status}
-                />
-              ) : null}
-            </Card>
-          ) : null}
-
-          {canTimeoutVoid ? (
-            <Card
-              title={dict.solana.poolDetail.timeoutVoidTitle}
-              description={dict.solana.poolDetail.timeoutVoidDescription}
-            >
-              <div className="space-y-3">
-                <button
-                  type="button"
-                  onClick={() => void handleTimeoutVoid()}
-                  disabled={!writeAllowed || pendingAction !== null || !connected}
-                  className={PRIMARY_BUTTON_CLASS}
-                >
-                  {pendingAction === "timeout-void" ? <Spinner /> : null}
-                  {dict.solana.poolDetail.timeoutVoidAction}
-                </button>
-                {!connected ? (
-                  <p className="text-xs text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
-                ) : null}
-              </div>
-            </Card>
-          ) : null}
-        </div>
-      ) : null}
-
-      {inviteStudioCard}
-
-      {isResolved ? (
-        <div className="space-y-6">
-          <Card
-            title={dict.solana.poolDetail.claimTitle}
-            description={dict.solana.poolDetail.claimDescription}
-          >
-            <div className="space-y-4">
-              <dl>
-                <DataRow label={dict.solana.coreDetail.finalOutcomeLabel}>
-                  {finalOutcomeLabel}
-                </DataRow>
-                <DataRow label={dict.pool.claim.payoutLabel}>
-                  {connected ? (
-                    <span title={claimPayout.toString()}>{formatAmount(claimPayout)}</span>
-                  ) : (
-                    dict.common.none
-                  )}
-                </DataRow>
-              </dl>
-              {position?.claimed === true ? (
-                <InlineAlert tone="plain">{dict.errors.solana.AlreadyClaimed}</InlineAlert>
-              ) : null}
-              {connected && position !== null && !position.claimed && claimPayout === 0n ? (
-                <InlineAlert tone="plain">{dict.errors.solana.NothingToClaim}</InlineAlert>
-              ) : null}
-              <Field
-                label={dict.solana.wallet.recipientTokenAccount}
-                hint={`${dict.solana.wallet.derivedAta}: ${
-                  derivedRecipientAta ?? dict.common.none
-                }`}
-                error={recipientError}
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    type="text"
-                    value={recipientTokenAccount}
-                    onChange={(event) => handleRecipientInput(event.target.value)}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                  />
-                  <button
-                    type="button"
-                    onClick={handleResetRecipient}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0`}
-                  >
-                    {dict.solana.coreDetail.resetDerivedAta}
-                  </button>
-                </div>
-              </Field>
-              {isNativeMint ? (
-                <label className="flex items-start gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={effectiveClaimUnwrap}
-                    disabled={!parsedRecipientIsOwnWsolAta}
-                    onChange={(event) =>
-                      setClaimUnwrapWsol(event.target.checked)
-                    }
-                    className="mt-0.5 accent-[var(--accent)]"
-                  />
-                  <span>{dict.v11.unwrapWsolLabel}</span>
-                </label>
-              ) : null}
-              {!connected ? (
-                <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => void handleClaim()}
-                disabled={claimDisabled}
-                className={PRIMARY_BUTTON_CLASS}
-              >
-                {pendingAction === "claim" ? <Spinner /> : null}
-                {dict.solana.poolDetail.claimAction}
-              </button>
-            </div>
-          </Card>
-
-          <Card
-            title={dict.solana.poolDetail.closePositionTitle}
-            description={dict.solana.poolDetail.closePositionDescription}
-          >
-            <div className="space-y-3">
-              <Field
-                label={dict.solana.rent.destinationLabel}
-                hint={dict.solana.rent.destinationHint}
-                error={closeDestinationError}
-              >
-                <input
-                  type="text"
-                  value={closeDestinationValue}
-                  onChange={(event) => setCloseDestinationInput(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} font-mono-tabular`}
-                />
-              </Field>
-              <button
-                type="button"
-                onClick={() => void handleClosePosition()}
-                disabled={closeDisabled}
-                className={SECONDARY_BUTTON_CLASS}
-              >
-                {pendingAction === "close-position" ? <Spinner /> : null}
-                {dict.solana.poolDetail.closePositionAction}
-              </button>
-            </div>
-          </Card>
-        </div>
-      ) : null}
+      <SolanaSlipSection
+        title={dict.solana.poolDetail.closePositionTitle}
+        description={dict.solana.poolDetail.closePositionDescription}
+      >
+        {canClosePosition ? (
+          <SolanaRentCallout lamports={rentExemptLamports(POOL_POSITION_ACCOUNT_LEN)} />
+        ) : null}
+        <SolanaLamportDestinationField
+          value={closeDestinationValue}
+          error={closeDestinationError ?? null}
+          onChange={setCloseDestinationInput}
+        />
+        <button
+          type="button"
+          onClick={() => void handleClosePosition()}
+          disabled={closeDisabled}
+          className={`${SECONDARY_BUTTON_CLASS} w-full`}
+        >
+          {pendingAction === "close-position" ? <Spinner /> : null}
+          {dict.solana.poolDetail.closePositionAction}
+        </button>
+      </SolanaSlipSection>
 
       {showClosePool ? (
-        <PoolClosePoolCard
+        <PoolClosePoolSection
           market={market}
           pool={pool}
           writeAllowed={writeAllowed}
           onClosed={refreshAfterTx}
         />
       ) : null}
+    </SolanaSlipCard>
+  ) : null;
 
-      {isResolved &&
-      (pool.resolver.kind === "SocialMultisigInline" ||
-        pool.resolver.kind === "SocialMultisigSet") ? (
-        <SolanaWitnessStudio
-          programId={market.program}
-          marketKind="Pool"
-          marketPda={market.market}
-          createdSlot={pool.createdSlot}
-          numOutcomes={pool.numOutcomes}
-          expiry={pool.expiry}
-          resolveDeadline={pool.resolveDeadline}
-          resolver={pool.resolver}
-          outcomeLabels={outcomeLabels}
-          writeAllowed={writeAllowed}
-          onResolved={refreshAfterTx}
-          cluster={market.cluster}
-          marketStatus={pool.status}
-        />
-      ) : null}
-    </div>
+  return (
+    <StickyBetSlipLayout
+      hero={hero}
+      activeSlip={activeSlip}
+      main={main}
+      postResolutionSlip={postResolutionSlip}
+    />
   );
 }
 
-function PoolClosePoolCard({
+function PoolClosePoolSection({
   market,
   pool,
   writeAllowed,
@@ -2803,38 +2633,27 @@ function PoolClosePoolCard({
   };
 
   return (
-    <Card
-      title={dict.rentReclaim.closePool}
+    <SolanaSlipSection
+      title={dict.rentReclaim.title}
       description={dict.rentReclaim.description}
     >
-      <div className="space-y-3">
-        <Field
-          label={dict.solana.rent.destinationLabel}
-          hint={dict.solana.rent.destinationHint}
-          error={destinationError ?? undefined}
-        >
-          <input
-            type="text"
-            value={destinationValue}
-            onChange={(event) => setDestinationInput(event.target.value)}
-            spellCheck={false}
-            autoComplete="off"
-            className={`${INPUT_CLASS} font-mono-tabular`}
-          />
-        </Field>
-        <button
-          type="button"
-          onClick={() => void handleClosePool()}
-          disabled={disabled}
-          className={SECONDARY_BUTTON_CLASS}
-        >
-          {pending ? <Spinner /> : null}
-          {dict.rentReclaim.closePool}
-        </button>
-        {error ? <InlineAlert tone="plain">{error}</InlineAlert> : null}
-        {success ? <InlineAlert tone="plain">{success}</InlineAlert> : null}
-      </div>
-    </Card>
+      <SolanaRentCallout lamports={estimateMarketCloseLamports(POOL_ACCOUNT_LEN)} />
+      <SolanaLamportDestinationField
+        value={destinationValue}
+        error={destinationError}
+        onChange={setDestinationInput}
+      />
+      <button
+        type="button"
+        onClick={() => void handleClosePool()}
+        disabled={disabled}
+        className={`${SECONDARY_BUTTON_CLASS} w-full`}
+      >
+        {pending ? <Spinner /> : null}
+        {dict.rentReclaim.closePool}
+      </button>
+      <SolanaActionFeedback error={error} success={success} />
+    </SolanaSlipSection>
   );
 }
 
@@ -2991,89 +2810,49 @@ function SolanaPoolTombstoneView({
     }
   };
 
-  const shareUrl = buildSolanaSocialShareUrlForMarket(companionUrl, market);
-
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">
-            {dict.solana.poolDetail.title}
-          </h1>
-          <p className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
-            {market.market}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{dict.rentReclaim.tombstonedBadge}</StatusPill>
-          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
-            liveSync.status,
-            dict,
-          )}`}</StatusPill>
-        </div>
-      </div>
-
-      <Card
-        title={dict.rentReclaim.tombstonedBadge}
-        description={dict.rentReclaim.description}
-      >
-        <dl>
-          <DataRow label={dict.solana.program.programIdLabel}>
-            <span className="break-all font-mono-tabular">{market.program}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketPdaLabel}>
-            <span className="break-all font-mono-tabular">{market.market}</span>
-          </DataRow>
-          <DataRow label={dict.solana.program.marketKindLabel}>
-            {tombstone.kindName === "pool"
-              ? dict.solana.program.kindPool
-              : tombstone.kindName === "core"
-                ? dict.solana.program.kindCore
-                : dict.nav.orderDesk}
-          </DataRow>
-        </dl>
-      </Card>
-
-      {!connected ? (
-        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-          {dict.solana.tx.notConnected}
-        </p>
-      ) : loadingPosition ? (
+    <SolanaTombstoneShell
+      title={dict.solana.poolDetail.title}
+      market={market}
+      kindLabel={
+        tombstone.kindName === "pool"
+          ? dict.solana.program.kindPool
+          : tombstone.kindName === "core"
+            ? dict.solana.program.kindCore
+            : dict.nav.orderDesk
+      }
+      liveStatus={liveSync.status}
+      companionUrl={companionUrl}
+      connected={connected !== null}
+      actionError={actionError}
+      actionSuccess={actionSuccess}
+    >
+      {loadingPosition ? (
         <p className="flex items-center gap-2 text-sm text-[var(--muted)]">
           <Spinner />
           {dict.common.loading}
         </p>
       ) : positionError ? (
-        <InlineAlert tone="plain">{positionError}</InlineAlert>
+        <InlineAlert tone="strong">{positionError}</InlineAlert>
       ) : position === null ? (
-        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-          {dict.common.none}
-        </p>
+        <InlineAlert tone="plain">{dict.common.none}</InlineAlert>
       ) : (
         <Card
           title={dict.solana.poolDetail.closePositionTitle}
           description={dict.solana.poolDetail.closePositionDescription}
         >
-          <div className="space-y-3">
-            <Field
-              label={dict.solana.rent.destinationLabel}
-              hint={dict.solana.rent.destinationHint}
-              error={destinationError ?? undefined}
-            >
-              <input
-                type="text"
-                value={destinationValue}
-                onChange={(event) => setDestinationInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
+          <div className="space-y-4">
+            <SolanaRentCallout lamports={rentExemptLamports(POOL_POSITION_ACCOUNT_LEN)} />
+            <SolanaLamportDestinationField
+              value={destinationValue}
+              error={destinationError}
+              onChange={setDestinationInput}
+            />
             <button
               type="button"
               onClick={() => void handleClosePosition()}
               disabled={closeDisabled}
-              className={SECONDARY_BUTTON_CLASS}
+              className={`${PRIMARY_BUTTON_CLASS} w-full`}
             >
               {pending ? <Spinner /> : null}
               {dict.solana.poolDetail.closePositionAction}
@@ -3081,29 +2860,6 @@ function SolanaPoolTombstoneView({
           </div>
         </Card>
       )}
-
-      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
-      {actionSuccess ? (
-        <InlineAlert tone="plain">{actionSuccess}</InlineAlert>
-      ) : null}
-
-      {shareUrl ? (
-        <Card title={dict.socialShare.title}>
-          <div className="space-y-2">
-            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-              {shareUrl}
-            </p>
-            <CopyButton
-              value={shareUrl}
-              label={dict.socialShare.copyPreviewLink}
-              className={SECONDARY_BUTTON_CLASS}
-            />
-            <p className="text-xs text-[var(--muted)]">
-              {dict.socialShare.privacyNote}
-            </p>
-          </div>
-        </Card>
-      ) : null}
-    </div>
+    </SolanaTombstoneShell>
   );
 }

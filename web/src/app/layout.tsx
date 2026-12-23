@@ -22,7 +22,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       <body className="min-h-screen antialiased">
         <Providers>
           <Header />
-          <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6">{children}</main>
+          <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">{children}</main>
         </Providers>
       </body>
     </html>

@@ -18,6 +18,7 @@ import {
   SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
+  type StatusPillTone,
 } from "../ui";
 
 export interface TermsVerificationCardProps {
@@ -33,6 +34,8 @@ export interface TermsVerificationCardProps {
   manualPayload?: string;
   onManualPayloadChange?: (value: string) => void;
   onClearManualPayload?: () => void;
+  /** Label of the manual payload input; defaults to `dict.terms.payloadLabel`. */
+  payloadFieldLabel?: string;
   companionUrl?: string | null;
   canPublish?: boolean;
   publishing?: boolean;
@@ -42,6 +45,13 @@ export interface TermsVerificationCardProps {
   title?: ReactNode;
   className?: string;
 }
+
+const STATUS_TONE: Record<TermsVerificationStatus, StatusPillTone> = {
+  verified: "yes",
+  mismatch: "no",
+  uncommitted: "neutral",
+  "missing-payload": "warn",
+};
 
 function resolveStatusLabel(
   status: TermsVerificationStatus,
@@ -97,6 +107,7 @@ export function TermsVerificationCard({
   manualPayload = "",
   onManualPayloadChange,
   onClearManualPayload,
+  payloadFieldLabel,
   companionUrl,
   canPublish,
   publishing = false,
@@ -137,7 +148,7 @@ export function TermsVerificationCard({
       title={title ?? dict.terms.title}
       badge={
         <div className="flex flex-wrap items-center gap-2">
-          <StatusPill>{statusLabel}</StatusPill>
+          <StatusPill tone={STATUS_TONE[status]}>{statusLabel}</StatusPill>
           {recoveryLabel ? <StatusPill>{recoveryLabel}</StatusPill> : null}
           {resolvedCid ? (
             <StatusPill>{`${dict.v11.cidLabel}: ${resolvedCid.slice(0, 12)}…${resolvedCid.slice(-4)}`}</StatusPill>
@@ -145,11 +156,11 @@ export function TermsVerificationCard({
         </div>
       }
     >
-      <div className="space-y-3">
-        <p className="text-sm text-[var(--muted)]">{statusDescription}</p>
+      <div className="space-y-4">
+        <p className="text-sm leading-relaxed text-[var(--muted)]">{statusDescription}</p>
 
         {shouldShowInput ? (
-          <Field label={dict.terms.payloadLabel}>
+          <Field label={payloadFieldLabel ?? dict.terms.payloadLabel}>
             <div className="flex items-center gap-2">
               <input
                 type="text"
@@ -173,10 +184,10 @@ export function TermsVerificationCard({
         ) : null}
 
         {envelope && (status === "verified" || status === "uncommitted") ? (
-          <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3">
-            <p className="text-sm font-semibold">{envelope.title}</p>
+          <div className="space-y-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <p className="text-base font-semibold leading-snug tracking-tight">{envelope.title}</p>
             {envelope.description ? (
-              <p className="whitespace-pre-wrap text-sm text-[var(--muted)]">
+              <p className="whitespace-pre-wrap text-sm leading-relaxed text-[var(--muted)]">
                 {envelope.description}
               </p>
             ) : null}
@@ -185,7 +196,7 @@ export function TermsVerificationCard({
                 {envelope.outcomes.map((outcome, index) => (
                   <span
                     key={index}
-                    className="border border-[var(--border)] px-2 py-0.5 text-xs"
+                    className="rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-0.5 text-xs font-medium"
                   >
                     {outcome}
                   </span>
@@ -235,7 +246,7 @@ export function TermsVerificationCard({
               <span className="text-xs text-[var(--muted)]">{publishMessage}</span>
             ) : null}
             {publishError ? (
-              <span className="text-xs text-[var(--muted)]">{publishError}</span>
+              <span className="text-xs font-medium text-[var(--no-fg)]">{publishError}</span>
             ) : null}
           </div>
         ) : null}

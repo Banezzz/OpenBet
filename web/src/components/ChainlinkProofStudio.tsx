@@ -440,7 +440,7 @@ export function ChainlinkProofStudio({
       title={dict.resolvers.chainlinkPrice.proofHelperTitle}
       description={dict.resolvers.chainlinkPrice.proofHelperDescription}
     >
-      <div className="space-y-4">
+      <div className="space-y-5">
         {isConnected && walletChainMismatch ? (
           <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
             <div className="space-y-2">
@@ -461,14 +461,14 @@ export function ChainlinkProofStudio({
                 type="button"
                 disabled={switchingChain}
                 onClick={() => void handleSwitchNetwork()}
-                className="border border-[var(--accent-fg)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
+                className="rounded-lg border border-[var(--accent-fg)] px-3 py-1.5 text-xs font-semibold transition hover:bg-[var(--accent-fg)] hover:text-[var(--accent)] disabled:opacity-50"
               >
                 {switchingChain ? dict.wallet.connecting : dict.wallet.networkMismatchAction}
               </button>
             </div>
           </InlineAlert>
         ) : null}
-        <dl>
+        <dl className="rounded-xl bg-[var(--surface)] px-4 py-1">
           <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
             {dict.resolvers.chainlinkPrice.modes[modeKey]}
           </DataRow>
@@ -482,22 +482,23 @@ export function ChainlinkProofStudio({
           ) : null}
         </dl>
 
-        <p className="text-xs text-[var(--muted)]">
+        <p className="text-sm leading-relaxed text-[var(--muted)]">
           {dict.resolvers.chainlinkPrice.modeDescriptions[modeKey]}
         </p>
 
         {isTouchMode ? (
           <div className="space-y-2">
-            <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+            <p className="text-xs font-medium text-[var(--muted)]">
               {dict.resolvers.chainlinkPrice.isTouchClaimLabel}
             </p>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={() => {
                   cancelActiveSearch();
                   setIsTouchClaim(true);
                 }}
+                aria-pressed={isTouchClaim}
                 className={isTouchClaim ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS}
               >
                 {dict.resolvers.chainlinkPrice.touchClaimTrueLabel}
@@ -506,6 +507,7 @@ export function ChainlinkProofStudio({
                 type="button"
                 disabled={!noTouchReady}
                 onClick={handleSelectNoTouch}
+                aria-pressed={!isTouchClaim}
                 className={!isTouchClaim ? PRIMARY_BUTTON_CLASS : SECONDARY_BUTTON_CLASS}
               >
                 {dict.resolvers.chainlinkPrice.touchClaimFalseLabel}
@@ -533,8 +535,8 @@ export function ChainlinkProofStudio({
           ) : null}
         </div>
 
-        {foundMessage ? <InlineAlert tone="plain">{foundMessage}</InlineAlert> : null}
-        {searchError ? <InlineAlert tone="plain">{searchError}</InlineAlert> : null}
+        {foundMessage ? <InlineAlert tone="success">{foundMessage}</InlineAlert> : null}
+        {searchError ? <InlineAlert tone="warn">{searchError}</InlineAlert> : null}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label={dict.resolvers.chainlinkPrice.roundIdLabel} error={roundInputError}>
@@ -566,13 +568,13 @@ export function ChainlinkProofStudio({
         </div>
 
         {noTouchBlocked ? (
-          <InlineAlert tone="plain">{dict.errors.TouchChallengeWindowActive}</InlineAlert>
+          <InlineAlert tone="warn">{dict.errors.TouchChallengeWindowActive}</InlineAlert>
         ) : null}
         {expiryNotReached || expiryCaseAWaiting ? (
-          <InlineAlert tone="plain">{dict.errors.ExpiryNotReached}</InlineAlert>
+          <InlineAlert tone="warn">{dict.errors.ExpiryNotReached}</InlineAlert>
         ) : null}
         {deadlinePassed ? (
-          <InlineAlert tone="plain">{dict.errors.ResolveDeadlinePassed}</InlineAlert>
+          <InlineAlert tone="warn">{dict.errors.ResolveDeadlinePassed}</InlineAlert>
         ) : null}
 
         <p className="text-xs text-[var(--muted)]">
@@ -588,9 +590,9 @@ export function ChainlinkProofStudio({
           {submitting ? <Spinner /> : null}
           {dict.resolvers.chainlinkPrice.submitProofAction}
         </button>
-        {txError ? <InlineAlert tone="plain">{txError}</InlineAlert> : null}
+        {txError ? <InlineAlert tone="strong">{txError}</InlineAlert> : null}
         {txSuccess ? (
-          <InlineAlert tone="plain">
+          <InlineAlert tone="success">
             {kind === "core" ? dict.core.resolve.success : kind === "pool" ? dict.pool.resolve.success : dict.order.resolveSuccess}
           </InlineAlert>
         ) : null}

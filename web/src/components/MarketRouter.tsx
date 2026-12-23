@@ -11,15 +11,22 @@ import { Card, PRIMARY_BUTTON_CLASS, useNavigateQuery } from "./ui";
 function RouteLoadingCard() {
   const { dict } = useI18n();
   return (
-    <Card>
-      <p className="flex items-center gap-2 text-sm text-[var(--muted)]" role="status">
-        <span
-          aria-hidden
-          className="inline-block h-3 w-3 animate-pulse border border-[var(--border-strong)]"
-        />
-        {dict.common.loading}
-      </p>
-    </Card>
+    <div
+      role="status"
+      className="space-y-6 rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)]"
+    >
+      <span className="sr-only">{dict.common.loading}</span>
+      <div aria-hidden className="animate-pulse space-y-6">
+        <div className="space-y-3">
+          <div className="h-7 w-64 max-w-full rounded-lg bg-[var(--surface)]" />
+          <div className="h-4 w-96 max-w-full rounded-lg bg-[var(--surface)]" />
+        </div>
+        <div className="grid gap-4 lg:grid-cols-12">
+          <div className="h-56 rounded-xl bg-[var(--surface)] lg:col-span-7" />
+          <div className="h-56 rounded-xl bg-[var(--surface)] lg:col-span-5" />
+        </div>
+      </div>
+    </div>
   );
 }
 

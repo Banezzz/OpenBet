@@ -82,13 +82,13 @@ export function SlippageSimulatorCard(props: SlippageSimulatorCardProps) {
 
     return (
       <section
-        className={`space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 ${props.className ?? ""}`}
+        className={`space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 ${props.className ?? ""}`}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+          <h3 className="text-sm font-semibold tracking-tight">
             {props.title ?? dict.order.impliedOdds}
           </h3>
-          <span className="font-mono-tabular text-xs">
+          <span className="font-mono-tabular text-lg font-semibold tracking-tight text-[var(--yes-fg)]">
             {formatBpsDecimal(fillMultiplierBps)}
           </span>
         </div>
@@ -115,7 +115,7 @@ export function SlippageSimulatorCard(props: SlippageSimulatorCardProps) {
             {formatSigned(netProfit)}
           </DataRow>
         </dl>
-        <p className="text-xs text-[var(--muted)]">{dict.order.zeroDustNote}</p>
+        <p className="text-xs leading-relaxed text-[var(--muted)]">{dict.order.zeroDustNote}</p>
       </section>
     );
   }
@@ -143,13 +143,13 @@ export function SlippageSimulatorCard(props: SlippageSimulatorCardProps) {
 
   return (
     <section
-      className={`space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 ${props.className ?? ""}`}
+      className={`space-y-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 ${props.className ?? ""}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+        <h3 className="text-sm font-semibold tracking-tight">
           {props.title ?? dict.pool.projectedPayoutLabel}
         </h3>
-        <span className="font-mono-tabular text-xs">
+        <span className="font-mono-tabular text-lg font-semibold tracking-tight text-[var(--yes-fg)]">
           {simulation.postBetMultiplierBps !== null
             ? formatBpsDecimal(simulation.postBetMultiplierBps)
             : "—"}
@@ -179,7 +179,7 @@ export function SlippageSimulatorCard(props: SlippageSimulatorCardProps) {
         </DataRow>
       </dl>
       {!simulation.hasCounterLiquidity ? (
-        <p className="text-xs text-[var(--muted)]">
+        <p className="rounded-lg border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-xs font-medium text-[var(--warn-fg)]">
           {dict.v11.noCounterLiquidityWarning}
         </p>
       ) : null}

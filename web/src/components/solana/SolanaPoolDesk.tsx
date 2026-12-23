@@ -8,12 +8,13 @@ import {
   verifySolanaProgram,
   type ResolvedSolanaDeployment,
 } from "../../config/solana";
-import { getSupportedSolanaMints, isSupportedSolanaMint } from "../../config/tokens";
+import { isSupportedSolanaMint } from "../../config/tokens";
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
 import {
   buildSolanaMarketQuery,
   encodeCanonicalTermsBytes,
   encodeTermsPayload,
+  sanitizeDisplayText,
   solanaMarketStorageKey,
   type SolanaMarketRef,
 } from "../../lib/links";
@@ -36,7 +37,25 @@ import {
   parseSolanaPubkey,
 } from "../../solana";
 import { useI18n } from "../Providers";
+import {
+  CHECKBOX_CLASS,
+  CompanionPublishRow,
+  CreationReceipt,
+  DeadlineTimeline,
+  OutcomeBadges,
+  ProvenanceDetails,
+  StakeReadout,
+  StudioGroup,
+  StudioStep,
+  TOGGLE_CLASS,
+  buildCreationSteps,
+} from "../ResolverConfigForm";
 import { useRuntimeEndpoints } from "../runtime-settings";
+import {
+  CreationStepRail,
+  CreationStudioShell,
+  MarketSummaryCard,
+} from "../shared";
 import {
   parseDateTimeLocalToTimestamp,
   timestampToDateTimeLocal,
@@ -44,9 +63,7 @@ import {
 } from "../guards";
 import {
   Card,
-  CopyButton,
   DataRow,
-  DeadlineInput,
   Field,
   InlineAlert,
   INPUT_CLASS,
@@ -54,14 +71,20 @@ import {
   SECONDARY_BUTTON_CLASS,
   SMALL_BUTTON_CLASS,
   Spinner,
-  buildShareUrl,
+  StatusPill,
   useNavigateQuery,
 } from "../ui";
-import { SolanaResolverForm, createInitialSolanaResolverFormState, resolveSolanaResolverForm } from "./SolanaResolverForm";
+import {
+  SolanaMintField,
+  SolanaResolverForm,
+  createInitialSolanaResolverFormState,
+  describeSolanaResolverPreview,
+  resolveSolanaResolverForm,
+  solanaMintSymbol,
+} from "./SolanaResolverForm";
 import type { SolanaResolverFormState } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
 import {
-  buildSolanaSocialSharePreviewUrl,
   canWriteAgainstSolanaMarket,
   isLegacyMarketProgram,
   useSplMintState,
@@ -222,6 +245,15 @@ export function SolanaPoolDesk() {
     null,
   );
   const deadlinesInitialized = useRef(false);
+  /**
+   * Terms hash `termsPublishNotice` is about; edits to the draft change its hash.
+   * The notice also carries failures, so every outcome records its hash.
+   */
+  const publishedTermsHashRef = useRef<string | null>(null);
+  const showTermsPublishNotice = (termsHash: string, notice: string) => {
+    publishedTermsHashRef.current = termsHash;
+    setTermsPublishNotice(notice);
+  };
 
   const activeCluster = solana.activeCluster;
   const solanaClockNow = solana.solanaClockNow ?? null;
@@ -330,7 +362,6 @@ export function SolanaPoolDesk() {
   );
 
   const parsedMint = parseSolanaPubkey(mintInput);
-  const supportedMints = getSupportedSolanaMints(activeCluster);
   const mintSupported = parsedMint ? isSupportedSolanaMint(activeCluster, parsedMint) : true;
   const decimals =
     typeof mintState.decimals === "number" &&
@@ -552,13 +583,15 @@ export function SolanaPoolDesk() {
         solanaMarketStorageKey(ref),
       );
       if (companionUrl && autoPublishTerms) {
+        // Drop another draft's notice so that an equal one re-renders for this hash.
+        if (publishedTermsHashRef.current !== termsPayload.termsHash) setTermsPublishNotice(null);
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,
           termsHash: termsPayload.termsHash,
         })
           .then((ok) => {
-            if (ok) setTermsPublishNotice(dict.solana.tx.success);
+            if (ok) showTermsPublishNotice(termsPayload.termsHash, dict.solana.tx.success);
           })
           .catch(() => {});
       }
@@ -596,11 +629,10 @@ export function SolanaPoolDesk() {
         payload,
         termsHash,
       });
-      setTermsPublishNotice(
-        ok ? dict.solana.tx.success : dict.common.rpcError,
-      );
+      showTermsPublishNotice(termsHash, ok ? dict.solana.tx.success : dict.common.rpcError);
     } catch (error) {
-      setTermsPublishNotice(
+      showTermsPublishNotice(
+        termsHash,
         error instanceof Error ? error.message : dict.common.rpcError,
       );
     } finally {
@@ -608,13 +640,6 @@ export function SolanaPoolDesk() {
     }
   };
 
-  const shareUrl = created ? buildShareUrl(created.query) : null;
-  const socialShareUrl =
-    created && companionUrl
-      ? buildSolanaSocialSharePreviewUrl(companionUrl, created.ref, {
-          payload: created.payload,
-        })
-      : null;
   const showUnverifiedProgramWarning = programVerification === "unverified-program";
   const showUpgradeableProgramWarning =
     activeCluster === "mainnet-beta" &&
@@ -627,336 +652,114 @@ export function SolanaPoolDesk() {
     (!immutability.exists || !immutability.executable);
   const showUnverifiedPythWarning = isPythResolver && !pythFeedVerified;
 
+  const symbol = solanaMintSymbol(parsedMint, activeCluster);
+  const resolverPreview = describeSolanaResolverPreview(
+    resolverState,
+    resolverResolution,
+    dict,
+    effectiveOutcomeLabels.length,
+  );
+  const previewOutcomes =
+    resolverPreview.outcomeLabels ??
+    effectiveOutcomeLabels.map(
+      (label, index) =>
+        sanitizeDisplayText(label).trim() ||
+        formatTemplate(dict.solana.poolDetail.outcomeLabel, { index: index + 1 }),
+    );
+  const steps = buildCreationSteps(dict, [
+    termsPayload !== null && numOutcomesError === null && gateSigner !== null,
+    mintReady && mintSupported && maxStakePerUser !== null && timeline.valid,
+    resolverResolution.ok && poolSeed !== null,
+  ]);
+
+  const preview = (
+    <>
+      {created ? (
+        <CreationReceipt
+          title={dict.solana.desks.common.createdSuccess}
+          rows={[
+            { label: dict.solana.desks.pool.derivedPoolPdaLabel, value: created.market },
+            { label: dict.terms.hashLabel, value: created.termsHash },
+          ]}
+          query={created.query}
+          payload={created.payload}
+          companionUrl={companionUrl}
+          publish={{
+            onPublish: () => void handlePublishTerms(created.payload, created.termsHash),
+            publishing: publishingTerms,
+            message:
+              publishedTermsHashRef.current === created.termsHash ? termsPublishNotice : null,
+          }}
+          actions={
+            <button
+              type="button"
+              onClick={() => navigateQuery(created.query)}
+              className={SMALL_BUTTON_CLASS}
+            >
+              {dict.solana.desks.common.openDetailAction}
+            </button>
+          }
+        />
+      ) : null}
+      <MarketSummaryCard
+        kindLabel={dict.solana.program.kindPool}
+        statusLabel={dict.solana.poolDetail.status.Open}
+        statusTone="yes"
+        title={sanitizeDisplayText(title).trim() || dict.terms.titlePlaceholder}
+        marketLabel={dict.solana.clusters[activeCluster]}
+        oracleCondition={resolverPreview.condition}
+        badges={resolverPreview.badge ? [resolverPreview.badge] : []}
+        closeTime={bettingCloseTs}
+        expiry={expiryTs}
+        nowSec={solanaClockNow !== null ? Number(solanaClockNow) : null}
+        odds={{ numOutcomes: previewOutcomes.length, totalPoolLabel: dict.uiV2.noStakesYet }}
+        potLabel={symbol ? `0 ${symbol}` : null}
+        primaryLabel={dict.solana.poolDetail.creatorLabel}
+        primaryAddress={connected}
+      />
+      <StakeReadout
+        rows={[
+          {
+            label: dict.uiV2.escrowedLiquidityLabel,
+            value: `0 ${symbol}`.trim(),
+            strong: true,
+          },
+          {
+            label: dict.solana.desks.pool.maxStakePerUserLabel,
+            value:
+              maxStakePerUser === 0n
+                ? "∞"
+                : maxStakePerUser === null || mintDecimals === null
+                  ? "—"
+                  : `${formatTokenAmount(maxStakePerUser, mintDecimals)} ${symbol}`.trim(),
+          },
+        ]}
+      >
+        <OutcomeBadges labels={previewOutcomes} />
+      </StakeReadout>
+    </>
+  );
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{dict.solana.desks.pool.title}</h1>
-        <p className="mt-1 text-sm text-[var(--muted)]">
-          {dict.solana.desks.pool.description}
+      <div className="space-y-3">
+        <h1 className="text-3xl font-semibold tracking-tight">
+          {dict.solana.desks.pool.createTitle}
+        </h1>
+        <p className="max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+          {dict.solana.desks.pool.createDescription}
         </p>
-        <p className="mt-1 font-mono-tabular text-xs text-[var(--muted)]">
-          {connected
-            ? formatTemplate(dict.solana.desks.common.connectedAs, { address: connected })
-            : dict.solana.tx.notConnected}
-        </p>
+        {connected ? (
+          <StatusPill>
+            <span className="break-all font-mono-tabular">
+              {formatTemplate(dict.solana.desks.common.connectedAs, { address: connected })}
+            </span>
+          </StatusPill>
+        ) : null}
       </div>
 
-      {showUnverifiedProgramWarning ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.program.programIdLabel}>
-                <span className="break-all font-mono-tabular">
-                  {programId ?? dict.common.none}
-                </span>
-              </DataRow>
-              <DataRow label={dict.solana.warnings.unverifiedProgramCanonicalLabel}>
-                {resolvedDeployment.programId ?? dict.solana.warnings.unverifiedProgramNoCanonical}
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedProgramAck}
-                onChange={(event) => setUnverifiedProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      {showMissingProgramWarning && immutability ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {immutability.exists
-                ? dict.solana.warnings.programNonExecutableTitle
-                : dict.solana.warnings.programMissingTitle}
-            </span>
-          }
-        >
-          <p className="text-sm">
-            {immutability.exists
-              ? dict.solana.warnings.programNonExecutableDescription
-              : dict.solana.warnings.programMissingDescription}
-          </p>
-        </Card>
-      ) : null}
-
-      {showUpgradeableProgramWarning && immutability ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.upgradeableProgramTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.upgradeableProgramDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.upgradeableProgramAuthorityLabel}>
-                <span className="break-all font-mono-tabular">
-                  {immutability.upgradeAuthority}
-                </span>
-              </DataRow>
-              <DataRow label={dict.solana.program.programIdLabel}>
-                <span className="break-all font-mono-tabular">
-                  {programId ?? dict.common.none}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={upgradeableProgramAck}
-                onChange={(event) => setUpgradeableProgramAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.upgradeableProgramCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      {activeCluster === "mainnet-beta" &&
-      (immutability === null || immutability.checking || immutability.rpcError !== null) ? (
-        <InlineAlert tone="plain">
-          {immutability?.checking ? dict.common.loading : dict.solana.program.notChecked}
-        </InlineAlert>
-      ) : null}
-
-      {showUnverifiedPythWarning ? (
-        <Card
-          className="border-2 border-[var(--border-strong)]"
-          title={
-            <span className="inline-flex items-center gap-2">
-              <AlertTriangle aria-hidden className="h-4 w-4" />
-              {dict.solana.warnings.unverifiedPythTitle}
-            </span>
-          }
-        >
-          <div className="space-y-3 text-sm">
-            <p>{dict.solana.warnings.unverifiedPythDescription}</p>
-            <dl>
-              <DataRow label={dict.solana.warnings.unverifiedPythFeedIdLabel}>
-                <span className="break-all font-mono-tabular">
-                  {pythFeedIdForGate || dict.common.none}
-                </span>
-              </DataRow>
-            </dl>
-            <label className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                checked={unverifiedPythAck}
-                onChange={(event) => setUnverifiedPythAck(event.target.checked)}
-                className="mt-0.5 accent-[var(--accent)]"
-              />
-              <span>{dict.solana.warnings.unverifiedPythCheckbox}</span>
-            </label>
-          </div>
-        </Card>
-      ) : null}
-
-      <Card
-        title={dict.solana.desks.pool.createTitle}
-        description={dict.solana.desks.pool.createDescription}
-      >
-        <div className="space-y-4">
-          <Field
-            label={dict.solana.desks.common.mintLabel}
-            hint={dict.solana.desks.common.mintHint}
-            error={mintError}
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={mintInput}
-                onChange={(event) => setMintInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-              />
-              <button
-                type="button"
-                onClick={() => setMintInput(supportedMints.sol)}
-                title={supportedMints.sol}
-                aria-label={dict.v11.useNativeSolLabel}
-                className={SMALL_BUTTON_CLASS}
-              >
-                Native SOL (wSOL)
-              </button>
-              <button
-                type="button"
-                onClick={() => setMintInput(supportedMints.usdc)}
-                title={supportedMints.usdc}
-                className={SMALL_BUTTON_CLASS}
-              >
-                USDC
-              </button>
-              <button
-                type="button"
-                onClick={() => setMintInput(supportedMints.usdt)}
-                title={supportedMints.usdt}
-                className={SMALL_BUTTON_CLASS}
-              >
-                USDT
-              </button>
-            </div>
-          </Field>
-          {mintState.isLoading ? (
-            <p className="flex items-center gap-2 text-xs text-[var(--muted)]">
-              <Spinner />
-              {dict.solana.desks.common.mintLoading}
-            </p>
-          ) : mintReady && decimals !== null ? (
-            <div className="space-y-1 border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs">
-              <p className="flex flex-wrap gap-3 font-mono-tabular">
-                <span>{`${dict.solana.desks.common.mintDecimalsLabel}: ${decimals}`}</span>
-                {walletPublicKey !== null && typeof mintState.totalAmount === "bigint" ? (
-                  <span>{`${dict.solana.desks.common.mintBalanceLabel}: ${formatTokenAmount(
-                    mintState.totalAmount,
-                    decimals,
-                  )}`}</span>
-                ) : null}
-              </p>
-            </div>
-          ) : mintState.error ? (
-            <InlineAlert tone="plain">{mintState.error}</InlineAlert>
-          ) : null}
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.solana.desks.common.seedLabel}
-              hint={dict.solana.desks.common.seedHint}
-              error={seedError}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={poolSeedInput}
-                  onChange={(event) => setPoolSeedInput(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button
-                  type="button"
-                  onClick={() => setPoolSeedInput(randomUint64().toString())}
-                  className={SMALL_BUTTON_CLASS}
-                >
-                  {dict.solana.desks.common.randomSeed}
-                </button>
-              </div>
-            </Field>
-            <Field
-              label={dict.solana.desks.pool.numOutcomesLabel}
-              hint={
-                isPythSelected
-                  ? dict.errors.solana.UnsupportedOutcomeCount
-                  : dict.solana.desks.pool.numOutcomesHint
-              }
-              error={numOutcomesError}
-            >
-              <input
-                type="number"
-                min={MIN_OUTCOMES}
-                max={MAX_OUTCOMES}
-                step={1}
-                value={isPythSelected ? MIN_OUTCOMES : numOutcomesInput}
-                disabled={isPythSelected}
-                onChange={(event) => setNumOutcomesInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-          </div>
-
-          <dl>
-            <DataRow label={dict.solana.desks.pool.derivedPoolPdaLabel}>
-              <span className="break-all font-mono-tabular">
-                {poolPda ?? dict.common.none}
-              </span>
-            </DataRow>
-            <DataRow label={dict.solana.desks.pool.derivedVaultPdaLabel}>
-              <span className="break-all font-mono-tabular">
-                {vaultPda ?? dict.common.none}
-              </span>
-            </DataRow>
-          </dl>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.solana.desks.pool.maxStakePerUserLabel}
-              hint={dict.solana.desks.pool.maxStakePerUserHint}
-              error={maxStakeError}
-            >
-              <input
-                type="text"
-                inputMode="decimal"
-                value={maxStakeInput}
-                onChange={(event) => setMaxStakeInput(event.target.value)}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field
-              label={dict.solana.desks.pool.gateSignerLabel}
-              hint={dict.solana.desks.pool.gateSignerHint}
-              error={gateSignerError}
-            >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-              {connected ? (
-                <button
-                  type="button"
-                  onClick={() => setGateSignerInput(connected)}
-                  className={`${SMALL_BUTTON_CLASS} mt-1`}
-                >
-                  {`${dict.solana.wallet.account}: ${connected}`}
-                </button>
-              ) : null}
-            </Field>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-3">
-            <DeadlineInput
-              label={dict.solana.desks.pool.bettingCloseTimeLabel}
-              value={bettingCloseTime}
-              onChange={setBettingCloseTime}
-              error={timelineError}
-            />
-            <DeadlineInput
-              label={dict.solana.desks.pool.expiryLabel}
-              value={expiry}
-              onChange={setExpiry}
-            />
-            <DeadlineInput
-              label={dict.solana.desks.pool.resolveDeadlineLabel}
-              value={resolveDeadline}
-              onChange={setResolveDeadline}
-            />
-          </div>
-
+      <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
+        <StudioStep step={steps[0]}>
           <Field
             label={dict.solana.desks.common.termsTitleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -980,184 +783,366 @@ export function SolanaPoolDesk() {
               className={INPUT_CLASS}
             />
           </Field>
-
-          <div className="space-y-3">
-            <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-              {dict.solana.desks.pool.outcomesLabel}
-            </p>
-            {effectiveOutcomeLabels.map((label, index) => (
-              <Field
-                key={index}
-                label={formatTemplate(dict.solana.poolDetail.outcomeLabel, { index: index + 1 })}
-              >
-                <input
-                  type="text"
-                  value={label}
-                  onChange={(event) => updateOutcome(index, event.target.value)}
-                  placeholder={dict.solana.desks.pool.outcomePlaceholder}
-                  maxLength={120}
-                  className={INPUT_CLASS}
-                />
-              </Field>
-            ))}
-          </div>
-
-          {termsPayload ? (
-            <div className="space-y-2 border border-[var(--border)] bg-[var(--surface)] p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.terms.hashLabel}
-                </span>
-                <CopyButton
-                  value={termsPayload.termsHash}
-                  label={dict.terms.copyHash}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <p className="break-all font-mono-tabular">{termsPayload.termsHash}</p>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.solana.desks.common.termsPayloadLabel}
-                </span>
-                <CopyButton
-                  value={termsPayload.payload}
-                  label={dict.terms.copyPayload}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <p className="break-all font-mono-tabular">{termsPayload.payload}</p>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.v11.cidLabel}
-                </span>
-                <CopyButton
-                  value={termsPayload.cid}
-                  className={SMALL_BUTTON_CLASS}
-                />
-              </div>
-              <p className="break-all font-mono-tabular">{termsPayload.cid}</p>
-              {companionUrl ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handlePublishTerms(
-                        termsPayload.payload,
-                        termsPayload.termsHash,
-                      )
-                    }
-                    disabled={publishingTerms}
-                    className={SECONDARY_BUTTON_CLASS}
-                  >
-                    {publishingTerms ? <Spinner /> : null}
-                    {dict.v11.publishTermsAction}
-                  </button>
-                  {termsPublishNotice ? (
-                    <span className="text-xs">{termsPublishNotice}</span>
-                  ) : null}
-                </div>
-              ) : null}
+          <StudioGroup title={dict.solana.desks.pool.outcomesLabel}>
+            <Field
+              label={dict.solana.desks.pool.numOutcomesLabel}
+              hint={
+                isPythSelected
+                  ? dict.errors.solana.UnsupportedOutcomeCount
+                  : dict.solana.desks.pool.numOutcomesHint
+              }
+              error={numOutcomesError}
+            >
+              <input
+                type="number"
+                min={MIN_OUTCOMES}
+                max={MAX_OUTCOMES}
+                step={1}
+                value={isPythSelected ? MIN_OUTCOMES : numOutcomesInput}
+                disabled={isPythSelected}
+                onChange={(event) => setNumOutcomesInput(event.target.value)}
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {effectiveOutcomeLabels.map((label, index) => (
+                <Field
+                  key={index}
+                  label={formatTemplate(dict.solana.poolDetail.outcomeLabel, {
+                    index: index + 1,
+                  })}
+                >
+                  <input
+                    type="text"
+                    value={label}
+                    onChange={(event) => updateOutcome(index, event.target.value)}
+                    placeholder={dict.solana.desks.pool.outcomePlaceholder}
+                    maxLength={120}
+                    className={INPUT_CLASS}
+                  />
+                </Field>
+              ))}
             </div>
-          ) : null}
-        </div>
-      </Card>
+          </StudioGroup>
 
-      <SolanaResolverForm
-        value={resolverState}
-        onChange={setResolverState}
-        numOutcomes={numOutcomes}
-        expiry={expiryTs}
-        resolveDeadline={resolveDeadlineTs}
-        writeAllowed={canWrite}
-        mintDecimals={mintDecimals}
-      />
-
-      <Card title={dict.solana.desks.common.createAction}>
-        <div className="space-y-3">
-          {!connected ? (
-            <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
-          ) : null}
-          {!mintReady && mintInput.trim() !== "" && !mintState.isLoading ? (
-            <p className="text-sm text-[var(--muted)]">{dict.solana.desks.common.mintRequired}</p>
-          ) : null}
-          <button
-            type="button"
-            onClick={() => void handleSubmit()}
-            disabled={!canSubmit}
-            className={PRIMARY_BUTTON_CLASS}
-          >
-            {pending ? <Spinner /> : null}
-            {pending ? dict.common.loading : dict.solana.desks.common.createAction}
-          </button>
-          {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
-        </div>
-      </Card>
-
-      {created && shareUrl ? (
-        <Card
-          title={dict.solana.desks.common.createdSuccess}
-          badge={<span className="font-mono-tabular text-xs">{created.market}</span>}
-        >
-          <div className="space-y-3">
-            <dl>
-              <DataRow label={dict.solana.desks.pool.derivedPoolPdaLabel}>
-                <span className="break-all font-mono-tabular">{created.market}</span>
-              </DataRow>
-              <DataRow label={dict.terms.hashLabel}>
-                <span className="break-all font-mono-tabular">{created.termsHash}</span>
-              </DataRow>
-              <DataRow label={dict.solana.desks.common.termsPayloadLabel}>
-                <span className="break-all font-mono-tabular">{created.payload}</span>
-              </DataRow>
-            </dl>
-            <div className="space-y-1">
-              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                {dict.solana.desks.common.shareLinkLabel}
-              </p>
-              <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                {shareUrl}
-              </p>
-              <div className="flex flex-wrap gap-2">
-                <CopyButton
-                  value={shareUrl}
-                  label={dict.solana.desks.common.copyLinkAction}
-                  className={PRIMARY_BUTTON_CLASS}
-                />
-                <CopyButton
-                  value={created.payload}
-                  label={dict.terms.copyPayload}
-                  className={SECONDARY_BUTTON_CLASS}
-                />
+          <StudioGroup>
+            <Field
+              label={dict.solana.desks.pool.gateSignerLabel}
+              hint={dict.solana.desks.pool.gateSignerHint}
+              error={gateSignerError}
+            >
+              <input
+                type="text"
+                value={gateSignerInput}
+                onChange={(event) => setGateSignerInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+              {connected ? (
                 <button
                   type="button"
-                  onClick={() => navigateQuery(created.query)}
-                  className={SECONDARY_BUTTON_CLASS}
+                  onClick={() => setGateSignerInput(connected)}
+                  className={`${SMALL_BUTTON_CLASS} mt-1 max-w-full`}
                 >
-                  {dict.solana.desks.common.openDetailAction}
+                  <span className="truncate">
+                    {`${dict.solana.wallet.account}: ${connected}`}
+                  </span>
+                </button>
+              ) : null}
+            </Field>
+          </StudioGroup>
+
+          {termsPayload ? (
+            <StudioGroup>
+              <ProvenanceDetails
+                entries={[
+                  {
+                    label: dict.solana.desks.common.termsHashLabel,
+                    value: termsPayload.termsHash,
+                    copyLabel: dict.terms.copyHash,
+                  },
+                  {
+                    label: dict.solana.desks.common.termsPayloadLabel,
+                    value: termsPayload.payload,
+                    copyLabel: dict.terms.copyPayload,
+                  },
+                  {
+                    label: dict.v11.cidLabel,
+                    value: termsPayload.cid,
+                    copyLabel: dict.common.copy,
+                  },
+                ]}
+              />
+              {companionUrl ? (
+                <CompanionPublishRow
+                  onPublish={() =>
+                    void handlePublishTerms(termsPayload.payload, termsPayload.termsHash)
+                  }
+                  publishing={publishingTerms}
+                  message={
+                    publishedTermsHashRef.current === termsPayload.termsHash
+                      ? termsPublishNotice
+                      : null
+                  }
+                />
+              ) : null}
+            </StudioGroup>
+          ) : null}
+        </StudioStep>
+
+        <StudioStep step={steps[1]}>
+          <SolanaMintField
+            value={mintInput}
+            onChange={setMintInput}
+            parsedMint={parsedMint}
+            cluster={activeCluster}
+            error={mintError}
+            isLoading={mintState.isLoading}
+            decimals={mintDecimals}
+            balance={
+              walletPublicKey !== null &&
+              mintDecimals !== null &&
+              typeof mintState.totalAmount === "bigint"
+                ? formatTokenAmount(mintState.totalAmount, mintDecimals)
+                : null
+            }
+            loadError={mintState.isLoading || mintReady ? null : mintState.error}
+          />
+          <Field
+            label={dict.solana.desks.pool.maxStakePerUserLabel}
+            hint={dict.solana.desks.pool.maxStakePerUserHint}
+            error={maxStakeError}
+          >
+            <input
+              type="text"
+              inputMode="decimal"
+              value={maxStakeInput}
+              onChange={(event) => setMaxStakeInput(event.target.value)}
+              className={`${INPUT_CLASS} font-mono-tabular`}
+            />
+          </Field>
+
+          <StudioGroup title={dict.common.deadline}>
+            <DeadlineTimeline
+              now={solanaClockNow}
+              deadlines={[
+                {
+                  label: dict.solana.desks.pool.bettingCloseTimeLabel,
+                  value: bettingCloseTime,
+                  onChange: setBettingCloseTime,
+                },
+                {
+                  label: dict.solana.desks.pool.expiryLabel,
+                  value: expiry,
+                  onChange: setExpiry,
+                },
+                {
+                  label: dict.solana.desks.pool.resolveDeadlineLabel,
+                  value: resolveDeadline,
+                  onChange: setResolveDeadline,
+                },
+              ]}
+              error={timelineError}
+            />
+          </StudioGroup>
+        </StudioStep>
+
+        <StudioStep step={steps[2]}>
+          <SolanaResolverForm
+            value={resolverState}
+            onChange={setResolverState}
+            numOutcomes={numOutcomes}
+            expiry={expiryTs}
+            resolveDeadline={resolveDeadlineTs}
+            writeAllowed={canWrite}
+            mintDecimals={mintDecimals}
+          />
+          {showUnverifiedProgramWarning ? (
+            <Card
+              className="border-2 border-[var(--warn-border)]"
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <AlertTriangle aria-hidden className="h-4 w-4 text-[var(--warn-fg)]" />
+                  {dict.solana.warnings.unverifiedProgramTitle}
+                </span>
+              }
+            >
+              <div className="space-y-3 text-sm">
+                <p>{dict.solana.warnings.unverifiedProgramDescription}</p>
+                <dl>
+                  <DataRow label={dict.solana.program.programIdLabel}>
+                    <span className="break-all font-mono-tabular">
+                      {programId ?? dict.common.none}
+                    </span>
+                  </DataRow>
+                  <DataRow label={dict.solana.warnings.unverifiedProgramCanonicalLabel}>
+                    {resolvedDeployment.programId ?? dict.solana.warnings.unverifiedProgramNoCanonical}
+                  </DataRow>
+                </dl>
+                <label className={TOGGLE_CLASS}>
+                  <input
+                    type="checkbox"
+                    checked={unverifiedProgramAck}
+                    onChange={(event) => setUnverifiedProgramAck(event.target.checked)}
+                    className={CHECKBOX_CLASS}
+                  />
+                  <span>{dict.solana.warnings.unverifiedProgramCheckbox}</span>
+                </label>
+              </div>
+            </Card>
+          ) : null}
+
+          {showMissingProgramWarning && immutability ? (
+            <Card
+              className="border-2 border-[var(--warn-border)]"
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <AlertTriangle aria-hidden className="h-4 w-4 text-[var(--warn-fg)]" />
+                  {immutability.exists
+                    ? dict.solana.warnings.programNonExecutableTitle
+                    : dict.solana.warnings.programMissingTitle}
+                </span>
+              }
+            >
+              <p className="text-sm">
+                {immutability.exists
+                  ? dict.solana.warnings.programNonExecutableDescription
+                  : dict.solana.warnings.programMissingDescription}
+              </p>
+            </Card>
+          ) : null}
+
+          {showUpgradeableProgramWarning && immutability ? (
+            <Card
+              className="border-2 border-[var(--warn-border)]"
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <AlertTriangle aria-hidden className="h-4 w-4 text-[var(--warn-fg)]" />
+                  {dict.solana.warnings.upgradeableProgramTitle}
+                </span>
+              }
+            >
+              <div className="space-y-3 text-sm">
+                <p>{dict.solana.warnings.upgradeableProgramDescription}</p>
+                <dl>
+                  <DataRow label={dict.solana.warnings.upgradeableProgramAuthorityLabel}>
+                    <span className="break-all font-mono-tabular">
+                      {immutability.upgradeAuthority}
+                    </span>
+                  </DataRow>
+                  <DataRow label={dict.solana.program.programIdLabel}>
+                    <span className="break-all font-mono-tabular">
+                      {programId ?? dict.common.none}
+                    </span>
+                  </DataRow>
+                </dl>
+                <label className={TOGGLE_CLASS}>
+                  <input
+                    type="checkbox"
+                    checked={upgradeableProgramAck}
+                    onChange={(event) => setUpgradeableProgramAck(event.target.checked)}
+                    className={CHECKBOX_CLASS}
+                  />
+                  <span>{dict.solana.warnings.upgradeableProgramCheckbox}</span>
+                </label>
+              </div>
+            </Card>
+          ) : null}
+
+          {activeCluster === "mainnet-beta" &&
+          (immutability === null || immutability.checking || immutability.rpcError !== null) ? (
+            <InlineAlert tone="plain">
+              {immutability?.checking ? dict.common.loading : dict.solana.program.notChecked}
+            </InlineAlert>
+          ) : null}
+
+          {showUnverifiedPythWarning ? (
+            <Card
+              className="border-2 border-[var(--warn-border)]"
+              title={
+                <span className="inline-flex items-center gap-2">
+                  <AlertTriangle aria-hidden className="h-4 w-4 text-[var(--warn-fg)]" />
+                  {dict.solana.warnings.unverifiedPythTitle}
+                </span>
+              }
+            >
+              <div className="space-y-3 text-sm">
+                <p>{dict.solana.warnings.unverifiedPythDescription}</p>
+                <dl>
+                  <DataRow label={dict.solana.warnings.unverifiedPythFeedIdLabel}>
+                    <span className="break-all font-mono-tabular">
+                      {pythFeedIdForGate || dict.common.none}
+                    </span>
+                  </DataRow>
+                </dl>
+                <label className={TOGGLE_CLASS}>
+                  <input
+                    type="checkbox"
+                    checked={unverifiedPythAck}
+                    onChange={(event) => setUnverifiedPythAck(event.target.checked)}
+                    className={CHECKBOX_CLASS}
+                  />
+                  <span>{dict.solana.warnings.unverifiedPythCheckbox}</span>
+                </label>
+              </div>
+            </Card>
+          ) : null}
+          <StudioGroup>
+            <Field
+              label={dict.solana.desks.common.seedLabel}
+              hint={dict.solana.desks.common.seedHint}
+              error={seedError}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={poolSeedInput}
+                  onChange={(event) => setPoolSeedInput(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                />
+                <button type="button" onClick={() => setPoolSeedInput(randomUint64().toString())} className={SECONDARY_BUTTON_CLASS}>
+                  {dict.solana.desks.common.randomSeed}
                 </button>
               </div>
-            </div>
-            {socialShareUrl ? (
-              <div className="space-y-1">
-                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-                  {dict.socialShare.title}
-                </p>
-                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
-                  {socialShareUrl}
-                </p>
-                <CopyButton
-                  value={socialShareUrl}
-                  label={dict.socialShare.copyPreviewLink}
-                  className={SECONDARY_BUTTON_CLASS}
-                />
-                <p className="text-xs text-[var(--muted)]">
-                  {dict.socialShare.privacyNote}
-                </p>
-              </div>
+            </Field>
+            <ProvenanceDetails
+              entries={[
+                {
+                  label: dict.solana.desks.pool.derivedPoolPdaLabel,
+                  value: poolPda ?? dict.common.none,
+                },
+                {
+                  label: dict.solana.desks.pool.derivedVaultPdaLabel,
+                  value: vaultPda ?? dict.common.none,
+                },
+              ]}
+            />
+          </StudioGroup>
+
+          <StudioGroup>
+            {!connected ? (
+              <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
             ) : null}
-          </div>
-        </Card>
-      ) : null}
+            {!mintReady && mintInput.trim() !== "" && !mintState.isLoading ? (
+              <p className="text-sm text-[var(--muted)]">{dict.solana.desks.common.mintRequired}</p>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => void handleSubmit()}
+              disabled={!canSubmit}
+              className={`${PRIMARY_BUTTON_CLASS} w-full py-3 text-base`}
+            >
+              {pending ? <Spinner /> : null}
+              {pending ? dict.common.loading : dict.solana.desks.common.createAction}
+            </button>
+            {error ? <InlineAlert tone="strong">{error}</InlineAlert> : null}
+          </StudioGroup>
+        </StudioStep>
+      </CreationStudioShell>
     </div>
   );
 }
