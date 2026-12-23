@@ -5,6 +5,7 @@ import { RefreshCw } from "lucide-react";
 import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import { usePublicClient } from "wagmi";
 
+import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
@@ -15,9 +16,15 @@ import {
   type ResolvedDeployment,
 } from "../config/deployments";
 import type { SupportedEvmCollateralSet } from "../config/tokens";
-import type { TranslationDictionary } from "../i18n";
-import { decodeChainlinkConfig, type TermsEnvelopeV1 } from "../lib";
-import { buildMarketQuery } from "../lib/links";
+import { formatTemplate, type TranslationDictionary } from "../i18n";
+import {
+  decodeChainlinkConfig,
+  deriveChainlinkOutcomeLabels,
+  type ChainlinkConfig,
+  type ChainlinkOutcomeLabels,
+  type TermsEnvelopeV1,
+} from "../lib";
+import { buildMarketQuery, sanitizeDisplayText } from "../lib/links";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { buildPoolOutcomeLabels, formatChainlinkFeedSymbol, parseIntegerBigInt } from "./guards";
 import { useContractSupportedEvmTokens } from "./hooks";
@@ -38,6 +45,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "./shared";
+import { formatOrderPotLabel, formatPotAmount } from "./shared/MarketSummaryCard";
 import { InlineAlert, SMALL_BUTTON_CLASS, useNavigateQuery, type StatusPillTone } from "./ui";
 
 const PAGE_SIZE = 5;
@@ -45,10 +53,25 @@ const MAX_PAGES = 10;
 const CORE_STATUS_KEYS = ["NONE", "OPEN", "LOCKED", "CANCELLED", "RESOLVED"] as const;
 const POOL_STATUS_KEYS = ["NONE", "OPEN", "RESOLVED"] as const;
 const ORDER_STATUS_KEYS = ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const;
+const FEED_READ_CONCURRENCY = 5;
+/** Anyone can deploy a feed, so its description must not flood a card. */
+const MAX_FEED_DESCRIPTION_CHARS = 64;
 const CHAINLINK_MODE_KEYS = ["EXPIRY_GTE", "EXPIRY_LTE", "TOUCH_GTE", "TOUCH_LTE"] as const;
 
 type FilterKind = "all" | "core" | "pool" | "order";
 type JumpKind = "core" | "pool" | "order";
+
+interface FeedMetadata {
+  decimals: number;
+  description: string | null;
+}
+
+/** Feed metadata is immutable in practice, so it outlives the explorer. */
+const feedMetadataCache = new Map<string, FeedMetadata>();
+
+function feedMetadataKey(chainId: number, priceFeed: string): string {
+  return `${chainId}:${priceFeed.toLowerCase()}`;
+}
 
 /**
  * One market row. The optional fields come from the on-chain struct, the
@@ -70,6 +93,7 @@ interface ExplorerItem {
   totalMakerStake?: bigint;
   totalTakerStake?: bigint;
   filledTakerStake?: bigint;
+  matchedMakerStake?: bigint;
   numOutcomes?: number;
   closeTime?: bigint;
   expiry?: bigint;
@@ -186,6 +210,7 @@ function parseCompanionMarkets(payload: unknown, chainId: number): ExplorerItem[
       totalMakerStake: parseUintValue(entry.totalMakerStake),
       totalTakerStake: parseUintValue(entry.totalTakerStake),
       filledTakerStake: parseUintValue(entry.filledTakerStake),
+      matchedMakerStake: parseUintValue(entry.matchedMakerStake),
       numOutcomes: parseSmallUint(entry.numOutcomes),
       closeTime: parseUintValue(
         kind === "core"
@@ -206,6 +231,8 @@ interface EvmCardContext {
   resolvedDeployment: ResolvedDeployment;
   tokens: Pick<SupportedEvmCollateralSet, "weth" | "usdc" | "usdt">;
   terms: TermsEnvelopeV1 | null;
+  feedMetadata: ReadonlyMap<string, FeedMetadata>;
+  nowSec: number | null;
   dict: TranslationDictionary;
 }
 
@@ -253,37 +280,84 @@ function resolveStatus(
   };
 }
 
+function decodeItemChainlinkConfig(item: ExplorerItem): ChainlinkConfig | null {
+  if (!item.resolverData) return null;
+  try {
+    return decodeChainlinkConfig(item.resolverData);
+  } catch {
+    return null;
+  }
+}
+
+interface ChainlinkDescription {
+  condition: string | null;
+  badge: MarketSummaryBadge;
+  /** Protocol names of outcomes 1 and 2; generic until the feed is readable. */
+  outcomeLabels: readonly [string, string];
+}
+
 /**
- * Settlement condition and trust badge for Chainlink markets, derived only from
- * the on-chain resolver config. The target price is left out because it is
- * meaningless without the feed decimals, which are not loaded here.
+ * Settlement condition, side names, and trust badge for Chainlink markets,
+ * derived only from the on-chain resolver config and feed. Without the feed
+ * decimals the condition shows the raw target instead of guessing its scale,
+ * so markets with different thresholds never look identical.
  */
 function describeChainlink(
   item: ExplorerItem,
-  { resolvedDeployment, dict }: EvmCardContext,
-): { condition: string | null; badge: MarketSummaryBadge } {
+  { resolvedDeployment, feedMetadata, dict }: EvmCardContext,
+): ChainlinkDescription {
   const copy = dict.resolvers.chainlinkPrice;
-  if (item.resolverData) {
+  const genericLabels = [
+    formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
+    formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
+  ] as const;
+  const config = decodeItemChainlinkConfig(item);
+  if (!config) {
+    // Companion-only rows carry no raw config, so the feed cannot be vouched for.
+    return {
+      condition: null,
+      badge: item.resolverData
+        ? { label: copy.unverifiedFeedBadge, tone: "warn" }
+        : { label: copy.title, tone: "neutral" },
+      outcomeLabels: genericLabels,
+    };
+  }
+  const classification = classifyPriceFeed(item.chainId, config.priceFeed, resolvedDeployment);
+  const badge: MarketSummaryBadge = classification.verified
+    ? { label: dict.uiV2.oracleProtectedBadge, tone: "yes" }
+    : { label: copy.unverifiedFeedBadge, tone: "warn" };
+  const metadata = feedMetadata.get(feedMetadataKey(item.chainId, config.priceFeed));
+  const symbol = formatChainlinkFeedSymbol({
+    classification,
+    feedAddress: config.priceFeed,
+    feedDescription: metadata?.description,
+  });
+  let derived: ChainlinkOutcomeLabels | null = null;
+  if (metadata) {
     try {
-      const config = decodeChainlinkConfig(item.resolverData);
-      const classification = classifyPriceFeed(item.chainId, config.priceFeed, resolvedDeployment);
-      const symbol = formatChainlinkFeedSymbol({ classification, feedAddress: config.priceFeed });
-      return {
-        condition: `${symbol} · ${copy.modes[CHAINLINK_MODE_KEYS[config.mode]]}`,
-        badge: classification.verified
-          ? { label: dict.uiV2.oracleProtectedBadge, tone: "yes" }
-          : { label: copy.unverifiedFeedBadge, tone: "warn" },
-      };
+      derived = deriveChainlinkOutcomeLabels(config, metadata.decimals, symbol, dict);
     } catch {
-      return { condition: null, badge: { label: copy.unverifiedFeedBadge, tone: "warn" } };
+      derived = null;
     }
   }
-  // Companion-only rows carry no raw config, so the feed cannot be vouched for.
-  return { condition: null, badge: { label: copy.title, tone: "neutral" } };
+  if (!derived) {
+    const mode = copy.modes[CHAINLINK_MODE_KEYS[config.mode]];
+    return {
+      condition: `${symbol} · ${mode} · raw targetPrice: ${config.targetPrice.toString()}`,
+      badge,
+      outcomeLabels: genericLabels,
+    };
+  }
+  return {
+    condition: derived.outcome1,
+    badge,
+    outcomeLabels: [derived.outcome1, derived.outcome2],
+  };
 }
 
 function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardModel {
-  const { dict, resolvedDeployment, terms, tokens } = context;
+  const { dict, resolvedDeployment, terms, tokens, nowSec } = context;
+  const collateral = resolveCollateral(item.token, tokens);
   const status = resolveStatus(item, dict);
   const resolverClass = classifyResolver(item.resolver, resolvedDeployment);
   const isChainlink = resolverClass === "chainlink-price";
@@ -303,22 +377,27 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
   // Creator-written outcome text never labels an oracle-settled side: it could
   // swap the two directions of the price condition.
   const termsOutcomes = isChainlink ? null : (terms?.outcomes ?? null);
-  const labelsFor = (numOutcomes: number): string[] =>
-    buildPoolOutcomeLabels({
-      numOutcomes,
-      resolverClass,
-      chainlinkConfig: null,
-      feedDecimals: null,
-      feedSymbol: "",
-      termsOutcomes,
-      dict,
-    });
+  const labelsFor = (numOutcomes: number): readonly string[] =>
+    chainlink && numOutcomes === 2
+      ? chainlink.outcomeLabels
+      : buildPoolOutcomeLabels({
+          numOutcomes,
+          resolverClass,
+          chainlinkConfig: null,
+          feedDecimals: null,
+          feedSymbol: "",
+          termsOutcomes,
+          dict,
+        });
   const winningOutcome = status.resolved ? (item.finalOutcome ?? null) : null;
 
   let odds: OddsSplitBarProps | null = null;
-  let pot: bigint | undefined;
+  // Raw base units would be misleading, so unknown tokens get no pot at all.
+  let potLabel: string | null = null;
   if (item.kind === "pool") {
-    pot = item.totalPool;
+    if (item.totalPool !== undefined && collateral) {
+      potLabel = formatPotLabel(item.totalPool, collateral.decimals, collateral.symbol);
+    }
     const numOutcomes = item.numOutcomes ?? item.outcomePools?.length ?? 0;
     if (item.outcomePools && numOutcomes > 0) {
       const labels = labelsFor(numOutcomes);
@@ -339,7 +418,27 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
     const sideAStake = isOrder ? item.totalMakerStake : item.makerStake;
     const sideBStake = isOrder ? item.totalTakerStake : item.takerStake;
     if (sideAStake !== undefined && sideBStake !== undefined) {
-      pot = sideAStake + sideBStake;
+      if (!isOrder && collateral) {
+        potLabel = formatPotLabel(sideAStake + sideBStake, collateral.decimals, collateral.symbol);
+      } else if (
+        collateral &&
+        item.filledTakerStake !== undefined &&
+        item.matchedMakerStake !== undefined
+      ) {
+        const fillClosed =
+          nowSec !== null && item.closeTime !== undefined && BigInt(nowSec) >= item.closeTime;
+        potLabel = formatOrderPotLabel(
+          {
+            totalMakerStake: sideAStake,
+            totalTakerStake: sideBStake,
+            filledTakerStake: item.filledTakerStake,
+            matchedMakerStake: item.matchedMakerStake,
+          },
+          status.state === "open" && !fillClosed,
+          (amount) => formatPotAmount(amount, collateral.decimals),
+          collateral.symbol,
+        );
+      }
       const [sideALabel, sideBLabel] =
         isChainlink || termsOutcomes
           ? labelsFor(2)
@@ -361,7 +460,6 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
     }
   }
 
-  const collateral = resolveCollateral(item.token, tokens);
   const idLabel =
     item.kind === "core"
       ? dict.core.betIdLabel
@@ -386,11 +484,7 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
     expiry: item.expiry ?? null,
     settled: status.state === "settled",
     odds,
-    // Raw base units would be misleading for a token with unknown decimals.
-    potLabel:
-      pot !== undefined && collateral
-        ? formatPotLabel(pot, collateral.decimals, collateral.symbol)
-        : null,
+    potLabel,
     primaryLabel:
       item.kind === "core"
         ? dict.core.makerLabel
@@ -440,7 +534,11 @@ export function MarketExplorer() {
     companionUrl,
     family: "evm",
     chainId: activeChainId,
-    onUpdate: () => setRefreshKey((value) => value + 1),
+    onUpdate: () => {
+      // The update may announce freshly published terms.
+      forgetSummaryTermsMisses();
+      setRefreshKey((value) => value + 1);
+    },
   });
 
   useEffect(() => {
@@ -729,6 +827,7 @@ export function MarketExplorer() {
                 totalMakerStake: raw.totalMakerStake,
                 totalTakerStake: raw.totalTakerStake,
                 filledTakerStake: raw.filledTakerStake,
+                matchedMakerStake: raw.matchedMakerStake,
                 closeTime: raw.fillCloseTime,
                 expiry: raw.expiry,
                 finalOutcome: Number(raw.finalOutcome),
@@ -804,6 +903,73 @@ export function MarketExplorer() {
     return () => controller.abort();
   }, [visibleTermsKey, companionUrl, refreshKey]);
 
+  const visibleFeedsKey = useMemo(() => {
+    const feeds = new Set<string>();
+    for (const item of visibleItems) {
+      if (classifyResolver(item.resolver, resolvedDeployment) !== "chainlink-price") continue;
+      const config = decodeItemChainlinkConfig(item);
+      if (config) feeds.add(config.priceFeed.toLowerCase());
+    }
+    return Array.from(feeds).join(",");
+  }, [visibleItems, resolvedDeployment]);
+
+  // Append only, after every other `useState`. Snapshot of `feedMetadataCache`.
+  const [feedMetadata, setFeedMetadata] = useState<ReadonlyMap<string, FeedMetadata>>(
+    () => new Map(feedMetadataCache),
+  );
+
+  useEffect(() => {
+    if (!visibleFeedsKey || !publicClient) return;
+    let cancelled = false;
+    const feeds = visibleFeedsKey.split(",") as Address[];
+    const publish = () => {
+      if (!cancelled) setFeedMetadata(new Map(feedMetadataCache));
+    };
+    const readFeed = async (address: Address): Promise<void> => {
+      try {
+        const [decimalsResult, descriptionResult] = await Promise.all([
+          publicClient.readContract({
+            address,
+            abi: AggregatorV3InterfaceABI,
+            functionName: "decimals",
+          }),
+          publicClient
+            .readContract({
+              address,
+              abi: AggregatorV3InterfaceABI,
+              functionName: "description",
+            })
+            .catch(() => ""),
+        ]);
+        const decimals = Number(decimalsResult);
+        if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255) return;
+        const description = sanitizeDisplayText(String(descriptionResult ?? ""))
+          .trim()
+          .slice(0, MAX_FEED_DESCRIPTION_CHARS);
+        feedMetadataCache.set(feedMetadataKey(activeChainId, address), {
+          decimals,
+          description: description || null,
+        });
+      } catch {
+        // Stays uncached: the card keeps the raw target and a refresh retries.
+      }
+    };
+    const pending = feeds.filter(
+      (feed) => !feedMetadataCache.has(feedMetadataKey(activeChainId, feed)),
+    );
+    if (pending.length < feeds.length) publish();
+    void (async () => {
+      for (let start = 0; start < pending.length && !cancelled; start += FEED_READ_CONCURRENCY) {
+        await Promise.all(pending.slice(start, start + FEED_READ_CONCURRENCY).map(readFeed));
+        publish();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleFeedsKey, publicClient, activeChainId, refreshKey]);
+
+  const nowSec = chainNow !== null ? Number(chainNow) : null;
   const cards = useMemo(
     () =>
       visibleItems.map((item) => {
@@ -814,11 +980,23 @@ export function MarketExplorer() {
             resolvedDeployment,
             tokens: { weth, usdc, usdt },
             terms: termsHash ? (termsByHash[termsHash] ?? null) : null,
+            feedMetadata,
+            nowSec,
             dict,
           }),
         };
       }),
-    [visibleItems, termsByHash, resolvedDeployment, weth, usdc, usdt, dict],
+    [
+      visibleItems,
+      termsByHash,
+      feedMetadata,
+      nowSec,
+      resolvedDeployment,
+      weth,
+      usdc,
+      usdt,
+      dict,
+    ],
   );
 
   const handleRefresh = () => {
@@ -863,7 +1041,6 @@ export function MarketExplorer() {
   };
 
   const busy = isLoading || !countsLoaded;
-  const nowSec = chainNow !== null ? Number(chainNow) : null;
   const countLabel = (count: bigint): string | undefined =>
     countsLoaded && !countsError ? count.toString() : undefined;
 

@@ -766,14 +766,16 @@ function activeResolverKind(value: SolanaResolverFormState): ActiveResolverKind 
 }
 
 /**
- * Preview counterpart of the explorer's resolver description. Pyth markets
- * never fall back to creator-written outcome text, which could swap the two
- * directions of the price condition.
+ * Preview counterpart of the explorer's resolver description. Two-sided Pyth
+ * markets never fall back to creator-written outcome text, which could swap the
+ * two directions of the price condition. With more outcomes there is no label
+ * pair, so the preview keeps every outcome of the form.
  */
 export function describeSolanaResolverPreview(
   value: SolanaResolverFormState,
   resolution: SolanaResolverResolution,
   dict: TranslationDictionary,
+  numOutcomes = 2,
 ): ResolverPreview {
   const kind = activeResolverKind(value);
   if (kind !== "pyth") {
@@ -790,10 +792,13 @@ export function describeSolanaResolverPreview(
     return {
       badge: { label: dict.solana.pyth.title },
       condition: null,
-      outcomeLabels: [
-        formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
-        formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
-      ],
+      outcomeLabels:
+        numOutcomes === 2
+          ? [
+              formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
+              formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
+            ]
+          : null,
     };
   }
   const [outcome1, outcome2] = buildSolanaOutcomeLabels({ numOutcomes: 2, resolver, dict });
@@ -802,7 +807,7 @@ export function describeSolanaResolverPreview(
       ? { label: dict.uiV2.oracleProtectedBadge, tone: "yes" }
       : { label: dict.solana.warnings.unverifiedPythBadge, tone: "warn" },
     condition: outcome1,
-    outcomeLabels: [outcome1, outcome2],
+    outcomeLabels: numOutcomes === 2 ? [outcome1, outcome2] : null,
   };
 }
 

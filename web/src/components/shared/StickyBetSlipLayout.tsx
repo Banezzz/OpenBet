@@ -55,7 +55,7 @@ export function StickyBetSlipLayout({
         {hasPost ? (
           <div
             className={`min-w-0 space-y-6 self-start lg:col-span-5 lg:col-start-8 ${
-              hasActive ? "lg:row-start-2" : "lg:row-span-4 lg:row-start-1"
+              hasActive ? "lg:row-start-2" : "lg:sticky lg:top-24 lg:row-span-4 lg:row-start-1"
             }`}
           >
             {postResolutionSlip}

@@ -643,7 +643,12 @@ export function SolanaPoolDesk() {
   const showUnverifiedPythWarning = isPythResolver && !pythFeedVerified;
 
   const symbol = solanaMintSymbol(parsedMint, activeCluster);
-  const resolverPreview = describeSolanaResolverPreview(resolverState, resolverResolution, dict);
+  const resolverPreview = describeSolanaResolverPreview(
+    resolverState,
+    resolverResolution,
+    dict,
+    effectiveOutcomeLabels.length,
+  );
   const previewOutcomes =
     resolverPreview.outcomeLabels ??
     effectiveOutcomeLabels.map(

@@ -233,7 +233,7 @@ export function EvmCollateralField({
         <div className={`${READOUT_CLASS} flex flex-wrap gap-x-5 gap-y-1 font-mono-tabular`}>
           <span className="font-semibold">{symbol}</span>
           <span className="text-[var(--muted)]">
-            {`decimals: ${decimals}`}
+            {`${dict.resolvers.chainlinkPrice.decimalsLabel}: ${decimals}`}
           </span>
           {connected && tokenInfo.balance !== null ? (
             <span>{`balanceOf: ${formatTokenAmount(tokenInfo.balance, decimals)} ${symbol}`}</span>
@@ -614,14 +614,18 @@ export function ResolverOptionCard({
 export interface ResolverPreview {
   badge: MarketSummaryBadge | null;
   condition: string | null;
-  /** Oracle-derived side labels; `null` when creator text may name the sides. */
+  /**
+   * Oracle-derived side labels; `null` when creator text may name the sides or
+   * the market does not have exactly two outcomes.
+   */
   outcomeLabels: [string, string] | null;
 }
 
 /**
- * Preview counterpart of the explorer's resolver description. Oracle markets
- * never fall back to creator-written outcome text, which could swap the two
- * directions of the price condition.
+ * Preview counterpart of the explorer's resolver description. Two-sided oracle
+ * markets never fall back to creator-written outcome text, which could swap the
+ * two directions of the price condition. With more outcomes there is no label
+ * pair, so the preview keeps every outcome of the form.
  */
 export function describeEvmResolverPreview(
   state: ResolverFormState,
@@ -629,6 +633,7 @@ export function describeEvmResolverPreview(
   chainId: number,
   resolvedDeployment: ResolvedDeployment,
   dict: TranslationDictionary,
+  numOutcomes = 2,
 ): ResolverPreview {
   if (state.kind !== "chainlinkPrice") {
     return {
@@ -643,10 +648,13 @@ export function describeEvmResolverPreview(
     return {
       badge: { label: copy.title },
       condition: null,
-      outcomeLabels: [
-        formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
-        formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
-      ],
+      outcomeLabels:
+        numOutcomes === 2
+          ? [
+              formatTemplate(dict.pool.outcomeLabel, { index: 1 }),
+              formatTemplate(dict.pool.outcomeLabel, { index: 2 }),
+            ]
+          : null,
     };
   }
   const classification = classifyPriceFeed(chainId, priceFeed, resolvedDeployment);
@@ -661,7 +669,8 @@ export function describeEvmResolverPreview(
       ? { label: dict.uiV2.oracleProtectedBadge, tone: "yes" }
       : { label: copy.unverifiedFeedBadge, tone: "warn" },
     condition: outcome1,
-    outcomeLabels: [outcome1, formatTemplate(templates.outcome2, params)],
+    outcomeLabels:
+      numOutcomes === 2 ? [outcome1, formatTemplate(templates.outcome2, params)] : null,
   };
 }
 

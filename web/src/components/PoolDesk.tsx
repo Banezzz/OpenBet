@@ -454,6 +454,7 @@ export function PoolDesk() {
     activeChainId,
     resolvedDeployment,
     dict,
+    outcomeLabels.length,
   );
   const previewOutcomes =
     resolverPreview.outcomeLabels ??

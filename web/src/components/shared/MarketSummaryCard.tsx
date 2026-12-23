@@ -29,12 +29,20 @@ import { OddsSplitBar, type OddsSplitBarProps } from "./OddsSplitBar";
 const MAX_TERMS_REQUESTS = 24;
 const TERMS_CONCURRENCY = 4;
 const TERMS_TIMEOUT_MS = 3_500;
+/** Terms are often published right after creation, so a 404 is only a hint. */
+const TERMS_MISS_TTL_MS = 10_000;
 /** Base64url of the 32 KiB terms cap plus the Companion JSON envelope. */
 const MAX_TERMS_RESPONSE_CHARS = 48_000;
 const ZERO_HASH_PATTERN = /^0x0{64}$/;
 
-const summaryTermsCache = new Map<string, TermsEnvelopeV1 | "miss">();
+type SummaryTermsCacheEntry =
+  | { kind: "terms"; envelope: TermsEnvelopeV1 }
+  | { kind: "miss"; expiresAt: number };
+
+const summaryTermsCache = new Map<string, SummaryTermsCacheEntry>();
 let missesCompanionUrl: string | null = null;
+/** Bumped by every forget, so a 404 already in flight cannot restore a miss. */
+let missGeneration = 0;
 
 /** Canonical cache key, or `null` for malformed and uncommitted (zero) hashes. */
 export function normalizeSummaryTermsHash(value: string | null | undefined): `0x${string}` | null {
@@ -46,8 +54,9 @@ export function normalizeSummaryTermsHash(value: string | null | undefined): `0x
 
 /** Lets an explicit refresh retry terms that were not published last time. */
 export function forgetSummaryTermsMisses(): void {
-  for (const [hash, value] of summaryTermsCache) {
-    if (value === "miss") summaryTermsCache.delete(hash);
+  missGeneration += 1;
+  for (const [hash, entry] of summaryTermsCache) {
+    if (entry.kind === "miss") summaryTermsCache.delete(hash);
   }
 }
 
@@ -75,7 +84,11 @@ function readStoredPayloads(): Record<string, unknown> {
   }
 }
 
-/** Resolves to `null` only when the caller aborted, so aborts never cache a miss. */
+/**
+ * `"miss"` means the Companion definitively answered 404. Everything else that
+ * yields no verified terms (abort, timeout, network, 429, 5xx, bad payload) is
+ * `null` and must stay uncached so the next pass retries it.
+ */
 async function fetchCompanionTerms(
   companionUrl: string,
   termsHash: `0x${string}`,
@@ -92,17 +105,18 @@ async function fetchCompanionTerms(
       headers: { Accept: "application/json" },
       signal: controller.signal,
     });
-    if (!response.ok) return "miss";
+    if (response.status === 404) return "miss";
+    if (!response.ok) return null;
     if (Number(response.headers.get("content-length") ?? 0) > MAX_TERMS_RESPONSE_CHARS) {
-      return "miss";
+      return null;
     }
     const text = await response.text();
-    if (text.length > MAX_TERMS_RESPONSE_CHARS) return "miss";
+    if (text.length > MAX_TERMS_RESPONSE_CHARS) return null;
     const body: unknown = JSON.parse(text);
-    if (!body || typeof body !== "object") return "miss";
-    return verifyEnvelope((body as Record<string, unknown>).payload, termsHash) ?? "miss";
+    if (!body || typeof body !== "object") return null;
+    return verifyEnvelope((body as Record<string, unknown>).payload, termsHash);
   } catch {
-    return signal.aborted ? null : "miss";
+    return null;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
@@ -143,8 +157,8 @@ export async function loadSummaryTerms({
   let stored: Record<string, unknown> | null = null;
   for (const hash of hashes) {
     const cached = summaryTermsCache.get(hash);
-    if (cached !== undefined && cached !== "miss") {
-      onTerms(hash, cached);
+    if (cached?.kind === "terms") {
+      onTerms(hash, cached.envelope);
       continue;
     }
     stored ??= readStoredPayloads();
@@ -154,9 +168,9 @@ export async function loadSummaryTerms({
         ? verifyEnvelope((entry as Record<string, unknown>).payload, hash)
         : null;
     if (local) {
-      summaryTermsCache.set(hash, local);
+      summaryTermsCache.set(hash, { kind: "terms", envelope: local });
       onTerms(hash, local);
-    } else if (cached === undefined) {
+    } else if (cached === undefined || cached.expiresAt <= Date.now()) {
       pending.push(hash);
     }
   }
@@ -165,10 +179,20 @@ export async function loadSummaryTerms({
   const queue = pending.slice(0, MAX_TERMS_REQUESTS);
   const worker = async () => {
     for (let hash = queue.shift(); hash !== undefined; hash = queue.shift()) {
+      const generation = missGeneration;
       const result = await fetchCompanionTerms(base, hash, signal);
-      if (result === null) return;
-      summaryTermsCache.set(hash, result);
-      if (result !== "miss" && !signal.aborted) onTerms(hash, result);
+      if (result === "miss") {
+        if (generation === missGeneration) {
+          summaryTermsCache.set(hash, {
+            kind: "miss",
+            expiresAt: Date.now() + TERMS_MISS_TTL_MS,
+          });
+        }
+      } else if (result !== null) {
+        summaryTermsCache.set(hash, { kind: "terms", envelope: result });
+        if (!signal.aborted) onTerms(hash, result);
+      }
+      if (signal.aborted) return;
     }
   };
   await Promise.all(Array.from({ length: TERMS_CONCURRENCY }, worker));
@@ -385,10 +409,40 @@ export function MarketSummaryCard({
   );
 }
 
-/** Formats a stake volume; dust below the display precision reads `<0.0001`. */
-export function formatPotLabel(amount: bigint, decimals: number, symbol: string): string {
+/** Stake volume without a symbol; dust below the display precision reads `<0.0001`. */
+export function formatPotAmount(amount: bigint, decimals: number): string {
   const formatted = formatTokenAmount(amount, decimals, 4);
-  return `${formatted === "0" && amount > 0n ? "<0.0001" : formatted} ${symbol}`;
+  return formatted === "0" && amount > 0n ? "<0.0001" : formatted;
+}
+
+export function formatPotLabel(amount: bigint, decimals: number, symbol: string): string {
+  return `${formatPotAmount(amount, decimals)} ${symbol}`;
+}
+
+export interface OrderPotStakes {
+  totalMakerStake: bigint;
+  totalTakerStake: bigint;
+  filledTakerStake: bigint;
+  matchedMakerStake: bigint;
+}
+
+/**
+ * Pot of a fixed-odds order. Only matched stakes are ever paid out, so unfilled
+ * capacity is never part of the pot: it appears after a slash, and only while
+ * takers can still fill it (`0.5 / 1 ETH`).
+ */
+export function formatOrderPotLabel(
+  order: OrderPotStakes,
+  acceptsFills: boolean,
+  formatNumber: (amount: bigint) => string,
+  symbol: string,
+): string {
+  const matched = formatNumber(order.matchedMakerStake + order.filledTakerStake);
+  const fillable = acceptsFills && order.filledTakerStake < order.totalTakerStake;
+  const pot = fillable
+    ? `${matched} / ${formatNumber(order.totalMakerStake + order.totalTakerStake)}`
+    : matched;
+  return `${pot} ${symbol}`.trim();
 }
 
 /* -------------------------------------------------------------------------- */

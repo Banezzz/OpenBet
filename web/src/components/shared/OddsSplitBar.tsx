@@ -99,19 +99,24 @@ function widthFromBps(bps: number): { width: string } {
 
 const TRACK_CLASS = "flex h-2.5 w-full gap-0.5 overflow-hidden rounded-full bg-[var(--surface)]";
 
-/** Outcomes 1 to 3 use the semantic hues; the tail fades through neutral ink. */
+/**
+ * Outcomes 1 to 3 use the semantic hues. The others mix in some ink, which
+ * darkens them on the light theme and lightens them on the dark one.
+ */
 const OUTCOME_COLORS = [
   "var(--yes)",
   "var(--no)",
   "var(--warn)",
-  "color-mix(in srgb, var(--fg) 62%, var(--surface))",
-  "color-mix(in srgb, var(--fg) 44%, var(--surface))",
-  "color-mix(in srgb, var(--fg) 28%, var(--surface))",
+  "color-mix(in srgb, #6366f1 88%, var(--fg))",
+  "color-mix(in srgb, #06b6d4 88%, var(--fg))",
+  "color-mix(in srgb, #8b5cf6 88%, var(--fg))",
+  "color-mix(in srgb, #14b8a6 88%, var(--fg))",
+  "color-mix(in srgb, #f97316 88%, var(--fg))",
 ] as const;
 
+/** Pools have up to 32 outcomes, so the palette repeats every eight. */
 function outcomeColor(index: number): string {
-  const position = Math.min(Math.max(index - 1, 0), OUTCOME_COLORS.length - 1);
-  return OUTCOME_COLORS[position];
+  return OUTCOME_COLORS[(Math.max(index, 1) - 1) % OUTCOME_COLORS.length];
 }
 
 function BinaryBar({
@@ -228,6 +233,7 @@ function MultiOutcomeBar({
         {staked.map((outcome) => (
           <div
             key={outcome.index}
+            title={`${outcome.label}: ${formatShare(shareBps(outcome.amount))}`}
             className={`h-full ${settled && outcome.index !== winningOutcome ? "opacity-35" : ""}`}
             style={{
               ...widthFromBps(shareBps(outcome.amount)),

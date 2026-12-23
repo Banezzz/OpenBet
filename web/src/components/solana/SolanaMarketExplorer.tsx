@@ -38,6 +38,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "../shared";
+import { formatOrderPotLabel, formatPotAmount } from "../shared/MarketSummaryCard";
 import {
   InlineAlert,
   SMALL_BUTTON_CLASS,
@@ -76,6 +77,7 @@ interface ExplorerMarketItem {
   totalMakerStake?: bigint;
   totalTakerStake?: bigint;
   filledTakerStake?: bigint;
+  matchedMakerStake?: bigint;
   closeTime?: bigint;
   expiry?: bigint;
   finalOutcome?: number;
@@ -183,6 +185,7 @@ function toOrderAccountItem({
     totalMakerStake: account.totalMakerStake,
     totalTakerStake: account.totalTakerStake,
     filledTakerStake: account.filledTakerStake,
+    matchedMakerStake: account.matchedMakerStake,
     closeTime: account.fillCloseTime,
     expiry: account.expiry,
     finalOutcome: BET_OUTCOME_CODES[account.finalOutcome],
@@ -229,8 +232,10 @@ function describeSolanaItem(
   item: ExplorerMarketItem,
   terms: TermsEnvelopeV1 | null,
   cluster: SolanaCluster,
+  nowSec: number | null,
   dict: TranslationDictionary,
 ): SolanaCardModel {
+  const collateral = resolveCollateral(item.mint, cluster);
   const isPyth = item.resolver?.kind === "PythPrice";
   const labelsFor = (numOutcomes: number): string[] | null =>
     item.resolver
@@ -253,9 +258,11 @@ function describeSolanaItem(
 
   const winningOutcome = item.status === "Resolved" ? (item.finalOutcome ?? null) : null;
   let odds: OddsSplitBarProps | null = null;
-  let pot: bigint | undefined;
+  let potLabel: string | null = null;
   if (item.kind === "pool") {
-    pot = item.totalPool;
+    if (item.totalPool !== undefined && collateral) {
+      potLabel = formatPotLabel(item.totalPool, collateral.decimals, collateral.symbol);
+    }
     const numOutcomes = item.numOutcomes ?? 0;
     const labels = labelsFor(numOutcomes);
     // The account always stores 32 slots, so the labels bound the breakdown.
@@ -276,7 +283,27 @@ function describeSolanaItem(
     const sideAStake = isOrder ? item.totalMakerStake : item.makerStake;
     const sideBStake = isOrder ? item.totalTakerStake : item.takerStake;
     if (sideAStake !== undefined && sideBStake !== undefined) {
-      pot = sideAStake + sideBStake;
+      if (!isOrder && collateral) {
+        potLabel = formatPotLabel(sideAStake + sideBStake, collateral.decimals, collateral.symbol);
+      } else if (
+        collateral &&
+        item.filledTakerStake !== undefined &&
+        item.matchedMakerStake !== undefined
+      ) {
+        const fillClosed =
+          nowSec !== null && item.closeTime !== undefined && BigInt(nowSec) >= item.closeTime;
+        potLabel = formatOrderPotLabel(
+          {
+            totalMakerStake: sideAStake,
+            totalTakerStake: sideBStake,
+            filledTakerStake: item.filledTakerStake,
+            matchedMakerStake: item.matchedMakerStake,
+          },
+          item.status === "Open" && !fillClosed,
+          (amount) => formatPotAmount(amount, collateral.decimals),
+          collateral.symbol,
+        );
+      }
       const labels = isPyth || terms?.outcomes ? labelsFor(2) : null;
       odds = {
         sideAStake,
@@ -292,7 +319,6 @@ function describeSolanaItem(
     }
   }
 
-  const collateral = resolveCollateral(item.mint, cluster);
   return {
     kindLabel:
       item.kind === "core"
@@ -313,10 +339,7 @@ function describeSolanaItem(
     settled: item.status !== "Open" && item.status !== "Locked",
     odds,
     tombstoned: item.tombstoned,
-    potLabel:
-      pot !== undefined && collateral
-        ? formatPotLabel(pot, collateral.decimals, collateral.symbol)
-        : null,
+    potLabel,
     primaryLabel:
       item.kind === "core"
         ? dict.solana.coreDetail.makerLabel
@@ -350,7 +373,11 @@ export function SolanaMarketExplorer() {
   const liveSync = useSolanaLiveSync({
     companionUrl,
     cluster: activeCluster,
-    onRefresh: () => setRefreshKey((value) => value + 1),
+    onRefresh: () => {
+      // The refresh may announce freshly published terms.
+      forgetSummaryTermsMisses();
+      setRefreshKey((value) => value + 1);
+    },
     pollingIntervalMs: 20_000,
   });
 
@@ -449,6 +476,7 @@ export function SolanaMarketExplorer() {
     return () => controller.abort();
   }, [visibleTermsKey, companionUrl, refreshKey]);
 
+  const nowSec = solanaClockNow !== null ? Number(solanaClockNow) : null;
   const cards = useMemo(
     () =>
       visibleItems.map((item) => {
@@ -459,11 +487,12 @@ export function SolanaMarketExplorer() {
             item,
             termsHash ? (termsByHash[termsHash] ?? null) : null,
             activeCluster,
+            nowSec,
             dict,
           ),
         };
       }),
-    [visibleItems, termsByHash, activeCluster, dict],
+    [visibleItems, termsByHash, activeCluster, nowSec, dict],
   );
 
   const handleRefresh = () => {
@@ -504,7 +533,6 @@ export function SolanaMarketExplorer() {
     );
   };
 
-  const nowSec = solanaClockNow !== null ? Number(solanaClockNow) : null;
   const countLabel = (target: FilterKind): string | undefined => {
     if (items.length === 0 && (isLoading || isError || programId === null)) return undefined;
     return (
