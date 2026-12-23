@@ -67,7 +67,19 @@ import {
   type PolledChainClockState,
 } from "../components/Providers";
 import type { CoreBetData, PoolData } from "../components/hooks";
-import { ChallengeCountdownBanner, ShareLinkCard } from "../components/shared";
+import {
+  ChallengeCountdownBanner,
+  CreationStepRail,
+  CreationStudioShell,
+  MarketSummaryCard,
+  OddsSplitBar,
+  ShareLinkCard,
+  StickyBetSlipLayout,
+  computeBinaryOdds,
+  formatCompactDuration,
+  formatPotLabel,
+  normalizeSummaryTermsHash,
+} from "../components/shared";
 import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
 import { SolanaOrderDesk } from "../components/solana/SolanaOrderDesk";
@@ -4611,5 +4623,138 @@ describe("Solana companion portfolio normalization", () => {
       0,
     );
     expect(normalized).toBeNull();
+  });
+});
+
+describe("UI v2 prediction-market primitives, stateless step rails, and 3-slot sticky layout", () => {
+  it("computes integer basis-point binary odds without NaN or dust overflow", () => {
+    expect(computeBinaryOdds(0n, 0n)).toBeNull();
+
+    const even = computeBinaryOdds(500_000n, 500_000n);
+    expect(even).toEqual({
+      sideABps: 5_000,
+      sideBBps: 5_000,
+      sideAMultiplierBps: 20_000n,
+      sideBMultiplierBps: 20_000n,
+    });
+
+    const skewed = computeBinaryOdds(3_000_000n, 1_000_000n);
+    expect(skewed).not.toBeNull();
+    expect(skewed!.sideABps + skewed!.sideBBps).toBe(10_000);
+    expect(skewed!.sideABps).toBe(7_500);
+    expect(skewed!.sideBBps).toBe(2_500);
+
+    const dustHtml = renderToStaticMarkup(
+      React.createElement(OddsSplitBar, {
+        sideAStake: 1n,
+        sideBStake: 10_000_000n,
+        sideALabel: "Longshot",
+        sideBLabel: "Favorite",
+        fillRatioBps: 6_250,
+      }),
+    );
+    expect(dustHtml).toContain("&gt;999×");
+    expect(dustHtml).toContain("62.5%");
+  });
+
+  it("renders multi-outcome and pool-total-only OddsSplitBar variants cleanly", () => {
+    const multiHtml = renderToStaticMarkup(
+      React.createElement(OddsSplitBar, {
+        totalPool: 100_000_000n,
+        winningOutcome: 1,
+        outcomes: [
+          { index: 1, label: "Yes", amount: 60_000_000n },
+          { index: 2, label: "No", amount: 40_000_000n },
+        ],
+      }),
+    );
+    expect(multiHtml).toContain("Yes");
+    expect(multiHtml).toContain("60%");
+    expect(multiHtml).toContain("No");
+    expect(multiHtml).toContain("40%");
+
+    const poolOnlyHtml = renderToStaticMarkup(
+      React.createElement(OddsSplitBar, {
+        totalPoolLabel: "250 USDC",
+        numOutcomes: 4,
+      }),
+    );
+    expect(poolOnlyHtml).toContain("250 USDC");
+  });
+
+  it("preserves activeSlip -> main -> postResolutionSlip DOM order in StickyBetSlipLayout", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(StickyBetSlipLayout, {
+        hero: React.createElement("div", null, "HERO_SLOT"),
+        activeSlip: React.createElement("div", null, "ACTIVE_SLIP_FIRST"),
+        main: React.createElement("div", null, "MAIN_STUDIOS_SECOND"),
+        postResolutionSlip: React.createElement("div", null, "POST_CLAIM_THIRD"),
+      }),
+    );
+    const activeIdx = html.indexOf("ACTIVE_SLIP_FIRST");
+    const mainIdx = html.indexOf("MAIN_STUDIOS_SECOND");
+    const postIdx = html.indexOf("POST_CLAIM_THIRD");
+    expect(activeIdx).toBeGreaterThan(-1);
+    expect(mainIdx).toBeGreaterThan(activeIdx);
+    expect(postIdx).toBeGreaterThan(mainIdx);
+  });
+
+  it("renders CreationStepRail, CreationStudioShell, and MarketSummaryCard without consuming useState or banner landmarks", () => {
+    expect(normalizeSummaryTermsHash(zeroHash)).toBeNull();
+    expect(normalizeSummaryTermsHash("0x1234")).toBeNull();
+    expect(
+      normalizeSummaryTermsHash(
+        "0xABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+      ),
+    ).toBe("0xabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789");
+    expect(formatCompactDuration(7_500)).toBe("2h 5m");
+    expect(formatPotLabel(1_500_000_000_000_000_000n, 18, "ETH")).toBe("1.5 ETH");
+
+    const studioHtml = renderToStaticMarkup(
+      React.createElement(
+        CreationStudioShell,
+        {
+          rail: React.createElement(CreationStepRail, {
+            steps: [
+              { id: "step-1", number: "01", title: "Proposition", complete: true },
+              { id: "step-2", number: "02", title: "Stakes", active: true },
+              { id: "step-3", number: "03", title: "Resolution" },
+            ],
+          }),
+          preview: React.createElement(MarketSummaryCard, {
+            kindLabel: "1v1 Core",
+            statusLabel: "Open",
+            statusTone: "yes",
+            title: "Will ETH break 4000?",
+            marketLabel: "Bet #42",
+            oracleCondition: "ETH / USD at expiry >= 4000",
+            closeTime: 2_000n,
+            expiry: 5_600n,
+            nowSec: 1_000,
+            potLabel: "1.5 ETH",
+            odds: {
+              sideAStake: 1_000_000n,
+              sideBStake: 500_000n,
+              sideALabel: "Yes",
+              sideBLabel: "No",
+            },
+          }),
+          children: [
+            React.createElement("section", { key: "1", id: "step-1" }, "STEP_1_FORM"),
+            React.createElement("section", { key: "2", id: "step-2" }, "STEP_2_FORM"),
+            React.createElement("section", { key: "3", id: "step-3" }, "STEP_3_FORM"),
+          ],
+        },
+      ),
+    );
+    expect(studioHtml).toContain('href="#step-1"');
+    expect(studioHtml).toContain('href="#step-2"');
+    expect(studioHtml).toContain('href="#step-3"');
+    expect(studioHtml).toContain("STEP_1_FORM");
+    expect(studioHtml).toContain("STEP_2_FORM");
+    expect(studioHtml).toContain("STEP_3_FORM");
+    expect(studioHtml).toContain("Will ETH break 4000?");
+    expect(studioHtml).toContain("ETH / USD at expiry &gt;= 4000");
+    expect(studioHtml).not.toContain("<header");
   });
 });
