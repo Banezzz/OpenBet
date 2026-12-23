@@ -38,7 +38,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "../shared";
-import { formatOrderPotLabel, formatPotAmount } from "../shared/MarketSummaryCard";
+import { formatCorePotLabel, formatOrderPotLabel, formatPotAmount } from "../shared/MarketSummaryCard";
 import {
   InlineAlert,
   SMALL_BUTTON_CLASS,
@@ -284,7 +284,12 @@ function describeSolanaItem(
     const sideBStake = isOrder ? item.totalTakerStake : item.takerStake;
     if (sideAStake !== undefined && sideBStake !== undefined) {
       if (!isOrder && collateral) {
-        potLabel = formatPotLabel(sideAStake + sideBStake, collateral.decimals, collateral.symbol);
+        potLabel = formatCorePotLabel(
+          { makerStake: sideAStake, takerStake: sideBStake },
+          item.status === "Cancelled" ? "cancelled" : item.status === "Open" ? "open" : "funded",
+          (amount) => formatPotAmount(amount, collateral.decimals),
+          collateral.symbol,
+        );
       } else if (
         collateral &&
         item.filledTakerStake !== undefined &&

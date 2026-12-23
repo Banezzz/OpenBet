@@ -97,6 +97,7 @@ import {
   formatCompactDuration,
   type OddsSplitBarProps,
 } from "../shared";
+import { formatCorePotLabel } from "../shared/MarketSummaryCard";
 import {
   Card,
   CopyButton,
@@ -2370,7 +2371,14 @@ function SolanaCoreBetDetailContent({
       : bet.finalOutcome === "TakerWins"
         ? 2
         : 0;
-  const totalPot = bet.makerStake + bet.takerStake;
+  const potState = isOpen ? "open" : isCancelled ? "cancelled" : "funded";
+  const potValue = formatCorePotLabel(
+    bet,
+    potState,
+    formatStake,
+    liveDecimals !== null ? (collateralSymbol ?? "") : "",
+  );
+  const potTitle = formatCorePotLabel(bet, potState, (amount) => amount.toString(), "");
   const connectedSide = claimRole === "maker" ? 1 : claimRole === "taker" ? 2 : null;
 
   const hero = (
@@ -2484,7 +2492,7 @@ function SolanaCoreBetDetailContent({
           />
           <dl>
             <DataRow label={dict.uiV2.totalPotLabel}>
-              <span title={totalPot.toString()}>{formatStakeWithSymbol(totalPot)}</span>
+              <span title={potTitle}>{potValue}</span>
             </DataRow>
             {isOpen && !isMaker ? (
               <>
@@ -2604,8 +2612,8 @@ function SolanaCoreBetDetailContent({
         kindLabel={dict.solana.program.kindCore}
         resolverLabel={resolverDisplayLabel}
         potLabel={dict.uiV2.totalPotLabel}
-        potValue={formatStakeWithSymbol(totalPot)}
-        potTitle={totalPot.toString()}
+        potValue={potValue}
+        potTitle={potTitle}
         odds={{
           sideAStake: bet.makerStake,
           sideBStake: bet.takerStake,

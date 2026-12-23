@@ -47,7 +47,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "./shared";
-import { formatOrderPotLabel, formatPotAmount } from "./shared/MarketSummaryCard";
+import { formatCorePotLabel, formatOrderPotLabel, formatPotAmount } from "./shared/MarketSummaryCard";
 import { InlineAlert, SMALL_BUTTON_CLASS, useNavigateQuery, type StatusPillTone } from "./ui";
 
 const PAGE_SIZE = 5;
@@ -458,7 +458,12 @@ function describeEvmItem(item: ExplorerItem, context: EvmCardContext): EvmCardMo
     const sideBStake = isOrder ? item.totalTakerStake : item.takerStake;
     if (sideAStake !== undefined && sideBStake !== undefined) {
       if (!isOrder && collateral) {
-        potLabel = formatPotLabel(sideAStake + sideBStake, collateral.decimals, collateral.symbol);
+        potLabel = formatCorePotLabel(
+          { makerStake: sideAStake, takerStake: sideBStake },
+          item.status === 3 ? "cancelled" : item.status === 1 ? "open" : "funded",
+          (amount) => formatPotAmount(amount, collateral.decimals),
+          collateral.symbol,
+        );
       } else if (
         collateral &&
         item.filledTakerStake !== undefined &&

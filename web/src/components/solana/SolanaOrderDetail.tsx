@@ -2388,11 +2388,12 @@ function SolanaOrderDetailContent({
   const canCancelOpenOrder = isMaker && isOpen && order.filledTakerStake === 0n;
   const showCloseOrder = isMaker && orderCloseSettled && optimisticClosed;
 
-  // Quick fills never leave [effective min fill, remaining user capacity].
+  // A share below the minimum fill is disabled instead of raised to it, so two
+  // chips never stand for the same amount.
   const quickFillAmount = (percent: bigint): bigint | null => {
-    const share = (userRemainingCap * percent) / 100n;
-    const amount = share < effectiveMinFill ? effectiveMinFill : share;
-    if (amount <= 0n || amount > userRemainingCap) return null;
+    const amount =
+      percent === 100n ? userRemainingCap : (userRemainingCap * percent) / 100n;
+    if (amount <= 0n || amount < effectiveMinFill || amount > userRemainingCap) return null;
     return computeOrderMatchedSlice(amount, order.totalMakerStake, order.totalTakerStake) > 0n
       ? amount
       : null;

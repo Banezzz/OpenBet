@@ -90,6 +90,7 @@ import {
   buildEvmLiveMarketKey,
   useCompanionLiveSync,
 } from "./shared";
+import { computePoolStakeBudget } from "./shared/MarketSummaryCard";
 import {
   checkNativeRouterBinding,
   getPermitDeadline,
@@ -125,6 +126,7 @@ import {
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
   SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
 } from "./ui";
@@ -1342,6 +1344,18 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     chainNow <= pool.resolveDeadline;
   const canTimeoutVoid = isOpen && chainNow !== null && chainNow > pool.resolveDeadline;
 
+  // Native staking spends ETH, which the wrapped-token balance does not reflect.
+  const stakeBudget = computePoolStakeBudget({
+    balance: useNativeWrap || !tokenReady ? null : tokenInfo.balance,
+    maxStakePerUser: pool.maxStakePerUser,
+    userTotalStake,
+  });
+  const quickStakes = [
+    { label: dict.uiV2.quickFill25, amount: (stakeBudget * 25n) / 100n },
+    { label: dict.uiV2.quickFill50, amount: (stakeBudget * 50n) / 100n },
+    { label: dict.uiV2.quickFillMax, amount: stakeBudget },
+  ];
+
   const placeBetDisabled =
     !canPlaceBet ||
     (!useNativeWrap &&
@@ -1523,6 +1537,24 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           className={`${INPUT_CLASS} py-3! font-mono-tabular text-lg! font-semibold`}
         />
       </Field>
+      <div role="group" aria-label={dict.pool.betAmountLabel} className="grid grid-cols-3 gap-2">
+        {quickStakes.map(({ label, amount }) => (
+          <button
+            key={label}
+            type="button"
+            disabled={
+              amount <= 0n || decimals === null || bettingClosed || pendingAction !== null
+            }
+            onClick={() => {
+              if (decimals === null) return;
+              setBetAmountInput(formatTokenAmount(amount, decimals));
+            }}
+            className={SMALL_BUTTON_CLASS}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
       {poolTokenIsWeth9 ? (
         <ToggleCard
           label={dict.v11.useNativeEthLabel}

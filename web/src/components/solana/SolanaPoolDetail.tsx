@@ -78,6 +78,7 @@ import {
   StickyBetSlipLayout,
   TermsVerificationCard,
 } from "../shared";
+import { computePoolStakeBudget } from "../shared/MarketSummaryCard";
 import {
   formatBpsDecimal,
   formatBpsPercent,
@@ -96,6 +97,7 @@ import {
   INPUT_CLASS,
   PRIMARY_BUTTON_CLASS,
   SECONDARY_BUTTON_CLASS,
+  SMALL_BUTTON_CLASS,
   Spinner,
   StatusPill,
   buildShareUrl,
@@ -970,6 +972,30 @@ export function SolanaPoolDetail({
     maxStakeRemaining !== null &&
     parsedBetAmount !== null &&
     (parsedBetAmount > maxStakeRemaining || parsedBetAmount > pool.maxStakePerUser);
+  // One token account funds the whole stake, so split balances do not add up.
+  // Native SOL is only read when the transaction is built, so it is unknown here.
+  const spendableBalance =
+    placeUseNativeSol || !mintMatchesPool || mintState.totalAmount === null
+      ? null
+      : mintState.accounts.length === 0
+        ? mintState.totalAmount
+        : mintState.accounts.reduce(
+            (highest, account) => (account.amount > highest ? account.amount : highest),
+            0n,
+          );
+  const stakeBudget =
+    pool !== null
+      ? computePoolStakeBudget({
+          balance: spendableBalance,
+          maxStakePerUser: pool.maxStakePerUser,
+          userTotalStake,
+        })
+      : 0n;
+  const quickStakes = [
+    { label: dict.uiV2.quickFill25, amount: (stakeBudget * 25n) / 100n },
+    { label: dict.uiV2.quickFill50, amount: (stakeBudget * 50n) / 100n },
+    { label: dict.uiV2.quickFillMax, amount: stakeBudget },
+  ];
   const betAmountError =
     betAmountInput.trim() === ""
       ? undefined
@@ -2009,6 +2035,28 @@ export function SolanaPoolDetail({
               className={`${INPUT_CLASS} py-3 font-mono-tabular text-lg font-semibold`}
             />
           </Field>
+          <div
+            role="group"
+            aria-label={dict.solana.poolDetail.betAmountLabel}
+            className="grid grid-cols-3 gap-2"
+          >
+            {quickStakes.map(({ label, amount }) => (
+              <button
+                key={label}
+                type="button"
+                disabled={
+                  amount <= 0n || decimals === null || !canPlaceBetNow || pendingAction !== null
+                }
+                onClick={() => {
+                  if (decimals === null) return;
+                  setBetAmountInput(formatTokenAmount(amount, decimals));
+                }}
+                className={`${SMALL_BUTTON_CLASS} py-2`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <dl>
             <DataRow label={dict.solana.poolDetail.yourTotalStakeLabel}>
               <span title={userTotalStake.toString()}>

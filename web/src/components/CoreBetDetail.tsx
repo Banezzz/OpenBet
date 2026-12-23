@@ -99,6 +99,7 @@ import {
   useCompanionLiveSync,
   type OddsSplitBarProps,
 } from "./shared";
+import { formatCorePotLabel } from "./shared/MarketSummaryCard";
 import {
   checkNativeRouterBinding,
   getPermitDeadline,
@@ -2328,7 +2329,12 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     <>
       <MarketHeroCard
         potLabel={dict.uiV2.totalPotLabel}
-        pot={formatStake(totalPot)}
+        pot={formatCorePotLabel(
+          bet,
+          isOpen ? "open" : bet.status === 3 ? "cancelled" : "funded",
+          (amount) => (decimals !== null ? formatTokenAmount(amount, decimals) : amount.toString()),
+          tokenSymbol,
+        )}
         stage={stage}
         chainNow={chainNow}
         closeTime={bet.acceptDeadline}

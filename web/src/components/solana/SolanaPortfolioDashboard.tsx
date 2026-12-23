@@ -60,6 +60,7 @@ import {
   isBetCloseSettled,
   isOrderCloseSettled,
   isPoolCloseSettled,
+  requiresUpgradeableProgramAck,
 } from "./solana-view-helpers";
 
 type SolanaPortfolioSource = "indexer" | "direct-rpc";
@@ -1780,6 +1781,7 @@ export function SolanaPortfolioDashboard() {
     solanaWallet,
     solanaClockNow,
     rpc,
+    programImmutability,
     submitInstructions,
     refreshSolanaClock,
   } = useSolana();
@@ -1800,6 +1802,7 @@ export function SolanaPortfolioDashboard() {
   const legacyProgramIds = resolvedSolanaDeployment?.legacyProgramIds ?? [];
   const programIds = programId ? [programId, ...legacyProgramIds] : [...legacyProgramIds];
   const programIdsKey = programIds.join("|");
+  const trustedPrograms = new Set(programIds);
   const walletPublicKey = solanaWallet?.publicKey ?? null;
   const clockReady = solanaClockNow !== null;
 
@@ -1899,7 +1902,24 @@ export function SolanaPortfolioDashboard() {
     return parseSolanaPubkey(program) !== null && parseSolanaPubkey(item.market) !== null;
   };
 
+  /**
+   * Rows may come from an untrusted Companion, so an inline write needs a program
+   * of the resolved deployment. Mainnet also needs proof that the active program
+   * is immutable. Anything else has to go through the detail view, which renders
+   * the rogue-program and upgrade-authority gates.
+   */
+  const allowsInlineWrite = (item: SolanaPortfolioItem): boolean => {
+    if (item.program === null || !trustedPrograms.has(item.program)) return false;
+    if (activeCluster !== "mainnet-beta") return true;
+    return (
+      item.program === programId &&
+      programImmutability?.programId === programId &&
+      !requiresUpgradeableProgramAck(activeCluster, programImmutability)
+    );
+  };
+
   const handleReclaimRent = async (item: SolanaPortfolioItem) => {
+    if (!allowsInlineWrite(item)) return;
     setReclaimError(null);
     setReclaimNotice(null);
     if (
@@ -2207,7 +2227,7 @@ export function SolanaPortfolioDashboard() {
       item.executable === true &&
       item.accountType !== "" &&
       walletPublicKey !== null &&
-      item.program !== null;
+      allowsInlineWrite(item);
     const amount = readBigInt(item.amount);
     const lamports = reclaimableLamports(item);
     const headline =
