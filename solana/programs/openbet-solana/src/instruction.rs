@@ -1,4 +1,4 @@
-//! Wire instruction set (`OpenBetInstruction`, tags `0..=19`).
+//! Wire instruction set (`OpenBetInstruction`, tags `0..=38`).
 //!
 //! Every instruction is Borsh-encoded: a 1-byte variant index followed by the
 //! payload fields in declaration order (see `solana/SPEC.md` §5).
@@ -167,9 +167,10 @@ pub enum OpenBetInstruction {
     ClaimOptimisticBond { market_kind: u8 },
 
     /// Tag 25 — Close a settled `OptimisticStateAccount` and its vault (sweeping unsolicited dust first).
-    /// Accounts: proposer (signer), market_pda, optimistic_state_pda (writable), optimistic_auth_pda,
+    /// Accounts: caller (signer), market_pda, optimistic_state_pda (writable), optimistic_auth_pda,
     /// optimistic_vault_pda (writable), mint, dust_recipient_token_account (writable),
-    /// destination (writable), token_program.
+    /// destination (writable), token_program. If `caller != state.proposer`, `destination` MUST equal
+    /// `state.proposer` so the proposer always receives the account + vault rent.
     CloseOptimisticState { market_kind: u8 },
 
     /// Tag 26 — Close a settled `OptimisticTallyAccount` to reclaim rent.
@@ -180,6 +181,85 @@ pub enum OpenBetInstruction {
         ruling_outcome: u8,
         refund_both_bonds: bool,
     },
+
+    /// Tag 27 — Close a fully settled 1v1 `BetAccount` into a 9-byte `OBCLOSED` tombstone.
+    /// Accounts: maker (signer), bet_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// dust_recipient_token_account (writable), destination (writable), token_program,
+    /// optional optimistic_state_pda (required when `OptimisticBond`).
+    CloseBet,
+
+    /// Tag 28 — Close a fully settled `PoolAccount` into a 9-byte `OBCLOSED` tombstone.
+    /// Accounts: creator (signer), pool_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// dust_recipient_token_account (writable), destination (writable), token_program,
+    /// optional optimistic_state_pda (required when `OptimisticBond`).
+    ClosePool,
+
+    /// Tag 29 — Create a partial-fill fixed-odds order (`OrderAccount` + SPL `OrderVault`).
+    /// Accounts: maker (signer, writable), order_pda (writable), vault_auth_pda, vault_pda (writable),
+    /// mint, maker_token_account (writable), token_program, system_program, rent_sysvar,
+    /// optional witness_set / pyth account.
+    CreateOrder {
+        order_seed: u64,
+        gate_signer: Pubkey,
+        total_maker_stake: u64,
+        total_taker_stake: u64,
+        min_fill_amount: u64,
+        max_fill_per_user: u64,
+        fill_close_time: i64,
+        expiry: i64,
+        resolve_deadline: i64,
+        terms_hash: [u8; 32],
+        resolver: ResolverSpec,
+    },
+
+    /// Tag 30 — Fill an Open order (deposits `amount` into the order vault and records a per-filler fill).
+    /// Accounts: filler (signer, writable), order_pda (writable), order_fill_pda (writable),
+    /// vault_pda (writable), mint, filler_token_account (writable), token_program, system_program,
+    /// optional instructions_sysvar / direct gate_signer signer.
+    FillOrder {
+        amount: u64,
+        expected_user_fill_before: Option<u64>,
+        gate_deadline: i64,
+        ed25519_ix_index: Option<u8>,
+    },
+
+    /// Tag 31 — Cancel an Open order with zero fills (refunds `total_maker_stake`).
+    /// Accounts: maker (signer), order_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// recipient_token_account (writable), token_program.
+    CancelOrder,
+
+    /// Tag 32 — Permissionlessly void an Open order after `fill_close_time` when unfilled.
+    /// Accounts: order_pda (writable).
+    VoidUnmatchedOrder,
+
+    /// Tag 33 — Maker withdraws unmatched maker stake on a partially/fully filled order.
+    /// Accounts: maker (signer), order_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// recipient_token_account (writable), token_program.
+    WithdrawUnmatchedOrder,
+
+    /// Tag 34 — Resolve a filled Open order (`SocialMultisig*`, `PythPrice`, or `OptimisticBond`).
+    /// Accounts: order_pda (writable), proof_account.
+    ResolveOrder { outcome_or_flag: u8 },
+
+    /// Tag 35 — Permissionlessly timeout-void an Open order past `resolve_deadline`.
+    /// Accounts: order_pda (writable).
+    TriggerTimeoutVoidOrder,
+
+    /// Tag 36 — Pull-payment claim for the maker or a filler on a resolved order.
+    /// Accounts: claimant (signer), order_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// recipient_token_account (writable), token_program, optional order_fill_pda (writable, required
+    /// when `claimant != order.maker`).
+    ClaimOrder,
+
+    /// Tag 37 — Close a fully settled order into a 9-byte `OBCLOSED` tombstone.
+    /// Accounts: maker (signer), order_pda (writable), vault_auth_pda, vault_pda (writable), mint,
+    /// dust_recipient_token_account (writable), destination (writable), token_program,
+    /// optional optimistic_state_pda (required when `OptimisticBond`).
+    CloseOrder,
+
+    /// Tag 38 — Close a filler's `OrderFillAccount` to reclaim rent.
+    /// Accounts: filler (signer), order_pda, order_fill_pda (writable), destination (writable).
+    CloseOrderFill,
 }
 
 impl OpenBetInstruction {

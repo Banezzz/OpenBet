@@ -43,10 +43,10 @@ import {
   signAndSendSolanaTransaction,
   signLegacyTransactionPacket,
   signSolanaMessage,
+  subscribeSolanaWallets,
   SolanaWalletError,
   type DetectedSolanaWallet,
   type SignedSolanaMessage,
-  type SolanaWalletId,
 } from "../../solana/wallet";
 
 export type ChainFamily = "evm" | "solana";
@@ -63,12 +63,12 @@ export interface SolanaProgramImmutabilityStatus extends ProgramImmutabilityRepo
 export interface SolanaWalletContextValue {
   publicKey: string | null;
   wallets: DetectedSolanaWallet[];
-  selectedWalletId: SolanaWalletId | null;
-  setSelectedWalletId: (walletId: SolanaWalletId | null) => void;
+  selectedWalletId: DetectedSolanaWallet["id"] | null;
+  setSelectedWalletId: (walletId: DetectedSolanaWallet["id"] | null) => void;
   isConnected: boolean;
   isConnecting: boolean;
   error: string | null;
-  connect: (walletId?: SolanaWalletId) => Promise<string | null>;
+  connect: (walletId?: DetectedSolanaWallet["id"]) => Promise<string | null>;
   disconnect: () => Promise<void>;
   signMessage: (message: string, display?: "utf8" | "hex") => Promise<SignedSolanaMessage>;
   signAndSendTransaction: (transaction: Uint8Array) => Promise<string>;
@@ -228,7 +228,9 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   });
 
   const [wallets, setWallets] = useState<DetectedSolanaWallet[]>([]);
-  const [selectedWalletId, setSelectedWalletId] = useState<SolanaWalletId | null>(null);
+  const [selectedWalletId, setSelectedWalletId] = useState<
+    DetectedSolanaWallet["id"] | null
+  >(null);
   const [publicKey, setPublicKey] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
@@ -241,6 +243,16 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       // Storage may be unavailable in private browsing modes.
     }
   }, []);
+
+  const familyHydratedRef = useRef(false);
+
+  // Keep the pre-hydration `data-openbet-family` attribute in sync with React state.
+  useEffect(() => {
+    if (!familyHydratedRef.current) return;
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.openbetFamily = chainFamily;
+    }
+  }, [chainFamily]);
 
   const setActiveCluster = useCallback((cluster: SolanaCluster) => {
     if (!isSolanaCluster(cluster)) return;
@@ -293,6 +305,13 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       } catch {
         // Ignore storage write failures.
       }
+    }
+    const resolvedFamily: ChainFamily =
+      fromUrl ??
+      (savedFamily === "evm" || savedFamily === "solana" ? savedFamily : "evm");
+    familyHydratedRef.current = true;
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.openbetFamily = resolvedFamily;
     }
     const clusterFromUrl = deriveSolanaClusterFromQuery(window.location.search);
     if (clusterFromUrl !== null) {
@@ -483,7 +502,17 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   }, [activeCluster]);
 
   useEffect(() => {
-    setWallets(detectSolanaWallets());
+    let unsubscribe: (() => void) | null = null;
+    try {
+      unsubscribe = subscribeSolanaWallets((detected) => {
+        setWallets(detected);
+      });
+    } catch {
+      setWallets(detectSolanaWallets());
+    }
+    return () => {
+      unsubscribe?.();
+    };
   }, []);
 
   const selectedWallet = useMemo(() => {
@@ -495,7 +524,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   }, [wallets, selectedWalletId]);
 
   const connect = useCallback(
-    async (walletId?: SolanaWalletId): Promise<string | null> => {
+    async (walletId?: DetectedSolanaWallet["id"]): Promise<string | null> => {
       setWalletError(null);
       const detected = detectSolanaWallets();
       if (detected.length !== wallets.length) setWallets(detected);
@@ -546,9 +575,11 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
   const signAndSendTransaction = useCallback(
     async (transaction: Uint8Array): Promise<string> => {
       if (!selectedWallet) throw new Error("No Solana wallet detected");
-      return signAndSendSolanaTransaction(selectedWallet.provider, transaction);
+      return signAndSendSolanaTransaction(selectedWallet.provider, transaction, {
+        sendRawTransaction: (rawTx) => rpc.sendRawTransaction(rawTx),
+      });
     },
-    [selectedWallet],
+    [rpc, selectedWallet],
   );
 
   const submitInstructions = useCallback(
@@ -597,6 +628,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       const signature = await signAndSendSolanaTransaction(
         selectedWallet.provider,
         createLegacyWalletTransactionAdapter(unsignedPacket, 1),
+        { cluster: options?.cluster ?? activeCluster },
       );
       const startedAt = Date.now();
       for (;;) {

@@ -26,6 +26,14 @@ pub const VOTE_TALLY_DISCRIMINATOR: [u8; 8] = *b"OBTALYv1";
 pub const OPTIMISTIC_STATE_DISCRIMINATOR: [u8; 8] = *b"OBOPTIv1";
 /// `OptimisticTallyAccount` discriminator.
 pub const OPTIMISTIC_TALLY_DISCRIMINATOR: [u8; 8] = *b"OBOTALv1";
+/// `OrderAccount` discriminator.
+pub const ORDER_DISCRIMINATOR: [u8; 8] = *b"OBORDRv1";
+/// `OrderFillAccount` discriminator.
+pub const ORDER_FILL_DISCRIMINATOR: [u8; 8] = *b"OBFILLv1";
+/// Tombstone discriminator written to closed main-market PDAs.
+pub const CLOSED_MARKET_DISCRIMINATOR: [u8; 8] = *b"OBCLOSED";
+/// Serialized length of a closed-market tombstone (`[u8; 8]` + market kind).
+pub const CLOSED_MARKET_TOMBSTONE_LEN: usize = 9;
 
 /// Maximum number of outcomes in a pool (`2..=32`).
 pub const MAX_POOL_OUTCOMES: usize = 32;
@@ -68,6 +76,8 @@ pub const MUTUAL_NONE: u8 = 255;
 pub const MARKET_KIND_CORE: u8 = 1;
 /// `VoteTallyAccount.market_kind`: multi-outcome Pool.
 pub const MARKET_KIND_POOL: u8 = 2;
+/// `VoteTallyAccount.market_kind`: partial-fill fixed-odds Order.
+pub const MARKET_KIND_ORDER: u8 = 3;
 
 /// `OptimisticStateAccount.status`: outcome proposed, challenge window active.
 pub const OPTIMISTIC_STATUS_PROPOSED: u8 = 1;
@@ -109,6 +119,36 @@ pub const POOL_ACCOUNT_FIXED_LEN: usize = 8 // discriminator
     + 8 // total_pool
     + 8 * MAX_POOL_OUTCOMES // outcome_pools
     + 32; // terms_hash
+
+/// Serialized length of the v1.1 `PoolAccount` (without the v1.2 claim tail).
+pub const POOL_ACCOUNT_V1_1_LEN: usize = POOL_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+/// Offset of the trailing `claimed_eligible_stake: u64` in a v1.2 `PoolAccount`.
+pub const POOL_ACCOUNT_CLAIM_TAIL_OFFSET: usize = POOL_ACCOUNT_V1_1_LEN;
+
+/// Fixed prefix length of `OrderAccount` before the variable-length `resolver`.
+pub const ORDER_ACCOUNT_FIXED_LEN: usize = 8 // discriminator
+    + 3 // bump, auth_bump, vault_bump
+    + 1 // status
+    + 1 // final_outcome
+    + 2 // maker_claimed, unmatched_withdrawn
+    + 4 // filler_count
+    + 8 // order_seed
+    + 8 // created_slot
+    + 8 // created_at
+    + 32 * 4 // maker, mint, vault, gate_signer
+    + 8 * 5 // total_maker_stake, total_taker_stake, filled_taker_stake, matched_maker_stake, claimed_filler_stake
+    + 8 * 2 // min_fill_amount, max_fill_per_user
+    + 8 * 3 // fill_close_time, expiry, resolve_deadline
+    + 32; // terms_hash
+
+/// Serialized length of `OrderFillAccount`.
+pub const ORDER_FILL_ACCOUNT_LEN: usize = 8 // discriminator
+    + 1 // bump
+    + 1 // claimed
+    + 32 // order
+    + 32 // filler
+    + 8 // taker_stake
+    + 8; // matched_maker_stake
 
 /// Serialized length of `PoolPositionAccount`.
 pub const POOL_POSITION_ACCOUNT_LEN: usize = 8 // discriminator
@@ -409,8 +449,9 @@ pub struct PoolAccount {
 }
 
 impl PoolAccount {
-    /// Maximum serialized account size reserved for a `PoolAccount`.
-    pub const LEN: usize = POOL_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+    /// Maximum serialized account size reserved for a `PoolAccount`
+    /// (v1.1 payload plus the 8-byte `claimed_eligible_stake` tail).
+    pub const LEN: usize = POOL_ACCOUNT_V1_1_LEN + 8;
 
     /// Decode a program-owned `PoolAccount` onto the heap, verifying owner + discriminator.
     #[inline(never)]
@@ -425,9 +466,51 @@ impl PoolAccount {
         Ok(account)
     }
 
-    /// Serialize the account back into its on-chain data buffer.
+    /// Serialize the account back into its on-chain data buffer, preserving the
+    /// trailing `claimed_eligible_stake` bytes on v1.2 accounts.
     pub fn save(&self, account_info: &AccountInfo) -> ProgramResult {
-        save_account(self, account_info)
+        let tail = if account_info.data_len() >= Self::LEN {
+            let data = account_info.try_borrow_data()?;
+            let mut tail = [0u8; 8];
+            tail.copy_from_slice(
+                &data[POOL_ACCOUNT_CLAIM_TAIL_OFFSET..POOL_ACCOUNT_CLAIM_TAIL_OFFSET + 8],
+            );
+            Some(tail)
+        } else {
+            None
+        };
+        save_account(self, account_info)?;
+        if let Some(tail) = tail {
+            let mut data = account_info.try_borrow_mut_data()?;
+            data[POOL_ACCOUNT_CLAIM_TAIL_OFFSET..POOL_ACCOUNT_CLAIM_TAIL_OFFSET + 8]
+                .copy_from_slice(&tail);
+        }
+        Ok(())
+    }
+
+    /// Read the v1.2 trailing `claimed_eligible_stake` value, or `None` for a
+    /// legacy 1015-byte v1.1 account.
+    pub fn read_claimed_eligible_stake(account_info: &AccountInfo) -> Option<u64> {
+        if account_info.data_len() < Self::LEN {
+            return None;
+        }
+        let data = account_info.try_borrow_data().ok()?;
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(
+            &data[POOL_ACCOUNT_CLAIM_TAIL_OFFSET..POOL_ACCOUNT_CLAIM_TAIL_OFFSET + 8],
+        );
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    /// Write the v1.2 trailing `claimed_eligible_stake` value.
+    pub fn write_claimed_eligible_stake(account_info: &AccountInfo, value: u64) -> ProgramResult {
+        if account_info.data_len() < Self::LEN {
+            return Err(ProgramError::AccountDataTooSmall);
+        }
+        let mut data = account_info.try_borrow_mut_data()?;
+        data[POOL_ACCOUNT_CLAIM_TAIL_OFFSET..POOL_ACCOUNT_CLAIM_TAIL_OFFSET + 8]
+            .copy_from_slice(&value.to_le_bytes());
+        Ok(())
     }
 }
 
@@ -609,6 +692,132 @@ impl OptimisticStateAccount {
     ) -> Result<Box<Self>, ProgramError> {
         let account = decode_account_boxed::<Self>(account_info, program_id)?;
         if account.discriminator != OPTIMISTIC_STATE_DISCRIMINATOR {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        Ok(account)
+    }
+
+    /// Serialize the account back into its on-chain data buffer.
+    pub fn save(&self, account_info: &AccountInfo) -> ProgramResult {
+        save_account(self, account_info)
+    }
+}
+
+/// Partial-fill fixed-odds order (`["order", maker, &order_seed_le_u64]`).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OrderAccount {
+    /// `*b"OBORDRv1"`.
+    pub discriminator: [u8; 8],
+    /// Canonical bump of the order PDA.
+    pub bump: u8,
+    /// Canonical bump of the order vault authority PDA.
+    pub auth_bump: u8,
+    /// Canonical bump of the order vault token account PDA.
+    pub vault_bump: u8,
+    /// `1 = Open, 3 = Cancelled, 4 = Resolved`.
+    pub status: u8,
+    /// `0 = Void, 1 = MakerWins, 2 = TakersWin`.
+    pub final_outcome: u8,
+    /// Whether the maker already claimed their entitlement or cancelled.
+    pub maker_claimed: bool,
+    /// Whether any unmatched maker stake was already withdrawn.
+    pub unmatched_withdrawn: bool,
+    /// Number of distinct fillers with an `OrderFillAccount`.
+    pub filler_count: u32,
+    /// User-chosen seed.
+    pub order_seed: u64,
+    /// Slot at creation (binds off-chain signatures).
+    pub created_slot: u64,
+    /// Unix timestamp at creation.
+    pub created_at: i64,
+    /// Maker pubkey.
+    pub maker: Pubkey,
+    /// Classic SPL Token mint.
+    pub mint: Pubkey,
+    /// Classic SPL Token vault token account.
+    pub vault: Pubkey,
+    /// Invite gate signer (`Pubkey::default()` for a public order).
+    pub gate_signer: Pubkey,
+    /// Total maker stake deposited at creation.
+    pub total_maker_stake: u64,
+    /// Total taker stake sought across all fills.
+    pub total_taker_stake: u64,
+    /// Total taker stake filled so far.
+    pub filled_taker_stake: u64,
+    /// Maker stake matched to filled takers so far.
+    pub matched_maker_stake: u64,
+    /// Total taker stake claimed by fillers so far.
+    pub claimed_filler_stake: u64,
+    /// Minimum fill amount (tail-clamped to remaining capacity).
+    pub min_fill_amount: u64,
+    /// Per-filler cumulative fill cap (`0` = unlimited).
+    pub max_fill_per_user: u64,
+    /// Fill close timestamp.
+    pub fill_close_time: i64,
+    /// Expiry timestamp.
+    pub expiry: i64,
+    /// Resolution deadline.
+    pub resolve_deadline: i64,
+    /// Hash of the off-chain terms.
+    pub terms_hash: [u8; 32],
+    /// Resolution configuration.
+    pub resolver: ResolverSpec,
+}
+
+impl OrderAccount {
+    /// Maximum serialized account size reserved for an `OrderAccount`.
+    pub const LEN: usize = ORDER_ACCOUNT_FIXED_LEN + RESOLVER_SPEC_MAX_LEN;
+
+    /// Decode a program-owned `OrderAccount` onto the heap, verifying owner + discriminator.
+    #[inline(never)]
+    pub fn try_from_account_box(
+        account_info: &AccountInfo,
+        program_id: &Pubkey,
+    ) -> Result<Box<Self>, ProgramError> {
+        let account = decode_account_boxed::<Self>(account_info, program_id)?;
+        if account.discriminator != ORDER_DISCRIMINATOR {
+            return Err(OpenBetSolanaError::InvalidPda.into());
+        }
+        Ok(account)
+    }
+
+    /// Serialize the account back into its on-chain data buffer.
+    pub fn save(&self, account_info: &AccountInfo) -> ProgramResult {
+        save_account(self, account_info)
+    }
+}
+
+/// Per-filler order fill (`["order_fill", order_pda, filler]`).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OrderFillAccount {
+    /// `*b"OBFILLv1"`.
+    pub discriminator: [u8; 8],
+    /// Canonical bump of the order fill PDA.
+    pub bump: u8,
+    /// Whether the filler already claimed their payout.
+    pub claimed: bool,
+    /// Parent order PDA.
+    pub order: Pubkey,
+    /// Filler pubkey.
+    pub filler: Pubkey,
+    /// Cumulative taker stake filled by this filler.
+    pub taker_stake: u64,
+    /// Cumulative maker stake matched to this filler's stake.
+    pub matched_maker_stake: u64,
+}
+
+impl OrderFillAccount {
+    /// Serialized account size reserved for an `OrderFillAccount`.
+    pub const LEN: usize = ORDER_FILL_ACCOUNT_LEN;
+
+    /// Decode a program-owned `OrderFillAccount` onto the heap, verifying owner + discriminator.
+    #[inline(never)]
+    pub fn try_from_account_box(
+        account_info: &AccountInfo,
+        program_id: &Pubkey,
+    ) -> Result<Box<Self>, ProgramError> {
+        let account = decode_account_boxed::<Self>(account_info, program_id)?;
+        if account.discriminator != ORDER_FILL_DISCRIMINATOR {
             return Err(OpenBetSolanaError::InvalidPda.into());
         }
         Ok(account)

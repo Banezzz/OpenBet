@@ -18,6 +18,8 @@ use solana_program::{
 
 use crate::error::OpenBetSolanaError;
 
+pub use crate::state::{CLOSED_MARKET_DISCRIMINATOR, CLOSED_MARKET_TOMBSTONE_LEN};
+
 /// Seed prefix for `WitnessSetAccount`.
 pub const WITNESS_SET_SEED: &[u8] = b"witness_set";
 /// Seed prefix for `BetAccount`.
@@ -44,6 +46,14 @@ pub const OPTIMISTIC_AUTH_SEED: &[u8] = b"optimistic_auth";
 pub const OPTIMISTIC_VAULT_SEED: &[u8] = b"optimistic_vault";
 /// Seed prefix for `OptimisticTallyAccount`.
 pub const OPTIMISTIC_TALLY_SEED: &[u8] = b"opt_tally";
+/// Seed prefix for `OrderAccount`.
+pub const ORDER_SEED: &[u8] = b"order";
+/// Seed prefix for the order vault authority PDA.
+pub const ORDER_AUTH_SEED: &[u8] = b"order_auth";
+/// Seed prefix for the order vault SPL token account PDA.
+pub const ORDER_VAULT_SEED: &[u8] = b"order_vault";
+/// Seed prefix for `OrderFillAccount`.
+pub const ORDER_FILL_SEED: &[u8] = b"order_fill";
 
 /// Derive `["witness_set", creator, &set_seed_le_u64]`.
 pub fn derive_witness_set_pda(
@@ -125,6 +135,36 @@ pub fn derive_optimistic_vault_pda(program_id: &Pubkey, market_pda: &Pubkey) -> 
     Pubkey::find_program_address(&[OPTIMISTIC_VAULT_SEED, market_pda.as_ref()], program_id)
 }
 
+/// Derive `["order", maker, &order_seed_le_u64]`.
+pub fn derive_order_pda(program_id: &Pubkey, maker: &Pubkey, order_seed: u64) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[ORDER_SEED, maker.as_ref(), &order_seed.to_le_bytes()],
+        program_id,
+    )
+}
+
+/// Derive `["order_auth", order_pda]`.
+pub fn derive_order_auth_pda(program_id: &Pubkey, order_pda: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[ORDER_AUTH_SEED, order_pda.as_ref()], program_id)
+}
+
+/// Derive `["order_vault", order_pda]`.
+pub fn derive_order_vault_pda(program_id: &Pubkey, order_pda: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[ORDER_VAULT_SEED, order_pda.as_ref()], program_id)
+}
+
+/// Derive `["order_fill", order_pda, filler]`.
+pub fn derive_order_fill_pda(
+    program_id: &Pubkey,
+    order_pda: &Pubkey,
+    filler: &Pubkey,
+) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[ORDER_FILL_SEED, order_pda.as_ref(), filler.as_ref()],
+        program_id,
+    )
+}
+
 /// Derive `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]`.
 pub fn derive_optimistic_tally_pda(
     program_id: &Pubkey,
@@ -202,6 +242,70 @@ pub fn create_pda_account_safe<'a>(
     }
 
     Ok(())
+}
+
+/// Shrink a closed main-market PDA to a 9-byte `*b"OBCLOSED"` tombstone and
+/// transfer surplus lamports (rent) to `destination_info`.
+///
+/// Keeps the account owned by the program so `create_pda_account_safe`
+/// permanently rejects re-creating the same `(maker/creator, seed)` PDA.
+#[inline(never)]
+pub fn tombstone_market_pda(
+    market_info: &AccountInfo,
+    destination_info: &AccountInfo,
+    market_kind: u8,
+) -> ProgramResult {
+    if market_info.key == destination_info.key {
+        return Err(ProgramError::InvalidArgument);
+    }
+    market_info.realloc(CLOSED_MARKET_TOMBSTONE_LEN, true)?;
+    {
+        let mut data = market_info.try_borrow_mut_data()?;
+        if data.len() != CLOSED_MARKET_TOMBSTONE_LEN {
+            return Err(ProgramError::AccountDataTooSmall);
+        }
+        data[0..8].copy_from_slice(&CLOSED_MARKET_DISCRIMINATOR);
+        data[8] = market_kind;
+    }
+
+    let min_rent = Rent::get()?.minimum_balance(CLOSED_MARKET_TOMBSTONE_LEN);
+    let current_lamports = market_info.lamports();
+    let excess = current_lamports.saturating_sub(min_rent);
+    if excess > 0 {
+        let destination_lamports = destination_info
+            .lamports()
+            .checked_add(excess)
+            .ok_or(OpenBetSolanaError::AmountOverflow)?;
+        {
+            let mut market_lamports = market_info.try_borrow_mut_lamports()?;
+            **market_lamports = current_lamports - excess;
+        }
+        {
+            let mut dest_lamports = destination_info.try_borrow_mut_lamports()?;
+            **dest_lamports = destination_lamports;
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `account_info` is the closed-market tombstone for
+/// `expected_kind`, owned by `program_id`.
+pub fn is_tombstoned_market(
+    account_info: &AccountInfo,
+    program_id: &Pubkey,
+    expected_kind: u8,
+) -> bool {
+    if account_info.owner != program_id || account_info.data_len() != CLOSED_MARKET_TOMBSTONE_LEN {
+        return false;
+    }
+    match account_info.try_borrow_data() {
+        Ok(data) => {
+            data.len() == CLOSED_MARKET_TOMBSTONE_LEN
+                && data.starts_with(&CLOSED_MARKET_DISCRIMINATOR)
+                && data[8] == expected_kind
+        }
+        Err(_) => false,
+    }
 }
 
 /// Close a program-owned PDA: zero its data, drain all lamports to `destination`

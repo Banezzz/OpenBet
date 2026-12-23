@@ -20,6 +20,7 @@ import {
   useChainId,
   usePublicClient,
 } from "wagmi";
+import { walletConnect } from "wagmi/connectors";
 
 import {
   SUPPORTED_CHAINS,
@@ -27,6 +28,7 @@ import {
   isSupportedChainId,
   type SupportedChainId,
 } from "../config/chains";
+import { readPublicEnv, type EnvRecord } from "../config/env";
 import {
   resolveDeployment,
   type ChainContracts,
@@ -51,10 +53,19 @@ const transports = Object.fromEntries(
   SUPPORTED_CHAINS.map((chain) => [chain.id, http(getChainRpcUrl(chain.id))]),
 ) as Record<SupportedChainId, Transport>;
 
+export function buildWagmiConnectors(env: EnvRecord = readPublicEnv()) {
+  const projectId = (env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID ?? "").trim();
+  return [
+    injected({ shimDisconnect: true }),
+    ...(projectId ? [walletConnect({ projectId, showQrModal: true })] : []),
+  ];
+}
+
 export const wagmiConfig = createConfig({
   chains: SUPPORTED_CHAINS,
   transports,
-  connectors: [injected({ shimDisconnect: true })],
+  connectors: buildWagmiConnectors(),
+  multiInjectedProviderDiscovery: true,
   ssr: true,
 });
 
@@ -195,6 +206,8 @@ function sanitizeStoredOverrides(input: unknown): Record<string, Partial<ChainCo
       "socialMultisigResolver",
       "chainlinkPriceResolver",
       "optimisticBondResolver",
+      "order",
+      "nativeRouter",
     ] as const) {
       if (typeof entry[key] === "string") {
         const address = parseAddressField(entry[key] as string);

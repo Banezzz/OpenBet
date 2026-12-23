@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency exhaustive model checker for the OpenBet v1.1 coupled
- * Core/Pool escrow + OptimisticBondResolver + Solana optimistic-vault lifecycle.
+ * Zero-dependency exhaustive model checker for OpenBet v1.1 + v1.2:
+ *   - `formal/OptimisticEscrow.tla`: coupled Core/Pool escrow +
+ *     OptimisticBondResolver + Solana optimistic-vault lifecycle.
+ *   - `formal/OrderTombstone.tla`: fixed-odds partial-fill OrderAccount +
+ *     9-byte OBCLOSED tombstone rent-reclamation lifecycle.
  *
- * The transition relation below is the executable mirror of
- * `formal/OptimisticEscrow.tla`. Run without flags to regenerate
- * `formal/statechart.mmd`; run with `--check` to verify invariants, all four
- * negative bug mutations, AG EF TerminalQuiescent, and byte-for-byte Mermaid
- * / SECURITY_AUDIT.md drift.
+ * The transition relations below are the executable mirrors of the two TLA+
+ * specifications. Run without flags or with `--write` to regenerate
+ * `formal/statechart.mmd`; run with `--check` to verify invariants, all eight
+ * negative bug mutations (A-E, F-H), graph recovery properties, and
+ * byte-for-byte Mermaid / SECURITY_AUDIT.md drift.
  */
 
 import fs from "node:fs";
@@ -17,6 +20,8 @@ import { fileURLToPath } from "node:url";
 const FORMAL_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TLA_PATH = path.join(FORMAL_DIR, "OptimisticEscrow.tla");
 const CFG_PATH = path.join(FORMAL_DIR, "OptimisticEscrow.cfg");
+const ORDER_TLA_PATH = path.join(FORMAL_DIR, "OrderTombstone.tla");
+const ORDER_CFG_PATH = path.join(FORMAL_DIR, "OrderTombstone.cfg");
 const STATECHART_PATH = path.join(FORMAL_DIR, "statechart.mmd");
 const AUDIT_PATH = path.join(FORMAL_DIR, "..", "SECURITY_AUDIT.md");
 
@@ -484,6 +489,514 @@ function generateTransitions(s, params) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// v1.2 OrderTombstone model
+// ---------------------------------------------------------------------------
+
+const ORDER_C = Object.freeze({
+  TotalMakerStake: 4,
+  TotalTakerStake: 2,
+  MatchedSlice: 2,
+  Outcomes: Object.freeze([0, 1, 2]),
+  MaxVaultDust: 1,
+});
+
+const ORDER_OPT_STATE_CODE = Object.freeze({
+  NONE: 0,
+  PROPOSED: 1,
+  SETTLED_UNCLAIMED: 2,
+  CLOSED: 3,
+});
+
+const ORDER_MARKET_ACCOUNT_STATE_CODE = Object.freeze({
+  LIVE: 0,
+  TOMBSTONED: 1,
+  EMPTY: 2,
+});
+
+const ORDER_DEFAULT_PARAMS = Object.freeze({
+  mutation: null,
+});
+
+function orderInitialState() {
+  return {
+    fillingOpen: true,
+    cancelled: false,
+    f1Filled: false,
+    f2Filled: false,
+    resolved: false,
+    resolvedOutcome: 0,
+    optState: "NONE",
+    unmatchedWithdrawn: false,
+    makerClaimed: false,
+    f1Claimed: false,
+    f2Claimed: false,
+    f1ChildClosed: false,
+    f2ChildClosed: false,
+    tallyClosed: false,
+    marketAccountState: "LIVE",
+    vaultOpen: true,
+    vaultDust: 0,
+    reinitSucceeded: false,
+    unmatchedPaid: 0,
+    makerPaid: 0,
+    f1Paid: 0,
+    f2Paid: 0,
+  };
+}
+
+/**
+ * Collision-free 35-bit arithmetic state key for the OrderTombstone model.
+ * Multiplication is used instead of 32-bit bitwise shifts so mutation states
+ * with doubled unmatched payouts (e.g. unmatchedPaid = 8) cannot collide.
+ */
+function orderStateKey(s) {
+  let key = 0;
+  const add = (bits, value) => {
+    key = key * 2 ** bits + value;
+  };
+  add(1, s.f1Filled ? 1 : 0);
+  add(1, s.f2Filled ? 1 : 0);
+  add(1, s.fillingOpen ? 1 : 0);
+  add(1, s.cancelled ? 1 : 0);
+  add(1, s.resolved ? 1 : 0);
+  add(2, s.resolvedOutcome);
+  add(2, ORDER_OPT_STATE_CODE[s.optState]);
+  add(1, s.unmatchedWithdrawn ? 1 : 0);
+  add(1, s.makerClaimed ? 1 : 0);
+  add(1, s.f1Claimed ? 1 : 0);
+  add(1, s.f2Claimed ? 1 : 0);
+  add(1, s.f1ChildClosed ? 1 : 0);
+  add(1, s.f2ChildClosed ? 1 : 0);
+  add(1, s.tallyClosed ? 1 : 0);
+  add(2, ORDER_MARKET_ACCOUNT_STATE_CODE[s.marketAccountState]);
+  add(1, s.vaultOpen ? 1 : 0);
+  add(1, s.vaultDust);
+  add(1, s.reinitSucceeded ? 1 : 0);
+  add(4, s.unmatchedPaid);
+  add(4, s.makerPaid);
+  add(3, s.f1Paid);
+  add(3, s.f2Paid);
+  return key;
+}
+
+function orderFilledTakerStake(s) {
+  return (s.f1Filled ? 1 : 0) + (s.f2Filled ? 1 : 0);
+}
+
+function orderMatchedMakerStake(s) {
+  return (
+    (s.f1Filled ? ORDER_C.MatchedSlice : 0) +
+    (s.f2Filled ? ORDER_C.MatchedSlice : 0)
+  );
+}
+
+function orderUnmatchedMakerStake(s) {
+  return ORDER_C.TotalMakerStake - orderMatchedMakerStake(s);
+}
+
+function orderTotalWithdrawn(s) {
+  return s.unmatchedPaid + s.makerPaid + s.f1Paid + s.f2Paid;
+}
+
+function orderF1Entitlement(s) {
+  if (!s.f1Filled) return 0;
+  if (s.resolvedOutcome === 0) return 1;
+  if (s.resolvedOutcome === 2) return 1 + ORDER_C.MatchedSlice;
+  return 0;
+}
+
+function orderF2Entitlement(s) {
+  if (!s.f2Filled) return 0;
+  if (s.resolvedOutcome === 0) return 1;
+  if (s.resolvedOutcome === 2) return 1 + ORDER_C.MatchedSlice;
+  return 0;
+}
+
+function orderMakerMatchedEntitlement(s) {
+  if (s.resolvedOutcome === 0) return orderMatchedMakerStake(s);
+  if (s.resolvedOutcome === 1) {
+    return orderMatchedMakerStake(s) + orderFilledTakerStake(s);
+  }
+  return 0;
+}
+
+function orderMakerRemainingPayout(s) {
+  return (
+    orderMakerMatchedEntitlement(s) +
+    (s.unmatchedWithdrawn ? 0 : orderUnmatchedMakerStake(s))
+  );
+}
+
+function orderOptimisticStateClosed(s) {
+  return s.optState === "NONE" || s.optState === "CLOSED";
+}
+
+function orderAllOwedClaimsSettled(s) {
+  const makerSettled =
+    s.cancelled ||
+    (s.resolved &&
+      (s.makerClaimed || orderMakerRemainingPayout(s) === 0) &&
+      (s.unmatchedWithdrawn || orderUnmatchedMakerStake(s) === 0));
+  return (
+    makerSettled &&
+    (!s.f1Filled || s.f1Claimed || (s.resolved && s.resolvedOutcome === 1)) &&
+    (!s.f2Filled || s.f2Claimed || (s.resolved && s.resolvedOutcome === 1))
+  );
+}
+
+function orderF1ChildClosable(s) {
+  return (
+    s.f1Filled &&
+    (s.f1Claimed || (s.resolved && s.resolvedOutcome === 1))
+  );
+}
+
+function orderF2ChildClosable(s) {
+  return (
+    s.f2Filled &&
+    (s.f2Claimed || (s.resolved && s.resolvedOutcome === 1))
+  );
+}
+
+function orderTallyClosable(s) {
+  return (
+    s.cancelled ||
+    s.resolved ||
+    s.optState === "CLOSED" ||
+    s.marketAccountState === "TOMBSTONED"
+  );
+}
+
+function orderAllAccountsReclaimed(s) {
+  return (
+    s.marketAccountState === "TOMBSTONED" &&
+    s.vaultOpen === false &&
+    s.vaultDust === 0 &&
+    orderOptimisticStateClosed(s) &&
+    (!s.f1Filled || s.f1ChildClosed) &&
+    (!s.f2Filled || s.f2ChildClosed) &&
+    s.tallyClosed &&
+    orderAllOwedClaimsSettled(s)
+  );
+}
+
+const ORDER_INVARIANTS = Object.freeze([
+  {
+    name: "OrderVaultSolvency",
+    check(s) {
+      const withdrawn = orderTotalWithdrawn(s);
+      const liability =
+        ORDER_C.TotalMakerStake + orderFilledTakerStake(s);
+      return (
+        withdrawn <= liability &&
+        (s.vaultOpen || withdrawn === liability)
+      );
+    },
+  },
+  {
+    name: "NoDoubleUnmatchedPayout",
+    check(s) {
+      const unmatched = orderUnmatchedMakerStake(s);
+      return (
+        s.unmatchedPaid <= unmatched &&
+        (!s.unmatchedWithdrawn || s.unmatchedPaid === unmatched)
+      );
+    },
+  },
+  {
+    name: "TombstoneAntiResurrection",
+    check(s) {
+      return (
+        s.reinitSucceeded === false &&
+        (s.marketAccountState !== "TOMBSTONED" ||
+          s.reinitSucceeded === false)
+      );
+    },
+  },
+  {
+    name: "NoPrematureTombstone",
+    check(s) {
+      if (s.marketAccountState !== "TOMBSTONED") return true;
+      return (
+        (s.cancelled || s.resolved) &&
+        orderAllOwedClaimsSettled(s) &&
+        orderOptimisticStateClosed(s) &&
+        s.vaultOpen === false
+      );
+    },
+  },
+  {
+    name: "OrderIndependentChildClosure",
+    check(s) {
+      if (s.marketAccountState !== "TOMBSTONED") return true;
+      return (
+        (!s.f1Filled || s.f1ChildClosed || orderF1ChildClosable(s)) &&
+        (!s.f2Filled || s.f2ChildClosed || orderF2ChildClosable(s)) &&
+        (s.tallyClosed || orderTallyClosable(s))
+      );
+    },
+  },
+]);
+
+/**
+ * Enumerates every enabled OrderTombstone transition, mirroring `Next` in
+ * `formal/OrderTombstone.tla`. `params.mutation` injects mutations F, G, and H
+ * only for the negative self-tests.
+ */
+function orderGenerateTransitions(s, params) {
+  const out = [];
+  const push = (action, changes) => emitTransition(out, s, action, changes);
+  const mutation = params.mutation;
+
+  if (s.fillingOpen && !s.cancelled && !s.resolved && !s.f1Filled) {
+    push("FillF1", { f1Filled: true });
+  }
+  if (s.fillingOpen && !s.cancelled && !s.resolved && !s.f2Filled) {
+    push("FillF2", { f2Filled: true });
+  }
+  if (
+    !s.cancelled &&
+    !s.resolved &&
+    !s.f1Filled &&
+    !s.f2Filled &&
+    s.vaultOpen &&
+    s.marketAccountState === "LIVE"
+  ) {
+    push("CancelUnfilled", {
+      fillingOpen: false,
+      cancelled: true,
+      makerClaimed: true,
+      unmatchedWithdrawn: true,
+      unmatchedPaid: s.unmatchedPaid + ORDER_C.TotalMakerStake,
+    });
+  }
+  if (s.fillingOpen) {
+    push("CloseFillingWindow", { fillingOpen: false });
+  }
+
+  const filledTaker = orderFilledTakerStake(s);
+  const unmatchedMaker = orderUnmatchedMakerStake(s);
+
+  if (
+    !s.cancelled &&
+    filledTaker > 0 &&
+    (!s.fillingOpen || (s.f1Filled && s.f2Filled)) &&
+    unmatchedMaker > 0 &&
+    !s.unmatchedWithdrawn &&
+    s.vaultOpen &&
+    s.marketAccountState === "LIVE"
+  ) {
+    push("WithdrawUnmatchedMaker", {
+      unmatchedPaid: s.unmatchedPaid + unmatchedMaker,
+      unmatchedWithdrawn: true,
+    });
+  }
+
+  if (
+    !s.fillingOpen &&
+    !s.cancelled &&
+    !s.resolved &&
+    filledTaker > 0 &&
+    s.optState === "NONE" &&
+    s.marketAccountState === "LIVE" &&
+    s.vaultOpen
+  ) {
+    push("OpenOptimisticProposal", { optState: "PROPOSED" });
+  }
+
+  if (
+    s.optState === "PROPOSED" &&
+    s.resolved &&
+    s.marketAccountState === "LIVE" &&
+    s.vaultOpen
+  ) {
+    push("SettleOptimisticBonds", { optState: "SETTLED_UNCLAIMED" });
+  }
+
+  if (
+    s.optState === "SETTLED_UNCLAIMED" &&
+    s.marketAccountState === "LIVE"
+  ) {
+    push("CloseOptimisticStateAnyCaller", { optState: "CLOSED" });
+  }
+
+  if (
+    !s.fillingOpen &&
+    !s.cancelled &&
+    !s.resolved &&
+    s.marketAccountState === "LIVE" &&
+    s.vaultOpen
+  ) {
+    if (filledTaker > 0) {
+      // Enumerate MAKER_WINS first so BFS shortest mutation-F traces violate
+      // both NoDoubleUnmatchedPayout and OrderVaultSolvency simultaneously.
+      for (const outcome of [1, 2, 0]) {
+        push(`ResolveOrder(${outcome})`, {
+          resolved: true,
+          resolvedOutcome: outcome,
+        });
+      }
+    }
+    push("TriggerTimeoutVoid", {
+      resolved: true,
+      resolvedOutcome: 0,
+    });
+  }
+
+  if (
+    s.resolved &&
+    !s.cancelled &&
+    !s.makerClaimed &&
+    orderMakerRemainingPayout(s) > 0 &&
+    s.vaultOpen &&
+    s.marketAccountState === "LIVE"
+  ) {
+    const claimChanges = {
+      unmatchedPaid: s.unmatchedWithdrawn
+        ? s.unmatchedPaid
+        : s.unmatchedPaid + unmatchedMaker,
+      makerPaid: s.makerPaid + orderMakerMatchedEntitlement(s),
+      makerClaimed: true,
+      unmatchedWithdrawn:
+        mutation === "F" ? s.unmatchedWithdrawn : true,
+    };
+    push("ClaimMaker", claimChanges);
+  }
+
+  if (
+    s.resolved &&
+    !s.cancelled &&
+    s.f1Filled &&
+    !s.f1Claimed &&
+    orderF1Entitlement(s) > 0 &&
+    s.vaultOpen &&
+    s.marketAccountState === "LIVE"
+  ) {
+    push("ClaimF1", {
+      f1Paid: s.f1Paid + orderF1Entitlement(s),
+      f1Claimed: true,
+    });
+  }
+
+  if (
+    s.resolved &&
+    !s.cancelled &&
+    s.f2Filled &&
+    !s.f2Claimed &&
+    orderF2Entitlement(s) > 0 &&
+    s.vaultOpen &&
+    s.marketAccountState === "LIVE"
+  ) {
+    push("ClaimF2", {
+      f2Paid: s.f2Paid + orderF2Entitlement(s),
+      f2Claimed: true,
+    });
+  }
+
+  if (s.vaultOpen && s.vaultDust < ORDER_C.MaxVaultDust) {
+    push("DonateVaultDust", { vaultDust: s.vaultDust + 1 });
+  }
+
+  const optimisticClosedForTombstone =
+    s.optState === "NONE" ||
+    s.optState === "CLOSED" ||
+    (mutation === "H" && s.optState === "SETTLED_UNCLAIMED");
+  if (
+    s.marketAccountState === "LIVE" &&
+    s.vaultOpen &&
+    (s.cancelled || s.resolved) &&
+    orderAllOwedClaimsSettled(s) &&
+    optimisticClosedForTombstone
+  ) {
+    const nextMarketAccountState =
+      mutation === "G" && !s.tallyClosed ? "EMPTY" : "TOMBSTONED";
+    push("CloseOrderToTombstone", {
+      marketAccountState: nextMarketAccountState,
+      vaultOpen: false,
+      vaultDust: 0,
+    });
+  }
+
+  if (
+    s.f1Filled &&
+    !s.f1ChildClosed &&
+    (s.f1Claimed || (s.resolved && s.resolvedOutcome === 1))
+  ) {
+    push("CloseF1Child", { f1ChildClosed: true });
+  }
+
+  if (
+    s.f2Filled &&
+    !s.f2ChildClosed &&
+    (s.f2Claimed || (s.resolved && s.resolvedOutcome === 1))
+  ) {
+    push("CloseF2Child", { f2ChildClosed: true });
+  }
+
+  if (
+    !s.tallyClosed &&
+    (s.cancelled ||
+      s.resolved ||
+      s.optState === "CLOSED" ||
+      s.marketAccountState === "TOMBSTONED")
+  ) {
+    push("CloseVoteTally", { tallyClosed: true });
+  }
+
+  if (
+    s.marketAccountState === "EMPTY" &&
+    !s.reinitSucceeded
+  ) {
+    push("AttemptReinitSameSeed", {
+      marketAccountState: "LIVE",
+      reinitSucceeded: true,
+    });
+  }
+
+  if (orderAllAccountsReclaimed(s)) {
+    push("TerminalStutter", {});
+  }
+
+  return out;
+}
+
+function formatOrderTrace(trace) {
+  if (!trace) return "<none>";
+  return `[${trace.actions.join(" -> ")}]`;
+}
+
+function formatOrderStateSummary(s) {
+  return JSON.stringify({
+    fillingOpen: s.fillingOpen,
+    cancelled: s.cancelled,
+    f1Filled: s.f1Filled,
+    f2Filled: s.f2Filled,
+    resolved: s.resolved,
+    resolvedOutcome: s.resolvedOutcome,
+    optState: s.optState,
+    unmatchedWithdrawn: s.unmatchedWithdrawn,
+    makerClaimed: s.makerClaimed,
+    f1Claimed: s.f1Claimed,
+    f2Claimed: s.f2Claimed,
+    f1ChildClosed: s.f1ChildClosed,
+    f2ChildClosed: s.f2ChildClosed,
+    tallyClosed: s.tallyClosed,
+    marketAccountState: s.marketAccountState,
+    vaultOpen: s.vaultOpen,
+    vaultDust: s.vaultDust,
+    reinitSucceeded: s.reinitSucceeded,
+    unmatchedPaid: s.unmatchedPaid,
+    makerPaid: s.makerPaid,
+    f1Paid: s.f1Paid,
+    f2Paid: s.f2Paid,
+    totalWithdrawn: orderTotalWithdrawn(s),
+    filledTakerStake: orderFilledTakerStake(s),
+    matchedMakerStake: orderMatchedMakerStake(s),
+    unmatchedMakerStake: orderUnmatchedMakerStake(s),
+  });
+}
+
 
 function formatTrace(trace) {
   if (!trace) return "<none>";
@@ -514,7 +1027,7 @@ function formatStateSummary(s) {
   });
 }
 
-function explore(params = DEFAULT_PARAMS, options = {}) {
+function exploreModel(model, params = model.defaultParams, options = {}) {
   const keyToIndex = new Map();
   const stateList = [];
   const parentList = [];
@@ -540,12 +1053,13 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
     }
     actions.reverse();
     return {
+      rootState: stateList[current],
       initialAllowEarlyPropose: stateList[current].allowEarlyPropose,
       actions,
     };
   };
 
-  const register = (state, parentEdge, key = stateKey(state)) => {
+  const register = (state, parentEdge, key = model.stateKey(state)) => {
     const index = stateList.length;
     keyToIndex.set(key, index);
     stateList.push(state);
@@ -556,7 +1070,7 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
     reverseAdj.push([]);
     outgoingNonStutter.push(0);
     outgoingTotal.push(0);
-    for (const invariant of INVARIANTS) {
+    for (const invariant of model.invariants) {
       if (!violations[invariant.name] && !invariant.check(state, params)) {
         violations[invariant.name] = {
           state,
@@ -569,16 +1083,16 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
     return index;
   };
 
-  for (const allowEarlyPropose of [false, true]) {
-    register(initialState(allowEarlyPropose), null);
+  for (const initialStateValue of model.initialStates) {
+    register(initialStateValue, null);
     if (stopped) break;
   }
 
   for (let qi = 0; qi < stateList.length && !stopped; qi += 1) {
     const state = stateList[qi];
-    const transitions = generateTransitions(state, params);
+    const transitions = model.generateTransitions(state, params);
     for (const { action, next } of transitions) {
-      const nextKey = stateKey(next);
+      const nextKey = model.stateKey(next);
       const toIndex = keyToIndex.get(nextKey);
       if (toIndex === undefined) {
         register(next, { prev: qi, action }, nextKey);
@@ -605,7 +1119,7 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
   const reverseQueue = [];
   let quiescentCount = 0;
   for (let i = 0; i < stateCount; i += 1) {
-    if (isTerminalQuiescent(stateList[i])) {
+    if (model.isTerminalQuiescent(stateList[i])) {
       quiescent[i] = 1;
       recoverable[i] = 1;
       reverseQueue.push(i);
@@ -659,6 +1173,194 @@ function explore(params = DEFAULT_PARAMS, options = {}) {
   };
 }
 
+const ESCROW_MODEL = Object.freeze({
+  name: "OptimisticEscrow",
+  tlaPath: TLA_PATH,
+  cfgPath: CFG_PATH,
+  constants: C,
+  initialStates: Object.freeze([initialState(false), initialState(true)]),
+  defaultParams: DEFAULT_PARAMS,
+  invariants: INVARIANTS,
+  stateKey,
+  generateTransitions,
+  isTerminalQuiescent,
+  sortInitStates: (a, b) =>
+    Number(a.allowEarlyPropose) - Number(b.allowEarlyPropose),
+  invariantProbes: Object.freeze([
+    {
+      invName: "TypeOK",
+      label: "TypeOK non-boolean vaultOpen probe",
+      state: { ...initialState(false), vaultOpen: 1 },
+    },
+    {
+      invName: "MarketSolvency",
+      label: "MarketSolvency over-claim probe",
+      state: {
+        ...initialState(false),
+        marketPhase: "RESOLVED",
+        marketClaimed: C.MarketDeposited + 1,
+      },
+    },
+    {
+      invName: "ChallengeWindowIntegrity",
+      label: "ChallengeWindowIntegrity premature resolver finality probe",
+      state: {
+        ...initialState(false),
+        clock: 1,
+        marketPhase: "RESOLVED",
+        marketPath: "RESOLVER",
+        observationStart: 0,
+        optStatus: "PROPOSED",
+        challengeDeadline: 2,
+        resolvedAt: 1,
+      },
+    },
+  ]),
+  syntheticStates: Object.freeze([
+    {
+      ...initialState(true),
+      clock: 0,
+      marketPhase: "LOCKED_ACTIVE",
+      observationStart: 0,
+      optStatus: "PROPOSED",
+      challengeDeadline: 1,
+      proposerClaimed: true,
+      proposerPaid: C.ProposerBond,
+    },
+    {
+      ...initialState(true),
+      clock: 0,
+      marketPhase: "LOCKED_ACTIVE",
+      observationStart: 0,
+      optStatus: "CHALLENGED",
+      challengeDeadline: 1,
+      proposerClaimed: true,
+      proposerPaid: C.ProposerBond,
+    },
+    {
+      ...initialState(true),
+      clock: 0,
+      marketPhase: "LOCKED_ACTIVE",
+      observationStart: 0,
+      optStatus: "CHALLENGED",
+      challengeDeadline: 1,
+      challengerClaimed: true,
+      challengerPaid: C.ChallengerBond,
+    },
+  ]),
+});
+
+const ORDER_MODEL = Object.freeze({
+  name: "OrderTombstone",
+  tlaPath: ORDER_TLA_PATH,
+  cfgPath: ORDER_CFG_PATH,
+  constants: ORDER_C,
+  initialStates: Object.freeze([orderInitialState()]),
+  defaultParams: ORDER_DEFAULT_PARAMS,
+  invariants: ORDER_INVARIANTS,
+  stateKey: orderStateKey,
+  generateTransitions: orderGenerateTransitions,
+  isTerminalQuiescent: orderAllAccountsReclaimed,
+  sortInitStates: () => 0,
+  invariantProbes: Object.freeze([
+    {
+      invName: "TypeOK",
+      label: "TypeOK non-boolean vaultOpen probe",
+      state: { ...orderInitialState(), vaultOpen: 1 },
+    },
+    {
+      invName: "OrderVaultSolvency",
+      label: "OrderVaultSolvency over-withdraw probe",
+      state: {
+        ...orderInitialState(),
+        makerPaid: ORDER_C.TotalMakerStake + 1,
+      },
+    },
+    {
+      invName: "NoDoubleUnmatchedPayout",
+      label: "NoDoubleUnmatchedPayout duplicate unmatched probe",
+      state: {
+        ...orderInitialState(),
+        unmatchedPaid: 1,
+        unmatchedWithdrawn: true,
+      },
+    },
+    {
+      invName: "TombstoneAntiResurrection",
+      label: "TombstoneAntiResurrection reinit probe",
+      state: {
+        ...orderInitialState(),
+        reinitSucceeded: true,
+      },
+    },
+    {
+      invName: "NoPrematureTombstone",
+      label: "NoPrematureTombstone unclaimed/open-vault probe",
+      state: {
+        ...orderInitialState(),
+        marketAccountState: "TOMBSTONED",
+        vaultOpen: false,
+      },
+    },
+    {
+      invName: "OrderIndependentChildClosure",
+      label: "OrderIndependentChildClosure blocked child probe",
+      state: {
+        ...orderInitialState(),
+        marketAccountState: "TOMBSTONED",
+        resolved: true,
+        resolvedOutcome: 0,
+        makerClaimed: true,
+        f1Filled: true,
+        f1Claimed: false,
+        f1ChildClosed: false,
+        tallyClosed: true,
+        vaultOpen: false,
+      },
+    },
+  ]),
+  syntheticStates: Object.freeze([
+    {
+      ...orderInitialState(),
+      fillingOpen: false,
+      cancelled: true,
+      resolved: true,
+      resolvedOutcome: 0,
+      makerClaimed: true,
+      optState: "SETTLED_UNCLAIMED",
+    },
+    {
+      ...orderInitialState(),
+      fillingOpen: false,
+      cancelled: true,
+      f1Filled: true,
+      f1Claimed: true,
+      f1ChildClosed: false,
+      resolved: true,
+      resolvedOutcome: 0,
+      makerClaimed: true,
+      optState: "CLOSED",
+      marketAccountState: "TOMBSTONED",
+      vaultOpen: false,
+      vaultDust: 0,
+      tallyClosed: false,
+      unmatchedWithdrawn: true,
+      unmatchedPaid: 2,
+      makerPaid: 2,
+      f1Paid: 1,
+      f2Paid: 0,
+    },
+  ]),
+});
+
+function explore(params = DEFAULT_PARAMS, options = {}) {
+  return exploreModel(ESCROW_MODEL, params, options);
+}
+
+function exploreOrder(params = ORDER_DEFAULT_PARAMS, options = {}) {
+  return exploreModel(ORDER_MODEL, params, options);
+}
+
 const MUTATIONS = Object.freeze([
   {
     id: "A",
@@ -697,16 +1399,47 @@ const MUTATIONS = Object.freeze([
   },
 ]);
 
-function runMutations() {
-  return MUTATIONS.map((spec) => {
-    const params = {
-      settlementBuffer: spec.id === "B" ? 0 : C.SettlementBuffer,
-      mutation: spec.id,
-    };
-    const result =
-      spec.kind === "invariant"
-        ? explore(params, { stopOnInvariant: spec.expected })
-        : explore(params);
+const ORDER_MUTATIONS = Object.freeze([
+  {
+    id: "F",
+    title: "Omit unmatchedWithdrawn latch inside ClaimMaker",
+    mutation: "F",
+    kind: "invariant",
+    expected: "NoDoubleUnmatchedPayout",
+    also: Object.freeze(["OrderVaultSolvency"]),
+  },
+  {
+    id: "G",
+    title: "Close OrderAccount to 0-byte EMPTY instead of 9-byte OBCLOSED while VoteTally is open",
+    mutation: "G",
+    kind: "invariant",
+    expected: "TombstoneAntiResurrection",
+  },
+  {
+    id: "H",
+    title: "Allow CloseOrderToTombstone while optState = SETTLED_UNCLAIMED",
+    mutation: "H",
+    kind: "invariant",
+    expected: "NoPrematureTombstone",
+    also: Object.freeze(["UniversalRentRecovery"]),
+    full: true,
+  },
+]);
+
+function runMutationsForModel(model, specs) {
+  return specs.map((spec) => {
+    const params =
+      model === ESCROW_MODEL
+        ? {
+            settlementBuffer: spec.id === "B" ? 0 : C.SettlementBuffer,
+            mutation: spec.id,
+          }
+        : { ...model.defaultParams, mutation: spec.id };
+    const result = spec.full
+      ? exploreModel(model, params)
+      : spec.kind === "invariant"
+        ? exploreModel(model, params, { stopOnInvariant: spec.expected })
+        : exploreModel(model, params);
     let found;
     let trace;
     let state;
@@ -720,20 +1453,46 @@ function runMutations() {
       trace = result.shortestUnrecoverable?.trace ?? null;
       state = result.shortestUnrecoverable?.state ?? null;
     }
-    return { ...spec, found, trace, state, result };
+    const also = (spec.also ?? []).map((property) => {
+      if (
+        property === "UniversalFundRecovery" ||
+        property === "UniversalRentRecovery"
+      ) {
+        return { name: property, found: result.unrecoverableCount > 0 };
+      }
+      return {
+        name: property,
+        found: Boolean(result.violations[property]),
+      };
+    });
+    return { ...spec, params, found, trace, state, also, result };
   });
 }
 
-function renderStatechart(mainResult) {
-  return `%% OpenBet v1.1 coupled optimistic escrow + optimistic bond resolver + Solana vault dust/close
+function runMutations() {
+  return runMutationsForModel(ESCROW_MODEL, MUTATIONS);
+}
+
+function runOrderMutations() {
+  return runMutationsForModel(ORDER_MODEL, ORDER_MUTATIONS);
+}
+
+function renderStatechart(mainResult, orderResult) {
+  return `%% OpenBet v1.2 coupled optimistic escrow + fixed-odds partial-fill Order + 9-byte OBCLOSED tombstone
 %% Generated by formal/verify-statechart.mjs; edit the model or template, never this file.
-%% Bounds: Outcomes={0,1,2}, ExpiryEpoch=${C.ExpiryEpoch}, ChallengeDuration=${C.ChallengeDuration}, SettlementBuffer=${C.SettlementBuffer}, ResolveDeadlineEpoch=${C.ResolveDeadlineEpoch}, clock=0..${C.MaxClock}
-%% allowEarlyPropose={false,true}; MarketDeposited=${C.MarketDeposited}; WinnerCount=${C.WinnerCount}; RoundingDust=${C.RoundingDust}; MaxVaultDust=${C.MaxVaultDust}
-%% Reachable states: ${mainResult.statesCount}
-%% Reachable transitions (including terminal stutter): ${mainResult.transitionsCount}
-%% Terminal stutter self-loops: ${mainResult.stutterTransitions}
-%% Deadlocked states: ${mainResult.deadlockedCount}
-%% Unrecoverable states (AG EF TerminalQuiescent): ${mainResult.unrecoverableCount}
+%% OptimisticEscrow bounds: Outcomes={0,1,2}, ExpiryEpoch=${C.ExpiryEpoch}, ChallengeDuration=${C.ChallengeDuration}, SettlementBuffer=${C.SettlementBuffer}, ResolveDeadlineEpoch=${C.ResolveDeadlineEpoch}, clock=0..${C.MaxClock}
+%% OptimisticEscrow allowEarlyPropose={false,true}; MarketDeposited=${C.MarketDeposited}; WinnerCount=${C.WinnerCount}; RoundingDust=${C.RoundingDust}; MaxVaultDust=${C.MaxVaultDust}
+%% OptimisticEscrow reachable states: ${mainResult.statesCount}
+%% OptimisticEscrow reachable transitions (including terminal stutter): ${mainResult.transitionsCount}
+%% OptimisticEscrow terminal stutter self-loops: ${mainResult.stutterTransitions}
+%% OptimisticEscrow deadlocked states: ${mainResult.deadlockedCount}
+%% OptimisticEscrow unrecoverable states (AG EF TerminalQuiescent): ${mainResult.unrecoverableCount}
+%% OrderTombstone bounds: TotalMakerStake=${ORDER_C.TotalMakerStake}, TotalTakerStake=${ORDER_C.TotalTakerStake}, MatchedSlice=${ORDER_C.MatchedSlice}, Outcomes={0,1,2}, MaxVaultDust=${ORDER_C.MaxVaultDust}
+%% OrderTombstone reachable states: ${orderResult.statesCount}
+%% OrderTombstone reachable transitions (including terminal stutter): ${orderResult.transitionsCount}
+%% OrderTombstone terminal stutter self-loops: ${orderResult.stutterTransitions}
+%% OrderTombstone deadlocked states: ${orderResult.deadlockedCount}
+%% OrderTombstone unrecoverable states (AG EF AllAccountsReclaimed): ${orderResult.unrecoverableCount}
 stateDiagram-v2
     direction LR
 
@@ -780,13 +1539,56 @@ stateDiagram-v2
         VAULT_OPEN --> VAULT_CLOSED : SweepDustAndCloseOptimisticVault (terminal + bonds settled)
     }
 
+    state "OrderTombstone Lifecycle (OpenBetOrder / OrderAccount)" as OrderLifecycle {
+        state "FILLING_OPEN (2 fillers, matchedSlice=2 per unit)" as ORDER_FILLING
+        state "FILLING_CLOSED / CANCELLED" as ORDER_CLOSED
+        state "RESOLVED (VOID / MAKER_WINS / TAKERS_WIN)" as ORDER_RESOLVED
+        state "TOMBSTONED (9-byte OBCLOSED)" as ORDER_TOMBSTONED
+        state "EMPTY (mutation G only)" as ORDER_EMPTY
+
+        [*] --> ORDER_FILLING
+        ORDER_FILLING --> ORDER_FILLING : FillF1 / FillF2 / DonateVaultDust
+        ORDER_FILLING --> ORDER_CLOSED : CancelUnfilled / CloseFillingWindow
+        ORDER_CLOSED --> ORDER_CLOSED : WithdrawUnmatchedMaker / DonateVaultDust / OpenOptimisticProposal
+        ORDER_CLOSED --> ORDER_RESOLVED : ResolveOrder(0..2) / TriggerTimeoutVoid
+        ORDER_RESOLVED --> ORDER_RESOLVED : ClaimMaker / ClaimF1 / ClaimF2 / DonateVaultDust
+        ORDER_RESOLVED --> ORDER_TOMBSTONED : CloseOrderToTombstone (claims settled, opt closed, vault swept)
+        ORDER_TOMBSTONED --> ORDER_TOMBSTONED : CloseF1Child / CloseF2Child / CloseVoteTally / TerminalStutter
+        ORDER_TOMBSTONED --> ORDER_EMPTY : Mutation G (0-byte EMPTY while VoteTally open)
+        ORDER_EMPTY --> ORDER_TOMBSTONED : AttemptReinitSameSeed rejected normally
+    }
+
+    state "Order Optional Optimistic State" as OrderOptimisticState {
+        state "NONE" as ORDER_OPT_NONE
+        state "PROPOSED" as ORDER_OPT_PROPOSED
+        state "SETTLED_UNCLAIMED" as ORDER_OPT_SETTLED
+        state "CLOSED" as ORDER_OPT_CLOSED
+
+        ORDER_OPT_NONE --> ORDER_OPT_PROPOSED : OpenOptimisticProposal
+        ORDER_OPT_PROPOSED --> ORDER_OPT_SETTLED : SettleOptimisticBonds (resolved)
+        ORDER_OPT_SETTLED --> ORDER_OPT_CLOSED : CloseOptimisticStateAnyCaller
+    }
+
+    state "Order Tombstone Child Rent Recovery" as OrderChildren {
+        state "F1 OrderFill open" as ORDER_F1_OPEN
+        state "F1 OrderFill closed" as ORDER_F1_CLOSED
+        state "F2 OrderFill open" as ORDER_F2_OPEN
+        state "F2 OrderFill closed" as ORDER_F2_CLOSED
+        state "VoteTally open" as ORDER_TALLY_OPEN
+        state "VoteTally closed" as ORDER_TALLY_CLOSED
+
+        ORDER_F1_OPEN --> ORDER_F1_CLOSED : CloseF1Child (claimed or losing; allowed after tombstone)
+        ORDER_F2_OPEN --> ORDER_F2_CLOSED : CloseF2Child (claimed or losing; allowed after tombstone)
+        ORDER_TALLY_OPEN --> ORDER_TALLY_CLOSED : CloseVoteTally (allowed after tombstone)
+    }
+
     note right of OPT_PROPOSED
         Propose requires LOCKED_ACTIVE, (allowEarlyPropose or clock >= ExpiryEpoch),
         and clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch.
         Therefore challengeDeadline < ResolveDeadlineEpoch always holds.
     end note
     note right of RESOLVED
-        Verified reachable states: ${mainResult.statesCount}
+        OptimisticEscrow verified reachable states: ${mainResult.statesCount}
         Verified reachable transitions (incl. TerminalStutter): ${mainResult.transitionsCount}
         Invariants: MarketSolvency, BondVaultSolvency, NoPrematureProposal,
         ChallengeWindowIntegrity, UnchallengedProposalResolvability.
@@ -795,6 +1597,14 @@ stateDiagram-v2
     note right of VAULT_CLOSED
         CloseOptimisticState sweeps all vaultDust before closing; gating on
         vaultDust == 0 without sweeping leaves adversarial dust unrecoverable.
+    end note
+    note right of ORDER_TOMBSTONED
+        OrderTombstone verified reachable states: ${orderResult.statesCount}
+        Verified reachable transitions (incl. TerminalStutter): ${orderResult.transitionsCount}
+        Invariants: OrderVaultSolvency, NoDoubleUnmatchedPayout, TombstoneAntiResurrection,
+        NoPrematureTombstone, OrderIndependentChildClosure.
+        Graph: deadlockedStates=${orderResult.deadlockedCount}, unrecoverableStates=${orderResult.unrecoverableCount}.
+        Normal close writes the 9-byte OBCLOSED tombstone; 0-byte EMPTY would allow seed reinit.
     end note
 `;
 }
@@ -831,7 +1641,7 @@ function verifyAuditDocument(generated) {
   return problems;
 }
 
-function tokenizeTla(source) {
+function tokenizeTla(source, fileName = "OptimisticEscrow.tla") {
   // Replace block comments (* ... *) and line comments \* ... with spaces preserving line/column coordinates.
   let cleaned = "";
   let i = 0;
@@ -869,7 +1679,7 @@ function tokenizeTla(source) {
     i += 1;
   }
   if (blockDepth !== 0) {
-    throw new Error("Unclosed (* ... *) block comment in OptimisticEscrow.tla");
+    throw new Error(`Unclosed (* ... *) block comment in ${fileName}`);
   }
 
   const lines = cleaned.split(/\r?\n/).map((line) => {
@@ -897,7 +1707,7 @@ function tokenizeTla(source) {
         let end = col + 1;
         while (end < line.length && line[end] !== '"') end += 1;
         if (end >= line.length) {
-          throw new Error(`Unterminated string literal at OptimisticEscrow.tla:${lineIdx + 1}`);
+          throw new Error(`Unterminated string literal at ${fileName}:${lineIdx + 1}`);
         }
         tokens.push({ type: "string", value: line.slice(col + 1, end), line: lineIdx + 1, col: col + 1 });
         col = end + 1;
@@ -937,14 +1747,14 @@ function tokenizeTla(source) {
         col = end;
         continue;
       }
-      throw new Error(`Unexpected character '${ch}' at OptimisticEscrow.tla:${lineIdx + 1}:${col + 1}`);
+      throw new Error(`Unexpected character '${ch}' at ${fileName}:${lineIdx + 1}:${col + 1}`);
     }
   }
   return tokens;
 }
 
-function parseTlaModule(source) {
-  const tokens = tokenizeTla(source);
+function parseTlaModule(source, fileName = "OptimisticEscrow.tla") {
+  const tokens = tokenizeTla(source, fileName);
   let pos = 0;
   const peek = (offset = 0) => tokens[pos + offset] ?? null;
   const consume = () => tokens[pos++] ?? null;
@@ -1034,7 +1844,7 @@ function parseTlaModule(source) {
       operators.set(nameTok.value, { name: nameTok.value, params, body, line: nameTok.line });
       continue;
     }
-    throw new Error(`Unexpected top-level token '${tok.value}' at OptimisticEscrow.tla:${tok.line}:${tok.col}`);
+    throw new Error(`Unexpected top-level token '${tok.value}' at ${fileName}:${tok.line}:${tok.col}`);
   }
 
   function canContinue(minCol) {
@@ -1235,13 +2045,13 @@ function parseTlaModule(source) {
       }
       return { kind: "ident", name: t.value, line: t.line };
     }
-    throw new Error(`Unexpected token '${t.value}' at OptimisticEscrow.tla:${t.line}:${t.col}`);
+    throw new Error(`Unexpected token '${t.value}' at ${fileName}:${t.line}:${t.col}`);
   }
 
   return { constants, variables, operators };
 }
 
-function parseCfgFile(cfgText) {
+function parseCfgFile(cfgText, fileName = "OptimisticEscrow.cfg") {
   let specName = null;
   const constants = new Map();
   const invariants = [];
@@ -1271,7 +2081,7 @@ function parseCfgFile(cfgText) {
     }
     if (section === "invariants") {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(line)) {
-        throw new Error(`Invalid INVARIANT entry in OptimisticEscrow.cfg: '${line}'`);
+        throw new Error(`Invalid INVARIANT entry in ${fileName}: '${line}'`);
       }
       invariants.push(line);
       continue;
@@ -1279,7 +2089,7 @@ function parseCfgFile(cfgText) {
     if (section === "constants") {
       const assignMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/.exec(line);
       if (!assignMatch) {
-        throw new Error(`Invalid CONSTANT assignment in OptimisticEscrow.cfg: '${line}'`);
+        throw new Error(`Invalid CONSTANT assignment in ${fileName}: '${line}'`);
       }
       const [, key, rhs] = assignMatch;
       const trimmedRhs = rhs.trim();
@@ -1296,28 +2106,39 @@ function parseCfgFile(cfgText) {
       }
       continue;
     }
-    throw new Error(`Unrecognized line in OptimisticEscrow.cfg: '${line}'`);
+    throw new Error(`Unrecognized line in ${fileName}: '${line}'`);
   }
   return { specName, constants, invariants };
 }
 
-function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
+function verifyTlaAndCfgParity(model, bfsResult, mutationResults = []) {
   const problems = [];
-  if (!fs.existsSync(TLA_PATH)) {
-    return ["formal/OptimisticEscrow.tla is missing"];
+  const modelName = model.name;
+  const modelConstants = model.constants;
+  const modelInitialStates = model.initialStates;
+  const modelDefaultParams = model.defaultParams;
+  const modelInvariants = model.invariants;
+  const modelStateKey = model.stateKey;
+  const modelGenerateTransitions = model.generateTransitions;
+  if (!fs.existsSync(model.tlaPath)) {
+    return [`formal/${modelName}.tla is missing`];
   }
-  if (!fs.existsSync(CFG_PATH)) {
-    return ["formal/OptimisticEscrow.cfg is missing"];
+  if (!fs.existsSync(model.cfgPath)) {
+    return [`formal/${modelName}.cfg is missing`];
   }
 
-  const tla = fs.readFileSync(TLA_PATH, "utf8");
-  const cfg = fs.readFileSync(CFG_PATH, "utf8");
+  const tla = fs.readFileSync(model.tlaPath, "utf8");
+  const cfg = fs.readFileSync(model.cfgPath, "utf8");
 
-  if (!/^-{4,}\s*MODULE\s+OptimisticEscrow\s*-{4,}/m.test(tla)) {
-    problems.push("OptimisticEscrow.tla is missing valid MODULE OptimisticEscrow header");
+  const moduleHeader = new RegExp(
+    `^-{4,}\\s*MODULE\\s+${modelName}\\s*-{4,}`,
+    "m",
+  );
+  if (!moduleHeader.test(tla)) {
+    problems.push(`${modelName}.tla is missing valid MODULE ${modelName} header`);
   }
   if (!/^={4,}\s*$/m.test(tla)) {
-    problems.push("OptimisticEscrow.tla is missing closing ==== module delimiter");
+    problems.push(`${modelName}.tla is missing closing ==== module delimiter`);
   }
 
   let inBlockComment = false;
@@ -1333,7 +2154,7 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
         !/^-{4,}\s*MODULE\b/.test(trimmed)
       ) {
         problems.push(
-          `OptimisticEscrow.tla:${idx + 1} uses invalid '--' comment syntax instead of '\\*'`,
+          `${modelName}.tla:${idx + 1} uses invalid '--' comment syntax instead of '\\*'`,
         );
       }
     }
@@ -1344,34 +2165,39 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
   let parsedTla;
   let parsedCfg;
   try {
-    parsedTla = parseTlaModule(tla);
-    parsedCfg = parseCfgFile(cfg);
+    parsedTla = parseTlaModule(tla, `${modelName}.tla`);
+    parsedCfg = parseCfgFile(cfg, `${modelName}.cfg`);
   } catch (err) {
     return [err instanceof Error ? err.message : String(err)];
   }
 
   const constSet = new Set(parsedTla.constants);
   const varSet = new Set(parsedTla.variables);
-  const jsVars = Object.keys(initialState(false));
-  for (const constantName of Object.keys(C)) {
+  const jsVars = Object.keys(modelInitialStates[0]);
+  for (const constantName of Object.keys(modelConstants)) {
     if (!constSet.has(constantName)) {
-      problems.push(`OptimisticEscrow.tla is missing CONSTANT ${constantName}`);
+      problems.push(`${modelName}.tla is missing CONSTANT ${constantName}`);
     }
     if (!parsedCfg.constants.has(constantName)) {
-      problems.push(`OptimisticEscrow.cfg is missing CONSTANT ${constantName}`);
-    } else if (JSON.stringify(parsedCfg.constants.get(constantName)) !== JSON.stringify(C[constantName])) {
+      problems.push(`${modelName}.cfg is missing CONSTANT ${constantName}`);
+    } else if (
+      JSON.stringify(parsedCfg.constants.get(constantName)) !==
+      JSON.stringify(modelConstants[constantName])
+    ) {
       problems.push(
-        `OptimisticEscrow.cfg CONSTANT ${constantName} (${JSON.stringify(parsedCfg.constants.get(constantName))}) does not match JS model (${JSON.stringify(C[constantName])})`,
+        `${modelName}.cfg CONSTANT ${constantName} (${JSON.stringify(parsedCfg.constants.get(constantName))}) does not match JS model (${JSON.stringify(modelConstants[constantName])})`,
       );
     }
   }
   for (const varName of jsVars) {
     if (!varSet.has(varName)) {
-      problems.push(`OptimisticEscrow.tla is missing VARIABLE ${varName}`);
+      problems.push(`${modelName}.tla is missing VARIABLE ${varName}`);
     }
   }
   if (parsedTla.variables.length !== jsVars.length) {
-    problems.push(`OptimisticEscrow.tla declares ${parsedTla.variables.length} VARIABLES, expected ${jsVars.length}`);
+    problems.push(
+      `${modelName}.tla declares ${parsedTla.variables.length} VARIABLES, expected ${jsVars.length}`,
+    );
   }
 
   // Static identifier & arity validation across every operator body in OptimisticEscrow.tla.
@@ -1457,7 +2283,9 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
   }
 
   if (!parsedCfg.specName || !parsedTla.operators.has(parsedCfg.specName)) {
-    problems.push(`OptimisticEscrow.cfg SPECIFICATION '${parsedCfg.specName ?? ""}' is not defined in OptimisticEscrow.tla`);
+    problems.push(
+      `${modelName}.cfg SPECIFICATION '${parsedCfg.specName ?? ""}' is not defined in ${modelName}.tla`,
+    );
     return problems;
   }
   const specBody = parsedTla.operators.get(parsedCfg.specName).body;
@@ -1475,18 +2303,21 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
     problems.push(`SPECIFICATION '${parsedCfg.specName}' must have canonical form 'Init /\\ [][Next]_vars'`);
   }
 
-  const expectedInvariants = ["TypeOK", ...INVARIANTS.map((i) => i.name)];
+  const expectedInvariants = [
+    "TypeOK",
+    ...modelInvariants.map((i) => i.name),
+  ];
   for (const invName of expectedInvariants) {
     if (!parsedCfg.invariants.includes(invName)) {
-      problems.push(`OptimisticEscrow.cfg is missing INVARIANT ${invName}`);
+      problems.push(`${modelName}.cfg is missing INVARIANT ${invName}`);
     }
     if (!parsedTla.operators.has(invName)) {
-      problems.push(`OptimisticEscrow.tla is missing invariant operator ${invName}`);
+      problems.push(`${modelName}.tla is missing invariant operator ${invName}`);
     }
   }
   if (problems.length > 0) return problems;
 
-  // Execute parsed OptimisticEscrow.tla + OptimisticEscrow.cfg directly across 100% of reachable states!
+  // Execute parsed TLA+ / CFG operators directly across 100% of reachable states.
   const constEnv = Object.fromEntries(parsedCfg.constants.entries());
   const tlaEquals = (a, b) =>
     Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a) === JSON.stringify(b) : a === b;
@@ -1576,7 +2407,7 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
       const op = parsedTla.operators.get(targetNode.name);
       if (op) return resolveUnchangedVars(op.body);
     }
-    throw new Error("Unsupported UNCHANGED target in OptimisticEscrow.tla");
+    throw new Error(`Unsupported UNCHANGED target in ${modelName}.tla`);
   };
 
   const bindNextVar = (partialNext, varName, value) => {
@@ -1716,143 +2547,118 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
   };
 
   try {
-    const rawTlaInitStates = evalAction(parsedTla.operators.get(initOpName).body, null, {}, {})
+    const sortInitStates = model.sortInitStates ?? (() => 0);
+    const rawTlaInitStates = evalAction(
+      parsedTla.operators.get(initOpName).body,
+      null,
+      {},
+      {},
+    )
       .map((s) => finalizeNextState(s))
-      .sort((a, b) => Number(a.allowEarlyPropose) - Number(b.allowEarlyPropose));
+      .sort(sortInitStates);
     for (const initState of rawTlaInitStates) {
       for (const invName of parsedCfg.invariants) {
-        const holds = Boolean(evalValue(parsedTla.operators.get(invName).body, initState, {}));
+        const holds = Boolean(
+          evalValue(parsedTla.operators.get(invName).body, initState, {}),
+        );
         if (!holds) {
-          problems.push(`OptimisticEscrow.tla Init state violates INVARIANT ${invName}`);
+          problems.push(
+            `${modelName}.tla Init state violates INVARIANT ${invName}`,
+          );
           return problems;
         }
       }
     }
-    const rawJsInitStates = [initialState(false), initialState(true)];
+    const rawJsInitStates = modelInitialStates;
     if (JSON.stringify(rawTlaInitStates) !== JSON.stringify(rawJsInitStates)) {
-      problems.push("OptimisticEscrow.tla Init states diverge from verify-statechart.mjs initialState()");
+      problems.push(
+        `${modelName}.tla Init states diverge from verify-statechart.mjs initialState()`,
+      );
       return problems;
     }
 
-    const jsInvariantMap = new Map(INVARIANTS.map((inv) => [inv.name, inv]));
+    const jsInvariantMap = new Map(
+      modelInvariants.map((inv) => [inv.name, inv]),
+    );
     const nextBody = parsedTla.operators.get(nextOpName).body;
-    const syntheticAdversarialStates = [
-      {
-        ...initialState(true),
-        clock: 0,
-        marketPhase: "LOCKED_ACTIVE",
-        observationStart: 0,
-        optStatus: "PROPOSED",
-        challengeDeadline: 1,
-        proposerClaimed: true,
-        proposerPaid: C.ProposerBond,
-      },
-      {
-        ...initialState(true),
-        clock: 0,
-        marketPhase: "LOCKED_ACTIVE",
-        observationStart: 0,
-        optStatus: "CHALLENGED",
-        challengeDeadline: 1,
-        proposerClaimed: true,
-        proposerPaid: C.ProposerBond,
-      },
-      {
-        ...initialState(true),
-        clock: 0,
-        marketPhase: "LOCKED_ACTIVE",
-        observationStart: 0,
-        optStatus: "CHALLENGED",
-        challengeDeadline: 1,
-        challengerClaimed: true,
-        challengerPaid: C.ChallengerBond,
-      },
-    ];
+    const syntheticAdversarialStates = model.syntheticStates ?? [];
     const statesToVerify = bfsResult?.stateList ?? [];
     for (const state of statesToVerify) {
       for (const invName of parsedCfg.invariants) {
         const tlaHolds = Boolean(evalValue(parsedTla.operators.get(invName).body, state, {}));
         const jsInv = jsInvariantMap.get(invName);
         if (jsInv) {
-          const jsHolds = Boolean(jsInv.check(state, DEFAULT_PARAMS));
+          const jsHolds = Boolean(
+            jsInv.check(state, modelDefaultParams),
+          );
           if (tlaHolds !== jsHolds) {
             problems.push(
-              `OptimisticEscrow.tla INVARIANT ${invName} disagrees with JS check on state ${stateKey(state)} (tla=${tlaHolds}, js=${jsHolds})`,
+              `${modelName}.tla INVARIANT ${invName} disagrees with JS check on state ${modelStateKey(state)} (tla=${tlaHolds}, js=${jsHolds})`,
             );
             return problems;
           }
         }
         if (!tlaHolds) {
           problems.push(
-            `OptimisticEscrow.tla INVARIANT ${invName} failed on state ${stateKey(state)}`,
+            `${modelName}.tla INVARIANT ${invName} failed on state ${modelStateKey(state)}`,
           );
           return problems;
         }
       }
       const tlaSuccs = evalAction(nextBody, state, {}, {})
-        .map((nextPartial) => stateKey(finalizeNextState(nextPartial)))
+        .map((nextPartial) =>
+          modelStateKey(finalizeNextState(nextPartial)),
+        )
         .sort();
-      const jsSuccs = generateTransitions(state, DEFAULT_PARAMS)
-        .map((edge) => stateKey(edge.next))
+      const jsSuccs = modelGenerateTransitions(state, modelDefaultParams)
+        .map((edge) => modelStateKey(edge.next))
         .sort();
-      if (tlaSuccs.length !== jsSuccs.length || tlaSuccs.some((val, idx) => val !== jsSuccs[idx])) {
+      if (
+        tlaSuccs.length !== jsSuccs.length ||
+        tlaSuccs.some((val, idx) => val !== jsSuccs[idx])
+      ) {
         problems.push(
-          `OptimisticEscrow.tla Next transition relation diverges from verify-statechart.mjs at state ${stateKey(state)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
+          `${modelName}.tla Next transition relation diverges from verify-statechart.mjs at state ${modelStateKey(state)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
         );
         return problems;
       }
     }
 
-    // Reverse-prove every TLA+ invariant in OptimisticEscrow.tla so weakening any
-    // formula (e.g. setting an invariant to TRUE) fails --check deterministically.
+    // Reverse-prove every TLA+ invariant so weakening any formula (e.g. setting
+    // an invariant to TRUE) fails --check deterministically.
     const negativeInvariantProbes = [
-      {
-        invName: "TypeOK",
-        label: "TypeOK non-boolean vaultOpen probe",
-        state: { ...initialState(false), vaultOpen: 1 },
-      },
-      {
-        invName: "MarketSolvency",
-        label: "MarketSolvency over-claim probe",
-        state: { ...initialState(false), marketPhase: "RESOLVED", marketClaimed: C.MarketDeposited + 1 },
-      },
-      {
-        invName: "ChallengeWindowIntegrity",
-        label: "ChallengeWindowIntegrity premature resolver finality probe",
-        state: {
-          ...initialState(false),
-          clock: 1,
-          marketPhase: "RESOLVED",
-          marketPath: "RESOLVER",
-          observationStart: 0,
-          optStatus: "PROPOSED",
-          challengeDeadline: 2,
-          resolvedAt: 1,
-        },
-      },
+      ...(model.invariantProbes ?? []),
       ...mutationResults
         .filter((m) => m.kind === "invariant" && m.state)
         .map((m) => ({
           invName: m.expected,
           label: `Mutation ${m.id} violating state`,
           state: m.state,
-          params: { settlementBuffer: m.id === "B" ? 0 : C.SettlementBuffer },
+          params: m.params,
         })),
     ];
     for (const probe of negativeInvariantProbes) {
-      const tlaHolds = Boolean(evalValue(parsedTla.operators.get(probe.invName).body, probe.state, {}));
+      const tlaHolds = Boolean(
+        evalValue(
+          parsedTla.operators.get(probe.invName).body,
+          probe.state,
+          {},
+        ),
+      );
       if (tlaHolds) {
         problems.push(
-          `OptimisticEscrow.tla INVARIANT ${probe.invName} unexpectedly passed on ${probe.label} (formula weakened or tautological)`,
+          `${modelName}.tla INVARIANT ${probe.invName} unexpectedly passed on ${probe.label} (formula weakened or tautological)`,
         );
         return problems;
       }
       const jsInv = jsInvariantMap.get(probe.invName);
       if (jsInv && probe.invName !== "UnchallengedProposalResolvability") {
-        const jsHolds = Boolean(jsInv.check(probe.state, probe.params ?? DEFAULT_PARAMS));
+        const jsHolds = Boolean(
+          jsInv.check(probe.state, probe.params ?? modelDefaultParams),
+        );
         if (tlaHolds !== jsHolds) {
           problems.push(
-            `OptimisticEscrow.tla INVARIANT ${probe.invName} disagrees with JS check on ${probe.label}`,
+            `${modelName}.tla INVARIANT ${probe.invName} disagrees with JS check on ${probe.label}`,
           );
           return problems;
         }
@@ -1860,14 +2666,22 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
     }
     for (const advState of syntheticAdversarialStates) {
       const tlaSuccs = evalAction(nextBody, advState, {}, {})
-        .map((nextPartial) => stateKey(finalizeNextState(nextPartial)))
+        .map((nextPartial) =>
+          modelStateKey(finalizeNextState(nextPartial)),
+        )
         .sort();
-      const jsSuccs = generateTransitions(advState, DEFAULT_PARAMS)
-        .map((edge) => stateKey(edge.next))
+      const jsSuccs = modelGenerateTransitions(
+        advState,
+        modelDefaultParams,
+      )
+        .map((edge) => modelStateKey(edge.next))
         .sort();
-      if (tlaSuccs.length !== jsSuccs.length || tlaSuccs.some((val, idx) => val !== jsSuccs[idx])) {
+      if (
+        tlaSuccs.length !== jsSuccs.length ||
+        tlaSuccs.some((val, idx) => val !== jsSuccs[idx])
+      ) {
         problems.push(
-          `OptimisticEscrow.tla claimed-latch guard diverges from verify-statechart.mjs on adversarial reopened state ${stateKey(advState)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
+          `${modelName}.tla transition guard diverges from verify-statechart.mjs on synthetic state ${modelStateKey(advState)} (tla=${tlaSuccs.length}, js=${jsSuccs.length})`,
         );
         return problems;
       }
@@ -1879,74 +2693,167 @@ function verifyTlaAndCfgParity(bfsResult, mutationResults = []) {
   return problems;
 }
 
-function verifyAuditCounts(result) {
+function verifyAuditCounts(
+  escrowResult,
+  orderResult,
+  escrowMutationResults,
+  orderMutationResults,
+) {
   const problems = [];
   if (!fs.existsSync(AUDIT_PATH)) return ["SECURITY_AUDIT.md is missing"];
   const audit = fs.readFileSync(AUDIT_PATH, "utf8");
-  const marker =
+
+  const escrowMarker =
     /<!--\s*formal-verify-counts:\s*states=(\d+)\s+transitions=(\d+)\s*-->/;
-  const match = marker.exec(audit);
-  if (!match) {
+  const escrowMatch = escrowMarker.exec(audit);
+  if (!escrowMatch) {
     problems.push(
       "SECURITY_AUDIT.md is missing <!-- formal-verify-counts: states=N transitions=M -->",
     );
   } else if (
-    Number(match[1]) !== result.statesCount ||
-    Number(match[2]) !== result.transitionsCount
+    Number(escrowMatch[1]) !== escrowResult.statesCount ||
+    Number(escrowMatch[2]) !== escrowResult.transitionsCount
   ) {
     problems.push(
-      `SECURITY_AUDIT.md formal-verify-counts marker says states=${match[1]} transitions=${match[2]}, expected states=${result.statesCount} transitions=${result.transitionsCount}`,
+      `SECURITY_AUDIT.md formal-verify-counts marker says states=${escrowMatch[1]} transitions=${escrowMatch[2]}, expected states=${escrowResult.statesCount} transitions=${escrowResult.transitionsCount}`,
     );
   }
+
+  const orderMarker =
+    /<!--\s*formal-verify-order-counts:\s*states=(\d+)\s+transitions=(\d+)\s*-->/;
+  const orderMatch = orderMarker.exec(audit);
+  if (!orderMatch) {
+    problems.push(
+      "SECURITY_AUDIT.md is missing <!-- formal-verify-order-counts: states=N transitions=M -->",
+    );
+  } else if (
+    Number(orderMatch[1]) !== orderResult.statesCount ||
+    Number(orderMatch[2]) !== orderResult.transitionsCount
+  ) {
+    problems.push(
+      `SECURITY_AUDIT.md formal-verify-order-counts marker says states=${orderMatch[1]} transitions=${orderMatch[2]}, expected states=${orderResult.statesCount} transitions=${orderResult.transitionsCount}`,
+    );
+  }
+
+  const mutationMarker =
+    /<!--\s*formal-verify-mutations:\s*optimistic=(\d+)\/(\d+)\s+order=(\d+)\/(\d+)\s+total=(\d+)\/(\d+)\s*-->/;
+  const mutationMatch = mutationMarker.exec(audit);
+  const escrowCaught = escrowMutationResults.filter((m) => m.found).length;
+  const orderCaught = orderMutationResults.filter((m) => m.found).length;
+  const expectedMutationValues = [
+    escrowCaught,
+    escrowMutationResults.length,
+    orderCaught,
+    orderMutationResults.length,
+    escrowCaught + orderCaught,
+    escrowMutationResults.length + orderMutationResults.length,
+  ];
+  if (!mutationMatch) {
+    problems.push(
+      "SECURITY_AUDIT.md is missing <!-- formal-verify-mutations: optimistic=N/N order=N/N total=N/N -->",
+    );
+  } else {
+    const actualValues = mutationMatch.slice(1, 7).map(Number);
+    if (
+      actualValues.some(
+        (value, index) => value !== expectedMutationValues[index],
+      )
+    ) {
+      problems.push(
+        `SECURITY_AUDIT.md formal-verify-mutations marker says ${actualValues.join("/")}, expected ${expectedMutationValues.join("/")}`,
+      );
+    }
+  }
+
   return problems;
 }
 
 function main() {
   const args = process.argv.slice(2);
-  const unknown = args.filter((arg) => arg !== "--check");
+  const unknown = args.filter(
+    (arg) => arg !== "--check" && arg !== "--write",
+  );
   if (unknown.length > 0) {
     console.error(`Unknown argument(s): ${unknown.join(", ")}`);
     process.exit(1);
   }
   const checkMode = args.includes("--check");
+  const explicitWriteMode = args.includes("--write");
+  if (checkMode && explicitWriteMode) {
+    console.error("Cannot combine --check and --write");
+    process.exit(1);
+  }
   const failures = [];
 
   if (C.SettlementBuffer < 1) {
     failures.push("Static config error: SettlementBuffer must be >= 1");
   }
 
-  const mainResult = explore(DEFAULT_PARAMS);
+  const escrowResult = explore(DEFAULT_PARAMS);
+  const orderResult = exploreOrder(ORDER_DEFAULT_PARAMS);
 
   for (const invariant of INVARIANTS) {
-    if (mainResult.violations[invariant.name]) {
-      const violation = mainResult.violations[invariant.name];
+    if (escrowResult.violations[invariant.name]) {
+      const violation = escrowResult.violations[invariant.name];
       failures.push(
-        `Invariant ${invariant.name} violated: trace=${formatTrace(violation.trace)} state=${formatStateSummary(violation.state)}`,
+        `OptimisticEscrow invariant ${invariant.name} violated: trace=${formatTrace(violation.trace)} state=${formatStateSummary(violation.state)}`,
       );
     }
   }
-  if (mainResult.deadlockedCount > 0) {
+  if (escrowResult.deadlockedCount > 0) {
     failures.push(
-      `NoDeadlock violated: deadlockedStates=${mainResult.deadlockedCount}`,
+      `OptimisticEscrow NoDeadlock violated: deadlockedStates=${escrowResult.deadlockedCount}`,
     );
   }
-  if (mainResult.unrecoverableCount > 0) {
-    const bad = mainResult.shortestUnrecoverable;
+  if (escrowResult.unrecoverableCount > 0) {
+    const bad = escrowResult.shortestUnrecoverable;
     failures.push(
-      `UniversalFundRecovery (AG EF TerminalQuiescent) violated: unrecoverableStates=${mainResult.unrecoverableCount} shortestTrace=${formatTrace(bad?.trace)} state=${formatStateSummary(bad?.state ?? {})}`,
+      `OptimisticEscrow UniversalFundRecovery (AG EF TerminalQuiescent) violated: unrecoverableStates=${escrowResult.unrecoverableCount} shortestTrace=${formatTrace(bad?.trace)} state=${formatStateSummary(bad?.state ?? {})}`,
     );
   }
 
-  const mutationResults = runMutations();
-  for (const mutation of mutationResults) {
+  for (const invariant of ORDER_INVARIANTS) {
+    if (orderResult.violations[invariant.name]) {
+      const violation = orderResult.violations[invariant.name];
+      failures.push(
+        `OrderTombstone invariant ${invariant.name} violated: trace=${formatOrderTrace(violation.trace)} state=${formatOrderStateSummary(violation.state)}`,
+      );
+    }
+  }
+  if (orderResult.deadlockedCount > 0) {
+    failures.push(
+      `OrderTombstone NoDeadlock violated: deadlockedStates=${orderResult.deadlockedCount}`,
+    );
+  }
+  if (orderResult.unrecoverableCount > 0) {
+    const bad = orderResult.shortestUnrecoverable;
+    failures.push(
+      `OrderTombstone UniversalRentRecovery (AG EF AllAccountsReclaimed) violated: unrecoverableStates=${orderResult.unrecoverableCount} shortestTrace=${formatOrderTrace(bad?.trace)} state=${formatOrderStateSummary(bad?.state ?? {})}`,
+    );
+  }
+
+  const escrowMutationResults = runMutations();
+  const orderMutationResults = runOrderMutations();
+  const allMutationResults = [
+    ...escrowMutationResults,
+    ...orderMutationResults,
+  ];
+  for (const mutation of allMutationResults) {
     if (!mutation.found) {
       failures.push(
         `Negative mutation ${mutation.id} (${mutation.title}) was NOT caught by ${mutation.expected}`,
       );
     }
+    for (const extra of mutation.also ?? []) {
+      if (!extra.found) {
+        failures.push(
+          `Negative mutation ${mutation.id} (${mutation.title}) was NOT additionally caught by ${extra.name}`,
+        );
+      }
+    }
   }
 
-  const generated = renderStatechart(mainResult);
+  const generated = renderStatechart(escrowResult, orderResult);
   const statechartExists = fs.existsSync(STATECHART_PATH);
   const existing = statechartExists
     ? fs.readFileSync(STATECHART_PATH, "utf8")
@@ -1959,7 +2866,7 @@ function main() {
       statechartStatus = "missing";
     } else if (existing !== generated) {
       failures.push(
-        "formal/statechart.mmd is out of date (run node formal/verify-statechart.mjs to regenerate)",
+        "formal/statechart.mmd is out of date (run node formal/verify-statechart.mjs --write to regenerate)",
       );
       statechartStatus = "DRIFT";
     } else {
@@ -1970,58 +2877,115 @@ function main() {
     statechartStatus = "written";
   }
 
-  const tlaCfgProblems = verifyTlaAndCfgParity(mainResult, mutationResults);
-  const auditProblems = verifyAuditCounts(mainResult);
+  const escrowTlaProblems = verifyTlaAndCfgParity(
+    ESCROW_MODEL,
+    escrowResult,
+    escrowMutationResults,
+  );
+  const orderTlaProblems = verifyTlaAndCfgParity(
+    ORDER_MODEL,
+    orderResult,
+    orderMutationResults,
+  );
+  const auditProblems = verifyAuditCounts(
+    escrowResult,
+    orderResult,
+    escrowMutationResults,
+    orderMutationResults,
+  );
   const auditDiagramProblems = verifyAuditDocument(generated);
-  failures.push(...tlaCfgProblems, ...auditProblems, ...auditDiagramProblems);
+  failures.push(
+    ...escrowTlaProblems,
+    ...orderTlaProblems,
+    ...auditProblems,
+    ...auditDiagramProblems,
+  );
 
-  console.log("OpenBet v1.1 formal model checker (zero-dependency exhaustive BFS)");
   console.log(
-    `  Bounds: Outcomes={0,1,2}, ExpiryEpoch=${C.ExpiryEpoch}, ChallengeDuration=${C.ChallengeDuration}, SettlementBuffer=${C.SettlementBuffer}, ResolveDeadlineEpoch=${C.ResolveDeadlineEpoch}, clock=0..${C.MaxClock}, MaxVaultDust=${C.MaxVaultDust}`,
+    "OpenBet v1.2 formal model checker (zero-dependency exhaustive BFS)",
   );
   console.log(
-    `  Reachable states: ${mainResult.statesCount} | transitions: ${mainResult.transitionsCount} (terminal stutter self-loops: ${mainResult.stutterTransitions})`,
+    `  OptimisticEscrow bounds: Outcomes={0,1,2}, ExpiryEpoch=${C.ExpiryEpoch}, ChallengeDuration=${C.ChallengeDuration}, SettlementBuffer=${C.SettlementBuffer}, ResolveDeadlineEpoch=${C.ResolveDeadlineEpoch}, clock=0..${C.MaxClock}, MaxVaultDust=${C.MaxVaultDust}`,
   );
   console.log(
-    `  Quiescent terminal states: ${mainResult.quiescentCount} | deadlockedStates: ${mainResult.deadlockedCount} | unrecoverableStates: ${mainResult.unrecoverableCount}`,
+    `  OptimisticEscrow reachable states: ${escrowResult.statesCount} | transitions: ${escrowResult.transitionsCount} (terminal stutter self-loops: ${escrowResult.stutterTransitions})`,
   );
-  console.log("  Safety invariants:");
+  console.log(
+    `  OptimisticEscrow quiescent terminal states: ${escrowResult.quiescentCount} | deadlockedStates: ${escrowResult.deadlockedCount} | unrecoverableStates: ${escrowResult.unrecoverableCount}`,
+  );
+  console.log("  OptimisticEscrow safety invariants:");
   for (const invariant of INVARIANTS) {
-    const ok = !mainResult.violations[invariant.name];
+    const ok = !escrowResult.violations[invariant.name];
     console.log(`    [${ok ? "PASS" : "FAIL"}] ${invariant.name}`);
   }
   console.log(
-    `    [${mainResult.deadlockedCount === 0 ? "PASS" : "FAIL"}] NoDeadlock`,
+    `    [${escrowResult.deadlockedCount === 0 ? "PASS" : "FAIL"}] NoDeadlock`,
   );
   console.log(
-    `    [${mainResult.unrecoverableCount === 0 ? "PASS" : "FAIL"}] UniversalFundRecovery (AG EF TerminalQuiescent via reverse BFS)`,
+    `    [${escrowResult.unrecoverableCount === 0 ? "PASS" : "FAIL"}] UniversalFundRecovery (AG EF TerminalQuiescent via reverse BFS)`,
   );
+
+  console.log(
+    `  OrderTombstone bounds: TotalMakerStake=${ORDER_C.TotalMakerStake}, TotalTakerStake=${ORDER_C.TotalTakerStake}, MatchedSlice=${ORDER_C.MatchedSlice}, Outcomes={0,1,2}, MaxVaultDust=${ORDER_C.MaxVaultDust}`,
+  );
+  console.log(
+    `  OrderTombstone reachable states: ${orderResult.statesCount} | transitions: ${orderResult.transitionsCount} (terminal stutter self-loops: ${orderResult.stutterTransitions})`,
+  );
+  console.log(
+    `  OrderTombstone quiescent terminal states: ${orderResult.quiescentCount} | deadlockedStates: ${orderResult.deadlockedCount} | unrecoverableStates: ${orderResult.unrecoverableCount}`,
+  );
+  console.log("  OrderTombstone safety invariants:");
+  for (const invariant of ORDER_INVARIANTS) {
+    const ok = !orderResult.violations[invariant.name];
+    console.log(`    [${ok ? "PASS" : "FAIL"}] ${invariant.name}`);
+  }
+  console.log(
+    `    [${orderResult.deadlockedCount === 0 ? "PASS" : "FAIL"}] NoDeadlock`,
+  );
+  console.log(
+    `    [${orderResult.unrecoverableCount === 0 ? "PASS" : "FAIL"}] UniversalRentRecovery (AG EF AllAccountsReclaimed via reverse BFS)`,
+  );
+
   console.log("  Negative mutation self-tests:");
-  for (const mutation of mutationResults) {
+  for (const mutation of allMutationResults) {
+    const isEscrow = MUTATIONS.some((item) => item.id === mutation.id);
+    const extraSuffix = (mutation.also ?? [])
+      .map((extra) => ` (+ ${extra.name})`)
+      .join("");
     console.log(
-      `    [${mutation.found ? "PASS" : "FAIL"}] ${mutation.id}: ${mutation.title} -> caught by ${mutation.expected}`,
+      `    [${mutation.found ? "PASS" : "FAIL"}] ${mutation.id}: ${mutation.title} -> caught by ${mutation.expected}${extraSuffix}`,
     );
     if (mutation.trace) {
       console.log(
-        `      shortest counterexample: ${formatTrace(mutation.trace)}`,
+        `      shortest counterexample: ${isEscrow ? formatTrace(mutation.trace) : formatOrderTrace(mutation.trace)}`,
       );
       if (mutation.state) {
-        console.log(`      violating state: ${formatStateSummary(mutation.state)}`);
+        console.log(
+          `      violating state: ${isEscrow ? formatStateSummary(mutation.state) : formatOrderStateSummary(mutation.state)}`,
+        );
       }
     }
   }
+
   console.log(`  formal/statechart.mmd: ${statechartStatus}`);
-  if (tlaCfgProblems.length === 0) {
-    console.log(
-      `  formal/OptimisticEscrow.{tla,cfg}: AST parsed, scope-checked, and directly evaluated across all ${mainResult.statesCount} states (100% transition & invariant parity)`,
-    );
-  } else {
-    for (const problem of tlaCfgProblems) {
-      console.log(`  formal/OptimisticEscrow.{tla,cfg}: ${problem}`);
+  for (const [model, result, problems] of [
+    [ESCROW_MODEL, escrowResult, escrowTlaProblems],
+    [ORDER_MODEL, orderResult, orderTlaProblems],
+  ]) {
+    if (problems.length === 0) {
+      console.log(
+        `  formal/${model.name}.{tla,cfg}: AST parsed, scope-checked, and directly evaluated across all ${result.statesCount} states (100% transition & invariant parity)`,
+      );
+    } else {
+      for (const problem of problems) {
+        console.log(`  formal/${model.name}.{tla,cfg}: ${problem}`);
+      }
     }
   }
   if (auditProblems.length === 0 && auditDiagramProblems.length === 0) {
-    console.log("  SECURITY_AUDIT.md: counts and embedded Mermaid diagram up to date");
+    console.log(
+      "  SECURITY_AUDIT.md: counts and embedded Mermaid diagram up to date",
+    );
   } else {
     for (const problem of [...auditProblems, ...auditDiagramProblems]) {
       console.log(`  SECURITY_AUDIT.md: ${problem}`);
@@ -2033,8 +2997,9 @@ function main() {
     for (const failure of failures) console.error(`  - ${failure}`);
     process.exit(1);
   }
+  const caughtTotal = allMutationResults.filter((m) => m.found).length;
   console.log(
-    `\nRESULT: PASS (${checkMode ? "check mode" : "write mode"}) — states=${mainResult.statesCount}, transitions=${mainResult.transitionsCount}, mutations=${MUTATIONS.length}/${MUTATIONS.length} caught, deadlockedStates=0, unrecoverableStates=0`,
+    `\nRESULT: PASS (${checkMode ? "check mode" : "write mode"}) — OptimisticEscrow states=${escrowResult.statesCount}, transitions=${escrowResult.transitionsCount}; OrderTombstone states=${orderResult.statesCount}, transitions=${orderResult.transitionsCount}; mutations=${caughtTotal}/${allMutationResults.length} caught, deadlockedStates=0, unrecoverableStates=0`,
   );
 }
 

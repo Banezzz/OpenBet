@@ -7,6 +7,7 @@ import type { Address } from "viem";
 import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { IERC20MetadataABI } from "../abi/IERC20Metadata";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
 import type { ResolvedDeployment } from "../config/deployments";
 import {
@@ -18,6 +19,18 @@ import {
 import { sanitizeDisplayText } from "../lib/links";
 import type { ChainlinkRoundData } from "../lib/math";
 
+// SSE live sync lives in `shared/` so existing Vitest `./hooks` mocks keep
+// stable exports; it remains re-exported here as part of the public hook API.
+export { useCompanionLiveSync } from "./shared/companion-live-sync";
+export type {
+  UseCompanionLiveSyncParams,
+  CompanionLiveSyncState,
+} from "./shared/companion-live-sync";
+
+/**
+ * Reads the on-chain {WETH, USDC, USDT} collateral allowlist for Core, Pool,
+ * and Order contracts (all expose `WETH()`, `USDC()`, and `USDT()`).
+ */
 export function useContractSupportedEvmTokens(
   chainId: number,
   contract: Address | null,
@@ -632,6 +645,154 @@ export function usePoolData(
       cancelled = true;
     };
   }, [publicClient, contract, poolId, user, refreshKey]);
+
+  return { ...state, refresh };
+}
+
+export interface OrderData {
+  maker: Address;
+  token: Address;
+  resolver: Address;
+  gateSigner: Address;
+  totalMakerStake: bigint;
+  totalTakerStake: bigint;
+  filledTakerStake: bigint;
+  matchedMakerStake: bigint;
+  minFillAmount: bigint;
+  maxFillPerUser: bigint;
+  fillCloseTime: bigint;
+  expiry: bigint;
+  resolveDeadline: bigint;
+  status: number;
+  finalOutcome: number;
+  unmatchedWithdrawn: boolean;
+  fillerCount: number;
+  termsHash: `0x${string}`;
+  resolverData: `0x${string}`;
+}
+
+export interface OrderDataState {
+  order: OrderData | null;
+  userFill: bigint;
+  userMatchedMaker: bigint;
+  claimed: boolean;
+  isLoading: boolean;
+  isError: boolean;
+  refresh: () => void;
+}
+
+const EMPTY_ORDER_DATA_STATE: Omit<OrderDataState, "refresh"> = {
+  order: null,
+  userFill: 0n,
+  userMatchedMaker: 0n,
+  claimed: false,
+  isLoading: false,
+  isError: false,
+};
+
+/**
+ * Reads an OpenBetOrder instance plus the connected user's additive fill
+ * position (`userFill`, `userMatchedMaker`, `claimed`). OpenBetOrder exposes
+ * the same WETH()/USDC()/USDT() allowlist getters as Core and Pool, so
+ * `useContractSupportedEvmTokens` works unchanged for order contracts.
+ */
+export function useOrderData(
+  orderAddress: Address | null,
+  orderId: bigint | null,
+  userAddress?: Address | null,
+  chainId?: number,
+): OrderDataState {
+  const publicClient = usePublicClient(chainId !== undefined ? { chainId } : undefined);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [state, setState] = useState<Omit<OrderDataState, "refresh">>(
+    EMPTY_ORDER_DATA_STATE,
+  );
+  const refresh = useCallback(() => setRefreshKey((value) => value + 1), []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!publicClient || !orderAddress || orderId === null) {
+      setState(EMPTY_ORDER_DATA_STATE);
+      return;
+    }
+    setState((previous) => ({ ...previous, isLoading: true, isError: false }));
+    void (async () => {
+      try {
+        const raw = await publicClient.readContract({
+          address: orderAddress,
+          abi: OpenBetOrderABI,
+          functionName: "getOrder",
+          args: [orderId],
+        });
+        const order: OrderData = {
+          maker: raw.maker,
+          token: raw.token,
+          resolver: raw.resolver,
+          gateSigner: raw.gateSigner,
+          totalMakerStake: BigInt(raw.totalMakerStake),
+          totalTakerStake: BigInt(raw.totalTakerStake),
+          filledTakerStake: BigInt(raw.filledTakerStake),
+          matchedMakerStake: BigInt(raw.matchedMakerStake),
+          minFillAmount: BigInt(raw.minFillAmount),
+          maxFillPerUser: BigInt(raw.maxFillPerUser),
+          fillCloseTime: BigInt(raw.fillCloseTime),
+          expiry: BigInt(raw.expiry),
+          resolveDeadline: BigInt(raw.resolveDeadline),
+          status: Number(raw.status),
+          finalOutcome: Number(raw.finalOutcome),
+          unmatchedWithdrawn: Boolean(raw.unmatchedWithdrawn),
+          fillerCount: Number(raw.fillerCount),
+          termsHash: raw.termsHash,
+          resolverData: raw.resolverData,
+        };
+        let userFill = 0n;
+        let userMatchedMaker = 0n;
+        let claimed = false;
+        if (userAddress) {
+          const [fillRaw, matchedRaw, claimedRaw] = await Promise.all([
+            publicClient.readContract({
+              address: orderAddress,
+              abi: OpenBetOrderABI,
+              functionName: "userFill",
+              args: [orderId, userAddress],
+            }),
+            publicClient.readContract({
+              address: orderAddress,
+              abi: OpenBetOrderABI,
+              functionName: "userMatchedMaker",
+              args: [orderId, userAddress],
+            }),
+            publicClient.readContract({
+              address: orderAddress,
+              abi: OpenBetOrderABI,
+              functionName: "claimed",
+              args: [orderId, userAddress],
+            }),
+          ]);
+          userFill = BigInt(fillRaw);
+          userMatchedMaker = BigInt(matchedRaw);
+          claimed = Boolean(claimedRaw);
+        }
+        if (!cancelled) {
+          setState({
+            order,
+            userFill,
+            userMatchedMaker,
+            claimed,
+            isLoading: false,
+            isError: false,
+          });
+        }
+      } catch {
+        if (!cancelled) {
+          setState({ ...EMPTY_ORDER_DATA_STATE, isError: true });
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [publicClient, orderAddress, orderId, userAddress, refreshKey]);
 
   return { ...state, refresh };
 }

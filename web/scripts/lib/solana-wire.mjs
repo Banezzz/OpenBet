@@ -38,17 +38,29 @@ export const POOL_POSITION_DISCRIMINATOR = DISCRIMINATOR("OBPOS1v1");
 export const VOTE_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBTALYv1");
 export const OPTIMISTIC_STATE_DISCRIMINATOR = DISCRIMINATOR("OBOPTIv1");
 export const OPTIMISTIC_TALLY_DISCRIMINATOR = DISCRIMINATOR("OBOTALv1");
+export const ORDER_DISCRIMINATOR = DISCRIMINATOR("OBORDRv1");
+export const ORDER_FILL_DISCRIMINATOR = DISCRIMINATOR("OBFILLv1");
+export const CLOSED_MARKET_DISCRIMINATOR = DISCRIMINATOR("OBCLOSED");
+export const CLOSED_MARKET_TOMBSTONE_LEN = 9;
 export const PRICE_UPDATE_V2_DISCRIMINATOR = new Uint8Array([34, 241, 35, 99, 157, 126, 244, 205]);
 
 export const PRICE_UPDATE_V2_MIN_LENGTH = 133;
 export const MAX_OUTCOMES = 32;
 export const MAX_WITNESS_SET_SIZE = 32;
 export const MUTUAL_OUTCOME_NONE = 255;
+export const POOL_ACCOUNT_V1_1_LEN = 1015;
+export const POOL_ACCOUNT_LEN = 1023;
+export const ORDER_ACCOUNT_FIXED_LEN = 283;
+export const ORDER_ACCOUNT_LEN = 803;
+export const ORDER_FILL_ACCOUNT_LEN = 90;
+export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
 
 export const BET_STATUS_CODES = { Open: 1, Locked: 2, Cancelled: 3, Resolved: 4 };
 export const POOL_STATUS_CODES = { Open: 1, Resolved: 2 };
+export const ORDER_STATUS_CODES = { Open: 1, Cancelled: 3, Resolved: 4 };
 export const BET_OUTCOME_CODES = { Void: 0, MakerWins: 1, TakerWins: 2 };
-export const MARKET_KIND_CODES = { Core: 1, Pool: 2 };
+export const ORDER_OUTCOME_CODES = { Void: 0, MakerWins: 1, TakersWin: 2 };
+export const MARKET_KIND_CODES = { Core: 1, Pool: 2, Order: 3 };
 export const PRICE_MODE_CODES = { ExpiryGte: 0, ExpiryLte: 1, TouchGte: 2, TouchLte: 3 };
 export const OPTIMISTIC_STATUS_CODES = { Proposed: 1, Challenged: 2, Arbitrated: 3 };
 
@@ -80,6 +92,18 @@ export const OPENBET_INSTRUCTION_CODES = {
   ClaimOptimisticBond: 24,
   CloseOptimisticState: 25,
   CloseOptimisticTally: 26,
+  CloseBet: 27,
+  ClosePool: 28,
+  CreateOrder: 29,
+  FillOrder: 30,
+  CancelOrder: 31,
+  VoidUnmatchedOrder: 32,
+  WithdrawUnmatchedOrder: 33,
+  ResolveOrder: 34,
+  TriggerTimeoutVoidOrder: 35,
+  ClaimOrder: 36,
+  CloseOrder: 37,
+  CloseOrderFill: 38,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -534,6 +558,48 @@ export function deriveOptimisticTallyPda(programId, marketPda, rulingOutcome, re
     [utf8ToBytes("opt_tally"), pubkeyToBytes(marketPda), suffix],
     programId,
   ).address;
+}
+
+export function deriveOrderPda(programId, maker, orderSeed) {
+  return findProgramAddressSync(
+    [utf8ToBytes("order"), pubkeyToBytes(maker), seedU64(orderSeed)],
+    programId,
+  ).address;
+}
+
+export function deriveOrderAuthPda(programId, orderPda) {
+  return findProgramAddressSync(
+    [utf8ToBytes("order_auth"), pubkeyToBytes(orderPda)],
+    programId,
+  ).address;
+}
+
+export function deriveOrderVaultPda(programId, orderPda) {
+  return findProgramAddressSync(
+    [utf8ToBytes("order_vault"), pubkeyToBytes(orderPda)],
+    programId,
+  ).address;
+}
+
+export function deriveOrderFillPda(programId, orderPda, filler) {
+  return findProgramAddressSync(
+    [utf8ToBytes("order_fill"), pubkeyToBytes(orderPda), pubkeyToBytes(filler)],
+    programId,
+  ).address;
+}
+
+/**
+ * Decodes a 9-byte `OBCLOSED` market tombstone (`[..8] == "OBCLOSED"`, byte 8 = market kind).
+ * Returns `{ marketKind: number }` for valid tombstones and `null` otherwise.
+ */
+export function decodeMarketTombstone(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== CLOSED_MARKET_TOMBSTONE_LEN) {
+    return null;
+  }
+  for (let i = 0; i < 8; i += 1) {
+    if (bytes[i] !== CLOSED_MARKET_DISCRIMINATOR[i]) return null;
+  }
+  return { marketKind: bytes[8] };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -998,6 +1064,10 @@ export function decodePoolAccount(data) {
   const resolver = reader.resolver();
   const status = findName(POOL_STATUS_CODES, statusCode);
   if (status === null) throw new SolanaWireError(`Unknown PoolStatus code: ${statusCode}`);
+  // v1.2 appends a trailing `claimed_eligible_stake: u64` at absolute offset 1015.
+  // Legacy 1015-byte v1.1 accounts (and shorter Borsh-padded payloads) report 0n.
+  const claimedEligibleStake =
+    data.length >= POOL_ACCOUNT_LEN ? readU64LE(data, POOL_ACCOUNT_V1_1_LEN) : 0n;
   return {
     bump,
     authBump,
@@ -1021,6 +1091,7 @@ export function decodePoolAccount(data) {
     outcomePools,
     termsHash,
     resolver,
+    claimedEligibleStake,
   };
 }
 
@@ -1039,6 +1110,89 @@ export function decodePoolPositionAccount(data) {
     outcomeStakes.push(reader.u64(`PoolPositionAccount.outcome_stakes[${i}]`));
   }
   return { bump, claimed, pool, bettor, totalStake, outcomeStakes };
+}
+
+export function decodeOrderAccount(data) {
+  if (!(data instanceof Uint8Array)) throw new SolanaWireError("decodeOrderAccount expects a Uint8Array");
+  expectDiscriminator(data, ORDER_DISCRIMINATOR, "OrderAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OrderAccount.discriminator");
+  const bump = reader.u8("OrderAccount.bump");
+  const authBump = reader.u8("OrderAccount.auth_bump");
+  const vaultBump = reader.u8("OrderAccount.vault_bump");
+  const statusCode = reader.u8("OrderAccount.status");
+  const outcomeCode = reader.u8("OrderAccount.final_outcome");
+  const makerClaimed = reader.bool("OrderAccount.maker_claimed");
+  const unmatchedWithdrawn = reader.bool("OrderAccount.unmatched_withdrawn");
+  const fillerCount = reader.u32("OrderAccount.filler_count");
+  const orderSeed = reader.u64("OrderAccount.order_seed");
+  const createdSlot = reader.u64("OrderAccount.created_slot");
+  const createdAt = reader.i64("OrderAccount.created_at");
+  const maker = reader.pubkey("OrderAccount.maker");
+  const mint = reader.pubkey("OrderAccount.mint");
+  const vault = reader.pubkey("OrderAccount.vault");
+  const gateSigner = reader.pubkey("OrderAccount.gate_signer");
+  const totalMakerStake = reader.u64("OrderAccount.total_maker_stake");
+  const totalTakerStake = reader.u64("OrderAccount.total_taker_stake");
+  const filledTakerStake = reader.u64("OrderAccount.filled_taker_stake");
+  const matchedMakerStake = reader.u64("OrderAccount.matched_maker_stake");
+  const claimedFillerStake = reader.u64("OrderAccount.claimed_filler_stake");
+  const minFillAmount = reader.u64("OrderAccount.min_fill_amount");
+  const maxFillPerUser = reader.u64("OrderAccount.max_fill_per_user");
+  const fillCloseTime = reader.i64("OrderAccount.fill_close_time");
+  const expiry = reader.i64("OrderAccount.expiry");
+  const resolveDeadline = reader.i64("OrderAccount.resolve_deadline");
+  const termsHash = reader.hash32("OrderAccount.terms_hash");
+  const resolver = reader.resolver();
+  const status = findName(ORDER_STATUS_CODES, statusCode);
+  if (status === null) throw new SolanaWireError(`Unknown OrderStatus code: ${statusCode}`);
+  const finalOutcome = findName(ORDER_OUTCOME_CODES, outcomeCode);
+  if (finalOutcome === null) throw new SolanaWireError(`Unknown OrderOutcome code: ${outcomeCode}`);
+  return {
+    bump,
+    authBump,
+    vaultBump,
+    status,
+    finalOutcome,
+    makerClaimed,
+    unmatchedWithdrawn,
+    fillerCount,
+    orderSeed,
+    createdSlot,
+    createdAt,
+    maker,
+    mint,
+    vault,
+    gateSigner,
+    totalMakerStake,
+    totalTakerStake,
+    filledTakerStake,
+    matchedMakerStake,
+    claimedFillerStake,
+    minFillAmount,
+    maxFillPerUser,
+    fillCloseTime,
+    expiry,
+    resolveDeadline,
+    termsHash,
+    resolver,
+  };
+}
+
+export function decodeOrderFillAccount(data) {
+  if (!(data instanceof Uint8Array)) {
+    throw new SolanaWireError("decodeOrderFillAccount expects a Uint8Array");
+  }
+  expectDiscriminator(data, ORDER_FILL_DISCRIMINATOR, "OrderFillAccount");
+  const reader = new BorshReader(data);
+  reader.raw(8, "OrderFillAccount.discriminator");
+  const bump = reader.u8("OrderFillAccount.bump");
+  const claimed = reader.bool("OrderFillAccount.claimed");
+  const order = reader.pubkey("OrderFillAccount.order");
+  const filler = reader.pubkey("OrderFillAccount.filler");
+  const takerStake = reader.u64("OrderFillAccount.taker_stake");
+  const matchedMakerStake = reader.u64("OrderFillAccount.matched_maker_stake");
+  return { bump, claimed, order, filler, takerStake, matchedMakerStake };
 }
 
 export function decodeWitnessSetAccount(data) {
@@ -1363,6 +1517,52 @@ export function encodeOpenBetInstruction(instruction) {
         .u8(instruction.rulingOutcome, "rulingOutcome")
         .bool(instruction.refundBothBonds)
         .toBytes();
+    case "CloseBet":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseBet).toBytes();
+    case "ClosePool":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.ClosePool).toBytes();
+    case "CreateOrder":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.CreateOrder)
+        .u64(instruction.orderSeed, "orderSeed")
+        .pubkey(instruction.gateSigner, "gateSigner")
+        .u64(instruction.totalMakerStake, "totalMakerStake")
+        .u64(instruction.totalTakerStake, "totalTakerStake")
+        .u64(instruction.minFillAmount, "minFillAmount")
+        .u64(instruction.maxFillPerUser, "maxFillPerUser")
+        .i64(instruction.fillCloseTime, "fillCloseTime")
+        .i64(instruction.expiry, "expiry")
+        .i64(instruction.resolveDeadline, "resolveDeadline")
+        .raw(requireHash32Bytes(instruction.termsHash, "termsHash"))
+        .resolver(instruction.resolver)
+        .toBytes();
+    case "FillOrder":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.FillOrder)
+        .u64(instruction.amount ?? instruction.fillAmount, "amount")
+        .optionU64(instruction.expectedUserFillBefore, "expectedUserFillBefore")
+        .i64(instruction.gateDeadline, "gateDeadline")
+        .optionU8(instruction.ed25519IxIndex, "ed25519IxIndex")
+        .toBytes();
+    case "CancelOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CancelOrder).toBytes();
+    case "VoidUnmatchedOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.VoidUnmatchedOrder).toBytes();
+    case "WithdrawUnmatchedOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.WithdrawUnmatchedOrder).toBytes();
+    case "ResolveOrder":
+      return writer
+        .u8(OPENBET_INSTRUCTION_CODES.ResolveOrder)
+        .u8(instruction.outcomeOrFlag, "outcomeOrFlag")
+        .toBytes();
+    case "TriggerTimeoutVoidOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.TriggerTimeoutVoidOrder).toBytes();
+    case "ClaimOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.ClaimOrder).toBytes();
+    case "CloseOrder":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseOrder).toBytes();
+    case "CloseOrderFill":
+      return writer.u8(OPENBET_INSTRUCTION_CODES.CloseOrderFill).toBytes();
     default:
       throw new SolanaWireError(`Unknown OpenBetInstruction: ${JSON.stringify(instruction)}`);
   }
@@ -1430,6 +1630,187 @@ export function buildTriggerTimeoutVoidPoolInstruction(params) {
   };
 }
 
+function resolveOrderPda(params) {
+  return params.order ?? params.orderPda;
+}
+
+function optionalAccountMeta(pubkey, flags = {}) {
+  if (pubkey === undefined || pubkey === null || pubkey === "") return null;
+  return accountMeta(pubkey, flags);
+}
+
+export function buildVoidUnmatchedOrderInstruction(params) {
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [accountMeta(resolveOrderPda(params), { isWritable: true })],
+    data: encodeOpenBetInstruction({ name: "VoidUnmatchedOrder" }),
+  };
+}
+
+export function buildResolveOrderInstruction(params) {
+  const args = resolveArgs(params);
+  const outcomeOrFlag =
+    args.outcomeOrFlag ??
+    args.outcome ??
+    args.args?.outcomeOrFlag ??
+    args.args?.outcome;
+  const proof = params.proof ?? params.proofAccount ?? args.proof ?? args.proofAccount;
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      accountMeta(resolveOrderPda(params), { isWritable: true }),
+      accountMeta(proof),
+    ],
+    data: encodeOpenBetInstruction({ name: "ResolveOrder", outcomeOrFlag }),
+  };
+}
+
+export function buildTriggerTimeoutVoidOrderInstruction(params) {
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [accountMeta(resolveOrderPda(params), { isWritable: true })],
+    data: encodeOpenBetInstruction({ name: "TriggerTimeoutVoidOrder" }),
+  };
+}
+
+export function buildCloseBetInstruction(params) {
+  const keys = [];
+  const owner = params.maker ?? params.owner ?? params.caller;
+  const betPda = params.betPda ?? params.bet;
+  const ownerMeta = optionalAccountMeta(owner, { isSigner: true });
+  if (ownerMeta) keys.push(ownerMeta);
+  keys.push(accountMeta(betPda, { isWritable: true }));
+  for (const [value, flags] of [
+    [params.vaultAuthPda ?? params.vaultAuth, {}],
+    [params.vaultPda ?? params.vault, { isWritable: true }],
+    [params.mint, {}],
+    [params.dustRecipientTokenAccount ?? params.dustRecipient, { isWritable: true }],
+    [params.destination ?? params.destinationLamports, { isWritable: true }],
+    [params.tokenProgram, {}],
+    [params.optimisticStatePda, {}],
+  ]) {
+    const meta = optionalAccountMeta(value, flags);
+    if (meta) keys.push(meta);
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({ name: "CloseBet" }),
+  };
+}
+
+export function buildClosePoolInstruction(params) {
+  const keys = [];
+  const owner = params.creator ?? params.owner ?? params.caller;
+  const poolPda = params.poolPda ?? params.pool;
+  const ownerMeta = optionalAccountMeta(owner, { isSigner: true });
+  if (ownerMeta) keys.push(ownerMeta);
+  keys.push(accountMeta(poolPda, { isWritable: true }));
+  for (const [value, flags] of [
+    [params.vaultAuthPda ?? params.vaultAuth, {}],
+    [params.vaultPda ?? params.vault, { isWritable: true }],
+    [params.mint, {}],
+    [params.dustRecipientTokenAccount ?? params.dustRecipient, { isWritable: true }],
+    [params.destination ?? params.destinationLamports, { isWritable: true }],
+    [params.tokenProgram, {}],
+    [params.optimisticStatePda, {}],
+  ]) {
+    const meta = optionalAccountMeta(value, flags);
+    if (meta) keys.push(meta);
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({ name: "ClosePool" }),
+  };
+}
+
+export function buildCloseOrderInstruction(params) {
+  const keys = [];
+  const owner = params.maker ?? params.owner ?? params.caller;
+  const orderPda = resolveOrderPda(params);
+  const ownerMeta = optionalAccountMeta(owner, { isSigner: true });
+  if (ownerMeta) keys.push(ownerMeta);
+  keys.push(accountMeta(orderPda, { isWritable: true }));
+  for (const [value, flags] of [
+    [params.vaultAuthPda ?? params.vaultAuth, {}],
+    [params.vaultPda ?? params.vault, { isWritable: true }],
+    [params.mint, {}],
+    [params.dustRecipientTokenAccount ?? params.dustRecipient, { isWritable: true }],
+    [params.destination ?? params.destinationLamports, { isWritable: true }],
+    [params.tokenProgram, {}],
+    [params.optimisticStatePda, {}],
+  ]) {
+    const meta = optionalAccountMeta(value, flags);
+    if (meta) keys.push(meta);
+  }
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({ name: "CloseOrder" }),
+  };
+}
+
+export function buildCloseOrderFillInstruction(params) {
+  const keys = [];
+  const fillerMeta = optionalAccountMeta(params.filler, { isSigner: true });
+  if (fillerMeta) keys.push(fillerMeta);
+  keys.push(accountMeta(resolveOrderPda(params)));
+  keys.push(accountMeta(params.orderFill ?? params.orderFillPda ?? params.fillPda, { isWritable: true }));
+  const destinationMeta = optionalAccountMeta(
+    params.destination ?? params.destinationLamports,
+    { isWritable: true },
+  );
+  if (destinationMeta) keys.push(destinationMeta);
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys,
+    data: encodeOpenBetInstruction({ name: "CloseOrderFill" }),
+  };
+}
+
+export function buildClaimPoolInstruction(params) {
+  const poolPda = params.poolPda ?? params.pool;
+  return {
+    programId: requirePubkey(params.programId, "programId"),
+    keys: [
+      accountMeta(params.bettor, { isSigner: true }),
+      accountMeta(poolPda, { isWritable: true }),
+      accountMeta(params.positionPda, { isWritable: true }),
+      accountMeta(params.vaultAuthPda ?? params.vaultAuth),
+      accountMeta(params.vaultPda ?? params.vault, { isWritable: true }),
+      accountMeta(params.mint),
+      accountMeta(params.recipientTokenAccount, { isWritable: true }),
+      accountMeta(params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+    ],
+    data: encodeOpenBetInstruction({ name: "ClaimPool" }),
+  };
+}
+
+export function buildSetComputeUnitLimitInstruction(units) {
+  const numeric = typeof units === "bigint" ? Number(units) : units;
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xffffffff) {
+    throw new SolanaWireError(`Compute unit limit must be a u32, got: ${String(units)}`);
+  }
+  return {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    keys: [],
+    data: concatBytes([new Uint8Array([2]), encodeU32LE(numeric)]),
+  };
+}
+
+export function buildSetComputeUnitPriceInstruction(microLamports) {
+  const value = typeof microLamports === "bigint" ? microLamports : BigInt(microLamports);
+  if (value < 0n || value > U64_MAX) {
+    throw new SolanaWireError(`Compute unit price must be a u64, got: ${String(microLamports)}`);
+  }
+  return {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    keys: [],
+    data: concatBytes([new Uint8Array([3]), encodeU64LE(value)]),
+  };
+}
+
 /* -------------------------------------------------------------------------- */
 /* Canonical messages & off-chain signatures                                  */
 /* -------------------------------------------------------------------------- */
@@ -1460,10 +1841,13 @@ function requireU64Value(value, label) {
 }
 
 function normalizeKind(kind, marketKind) {
-  if (kind === "core" || kind === "pool") return kind;
+  if (kind === "core" || kind === "pool" || kind === "order") return kind;
   if (marketKind === 1 || marketKind === "1" || marketKind === "Core") return "core";
   if (marketKind === 2 || marketKind === "2" || marketKind === "Pool") return "pool";
-  throw new SolanaWireError(`kind must be "core" or "pool", got: ${String(kind ?? marketKind)}`);
+  if (marketKind === 3 || marketKind === "3" || marketKind === "Order") return "order";
+  throw new SolanaWireError(
+    `kind must be "core", "pool", or "order", got: ${String(kind ?? marketKind)}`,
+  );
 }
 
 function requireOutcome(value, label, max) {
@@ -1509,6 +1893,28 @@ export function formatSolanaPoolInviteMessage(message) {
       `deadline: ${deadline.toString()}`,
     ].join("\n"),
     "PoolInvite message",
+  );
+}
+
+export function formatSolanaOrderInviteMessage(message) {
+  const programId = requireNonDefaultPubkey(message.programId, "OrderInvite.program");
+  const orderPda = requireNonDefaultPubkey(
+    message.orderPda ?? message.order ?? message.marketPda,
+    "OrderInvite.order",
+  );
+  const createdSlot = requireU64Value(message.createdSlot ?? message.slot, "OrderInvite.created_slot");
+  const filler = requireNonDefaultPubkey(message.filler, "OrderInvite.filler");
+  const deadline = requireI64Value(message.deadline, "OrderInvite.deadline");
+  return assertPrintableEnvelope(
+    [
+      "OpenBetSolanaOrderInvite",
+      `program: ${programId}`,
+      `order: ${orderPda}`,
+      `created_slot: ${createdSlot.toString()}`,
+      `filler: ${filler}`,
+      `deadline: ${deadline.toString()}`,
+    ].join("\n"),
+    "OrderInvite message",
   );
 }
 
@@ -1564,6 +1970,7 @@ export const formatArbitrateVoteMessage = formatSolanaArbitrateVoteMessage;
 export const formatMutualResolveMessage = formatSolanaMutualResolveMessage;
 export const formatPoolInviteMessage = formatSolanaPoolInviteMessage;
 export const formatWitnessVoteMessage = formatSolanaWitnessVoteMessage;
+export const formatOrderInviteMessage = formatSolanaOrderInviteMessage;
 
 export function signSolanaOffchainMessage(secretKeySeed, messageUtf8) {
   if (!(secretKeySeed instanceof Uint8Array) || secretKeySeed.length !== 32) {
@@ -1753,7 +2160,7 @@ function toBigIntSafe(value) {
   }
 }
 
-function decodeAccountValue(value) {
+export function decodeAccountValue(value) {
   if (!value) return null;
   let data;
   if (Array.isArray(value.data)) {
@@ -1928,6 +2335,13 @@ export class SolanaRpcClient {
       };
     });
   }
+
+  async getRecentPrioritizationFees(addresses = []) {
+    const result = await this.request("getRecentPrioritizationFees", [
+      Array.isArray(addresses) ? addresses : [addresses],
+    ]);
+    return Array.isArray(result) ? result : [];
+  }
 }
 
 /** Decodes any OpenBet program-owned account by its 8-byte discriminator. */
@@ -1954,6 +2368,16 @@ export function decodeOpenBetProgramAccount(data) {
   }
   if (header === bytesToHex(OPTIMISTIC_TALLY_DISCRIMINATOR)) {
     return { type: "OptimisticTallyAccount", account: decodeOptimisticTallyAccount(data) };
+  }
+  if (header === bytesToHex(ORDER_DISCRIMINATOR)) {
+    return { type: "OrderAccount", account: decodeOrderAccount(data) };
+  }
+  if (header === bytesToHex(ORDER_FILL_DISCRIMINATOR)) {
+    return { type: "OrderFillAccount", account: decodeOrderFillAccount(data) };
+  }
+  if (header === bytesToHex(CLOSED_MARKET_DISCRIMINATOR)) {
+    const tombstone = decodeMarketTombstone(data);
+    if (tombstone) return { type: "ClosedMarketTombstone", account: tombstone };
   }
   return null;
 }

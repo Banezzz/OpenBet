@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,11 +11,14 @@ import { afterEach, describe, expect, it } from "vitest";
 // @ts-ignore -- sync-deployment.mjs is plain ESM JavaScript without type declarations.
 import {
   buildDeploymentEntry,
+  buildDeploymentEnv,
   mergeDeploymentRegistry,
   parseBroadcastDeployment,
   readLockMetadata,
   stringifySortedJson,
   syncDeployment,
+  syncDeploymentWithVerification,
+  verifyDeploymentBytecode,
   withSyncLock,
 // @ts-ignore -- declaration file is intentionally absent for this plain ESM script.
 } from "../../scripts/sync-deployment.mjs";
@@ -31,6 +35,8 @@ const ADDRESSES = {
   ethUsdFeed: "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853",
   optimisticBondResolver: "0x0dc913e7e2a0e4a3c0e1e2c1e7e0f3a9d1b2c3d4",
   weth9: "0x1111111111111111111111111111111111111111",
+  order: "0x1234567890abcdef1234567890abcdef12345678",
+  nativeRouter: "0xabcdef1234567890abcdef1234567890abcdef12",
 };
 
 const SCRIPT_PATH = fileURLToPath(new URL("../../scripts/sync-deployment.mjs", import.meta.url));
@@ -52,6 +58,8 @@ interface FixtureOptions {
   includeMocks?: boolean;
   includeOptimistic?: boolean;
   includeWeth9?: boolean;
+  includeOrder?: boolean;
+  includeNativeRouter?: boolean;
 }
 
 function makeBroadcast(chainId: number, options: FixtureOptions = {}): Record<string, any> {
@@ -78,6 +86,18 @@ function makeBroadcast(chainId: number, options: FixtureOptions = {}): Record<st
     deployments.push({
       contractName: "LocalDevWETH9",
       contractAddress: ADDRESSES.weth9,
+    });
+  }
+  if (options.includeOrder) {
+    deployments.push({
+      contractName: "OpenBetOrder",
+      contractAddress: ADDRESSES.order,
+    });
+  }
+  if (options.includeNativeRouter) {
+    deployments.push({
+      contractName: "OpenBetNativeRouter",
+      contractAddress: ADDRESSES.nativeRouter,
     });
   }
 
@@ -1003,4 +1023,187 @@ describe("sync-deployment", () => {
     expect(run.stderr).toMatch(/timed out/i);
     expect(fs.readFileSync(lockPath, "utf8")).toBe(liveLock);
   }, 15_000);
+
+  it("syncs v1.2 OpenBetOrder and OpenBetNativeRouter with env output and live eth_getCode verification", async () => {
+    const rpcRequests: string[] = [];
+    let failAddress: string | null = null;
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const request = JSON.parse(body);
+        const address = String(request.params?.[0] ?? "");
+        rpcRequests.push(address);
+        const result =
+          failAddress !== null && address.toLowerCase() === failAddress.toLowerCase()
+            ? "0x"
+            : "0x60006000808080";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const rpcUrl = `http://127.0.0.1:${(server.address() as any).port}`;
+    try {
+      const repoRoot = makeTempRepo();
+      writeBroadcastFile(
+        repoRoot,
+        "DeployLocalDev.s.sol",
+        31337,
+        makeBroadcast(31337, {
+          includeMocks: true,
+          includeOptimistic: true,
+          includeOrder: true,
+          includeNativeRouter: true,
+        }),
+      );
+      const run = await runSyncCli(
+        [
+          "--repo-root",
+          repoRoot,
+          "--chain",
+          "31337",
+          "--script",
+          "DeployLocalDev.s.sol",
+          "--env-out",
+          ".env.local",
+          "--rpc-url",
+          rpcUrl,
+        ],
+        repoRoot,
+      );
+      expect(run.code, run.stderr).toBe(0);
+      expect(rpcRequests).toContain(getAddress(ADDRESSES.core));
+      expect(rpcRequests).toContain(getAddress(ADDRESSES.order));
+      expect(rpcRequests).toContain(getAddress(ADDRESSES.nativeRouter));
+
+      const canonical = JSON.parse(
+        fs.readFileSync(path.join(repoRoot, "deployments", "31337.json"), "utf8"),
+      );
+      expect(canonical.contracts.order).toBe(getAddress(ADDRESSES.order));
+      expect(canonical.contracts.nativeRouter).toBe(getAddress(ADDRESSES.nativeRouter));
+      expect(canonical.contracts.optimisticBondResolver).toBe(
+        getAddress(ADDRESSES.optimisticBondResolver),
+      );
+      const envText = fs.readFileSync(path.join(repoRoot, ".env.local"), "utf8");
+      expect(envText).toContain(`NEXT_PUBLIC_OPENBET_ORDER_ADDRESS=${getAddress(ADDRESSES.order)}`);
+      expect(envText).toContain(
+        `NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS=${getAddress(ADDRESSES.nativeRouter)}`,
+      );
+      expect(envText).toContain(
+        `NEXT_PUBLIC_OPENBET_CORE_ADDRESS=${getAddress(ADDRESSES.core)}`,
+      );
+      expect(envText).toContain("NEXT_PUBLIC_OPENBET_CHAIN_ID=31337");
+
+      // Failed bytecode verification aborts before writing manifests or env output.
+      const failRepo = makeTempRepo();
+      writeBroadcastFile(
+        failRepo,
+        "DeployLocalDev.s.sol",
+        31337,
+        makeBroadcast(31337, { includeOrder: true, includeNativeRouter: true }),
+      );
+      failAddress = getAddress(ADDRESSES.order);
+      const failedRun = await runSyncCli(
+        [
+          "--repo-root",
+          failRepo,
+          "--chain",
+          "31337",
+          "--script",
+          "DeployLocalDev.s.sol",
+          "--env-out",
+          ".env.local",
+          "--rpc-url",
+          rpcUrl,
+        ],
+        failRepo,
+      );
+      expect(failedRun.code).not.toBe(0);
+      expect(failedRun.stderr).toMatch(/bytecode verification failed|eth_getCode/i);
+      expect(fs.existsSync(path.join(failRepo, "deployments", "31337.json"))).toBe(false);
+      expect(fs.existsSync(path.join(failRepo, "web", "src", "config", "deployments.json"))).toBe(
+        false,
+      );
+      expect(fs.existsSync(path.join(failRepo, ".env.local"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("keeps legacy v1.0 and v1.1 broadcasts without OpenBetOrder/OpenBetNativeRouter valid", async () => {
+    const legacyParsed = parseBroadcastDeployment(makeBroadcast(8453));
+    expect("order" in legacyParsed.contracts).toBe(false);
+    expect("nativeRouter" in legacyParsed.contracts).toBe(false);
+    const envText = buildDeploymentEnv(8453, legacyParsed.contracts);
+    expect(envText).not.toContain("NEXT_PUBLIC_OPENBET_ORDER_ADDRESS");
+    expect(envText).not.toContain("NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS");
+    expect(envText).toContain(`NEXT_PUBLIC_OPENBET_CORE_ADDRESS=${getAddress(ADDRESSES.core)}`);
+
+    const repoRoot = makeTempRepo();
+    writeBroadcastFile(repoRoot, "DeployOpenBet.s.sol", 8453, makeBroadcast(8453));
+    const requested: string[] = [];
+    const fetchImpl = async (_url: string, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body ?? "{}"));
+      requested.push(String(request.params?.[0]));
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: request.id, result: "0x60006000" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const result = await syncDeploymentWithVerification({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      envOutPath: ".env.local",
+      rpcUrl: "http://mock-rpc.local",
+      fetchImpl,
+      updatedAt: "2026-02-01T00:00:00.000Z",
+    });
+    const direct = await syncDeployment({
+      repoRoot,
+      chainId: 8453,
+      script: "DeployOpenBet.s.sol",
+      envOutPath: ".env.local",
+      rpcUrl: "http://mock-rpc.local",
+      fetchImpl,
+      updatedAt: "2026-02-01T00:00:00.000Z",
+    });
+    expect(direct.entry.contracts.core).toBe(getAddress(ADDRESSES.core));
+    expect(result.entry.contracts.order).toBeUndefined();
+    expect(result.entry.contracts.nativeRouter).toBeUndefined();
+    expect(requested).toContain(getAddress(ADDRESSES.core));
+    expect(requested).toContain(getAddress(ADDRESSES.pool));
+    expect(requested).not.toContain(getAddress(ADDRESSES.order));
+    expect(requested).not.toContain(getAddress(ADDRESSES.nativeRouter));
+    const envFile = fs.readFileSync(path.join(repoRoot, ".env.local"), "utf8");
+    expect(envFile).not.toContain("NEXT_PUBLIC_OPENBET_ORDER_ADDRESS");
+    expect(envFile).not.toContain("NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS");
+
+    // v1.1 fixture with OptimisticBondResolver remains valid too.
+    const v11 = parseBroadcastDeployment(makeBroadcast(31337, { includeOptimistic: true }));
+    expect(v11.contracts.optimisticBondResolver).toBe(getAddress(ADDRESSES.optimisticBondResolver));
+    expect("order" in v11.contracts).toBe(false);
+    expect("nativeRouter" in v11.contracts).toBe(false);
+    const v11Env = buildDeploymentEnv(31337, v11.contracts);
+    expect(v11Env).toContain(
+      `NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS=${getAddress(ADDRESSES.optimisticBondResolver)}`,
+    );
+    expect(v11Env).not.toContain("NEXT_PUBLIC_OPENBET_ORDER_ADDRESS");
+    expect(v11Env).not.toContain("NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS");
+
+    await expect(
+      verifyDeploymentBytecode({
+        rpcUrl: "http://mock-rpc.local",
+        contracts: { order: ADDRESSES.order },
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: "0x" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+      }),
+    ).rejects.toThrow(/bytecode verification failed/i);
+  });
 });

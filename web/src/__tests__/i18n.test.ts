@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest";
 import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
 import { IERC20ErrorsABI } from "../abi/IERC20Errors";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import {
   LOCALES,
@@ -95,8 +98,11 @@ describe("i18n dictionaries", () => {
     const abis = [
       OpenBetCoreABI,
       OpenBetPoolABI,
+      OpenBetOrderABI,
+      OpenBetNativeRouterABI,
       SocialMultisigResolverABI,
       ChainlinkPriceResolverABI,
+      OptimisticBondResolverABI,
       IERC20ErrorsABI,
     ];
     const errorNames = new Set<string>();
@@ -115,13 +121,95 @@ describe("i18n dictionaries", () => {
   });
 
   it("localizes every OpenBetSolanaError variant across all five languages", () => {
-    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(47);
+    expect(OPENBET_SOLANA_ERROR_NAMES).toHaveLength(54);
     for (const [locale, dict] of ALL_DICTIONARIES) {
       for (const name of OPENBET_SOLANA_ERROR_NAMES) {
         const message = dict.errors.solana[name];
         expect(typeof message, `${locale} missing Solana error translation for ${name}`).toBe("string");
         expect(message.trim().length, `${locale}:solana.${name} must not be empty`).toBeGreaterThan(0);
       }
+    }
+  });
+
+  it("localizes v1.2 order/router errors and Solana codes 47..53 across all five languages", () => {
+    const v12Errors = [
+      "InvalidFillLimits",
+      "FillingClosed",
+      "FillingNotClosed",
+      "OrderCapacityExceeded",
+      "BelowMinFill",
+      "FillTooSmall",
+      "OrderAlreadyFilled",
+      "OrderNotUnmatched",
+      "OrderNotPartiallyFilled",
+      "OrderUnmatched",
+      "InvalidMarketStatus",
+      "RouterMismatch",
+      "InvalidPermitAmount",
+      "InvalidMsgValue",
+      "DirectEthTransferForbidden",
+      "EthTransferFailed",
+    ] as const;
+    const solanaErrors = [
+      "MarketPayoutsUnclaimed",
+      "InvalidFillLimits",
+      "OrderCapacityExceeded",
+      "BelowMinFill",
+      "FillTooSmall",
+      "OrderAlreadyFilled",
+      "OrderUnmatched",
+    ] as const;
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      for (const name of v12Errors) {
+        expect(dict.errors[name].trim().length, `${locale}:errors.${name}`).toBeGreaterThan(0);
+      }
+      for (const name of solanaErrors) {
+        expect(dict.errors.solana[name].trim().length, `${locale}:errors.solana.${name}`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("exposes v1.2 order, router, rent, live sync, challenge, share, and mobile wallet sections in all locales", () => {
+    for (const [locale, dict] of ALL_DICTIONARIES) {
+      expect(dict.nav.orderDesk.trim().length, `${locale}:nav.orderDesk`).toBeGreaterThan(0);
+      for (const key of ["NONE", "OPEN", "CANCELLED", "RESOLVED"] as const) {
+        expect(dict.order.status[key].trim().length, `${locale}:order.status.${key}`).toBeGreaterThan(0);
+      }
+      for (const key of [
+        "totalMakerStake",
+        "totalTakerStake",
+        "minFillAmount",
+        "maxFillPerUser",
+        "fillCloseTime",
+        "filledProgress",
+        "matchedMakerStake",
+        "unmatchedMakerStake",
+        "impliedOdds",
+        "fillAction",
+        "cancelAction",
+        "voidUnmatchedAction",
+        "withdrawUnmatchedAction",
+        "claimAction",
+        "inviteTitle",
+        "zeroDustNote",
+      ] as const) {
+        expect(dict.order[key].trim().length, `${locale}:order.${key}`).toBeGreaterThan(0);
+      }
+      expect(dict.liveSync.live.trim().length).toBeGreaterThan(0);
+      expect(dict.liveSync.reconnecting.trim().length).toBeGreaterThan(0);
+      expect(dict.liveSync.polling.trim().length).toBeGreaterThan(0);
+      expect(dict.rentReclaim.tombstonedBadge).toContain("OBCLOSED");
+      expect(dict.rentReclaim.closeBet.trim().length).toBeGreaterThan(0);
+      expect(dict.rentReclaim.closePool.trim().length).toBeGreaterThan(0);
+      expect(dict.rentReclaim.closeOrder.trim().length).toBeGreaterThan(0);
+      expect(dict.rentReclaim.closeOrderFill.trim().length).toBeGreaterThan(0);
+      expect(dict.rentReclaim.closeOptimisticState.trim().length).toBeGreaterThan(0);
+      expect(dict.challengeAlert.optimisticDescription).toContain("{remaining}");
+      expect(dict.challengeAlert.touchDescription).toContain("{remaining}");
+      expect(dict.socialShare.privacyNote.trim().length).toBeGreaterThan(0);
+      expect(dict.mobileWallets.openInMetaMask.trim().length).toBeGreaterThan(0);
+      expect(dict.mobileWallets.openInPhantom.trim().length).toBeGreaterThan(0);
+      expect(dict.nativeRouter.permitFallbackNote.trim().length).toBeGreaterThan(0);
     }
   });
 });

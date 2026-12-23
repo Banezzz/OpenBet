@@ -609,8 +609,7 @@ fn run_pool_scenario(scenario: &PoolScenario) {
     // Determine the final outcome through real program transitions.
     let payer = TestKey::new(60);
     env.svm.add_system_account(payer.pubkey(), DEFAULT_LAMPORTS);
-    let final_outcome: u8;
-    match scenario.mode {
+    let final_outcome: u8 = match scenario.mode {
         ScenarioMode::UnmatchedVoid => {
             // Only valid when fewer than 2 distinct outcomes were staked; otherwise
             // fall back to timeout so every generated scenario is realizable.
@@ -625,7 +624,7 @@ fn run_pool_scenario(scenario: &PoolScenario) {
                 env.svm
                     .execute(&void_unmatched_pool_ix(pdas.pool), &[&payer])
                     .expect("void unmatched");
-                final_outcome = 0;
+                0
             } else {
                 assert_eq!(
                     env.svm
@@ -636,7 +635,7 @@ fn run_pool_scenario(scenario: &PoolScenario) {
                 env.svm
                     .execute(&trigger_timeout_void_pool_ix(pdas.pool), &[&payer])
                     .expect("timeout void");
-                final_outcome = 0;
+                0
             }
         }
         ScenarioMode::TimeoutVoid => {
@@ -644,7 +643,7 @@ fn run_pool_scenario(scenario: &PoolScenario) {
             env.svm
                 .execute(&trigger_timeout_void_pool_ix(pdas.pool), &[&payer])
                 .expect("timeout void");
-            final_outcome = 0;
+            0
         }
         ScenarioMode::Resolve | ScenarioMode::ResolveEmptyWinner => {
             env.svm.unix_timestamp = EXPIRY;
@@ -678,7 +677,7 @@ fn run_pool_scenario(scenario: &PoolScenario) {
             env.svm
                 .execute(&resolve_pool_ix(pdas.pool, tally, raw_outcome), &[&payer])
                 .expect("resolve pool");
-            let expected_final = if scenario
+            if scenario
                 .bets
                 .iter()
                 .any(|(_, outcome, _)| *outcome == raw_outcome)
@@ -686,10 +685,9 @@ fn run_pool_scenario(scenario: &PoolScenario) {
                 raw_outcome
             } else {
                 0
-            };
-            final_outcome = expected_final;
+            }
         }
-    }
+    };
     let pool_account = env.svm.account(&pdas.pool).unwrap();
     assert_eq!(pool_account.data[11], 2, "pool resolved");
     assert_eq!(pool_account.data[14], final_outcome, "final outcome");

@@ -3,9 +3,12 @@ pragma solidity ^0.8.24;
 
 import {Script} from "forge-std/Script.sol";
 import {console2} from "forge-std/console2.sol";
+import {VmSafe} from "forge-std/Vm.sol";
 
 import {OpenBetCore} from "../src/OpenBetCore.sol";
 import {OpenBetPool} from "../src/OpenBetPool.sol";
+import {OpenBetOrder} from "../src/OpenBetOrder.sol";
+import {OpenBetNativeRouter} from "../src/OpenBetNativeRouter.sol";
 import {SocialMultisigResolver} from "../src/resolvers/SocialMultisigResolver.sol";
 import {ChainlinkPriceResolver} from "../src/resolvers/ChainlinkPriceResolver.sol";
 import {OptimisticBondResolver} from "../src/resolvers/OptimisticBondResolver.sol";
@@ -28,6 +31,8 @@ contract DeployOpenBet is Script {
         uint256 chainId;
         address core;
         address pool;
+        address order;
+        address nativeRouter;
         address socialMultisigResolver;
         address chainlinkPriceResolver;
         address optimisticBondResolver;
@@ -145,18 +150,40 @@ contract DeployOpenBet is Script {
         public
         returns (DeploymentResult memory res)
     {
+        return deployWithFeedTokensAndDeployer(sequencerFeed, tokens, _activeCreateDeployer());
+    }
+
+    /// @notice Deploys all OpenBet contracts using an explicit CREATE deployer for deterministic
+    ///         bidirectional immutable router wiring.
+    function deployWithFeedTokensAndDeployer(address sequencerFeed, SupportedTokens memory tokens, address deployer)
+        public
+        returns (DeploymentResult memory res)
+    {
         _assertSequencerFeedHealthy(sequencerFeed);
 
-        OpenBetCore core = new OpenBetCore(tokens.weth, tokens.usdc, tokens.usdt);
-        OpenBetPool pool = new OpenBetPool(tokens.weth, tokens.usdc, tokens.usdt);
+        // Deployment order: Core[+0], Pool[+1], Order[+2], Social[+3], Chainlink[+4],
+        // Optimistic[+5], NativeRouter[+6]. The router address is predicted so every target
+        // can commit to the exact router address in its constructor with zero admin setter.
+        uint64 startNonce = vm.getNonce(deployer);
+        address predictedRouter = vm.computeCreateAddress(deployer, uint256(startNonce) + 6);
+
+        OpenBetCore core = new OpenBetCore(tokens.weth, tokens.usdc, tokens.usdt, predictedRouter);
+        OpenBetPool pool = new OpenBetPool(tokens.weth, tokens.usdc, tokens.usdt, predictedRouter);
+        OpenBetOrder order = new OpenBetOrder(tokens.weth, tokens.usdc, tokens.usdt, predictedRouter);
         SocialMultisigResolver socialMultisigResolver = new SocialMultisigResolver();
         ChainlinkPriceResolver chainlinkPriceResolver = new ChainlinkPriceResolver(sequencerFeed);
-        OptimisticBondResolver optimisticBondResolver = new OptimisticBondResolver();
+        OptimisticBondResolver optimisticBondResolver = new OptimisticBondResolver(predictedRouter);
+        OpenBetNativeRouter nativeRouter = new OpenBetNativeRouter(
+            tokens.weth, address(core), address(pool), address(order), address(optimisticBondResolver)
+        );
+        require(address(nativeRouter) == predictedRouter, "router address mismatch");
 
         res = DeploymentResult({
             chainId: block.chainid,
             core: address(core),
             pool: address(pool),
+            order: address(order),
+            nativeRouter: address(nativeRouter),
             socialMultisigResolver: address(socialMultisigResolver),
             chainlinkPriceResolver: address(chainlinkPriceResolver),
             optimisticBondResolver: address(optimisticBondResolver),
@@ -250,11 +277,21 @@ contract DeployOpenBet is Script {
         }
     }
 
+    function _activeCreateDeployer() internal returns (address) {
+        (VmSafe.CallerMode callerMode, address msgSender,) = vm.readCallers();
+        if (callerMode == VmSafe.CallerMode.Broadcast || callerMode == VmSafe.CallerMode.RecurrentBroadcast) {
+            return msgSender;
+        }
+        return address(this);
+    }
+
     function _logDeployment(DeploymentResult memory res) internal pure {
         console2.log("OpenBet deployment complete");
         console2.log("  chainId:", res.chainId);
         console2.log("  OpenBetCore:", res.core);
         console2.log("  OpenBetPool:", res.pool);
+        console2.log("  OpenBetOrder:", res.order);
+        console2.log("  OpenBetNativeRouter:", res.nativeRouter);
         console2.log("  SocialMultisigResolver:", res.socialMultisigResolver);
         console2.log("  ChainlinkPriceResolver:", res.chainlinkPriceResolver);
         console2.log("  OptimisticBondResolver:", res.optimisticBondResolver);

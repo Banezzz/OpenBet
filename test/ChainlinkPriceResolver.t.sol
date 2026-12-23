@@ -40,8 +40,8 @@ contract ChainlinkPriceResolverTest is Test {
         resolverNoSequencer = new ChainlinkPriceResolver(address(0));
         feed = new MockAggregatorV3();
         token = new MockERC20("Test Token", "TST");
-        core = new OpenBetCore(address(0), address(token), address(0));
-        pool = new OpenBetPool(address(0), address(token), address(0));
+        core = new OpenBetCore(address(0), address(token), address(0), address(0));
+        pool = new OpenBetPool(address(0), address(token), address(0), address(0));
 
         _fund(maker);
         _fund(taker);

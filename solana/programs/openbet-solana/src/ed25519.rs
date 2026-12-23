@@ -47,9 +47,22 @@ pub fn format_pool_invite_message(
     )
 }
 
+/// Format the canonical `OrderInvite` message (no trailing newline).
+pub fn format_order_invite_message(
+    program_id: &Pubkey,
+    order_pda: &Pubkey,
+    created_slot: u64,
+    filler: &Pubkey,
+    deadline: i64,
+) -> String {
+    format!(
+        "OpenBetSolanaOrderInvite\nprogram: {program_id}\norder: {order_pda}\ncreated_slot: {created_slot}\nfiller: {filler}\ndeadline: {deadline}"
+    )
+}
+
 /// Format the canonical `WitnessVote` message (no trailing newline).
 ///
-/// `kind` MUST be `"core"` for 1v1 bets and `"pool"` for pools.
+/// `kind` MUST be `"core"` for 1v1 bets, `"pool"` for pools, and `"order"` for orders.
 pub fn format_witness_vote_message(
     program_id: &Pubkey,
     kind: &str,
@@ -77,6 +90,7 @@ pub fn format_arbitrate_vote_message(
     let kind = match market_kind {
         1 => "core",
         2 => "pool",
+        3 => "order",
         _ => return Err(ProgramError::InvalidInstructionData),
     };
     Ok(format!(

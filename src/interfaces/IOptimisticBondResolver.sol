@@ -24,7 +24,7 @@ interface IOptimisticBondResolver is IResolver {
     }
 
     struct Proposal {
-        uint8 marketKind; // 1 = CORE, 2 = POOL
+        uint8 marketKind; // 1 = CORE, 2 = POOL, 3 = ORDER
         ProposalStatus status;
         uint8 proposedOutcome;
         uint8 finalOutcome;
@@ -77,6 +77,9 @@ interface IOptimisticBondResolver is IResolver {
     error AlreadyClaimed();
     error NothingToClaim();
     error UnsupportedTokenTransfer();
+    error UnauthorizedCaller();
+    error OrderUnmatched();
+    error InvalidMarketStatus();
 
     // --- Events ---
     event OutcomeProposed(
@@ -107,6 +110,7 @@ interface IOptimisticBondResolver is IResolver {
     function MIN_SETTLEMENT_BUFFER() external view returns (uint64);
     function MARKET_KIND_CORE() external view returns (uint8);
     function MARKET_KIND_POOL() external view returns (uint8);
+    function MARKET_KIND_ORDER() external view returns (uint8);
     function ARBITRATE_DISPUTE_TYPEHASH() external view returns (bytes32);
 
     function DOMAIN_SEPARATOR() external view returns (bytes32);
@@ -115,10 +119,19 @@ interface IOptimisticBondResolver is IResolver {
         view
         returns (bytes32);
     function computeProposalKey(address core, uint256 marketId) external pure returns (bytes32);
+    function TRUSTED_ROUTER() external view returns (address);
 
     // --- State-changing functions ---
     function proposeOutcome(address core, uint8 marketKind, uint256 marketId, uint8 proposedOutcome) external;
+    function proposeOutcomeFromRouter(
+        address proposer,
+        address core,
+        uint256 marketId,
+        uint8 marketKind,
+        uint8 proposedOutcome
+    ) external;
     function challengeOutcome(address core, uint256 marketId) external;
+    function challengeFromRouter(address challenger, address core, uint256 marketId) external;
     function arbitrateDispute(
         address core,
         uint256 marketId,
@@ -128,6 +141,9 @@ interface IOptimisticBondResolver is IResolver {
         bytes[] calldata signatures
     ) external;
     function claimBond(address core, uint256 marketId, address recipient) external returns (uint256 payout);
+    function claimBondFromRouter(address claimant, address core, uint256 marketId, address recipient)
+        external
+        returns (uint256 payout);
 
     // --- View functions ---
     function previewClaimableBond(address core, uint256 marketId, address account) external view returns (uint256);

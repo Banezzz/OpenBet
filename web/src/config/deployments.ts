@@ -8,10 +8,16 @@ export interface ChainContracts {
   pool: `0x${string}`;
   socialMultisigResolver: `0x${string}`;
   chainlinkPriceResolver: `0x${string}`;
+  /** Optional v1.1 OptimisticBondResolver slot; v1.0 fixtures omit it. */
+  optimisticBondResolver?: `0x${string}`;
+  /** Optional v1.2 OpenBetOrder slot; v1.0/v1.1 fixtures omit it. */
+  order?: `0x${string}`;
+  /** Optional v1.2 OpenBetNativeRouter slot; v1.0/v1.1 fixtures omit it. */
+  nativeRouter?: `0x${string}`;
   /**
-   * Optional v1.1 `optimisticBondResolver?: 0x${string}` slot. Declared via a
-   * template-literal index signature so v1.0 `Record<keyof ChainContracts, ...>`
-   * consumers keep requiring only the four canonical v1 addresses.
+   * Template-literal index signature kept so callers that accept
+   * `optimistic${string}` fields remain assignable from the four canonical v1
+   * addresses without forcing every later extension key.
    */
   [key: `optimistic${string}`]: `0x${string}` | undefined;
 }
@@ -54,6 +60,8 @@ export interface DeploymentRegistryEntry {
   socialMultisigResolver?: string;
   chainlinkPriceResolver?: string;
   optimisticBondResolver?: string;
+  order?: string;
+  nativeRouter?: string;
 }
 
 export type DeploymentRegistry = Readonly<Record<string, DeploymentRegistryEntry | undefined>>;
@@ -99,26 +107,31 @@ function parseContracts(value: unknown): ChainContracts | null {
   const chainlinkPriceResolver = parseNonZeroAddress(value.chainlinkPriceResolver);
   if (!core || !pool || !socialMultisigResolver || !chainlinkPriceResolver) return null;
 
-  // optimisticBondResolver is optional so v1.0 fixtures and overrides remain
-  // valid. When a non-empty value is supplied it must be a valid non-zero
-  // address; malformed values fail closed instead of silently dropping it.
-  let optimisticBondResolver: `0x${string}` | undefined;
-  const rawOptimisticBondResolver = value.optimisticBondResolver;
-  if (rawOptimisticBondResolver !== undefined && rawOptimisticBondResolver !== null) {
-    if (typeof rawOptimisticBondResolver !== "string") return null;
-    if (rawOptimisticBondResolver.trim() !== "") {
-      const parsedOptimistic = parseNonZeroAddress(rawOptimisticBondResolver);
-      if (!parsedOptimistic) return null;
-      optimisticBondResolver = parsedOptimistic;
-    }
-  }
+  // Optional v1.1/v1.2 slots remain absent for v1.0 fixtures and overrides.
+  // When a non-empty value is supplied it must be a valid non-zero address;
+  // malformed values fail closed instead of silently dropping them.
+  const optional = (raw: unknown): { ok: boolean; address?: `0x${string}` } => {
+    if (raw === undefined || raw === null) return { ok: true };
+    if (typeof raw !== "string") return { ok: false };
+    if (raw.trim() === "") return { ok: true };
+    const parsed = parseNonZeroAddress(raw);
+    return parsed ? { ok: true, address: parsed } : { ok: false };
+  };
+  const optimisticBondResolver = optional(value.optimisticBondResolver);
+  const order = optional(value.order);
+  const nativeRouter = optional(value.nativeRouter);
+  if (!optimisticBondResolver.ok || !order.ok || !nativeRouter.ok) return null;
 
   return {
     core,
     pool,
     socialMultisigResolver,
     chainlinkPriceResolver,
-    ...(optimisticBondResolver ? { optimisticBondResolver } : {}),
+    ...(optimisticBondResolver.address
+      ? { optimisticBondResolver: optimisticBondResolver.address }
+      : {}),
+    ...(order.address ? { order: order.address } : {}),
+    ...(nativeRouter.address ? { nativeRouter: nativeRouter.address } : {}),
   };
 }
 
@@ -145,6 +158,8 @@ function parseEnvContracts(env: EnvRecord): ChainContracts | null {
     socialMultisigResolver: env.NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS,
     chainlinkPriceResolver: env.NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS,
     optimisticBondResolver: env.NEXT_PUBLIC_OPENBET_OPTIMISTIC_RESOLVER_ADDRESS,
+    order: env.NEXT_PUBLIC_OPENBET_ORDER_ADDRESS,
+    nativeRouter: env.NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS,
   });
 }
 
@@ -248,7 +263,7 @@ export type MarketContractVerification = "canonical" | "custom-override" | "unve
  * `?contract=<FakeDrainer>` UI spoofing.
  */
 export function verifyMarketContract(
-  kind: "core" | "pool",
+  kind: "core" | "pool" | "order",
   marketContract: string | null | undefined,
   resolvedDeployment: ResolvedDeployment,
 ): MarketContractVerification {
@@ -256,8 +271,9 @@ export function verifyMarketContract(
   if (!contracts || typeof marketContract !== "string") return "unverified-contract";
 
   const candidate = marketContract.trim().toLowerCase();
-  if (!candidate) return "unverified-contract";
-  if (candidate !== contracts[kind].toLowerCase()) return "unverified-contract";
+  const expected = contracts[kind];
+  if (!candidate || !expected) return "unverified-contract";
+  if (candidate !== expected.toLowerCase()) return "unverified-contract";
   return resolvedDeployment.isCustomOverride ? "custom-override" : "canonical";
 }
 

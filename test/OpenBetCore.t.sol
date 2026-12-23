@@ -47,7 +47,7 @@ contract OpenBetCoreTest is Test {
         wethToken = new LocalDevWETH9();
         token = new MockERC20("Mock Token", "MOCK");
         usdtToken = new MockERC20("Mock USDT", "USDT");
-        core = new OpenBetCore(address(wethToken), address(token), address(usdtToken));
+        core = new OpenBetCore(address(wethToken), address(token), address(usdtToken), address(0));
         resolver = new MockResolver();
 
         maker = vm.addr(MAKER_PK);
@@ -838,7 +838,7 @@ contract OpenBetCoreTest is Test {
 
     function test_CreateBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 100);
-        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken));
+        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken), address(0));
         feeToken.mint(maker, MAKER_STAKE);
         vm.prank(maker);
         feeToken.approve(address(feeCore), type(uint256).max);
@@ -857,7 +857,7 @@ contract OpenBetCoreTest is Test {
 
     function test_AcceptBet_RejectsFeeOnTransferToken() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 0);
-        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken));
+        OpenBetCore feeCore = new OpenBetCore(address(wethToken), address(token), address(feeToken), address(0));
         feeToken.mint(maker, MAKER_STAKE);
         feeToken.mint(taker, TAKER_STAKE);
         vm.prank(maker);
@@ -1095,7 +1095,7 @@ contract OpenBetCoreTest is Test {
 
     function test_CollateralAllowlist_EnforcesEthUsdcUsdtAndRejectsUnlistedTokens() public {
         vm.expectRevert(IOpenBetCore.ZeroAddress.selector);
-        new OpenBetCore(address(0), address(0), address(0));
+        new OpenBetCore(address(0), address(0), address(0), address(0));
 
         assertEq(core.WETH(), address(wethToken));
         assertEq(core.USDC(), address(token));
@@ -1106,7 +1106,7 @@ contract OpenBetCoreTest is Test {
         assertFalse(core.isSupportedToken(address(0)));
 
         // Even when a testnet omits USDT (address(0)), address(0) is never considered supported.
-        OpenBetCore partialCore = new OpenBetCore(address(wethToken), address(token), address(0));
+        OpenBetCore partialCore = new OpenBetCore(address(wethToken), address(token), address(0), address(0));
         assertFalse(partialCore.isSupportedToken(address(0)));
 
         // Unlisted ERC-20 token is rejected at creation time with UnsupportedToken().

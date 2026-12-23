@@ -55,6 +55,8 @@ import {
 } from "../components/guards";
 import { resolveMarketRoute } from "../components/market-routing";
 import { CoreBetDetail } from "../components/CoreBetDetail";
+import { OrderDesk } from "../components/OrderDesk";
+import { OrderDetail } from "../components/OrderDetail";
 import { PoolDetail } from "../components/PoolDetail";
 import { PortfolioDashboard } from "../components/PortfolioDashboard";
 import { ChainlinkProofStudio } from "../components/ChainlinkProofStudio";
@@ -65,11 +67,17 @@ import {
   type PolledChainClockState,
 } from "../components/Providers";
 import type { CoreBetData, PoolData } from "../components/hooks";
+import { ChallengeCountdownBanner, ShareLinkCard } from "../components/shared";
 import { SolanaCoreBetDetail } from "../components/solana/SolanaCoreBetDetail";
 import { SolanaCoreDesk } from "../components/solana/SolanaCoreDesk";
+import { SolanaOrderDesk } from "../components/solana/SolanaOrderDesk";
+import { SolanaOrderDetail } from "../components/solana/SolanaOrderDetail";
 import { SolanaPoolDesk } from "../components/solana/SolanaPoolDesk";
 import { SolanaPoolDetail } from "../components/solana/SolanaPoolDetail";
-import { SolanaPortfolioDashboard } from "../components/solana/SolanaPortfolioDashboard";
+import {
+  SolanaPortfolioDashboard,
+  normalizeCompanionSolanaItem,
+} from "../components/solana/SolanaPortfolioDashboard";
 import { SolanaPythStudio } from "../components/solana/SolanaPythStudio";
 import {
   SolanaResolverForm,
@@ -77,7 +85,14 @@ import {
   resolveSolanaResolverForm,
 } from "../components/solana/SolanaResolverForm";
 import { SolanaWitnessStudio } from "../components/solana/SolanaWitnessStudio";
+import { withPreservedAutoPublishTerms } from "../components/ContractSettingsModal";
 import {
+  readStoredEndpointOverrides,
+  RUNTIME_ENDPOINTS_STORAGE_KEY,
+  writeRuntimeEndpoints,
+} from "../components/runtime-settings";
+import {
+  buildMainMarketCloseInstructions,
   buildSolanaOutcomeLabels,
   canWriteAgainstSolanaMarket,
   createSolanaRecipientAtaState,
@@ -91,9 +106,11 @@ import {
   type SolanaProgramImmutabilityStatus,
 } from "../components/solana/SolanaProvider";
 import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
   BPF_UPGRADEABLE_LOADER_ID,
   MAX_WITNESS_SET_SIZE,
   PRICE_UPDATE_V2_DISCRIMINATOR,
+  SPL_TOKEN_PROGRAM_ID,
   SYS_PROGRAM_ID,
   bytesToHex,
   bytesToPubkey,
@@ -101,6 +118,9 @@ import {
   deriveAssociatedTokenAddress,
   deriveBetPda,
   deriveBetVaultPda,
+  deriveOrderFillPda,
+  deriveOrderPda,
+  deriveOrderVaultPda,
   derivePoolPda,
   derivePoolVaultPda,
   deriveProgramDataAddress,
@@ -113,6 +133,8 @@ import {
   pubkeyToBytes,
   signSolanaOffchainMessage,
   type BetAccountData,
+  type OrderAccountData,
+  type OrderFillAccountData,
   type PoolAccountData,
   type PoolPositionAccountData,
   type PythConfig,
@@ -178,6 +200,15 @@ const mockState = vi.hoisted(() => ({
     symbol: "ETH / USD",
     decimals: null as number | null,
     latestRound: null,
+    isLoading: false,
+    isError: false,
+    refresh: () => {},
+  },
+  orderData: {
+    order: null as unknown,
+    userFill: 0n,
+    userMatchedMaker: 0n,
+    claimed: false,
     isLoading: false,
     isError: false,
     refresh: () => {},
@@ -391,6 +422,7 @@ vi.mock("../components/hooks", () => ({
   useCoreBet: () => mockState.coreBet,
   useCoreClaimed: () => mockState.coreClaimed,
   usePoolData: () => mockState.poolData,
+  useOrderData: () => mockState.orderData,
   useTokenInfo: () => mockState.tokenInfo,
   useChainlinkFeed: () => mockState.chainlinkFeed,
   useContractSupportedEvmTokens: () => ({
@@ -4006,5 +4038,578 @@ describe("v1.1 routing, post-resolution optimistic bond persistence, slippage, a
     expect(solanaPortfolioHtml).toContain(dict.portfolio.pendingActions);
     expect(solanaPortfolioHtml).toContain(dict.portfolio.claimablePayouts);
     expect(solanaPortfolioHtml).toContain(dict.portfolio.reclaimableRent);
+  });
+});
+
+describe("v1.2 fixed-odds order routing, OBCLOSED tombstones, challenge banners, and stripped social links", () => {
+  const dict = getDictionary("en");
+  const ORDER_CONTRACT = addr("cc");
+  const NATIVE_ROUTER = addr("dd");
+  const ORDER_PDA = deriveOrderPda(SOLANA_PROGRAM, SOLANA_MAKER, 1n).address;
+  const ORDER_FILL_PDA = deriveOrderFillPda(SOLANA_PROGRAM, ORDER_PDA, SOLANA_WALLET_B).address;
+
+  function baseSig(): Hex {
+    return `0x${"cd".repeat(65)}` as Hex;
+  }
+
+  function makeOrderAccount(overrides: Partial<OrderAccountData> = {}): OrderAccountData {
+    return {
+      bump: 255,
+      authBump: 254,
+      vaultBump: 253,
+      status: "Open",
+      finalOutcome: "Void",
+      makerClaimed: false,
+      unmatchedWithdrawn: false,
+      fillerCount: 1,
+      orderSeed: 1n,
+      createdSlot: 777n,
+      createdAt: SOLANA_SSR_NOW - 1000n,
+      maker: SOLANA_MAKER,
+      mint: SOLANA_MINT,
+      vault: deriveOrderVaultPda(SOLANA_PROGRAM, ORDER_PDA).address,
+      gateSigner: SYS_PROGRAM_ID,
+      totalMakerStake: 200_000n,
+      totalTakerStake: 200_000n,
+      filledTakerStake: 100_000n,
+      matchedMakerStake: 100_000n,
+      claimedFillerStake: 0n,
+      minFillAmount: 0n,
+      maxFillPerUser: 0n,
+      fillCloseTime: SOLANA_SSR_NOW + 2000n,
+      expiry: SOLANA_SSR_NOW + 4000n,
+      resolveDeadline: SOLANA_SSR_NOW + 8000n,
+      termsHash: `0x${"11".repeat(32)}`,
+      resolver: {
+        kind: "SocialMultisigInline",
+        config: {
+          witnesses: [SOLANA_WITNESS],
+          threshold: 1,
+          allowEarlyResolve: false,
+          forbidStakedWitness: true,
+        },
+      },
+      ...overrides,
+    };
+  }
+
+  function makeOrderFill(overrides: Partial<OrderFillAccountData> = {}): OrderFillAccountData {
+    return {
+      bump: 255,
+      claimed: false,
+      order: ORDER_PDA,
+      filler: SOLANA_WALLET_B,
+      takerStake: 100_000n,
+      matchedMakerStake: 100_000n,
+      ...overrides,
+    };
+  }
+
+  beforeEach(() => {
+    resetSolanaMock();
+    mockState.chainNow = 500n;
+    mockState.account = { address: BETTOR, isConnected: true, chainId: 8453 };
+    mockState.deploymentOverride.activeChainId = 8453;
+    mockState.deploymentOverride.walletChainId = 8453;
+    mockState.deploymentOverride.resolvedDeployment = {
+      chainId: 8453,
+      contracts: {
+        core: CORE,
+        pool: POOL,
+        socialMultisigResolver: SOCIAL,
+        chainlinkPriceResolver: CHAINLINK,
+        optimisticBondResolver: addr("99"),
+        order: ORDER_CONTRACT,
+        nativeRouter: NATIVE_ROUTER,
+      },
+      source: "registry",
+      isCustomOverride: false,
+    };
+    mockState.tokenInfo = {
+      token: addr("aa"),
+      symbol: "USDC",
+      decimals: 6,
+      balance: 500_000_000n,
+      allowance: 500_000_000n,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+    mockState.orderData = {
+      order: null,
+      userFill: 0n,
+      userMatchedMaker: 0n,
+      claimed: false,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+  });
+
+  it("routes ?view=order and kind=order for EVM and Solana while failing closed on malformed queries", () => {
+    expect(resolveMarketRoute("?view=order")).toEqual({ view: "order-desk" });
+    expect(resolveMarketRoute("?family=solana&view=order")).toEqual({
+      view: "solana-order-desk",
+    });
+
+    const evmQuery = buildMarketQuery({
+      chainId: 8453,
+      kind: "order",
+      contract: ORDER_CONTRACT,
+      id: 3n,
+    });
+    const evmRoute = resolveMarketRoute(evmQuery);
+    expect(evmRoute.view).toBe("order-detail");
+    if (evmRoute.view === "order-detail") {
+      expect(evmRoute.market.kind).toBe("order");
+      expect(evmRoute.market.contract).toBe(ORDER_CONTRACT);
+      expect(evmRoute.market.id).toBe(3n);
+    }
+
+    const solanaQuery = buildSolanaMarketQuery({
+      cluster: "devnet",
+      kind: "order",
+      program: SOLANA_PROGRAM,
+      market: ORDER_PDA,
+    });
+    const solanaRoute = resolveMarketRoute(solanaQuery);
+    expect(solanaRoute.view).toBe("solana-order-detail");
+    if (solanaRoute.view === "solana-order-detail") {
+      expect(solanaRoute.market.kind).toBe("order");
+      expect(solanaRoute.market.program).toBe(SOLANA_PROGRAM);
+      expect(solanaRoute.market.market).toBe(ORDER_PDA);
+    }
+
+    expect(resolveMarketRoute("?chain=8453&kind=order&contract=bad&id=1")).toEqual({
+      view: "invalid",
+      reason: "market-query",
+    });
+    expect(
+      resolveMarketRoute(
+        `?family=solana&cluster=devnet&kind=order&program=${SOLANA_PROGRAM}&market=bad`,
+      ),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+    expect(
+      resolveMarketRoute(`?family=solana&chain=8453&kind=order&contract=${ORDER_CONTRACT}&id=1`),
+    ).toEqual({ view: "invalid", reason: "market-query" });
+  });
+
+  it("renders OrderDesk and OrderDetail SSR shells cleanly", () => {
+    const deskHtml = renderToStaticMarkup(React.createElement(OrderDesk));
+    expect(deskHtml).toContain(dict.order.createTitle);
+    expect(deskHtml).toContain(dict.order.createDescription);
+    expect(deskHtml).toContain(dict.order.totalMakerStake);
+    expect(deskHtml).toContain(dict.order.fillCloseTime);
+    expect(deskHtml).toContain(dict.order.gateSignerLabel);
+
+    mockState.orderData = {
+      order: {
+        maker: BETTOR,
+        token: addr("aa"),
+        resolver: SOCIAL,
+        gateSigner: ZERO,
+        totalMakerStake: 200_000_000n,
+        totalTakerStake: 200_000_000n,
+        filledTakerStake: 100_000_000n,
+        matchedMakerStake: 100_000_000n,
+        minFillAmount: 0n,
+        maxFillPerUser: 0n,
+        fillCloseTime: 900n,
+        expiry: 1_000n,
+        resolveDeadline: 2_000n,
+        status: 1,
+        finalOutcome: 0,
+        unmatchedWithdrawn: false,
+        fillerCount: 1,
+        termsHash: zeroHash,
+        resolverData: encodeMultisigConfig({
+          witnesses: [OTHER],
+          threshold: 1,
+          allowEarlyResolve: false,
+          forbidStakedWitness: true,
+        }),
+      },
+      userFill: 50_000_000n,
+      userMatchedMaker: 50_000_000n,
+      claimed: false,
+      isLoading: false,
+      isError: false,
+      refresh: () => {},
+    };
+    const detailHtml = renderToStaticMarkup(
+      React.createElement(OrderDetail, {
+        market: { chainId: 8453, kind: "order", contract: ORDER_CONTRACT, id: 5n },
+      }),
+    );
+    expect(detailHtml).toContain(dict.order.detailTitle);
+    expect(detailHtml).toContain(`${dict.order.orderIdLabel} #5`);
+    expect(detailHtml).toContain(dict.order.fillAction);
+    expect(detailHtml).toContain(dict.order.totalMakerStake);
+    expect(detailHtml).toContain(dict.order.zeroDustNote);
+  });
+
+  it("renders SolanaOrderDesk and SolanaOrderDetail SSR including tombstoned 9-byte OBCLOSED child rent reclamation", () => {
+    const deskHtml = renderToStaticMarkup(React.createElement(SolanaOrderDesk));
+    expect(deskHtml).toContain(dict.order.createTitle);
+    expect(deskHtml).toContain(dict.order.createDescription);
+    expect(deskHtml).toContain(dict.order.zeroDustNote);
+
+    const market = {
+      family: "solana" as const,
+      cluster: "devnet" as const,
+      kind: "order" as const,
+      program: SOLANA_PROGRAM,
+      market: ORDER_PDA,
+    };
+    const orderHtml = renderToStaticMarkup(
+      React.createElement(SolanaOrderDetail, {
+        market,
+        initialOrder: makeOrderAccount(),
+        initialFill: makeOrderFill(),
+      }),
+    );
+    expect(orderHtml).toContain(dict.order.detailTitle);
+    expect(orderHtml).toContain(dict.order.title);
+    expect(orderHtml).toContain(ORDER_PDA);
+    expect(orderHtml).toContain(dict.order.fillAction);
+    expect(orderHtml).toContain(dict.order.zeroDustNote);
+
+    const tombstoneQueue = [
+      null, // order
+      makeOrderFill(), // orderFill
+      { tombstoned: true, marketKind: 3, kindName: "order" }, // tombstone
+      false, // isLoading
+      null, // fetchError
+      0, // refreshNonce
+      false, // loadingChildren
+      null, // childrenError
+      [], // voteTallies
+      [], // optimisticTallies
+      null, // closingKey
+      null, // actionError
+      null, // actionSuccess
+      0, // childRefreshKey
+      "polling", // useSolanaLiveSync status
+      0, // useSolanaLiveSync refreshCount
+      false, // CopyButton copied
+    ];
+    reactStateOverrides.queue = tombstoneQueue;
+    let tombstoneHtml: string;
+    try {
+      tombstoneHtml = renderToStaticMarkup(
+        React.createElement(SolanaOrderDetail, {
+          market,
+          initialOrder: null,
+          initialFill: makeOrderFill(),
+        }),
+      );
+    } finally {
+      reactStateOverrides.queue = null;
+    }
+    expect(tombstoneHtml).toContain(dict.rentReclaim.tombstonedBadge);
+    expect(tombstoneHtml).toContain(dict.rentReclaim.title);
+    expect(tombstoneHtml).toContain(dict.rentReclaim.closeOrderFill);
+    expect(tombstoneHtml).toContain(ORDER_FILL_PDA);
+    expect(tombstoneHtml).toContain(dict.rentReclaim.description);
+    expect(
+      isButtonDisabled(findButton(tombstoneHtml, dict.rentReclaim.closeOrderFill)),
+    ).toBe(false);
+    expect(findButton(tombstoneHtml, dict.rentReclaim.closeOrderFill)).not.toContain(
+      "Close Order and",
+    );
+  });
+
+  it("renders optimistic and touch ChallengeCountdownBanner alerts and hides expired banners", () => {
+    const optimisticHtml = renderToStaticMarkup(
+      React.createElement(ChallengeCountdownBanner, {
+        variant: "optimistic",
+        now: 1_000n,
+        proposalStatus: 1,
+        proposedOutcome: 1,
+        proposedOutcomeLabel: "YES",
+        proposer: BETTOR,
+        challengeDeadline: 2_000n,
+      }),
+    );
+    expect(optimisticHtml).toContain(dict.challengeAlert.optimisticTitle);
+    expect(optimisticHtml).toContain("16m 40s");
+    expect(optimisticHtml).toContain(dict.challengeAlert.urgentBadge);
+    expect(optimisticHtml).toContain(dict.order.makerLabel);
+    expect(optimisticHtml).toContain("0x4444");
+
+    expect(
+      renderToStaticMarkup(
+        React.createElement(ChallengeCountdownBanner, {
+          variant: "optimistic",
+          now: 2_001n,
+          proposalStatus: 1,
+          challengeDeadline: 2_000n,
+        }),
+      ),
+    ).toBe("");
+    expect(
+      renderToStaticMarkup(
+        React.createElement(ChallengeCountdownBanner, {
+          variant: "optimistic",
+          now: 1_000n,
+          proposalStatus: 0,
+          challengeDeadline: 2_000n,
+        }),
+      ),
+    ).toBe("");
+
+    const touchHtml = renderToStaticMarkup(
+      React.createElement(ChallengeCountdownBanner, {
+        variant: "touch",
+        now: 1_500n,
+        expiry: 1_000n,
+        touchChallengeWindow: 1_000n,
+      }),
+    );
+    expect(touchHtml).toContain(dict.challengeAlert.touchTitle);
+    expect(touchHtml).toContain(dict.errors.TouchChallengeWindowActive);
+    expect(touchHtml).toContain("8m 20s");
+
+    expect(
+      renderToStaticMarkup(
+        React.createElement(ChallengeCountdownBanner, {
+          variant: "touch",
+          now: null,
+          expiry: 1_000n,
+          touchChallengeWindow: 1_000n,
+        }),
+      ),
+    ).toBe("");
+  });
+
+  it("strips invite secrets from ShareLinkCard social preview and OG PNG URLs", () => {
+    const query = buildMarketQuery({
+      chainId: 8453,
+      kind: "pool",
+      contract: POOL,
+      id: 9n,
+      inviteBettor: BETTOR,
+      inviteDeadline: 1_900_000_000n,
+      inviteSig: baseSig(),
+    });
+    const html = renderToStaticMarkup(
+      React.createElement(ShareLinkCard, {
+        query,
+        companionUrl: "https://companion.example/",
+        syncStatus: "connected",
+      }),
+    );
+
+    const shareMatch = html.match(/https:\/\/companion\.example\/v1\/share\?[^<\s"]+/);
+    const ogMatch = html.match(/https:\/\/companion\.example\/v1\/og\.png\?[^<\s"]+/);
+    expect(shareMatch).not.toBeNull();
+    expect(ogMatch).not.toBeNull();
+    const shareUrl = shareMatch![0].replace(/&amp;/g, "&");
+    const ogUrl = ogMatch![0].replace(/&amp;/g, "&");
+    for (const url of [shareUrl, ogUrl]) {
+      expect(url).toContain("chain=8453");
+      expect(url).toContain("kind=pool");
+      expect(url).toContain(`contract=${POOL}`);
+      expect(url).toContain("id=9");
+      expect(url).not.toContain("inviteBettor");
+      expect(url).not.toContain("inviteDeadline");
+      expect(url).not.toContain("inviteSig");
+    }
+    expect(html).toContain(dict.socialShare.title);
+    expect(html).toContain(dict.socialShare.privacyNote);
+  });
+});
+
+describe("Solana main-market close instructions for non-native SPL mints", () => {
+  const USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+
+  it("prepends idempotent ATA creation for USDC and USDT without closing the ATA", async () => {
+    for (const mint of [SOLANA_MINT, USDT_MINT]) {
+      for (const kind of ["core", "pool", "order"] as const) {
+        const instructions = await buildMainMarketCloseInstructions({
+          rpc: null,
+          programId: SOLANA_PROGRAM,
+          kind,
+          marketPda: SOLANA_POOL_PDA,
+          mint,
+          signer: SOLANA_MAKER,
+          destinationLamports: SOLANA_MAKER,
+        });
+        expect(instructions).toHaveLength(2);
+        const [createAta, closeMarket] = instructions;
+        const expectedAta = deriveAssociatedTokenAddress(SOLANA_MAKER, mint);
+        expect(createAta!.programId).toBe(ASSOCIATED_TOKEN_PROGRAM_ID);
+        expect(Array.from(createAta!.data)).toEqual([1]);
+        expect(createAta!.keys[1]!.pubkey).toBe(expectedAta);
+        expect(closeMarket!.programId).toBe(SOLANA_PROGRAM);
+        expect(closeMarket!.data[0]).toBe(kind === "core" ? 27 : kind === "pool" ? 28 : 37);
+        expect(
+          instructions.some(
+            (instruction) =>
+              instruction.programId === SPL_TOKEN_PROGRAM_ID &&
+              instruction.data.length === 1 &&
+              instruction.data[0] === 9,
+          ),
+        ).toBe(false);
+      }
+    }
+  });
+});
+
+describe("runtime endpoint settings persistence", () => {
+  it("preserves stored autoPublishTerms when saving endpoint overrides", () => {
+    const store = new Map<string, string>();
+    const previousWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+      dispatchEvent: () => true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    try {
+      store.set(
+        RUNTIME_ENDPOINTS_STORAGE_KEY,
+        JSON.stringify({ autoPublishTerms: false, companionUrl: "http://127.0.0.1:8787" }),
+      );
+      const existing = readStoredEndpointOverrides();
+      expect(existing.autoPublishTerms).toBe(false);
+      writeRuntimeEndpoints(
+        withPreservedAutoPublishTerms(
+          {
+            companionUrl: "http://127.0.0.1:9999",
+            ipfsGatewayUrl: null,
+            evmPaymasterUrl: null,
+            pythHermesUrl: null,
+          },
+          existing,
+        ),
+      );
+      const saved = readStoredEndpointOverrides();
+      expect(saved.autoPublishTerms).toBe(false);
+      expect(saved.companionUrl).toBe("http://127.0.0.1:9999");
+    } finally {
+      if (previousWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = previousWindow;
+      }
+    }
+  });
+});
+
+describe("Solana companion portfolio normalization", () => {
+  it("maps Companion main-market account types and preserves rent recovery fields", () => {
+    const baseRent = {
+      family: "solana",
+      cluster: "localnet",
+      programId: SOLANA_PROGRAM,
+      marketId: SOLANA_POOL_PDA,
+      address: SOLANA_POOL_PDA,
+      owner: SOLANA_MAKER,
+      lamports: "2039280",
+      mint: SOLANA_MINT,
+      marketKey: `solana:${SOLANA_PROGRAM}:${SOLANA_POOL_PDA}`,
+    };
+    const cases = [
+      { accountType: "bet", kind: "core", expectedType: "bet_main", expectedKind: "core" },
+      { accountType: "pool", kind: "pool", expectedType: "pool_main", expectedKind: "pool" },
+      { accountType: "order", kind: "order", expectedType: "order_main", expectedKind: "order" },
+    ] as const;
+    for (const entry of cases) {
+      const normalized = normalizeCompanionSolanaItem(
+        {
+          ...baseRent,
+          kind: entry.kind,
+          marketKind: entry.kind === "core" ? "Core" : entry.kind === "pool" ? "Pool" : "Order",
+          accountType: entry.accountType,
+          resolverKind: "OptimisticBondResolver",
+        },
+        "localnet",
+        "rent",
+        0,
+      );
+      expect(normalized).toMatchObject({
+        kind: entry.expectedKind,
+        accountType: entry.expectedType,
+        market: SOLANA_POOL_PDA,
+        account: SOLANA_POOL_PDA,
+        mint: SOLANA_MINT,
+        optimisticRequired: true,
+        executable: true,
+      });
+    }
+
+    const optimisticState = normalizeCompanionSolanaItem(
+      {
+        ...baseRent,
+        kind: "pool",
+        accountType: "optimistic_state",
+        address: SOLANA_WALLET_A,
+        owner: SOLANA_MAKER,
+        optimisticStateProposer: SOLANA_MAKER,
+      },
+      "localnet",
+      "rent",
+      1,
+    );
+    expect(optimisticState).toMatchObject({
+      kind: "pool",
+      accountType: "optimistic_state",
+      account: SOLANA_WALLET_A,
+      optimisticStateProposer: SOLANA_MAKER,
+      mint: SOLANA_MINT,
+    });
+
+    const optimisticTally = normalizeCompanionSolanaItem(
+      {
+        ...baseRent,
+        kind: "order",
+        accountType: "optimistic_tally",
+        address: SOLANA_WALLET_B,
+        owner: SOLANA_MAKER,
+        mint: undefined,
+        rulingOutcome: 2,
+        refundBothBonds: true,
+      },
+      "localnet",
+      "rent",
+      2,
+    );
+    expect(optimisticTally).toEqual(
+      expect.objectContaining({
+        kind: "order",
+        accountType: "optimistic_tally",
+        account: SOLANA_WALLET_B,
+        rulingOutcome: 2,
+        refundBothBonds: true,
+      }),
+    );
+    expect(optimisticTally).not.toHaveProperty("mint");
+  });
+
+  it("ignores Companion rows from another cluster", () => {
+    const normalized = normalizeCompanionSolanaItem(
+      {
+        cluster: "devnet",
+        programId: SOLANA_PROGRAM,
+        kind: "core",
+        marketId: SOLANA_POOL_PDA,
+        accountType: "bet",
+        address: SOLANA_POOL_PDA,
+        owner: SOLANA_MAKER,
+      },
+      "localnet",
+      "rent",
+      0,
+    );
+    expect(normalized).toBeNull();
   });
 });

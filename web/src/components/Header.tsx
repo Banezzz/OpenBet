@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import dynamic from "next/dynamic";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -16,6 +17,11 @@ import { useAccount, useConnect, useDisconnect, useSwitchChain } from "wagmi";
 import { SUPPORTED_CHAINS, getSupportedChain } from "../config/chains";
 import { SOLANA_CLUSTERS } from "../config/solana";
 import { decodeOpenBetError } from "../lib/errors";
+import {
+  buildEvmMobileWalletDeepLinks,
+  buildSolanaMobileWalletDeepLinks,
+  isMobileUserAgent,
+} from "../lib/mobile-wallets";
 import { formatTemplate, isLocale, LOCALES, type Locale } from "../i18n";
 import {
   useChainTimestamp,
@@ -28,7 +34,11 @@ import {
 } from "./Providers";
 import { formatUtcTimestamp, shortenAddress } from "./guards";
 import { useNavigateQuery } from "./ui";
-import { ContractSettingsModal } from "./ContractSettingsModal";
+
+const ContractSettingsModal = dynamic(
+  () => import("./ContractSettingsModal").then((module) => module.ContractSettingsModal),
+  { ssr: false, loading: () => null },
+);
 
 const LOCALE_SHORT_LABELS: Record<Locale, string> = {
   "zh-CN": "简体",
@@ -139,6 +149,43 @@ export function Header() {
   const [chainMenuOpen, setChainMenuOpen] = useState(false);
   const [clusterMenuOpen, setClusterMenuOpen] = useState(false);
   const [headerError, setHeaderError] = useState<string | null>(null);
+  const [dappUrl, setDappUrl] = useState<string | null>(null);
+  const [mobileDevice, setMobileDevice] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setDappUrl(window.location.href);
+    setMobileDevice(isMobileUserAgent());
+  }, []);
+
+  const refreshDappLocation = () => {
+    if (typeof window === "undefined") return;
+    setDappUrl(window.location.href);
+    setMobileDevice(isMobileUserAgent());
+  };
+
+  const evmMobileLinks = useMemo(() => {
+    if (!dappUrl) return null;
+    try {
+      return buildEvmMobileWalletDeepLinks(dappUrl);
+    } catch {
+      return null;
+    }
+  }, [dappUrl]);
+
+  const solanaMobileLinks = useMemo(() => {
+    if (!dappUrl) return null;
+    try {
+      return buildSolanaMobileWalletDeepLinks(dappUrl);
+    } catch {
+      return null;
+    }
+  }, [dappUrl]);
+
+  const showEvmMobileLinks =
+    evmMobileLinks !== null && (connectors.length === 0 || mobileDevice);
+  const showSolanaMobileLinks =
+    solanaMobileLinks !== null && (solanaWallet.wallets.length === 0 || mobileDevice);
 
   const chain = getSupportedChain(activeChainId);
   const chainName = chain ? `${chain.name} (${chain.id})` : `#${activeChainId}`;
@@ -229,6 +276,13 @@ export function Header() {
               className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
             >
               {dict.nav.pool}
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateQuery(familyQuery("view=order"))}
+              className="border border-transparent px-2.5 py-1.5 text-sm font-medium text-[var(--muted)] transition-colors hover:border-[var(--border)] hover:text-[var(--fg)]"
+            >
+              {dict.nav.orderDesk}
             </button>
             <button
               type="button"
@@ -376,6 +430,7 @@ export function Header() {
                   <button
                     type="button"
                     onClick={() => {
+                      refreshDappLocation();
                       setWalletMenuOpen((open) => !open);
                       setChainMenuOpen(false);
                     }}
@@ -432,6 +487,43 @@ export function Header() {
                               </button>
                             ))
                           )}
+                          {showEvmMobileLinks && evmMobileLinks ? (
+                            <div className="space-y-1.5 border-t border-[var(--border)] pt-2">
+                              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                                {dict.mobileWallets.title}
+                              </p>
+                              <p className="text-xs text-[var(--muted)]">
+                                {dict.mobileWallets.hint}
+                              </p>
+                              <a
+                                href={evmMobileLinks.metamask}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)]"
+                              >
+                                <span>{dict.mobileWallets.openInMetaMask}</span>
+                                <span aria-hidden className="text-[var(--muted)]">↗</span>
+                              </a>
+                              <a
+                                href={evmMobileLinks.coinbase}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)]"
+                              >
+                                <span>{dict.mobileWallets.openInCoinbaseWallet}</span>
+                                <span aria-hidden className="text-[var(--muted)]">↗</span>
+                              </a>
+                              <a
+                                href={evmMobileLinks.rainbow}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)]"
+                              >
+                                <span>{dict.mobileWallets.openInRainbow}</span>
+                                <span aria-hidden className="text-[var(--muted)]">↗</span>
+                              </a>
+                            </div>
+                          ) : null}
                         </div>
                       )}
                     </div>
@@ -481,6 +573,7 @@ export function Header() {
                   <button
                     type="button"
                     onClick={() => {
+                      refreshDappLocation();
                       setWalletMenuOpen((open) => !open);
                       setClusterMenuOpen(false);
                     }}
@@ -532,22 +625,57 @@ export function Header() {
                           ) : (
                             solanaWallet.wallets.map((wallet) => (
                               <button
-                                key={wallet.id}
+                                key={`${wallet.id}:${wallet.name}`}
                                 type="button"
                                 disabled={solanaWallet.isConnecting}
                                 onClick={() => {
                                   setWalletMenuOpen(false);
                                   void solanaWallet.connect(wallet.id);
                                 }}
-                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
+                                className="flex w-full items-center justify-between gap-2 border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)] disabled:opacity-50"
                               >
-                                <span>{wallet.name}</span>
-                                <span className="text-[var(--muted)]">
+                                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                  <span className="break-all">{wallet.name}</span>
+                                  {wallet.isWalletStandard ? (
+                                    <span className="border border-[var(--border)] px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-[var(--muted)]">
+                                      Wallet Standard
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className="shrink-0 text-[var(--muted)]">
                                   {dict.solana.wallet.connect}
                                 </span>
                               </button>
                             ))
                           )}
+                          {showSolanaMobileLinks && solanaMobileLinks ? (
+                            <div className="space-y-1.5 border-t border-[var(--border)] pt-2">
+                              <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                                {dict.mobileWallets.title}
+                              </p>
+                              <p className="text-xs text-[var(--muted)]">
+                                {dict.mobileWallets.hint}
+                              </p>
+                              <a
+                                href={solanaMobileLinks.phantom}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)]"
+                              >
+                                <span>{dict.mobileWallets.openInPhantom}</span>
+                                <span aria-hidden className="text-[var(--muted)]">↗</span>
+                              </a>
+                              <a
+                                href={solanaMobileLinks.solflare}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="flex w-full items-center justify-between border border-[var(--border)] px-3 py-2 text-left text-xs hover:border-[var(--border-strong)]"
+                              >
+                                <span>{dict.mobileWallets.openInSolflare}</span>
+                                <span aria-hidden className="text-[var(--muted)]">↗</span>
+                              </a>
+                            </div>
+                          ) : null}
                           {solanaWallet.error ? (
                             <p className="text-xs text-[var(--muted)]">{solanaWallet.error}</p>
                           ) : null}
@@ -767,7 +895,9 @@ export function Header() {
         )}
       </header>
 
-      <ContractSettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {settingsOpen ? (
+        <ContractSettingsModal open onClose={() => setSettingsOpen(false)} />
+      ) : null}
     </>
   );
 }

@@ -14,6 +14,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { findExpiryProof, findTouchProof, encodeChainlinkProof } from "./lib/chainlink.mjs";
 import {
   OPENBET_CORE_ABI,
+  OPENBET_ORDER_ABI,
   OPENBET_POOL_ABI,
   OPTIMISTIC_BOND_RESOLVER_ABI,
 } from "./lib/evm-abis.mjs";
@@ -32,20 +34,22 @@ import {
   RESOLVER_KIND,
   decodeResolverConfig,
 } from "./lib/evm-resolvers.mjs";
-import { EvmJsonRpcClient, redactRpcUrl } from "./lib/rpc.mjs";
+import { redactRpcUrl } from "./lib/rpc.mjs";
+import { EvmRpcPool, SolanaRpcPool } from "./companion/rpc-pool.mjs";
 import {
   BET_DISCRIMINATOR,
   OPTIMISTIC_STATE_DISCRIMINATOR,
+  ORDER_DISCRIMINATOR,
   POOL_DISCRIMINATOR,
   PRICE_UPDATE_V2_DISCRIMINATOR,
   PYTH_RECEIVER_PROGRAM_ID,
-  SolanaRpcClient,
   bytesToBase64,
   bytesToHex,
   bytesToPubkey,
   compileLegacyTransactionMessage,
   decodeBetAccount,
   decodeOptimisticStateAccount,
+  decodeOrderAccount,
   decodePoolAccount,
   decodePriceUpdateV2,
   decodeBase58,
@@ -54,9 +58,14 @@ import {
   resolveExpiryOutcome,
   serializeLegacyTransactionPacket,
   buildResolveBetInstruction,
+  buildResolveOrderInstruction,
   buildResolvePoolInstruction,
+  buildSetComputeUnitLimitInstruction,
+  buildSetComputeUnitPriceInstruction,
   buildTriggerTimeoutVoidBetInstruction,
+  buildTriggerTimeoutVoidOrderInstruction,
   buildTriggerTimeoutVoidPoolInstruction,
+  buildVoidUnmatchedOrderInstruction,
   buildVoidUnmatchedPoolInstruction,
   parseSolanaPubkey,
 } from "./lib/solana-wire.mjs";
@@ -73,6 +82,328 @@ export class KeeperLockError extends Error {
     this.name = "KeeperLockError";
     this.code = "KEEPER_LOCK_HELD";
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Metrics registry + HTTP /health & /metrics server                          */
+/* -------------------------------------------------------------------------- */
+
+function cloneJsonRecord(value) {
+  try {
+    const cloned = JSON.parse(JSON.stringify(value ?? {}));
+    return cloned && typeof cloned === "object" && !Array.isArray(cloned) ? cloned : {};
+  } catch {
+    return {};
+  }
+}
+
+export function createKeeperMetricsRegistry() {
+  return {
+    cyclesTotal: 0,
+    ticksTotal: 0,
+    actionsExecutedTotal: 0,
+    actionsSkippedGasTotal: 0,
+    gasSkippedTotal: 0,
+    errorsTotal: 0,
+    rpcFailoversTotal: 0,
+    lastCycleAt: null,
+    lastTickDurationMs: null,
+    actionsTotal: {},
+    balances: {},
+    lowBalance: false,
+    rpcHealth: { evm: {}, solana: {} },
+    pendingMarkets: { evm: 0, solana: 0 },
+    snapshot() {
+      return {
+        cyclesTotal: Number(this.cyclesTotal ?? 0),
+        ticksTotal: Number(this.ticksTotal ?? this.cyclesTotal ?? 0),
+        actionsExecutedTotal: Number(this.actionsExecutedTotal ?? 0),
+        actionsSkippedGasTotal: Number(this.actionsSkippedGasTotal ?? 0),
+        gasSkippedTotal: Number(this.gasSkippedTotal ?? this.actionsSkippedGasTotal ?? 0),
+        errorsTotal: Number(this.errorsTotal ?? 0),
+        rpcFailoversTotal: Number(this.rpcFailoversTotal ?? 0),
+        lastCycleAt: this.lastCycleAt ?? null,
+        lastTickDurationMs:
+          this.lastTickDurationMs === null || this.lastTickDurationMs === undefined
+            ? null
+            : Number(this.lastTickDurationMs),
+        actionsTotal: cloneJsonRecord(this.actionsTotal),
+        balances: cloneJsonRecord(this.balances),
+        lowBalance: Boolean(this.lowBalance),
+        rpcHealth: cloneJsonRecord(this.rpcHealth),
+        pendingMarkets: {
+          evm: Number(this.pendingMarkets?.evm ?? 0),
+          solana: Number(this.pendingMarkets?.solana ?? 0),
+        },
+      };
+    },
+    reset() {
+      this.cyclesTotal = 0;
+      this.ticksTotal = 0;
+      this.actionsExecutedTotal = 0;
+      this.actionsSkippedGasTotal = 0;
+      this.gasSkippedTotal = 0;
+      this.errorsTotal = 0;
+      this.rpcFailoversTotal = 0;
+      this.lastCycleAt = null;
+      this.lastTickDurationMs = null;
+      this.actionsTotal = {};
+      this.balances = {};
+      this.lowBalance = false;
+      this.rpcHealth = { evm: {}, solana: {} };
+      this.pendingMarkets = { evm: 0, solana: 0 };
+    },
+  };
+}
+
+const defaultKeeperMetricsRegistry = createKeeperMetricsRegistry();
+
+function bumpRegistryCounter(registry, field, amount = 1) {
+  if (!registry || amount <= 0) return;
+  const current = Number(registry[field] ?? 0);
+  registry[field] = current + amount;
+}
+
+function bumpActionCounter(registry, stack, action, result, amount = 1) {
+  if (!registry || amount <= 0) return;
+  if (!isPlainObject(registry.actionsTotal)) registry.actionsTotal = {};
+  const stackKey = String(stack ?? "unknown");
+  const actionKey = String(action ?? "unknown");
+  const resultKey = String(result ?? "unknown");
+  if (!isPlainObject(registry.actionsTotal[stackKey])) registry.actionsTotal[stackKey] = {};
+  if (!isPlainObject(registry.actionsTotal[stackKey][actionKey])) {
+    registry.actionsTotal[stackKey][actionKey] = {};
+  }
+  const bucket = registry.actionsTotal[stackKey][actionKey];
+  bucket[resultKey] = Number(bucket[resultKey] ?? 0) + amount;
+}
+
+function escapePrometheusLabel(value) {
+  return String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/"/g, '\\"');
+}
+
+function snapshotKeeperMetrics(registry) {
+  if (!registry) {
+    return {
+      cyclesTotal: 0,
+      ticksTotal: 0,
+      actionsExecutedTotal: 0,
+      actionsSkippedGasTotal: 0,
+      gasSkippedTotal: 0,
+      errorsTotal: 0,
+      rpcFailoversTotal: 0,
+      lastCycleAt: null,
+      lastTickDurationMs: null,
+      actionsTotal: {},
+      balances: {},
+      lowBalance: false,
+      rpcHealth: { evm: {}, solana: {} },
+      pendingMarkets: { evm: 0, solana: 0 },
+    };
+  }
+  const rawSnapshot =
+    typeof registry.snapshot === "function" ? registry.snapshot() : registry;
+  const snapshot = isPlainObject(rawSnapshot) ? rawSnapshot : {};
+  return {
+    cyclesTotal: Number(snapshot.cyclesTotal ?? 0),
+    ticksTotal: Number(snapshot.ticksTotal ?? snapshot.cyclesTotal ?? 0),
+    actionsExecutedTotal: Number(snapshot.actionsExecutedTotal ?? 0),
+    actionsSkippedGasTotal: Number(snapshot.actionsSkippedGasTotal ?? 0),
+    gasSkippedTotal: Number(snapshot.gasSkippedTotal ?? snapshot.actionsSkippedGasTotal ?? 0),
+    errorsTotal: Number(snapshot.errorsTotal ?? 0),
+    rpcFailoversTotal: Number(snapshot.rpcFailoversTotal ?? 0),
+    lastCycleAt: snapshot.lastCycleAt ?? null,
+    lastTickDurationMs:
+      snapshot.lastTickDurationMs === null || snapshot.lastTickDurationMs === undefined
+        ? null
+        : Number(snapshot.lastTickDurationMs),
+    actionsTotal: cloneJsonRecord(snapshot.actionsTotal),
+    balances: cloneJsonRecord(snapshot.balances),
+    lowBalance: Boolean(snapshot.lowBalance),
+    rpcHealth: cloneJsonRecord(snapshot.rpcHealth),
+    pendingMarkets: {
+      evm: Number(snapshot.pendingMarkets?.evm ?? 0),
+      solana: Number(snapshot.pendingMarkets?.solana ?? 0),
+    },
+  };
+}
+
+function renderKeeperPrometheusMetrics(registry) {
+  const snapshot = snapshotKeeperMetrics(registry);
+  const lastCycleSeconds =
+    snapshot.lastCycleAt !== null && snapshot.lastCycleAt !== undefined
+      ? Math.floor(Number(snapshot.lastCycleAt) / 1000)
+      : 0;
+  const lines = [
+    "# HELP openbet_keeper_cycles_total Total keeper cycles completed",
+    "# TYPE openbet_keeper_cycles_total counter",
+    `openbet_keeper_cycles_total ${snapshot.cyclesTotal}`,
+    "# HELP openbet_keeper_ticks_total Total keeper ticks processed",
+    "# TYPE openbet_keeper_ticks_total counter",
+    `openbet_keeper_ticks_total ${snapshot.ticksTotal}`,
+    "# HELP openbet_keeper_actions_executed_total Total keeper actions broadcast",
+    "# TYPE openbet_keeper_actions_executed_total counter",
+    `openbet_keeper_actions_executed_total ${snapshot.actionsExecutedTotal}`,
+    "# HELP openbet_keeper_actions_skipped_gas_total Total keeper actions skipped due to gas ceiling",
+    "# TYPE openbet_keeper_actions_skipped_gas_total counter",
+    `openbet_keeper_actions_skipped_gas_total ${snapshot.actionsSkippedGasTotal}`,
+    "# HELP openbet_keeper_gas_skipped_total Total keeper actions skipped due to gas ceiling",
+    "# TYPE openbet_keeper_gas_skipped_total counter",
+    `openbet_keeper_gas_skipped_total ${snapshot.gasSkippedTotal}`,
+    "# HELP openbet_keeper_rpc_failovers_total Total RPC failover attempts",
+    "# TYPE openbet_keeper_rpc_failovers_total counter",
+    `openbet_keeper_rpc_failovers_total ${snapshot.rpcFailoversTotal}`,
+    "# HELP openbet_keeper_errors_total Total keeper RPC errors observed",
+    "# TYPE openbet_keeper_errors_total counter",
+    `openbet_keeper_errors_total ${snapshot.errorsTotal}`,
+    "# HELP openbet_keeper_last_cycle_timestamp_seconds Unix timestamp of the last keeper cycle",
+    "# TYPE openbet_keeper_last_cycle_timestamp_seconds gauge",
+    `openbet_keeper_last_cycle_timestamp_seconds ${lastCycleSeconds}`,
+    "# HELP openbet_keeper_actions_total Total keeper decisions by stack, action, and result",
+    "# TYPE openbet_keeper_actions_total counter",
+  ];
+  const actionsTotal = snapshot.actionsTotal ?? {};
+  for (const stack of Object.keys(actionsTotal).sort()) {
+    const actions = isPlainObject(actionsTotal[stack]) ? actionsTotal[stack] : {};
+    for (const action of Object.keys(actions).sort()) {
+      const results = isPlainObject(actions[action]) ? actions[action] : {};
+      for (const result of Object.keys(results).sort()) {
+        lines.push(
+          `openbet_keeper_actions_total{stack="${escapePrometheusLabel(stack)}",action="${escapePrometheusLabel(action)}",result="${escapePrometheusLabel(result)}"} ${Number(results[result]) || 0}`,
+        );
+      }
+    }
+  }
+  lines.push(
+    "# HELP openbet_keeper_balance_native Native signer balance by stack and network",
+    "# TYPE openbet_keeper_balance_native gauge",
+  );
+  const balances = snapshot.balances ?? {};
+  const balanceEntries = Object.entries(balances).sort(([a], [b]) => a.localeCompare(b));
+  for (const [key, rawValue] of balanceEntries) {
+    const separator = key.indexOf(":");
+    const stack = separator >= 0 ? key.slice(0, separator) : key;
+    const network = separator >= 0 ? key.slice(separator + 1) : "default";
+    const numeric = Number(rawValue);
+    lines.push(
+      `openbet_keeper_balance_native{stack="${escapePrometheusLabel(stack)}",network="${escapePrometheusLabel(network)}"} ${Number.isFinite(numeric) ? numeric : 0}`,
+    );
+  }
+  if (!balanceEntries.some(([key]) => key.startsWith("evm:"))) {
+    lines.push(`openbet_keeper_balance_native{stack="evm",network="default"} 0`);
+  }
+  if (!balanceEntries.some(([key]) => key.startsWith("solana:"))) {
+    lines.push(`openbet_keeper_balance_native{stack="solana",network="default"} 0`);
+  }
+  lines.push(
+    "# HELP openbet_keeper_pending_markets Pending keeper markets by stack",
+    "# TYPE openbet_keeper_pending_markets gauge",
+    `openbet_keeper_pending_markets{stack="evm"} ${Number(snapshot.pendingMarkets?.evm ?? 0)}`,
+    `openbet_keeper_pending_markets{stack="solana"} ${Number(snapshot.pendingMarkets?.solana ?? 0)}`,
+    "",
+  );
+  return lines.join("\n");
+}
+
+export async function startKeeperMetricsServer({
+  port = 0,
+  host = "127.0.0.1",
+  registry: providedRegistry = undefined,
+  metricsRegistry = null,
+} = {}) {
+  const registry = providedRegistry ?? metricsRegistry ?? defaultKeeperMetricsRegistry;
+  const server = http.createServer((req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/health") {
+        const snapshot = snapshotKeeperMetrics(registry);
+        const payload = JSON.stringify({
+          ok: true,
+          cyclesTotal: snapshot.cyclesTotal,
+          actionsExecutedTotal: snapshot.actionsExecutedTotal,
+          actionsSkippedGasTotal: snapshot.actionsSkippedGasTotal,
+          errorsTotal: snapshot.errorsTotal,
+          rpcFailoversTotal: snapshot.rpcFailoversTotal,
+          lastCycleAt: snapshot.lastCycleAt,
+          lastTickDurationMs: snapshot.lastTickDurationMs,
+          balances: snapshot.balances,
+          lowBalance: snapshot.lowBalance,
+          rpcHealth: snapshot.rpcHealth,
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(payload),
+          "Cache-Control": "no-store",
+        });
+        res.end(payload);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/metrics") {
+        const body = renderKeeperPrometheusMetrics(registry);
+        res.writeHead(200, {
+          "Content-Type": "text/plain; version=0.0.4",
+          "Content-Length": Buffer.byteLength(body),
+          "Cache-Control": "no-store",
+        });
+        res.end(body);
+        return;
+      }
+      const payload = JSON.stringify({ ok: false, error: "not_found" });
+      res.writeHead(404, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(payload),
+      });
+      res.end(payload);
+    } catch {
+      if (!res.headersSent) {
+        const payload = JSON.stringify({ ok: false, error: "bad_request" });
+        res.writeHead(400, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(payload),
+          "Cache-Control": "no-store",
+        });
+        res.end(payload);
+      } else {
+        try {
+          res.end();
+        } catch {
+          // Ignore response teardown errors.
+        }
+      }
+    }
+  });
+
+  const actualPort = await new Promise((resolve, reject) => {
+    const onError = (error) => reject(error);
+    server.once("error", onError);
+    server.listen(Number(port) || 0, host, () => {
+      server.removeListener("error", onError);
+      server.unref?.();
+      const address = server.address();
+      resolve(address && typeof address === "object" ? address.port : Number(port) || 0);
+    });
+  });
+
+  return {
+    server,
+    registry,
+    host,
+    port: actualPort,
+    url: `http://${host}:${actualPort}`,
+    close() {
+      return new Promise((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    },
+  };
 }
 
 function isPlainObject(value) {
@@ -369,6 +700,48 @@ function normalizeStringMap(input) {
   return result;
 }
 
+function collectUrlList(...sources) {
+  const urls = [];
+  const push = (value) => {
+    if (typeof value === "string") {
+      for (const part of value.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed && !urls.includes(trimmed)) urls.push(trimmed);
+      }
+    } else if (Array.isArray(value)) {
+      for (const item of value) push(item);
+    } else if (isPlainObject(value)) {
+      push(value.rpcUrls ?? value.urls ?? value.rpcUrl ?? value.url ?? value.rpc ?? value.primary);
+      push(value.rpcFallbacks ?? value.fallbackUrls ?? value.fallbackRpcUrls ?? value.fallbacks);
+    }
+  };
+  for (const source of sources) push(source);
+  return urls;
+}
+
+function normalizeFallbackMap(input) {
+  const result = {};
+  if (!input) return result;
+  const set = (key, value) => {
+    if (key === undefined || key === null) return;
+    const urls = collectUrlList(value);
+    if (urls.length > 0) result[String(key)] = urls;
+  };
+  if (Array.isArray(input)) {
+    for (const entry of input) {
+      if (!isPlainObject(entry)) continue;
+      set(entry.chainId ?? entry.cluster ?? entry.key, entry);
+    }
+  } else if (isPlainObject(input)) {
+    if (input.chainId !== undefined || input.cluster !== undefined) {
+      set(input.chainId ?? input.cluster, input);
+    } else {
+      for (const [key, value] of Object.entries(input)) set(key, value);
+    }
+  }
+  return result;
+}
+
 function normalizeContracts(entry, fallback = {}) {
   const source = isPlainObject(entry?.contracts) ? entry.contracts : entry ?? {};
   const merged = { ...fallback, ...source };
@@ -376,6 +749,8 @@ function normalizeContracts(entry, fallback = {}) {
   for (const key of [
     "core",
     "pool",
+    "order",
+    "nativeRouter",
     "socialMultisigResolver",
     "chainlinkPriceResolver",
     "optimisticBondResolver",
@@ -460,6 +835,9 @@ function normalizeKeeperEvmChains(config) {
   const repoRoot = path.resolve(config.repoRoot ?? DEFAULT_REPO_ROOT);
   const deployments = importDeploymentsFromConfig(config, repoRoot);
   const rpcMap = normalizeStringMap(config.evmRpc ?? config.evmRpcs ?? config.evmRpcUrls);
+  const rpcFallbackMap = normalizeFallbackMap(
+    config.evmRpcFallbacks ?? config.evmFallbacks ?? config.evmRpcFallbackUrls,
+  );
   const chainEntries = normalizeChainMap(config.evm ?? config.evmChains ?? config.chains);
   if (config.chainId !== undefined && (config.rpcUrl || config.contracts)) {
     chainEntries[String(config.chainId)] = {
@@ -475,11 +853,13 @@ function normalizeKeeperEvmChains(config) {
     const chainId = Number(key);
     if (!Number.isSafeInteger(chainId) || chainId <= 0) continue;
     const entry = isPlainObject(chainEntries[key]) ? chainEntries[key] : {};
-    const rpcUrl = entry.rpcUrl ?? entry.rpc ?? entry.url ?? rpcMap[key];
+    const rpcUrls = collectUrlList(entry.rpcUrls);
+    const rpcUrl =
+      entry.rpcUrl ?? entry.rpc ?? entry.url ?? rpcUrls[0] ?? rpcMap[key];
     if (!rpcUrl) continue;
     const fallbackContracts = deployments[key]?.contracts ?? {};
     const contracts = normalizeContracts(entry, fallbackContracts);
-    if (!contracts.core || !contracts.pool) continue;
+    if (!contracts.core && !contracts.pool && !contracts.order) continue;
     const maxRoundScan =
       entry.maxRoundScan ??
       entry.maxTouchScanRounds ??
@@ -487,15 +867,30 @@ function normalizeKeeperEvmChains(config) {
       config.maxTouchScanRounds ??
       64;
     const maxPhaseProbe = entry.maxPhaseProbe ?? config.maxPhaseProbe ?? 64;
+    const rpcFallbacks = collectUrlList(
+      entry.rpcFallbacks ??
+        entry.fallbackUrls ??
+        entry.fallbackRpcUrls ??
+        (rpcUrls.length > 1 ? rpcUrls.slice(1) : undefined),
+      rpcFallbackMap[key],
+    ).filter((url) => url !== rpcUrl);
     chains.push({
       chainId,
       rpcUrl,
+      rpcFallbacks,
       contracts,
       privateKey: entry.privateKey ?? config.privateKey ?? null,
       dryRun: entry.dryRun ?? config.dryRun,
       maxRoundScan,
       maxPhaseProbe,
       nowSec: entry.nowSec ?? entry.now,
+      maxFeeGwei: entry.maxFeeGwei ?? config.maxFeeGwei ?? 50,
+      maxPriorityFeeGwei: entry.maxPriorityFeeGwei ?? config.maxPriorityFeeGwei,
+      urgentMaxFeeGwei: entry.urgentMaxFeeGwei ?? config.urgentMaxFeeGwei ?? 150,
+      urgentWindowSeconds:
+        entry.urgentWindowSeconds ?? config.urgentWindowSeconds ?? 1800,
+      urgentPriorityMultiplier:
+        entry.urgentPriorityMultiplier ?? config.urgentPriorityMultiplier ?? 2,
     });
   }
   chains.sort((a, b) => a.chainId - b.chainId);
@@ -512,6 +907,9 @@ function normalizeKeeperSolanaClusters(config) {
     };
   }
   const rpcMap = normalizeStringMap(config.solanaRpc ?? config.solanaRpcs ?? config.solanaRpcUrls);
+  const rpcFallbackMap = normalizeFallbackMap(
+    config.solanaRpcFallbacks ?? config.solanaFallbacks ?? config.solanaRpcFallbackUrls,
+  );
   const programMap = normalizeStringMap(
     config.solanaProgram ?? config.solanaPrograms ?? config.solanaProgramIds,
   );
@@ -519,14 +917,23 @@ function normalizeKeeperSolanaClusters(config) {
   const clusters = [];
   for (const cluster of keys) {
     const entry = isPlainObject(entries[cluster]) ? entries[cluster] : {};
-    const rpcUrl = entry.rpcUrl ?? entry.rpc ?? entry.url ?? rpcMap[cluster];
+    const rpcUrls = collectUrlList(entry.rpcUrls);
+    const rpcUrl = entry.rpcUrl ?? entry.rpc ?? entry.url ?? rpcUrls[0] ?? rpcMap[cluster];
     const programRaw = entry.programId ?? entry.program ?? programMap[cluster];
     if (!rpcUrl || !programRaw) continue;
     const programId = parseSolanaPubkey(programRaw);
     if (!programId) continue;
+    const rpcFallbacks = collectUrlList(
+      entry.rpcFallbacks ??
+        entry.fallbackUrls ??
+        entry.fallbackRpcUrls ??
+        (rpcUrls.length > 1 ? rpcUrls.slice(1) : undefined),
+      rpcFallbackMap[cluster],
+    ).filter((url) => url !== rpcUrl);
     clusters.push({
       cluster,
       rpcUrl,
+      rpcFallbacks,
       programId,
       secretKey: entry.secretKey ?? entry.keypair ?? config.solanaSecretKey ?? null,
       dryRun: entry.dryRun ?? config.dryRun,
@@ -538,6 +945,17 @@ function normalizeKeeperSolanaClusters(config) {
         process.env.PYTH_HERMES_URL ??
         null,
       nowSec: entry.nowSec ?? entry.now,
+      defaultMicroLamports:
+        entry.defaultMicroLamports ?? config.defaultMicroLamports ?? 0,
+      minPriorityMicroLamports:
+        entry.minPriorityMicroLamports ?? config.minPriorityMicroLamports ?? 0,
+      maxPriorityMicroLamports:
+        entry.maxPriorityMicroLamports ?? config.maxPriorityMicroLamports ?? 1_000_000,
+      computeUnitLimit: entry.computeUnitLimit ?? config.computeUnitLimit ?? null,
+      urgentPriorityMultiplier:
+        entry.urgentPriorityMultiplier ?? config.urgentPriorityMultiplier ?? 2,
+      urgentWindowSeconds:
+        entry.urgentWindowSeconds ?? config.urgentWindowSeconds ?? 1800,
     });
   }
   clusters.sort((a, b) => a.cluster.localeCompare(b.cluster));
@@ -589,6 +1007,38 @@ function buildEvmSimulation(contracts, kind, action, marketId, proofHex) {
       };
     }
   }
+  if (kind === "order") {
+    if (action === "voidUnmatchedOrder") {
+      return {
+        to: contracts.order,
+        data: encodeFunctionData({
+          abi: OPENBET_ORDER_ABI,
+          functionName: "voidUnmatchedOrder",
+          args: [BigInt(marketId)],
+        }),
+      };
+    }
+    if (action === "triggerTimeoutVoid") {
+      return {
+        to: contracts.order,
+        data: encodeFunctionData({
+          abi: OPENBET_ORDER_ABI,
+          functionName: "triggerTimeoutVoid",
+          args: [BigInt(marketId)],
+        }),
+      };
+    }
+    if (action === "resolve") {
+      return {
+        to: contracts.order,
+        data: encodeFunctionData({
+          abi: OPENBET_ORDER_ABI,
+          functionName: "resolve",
+          args: [BigInt(marketId), proofHex],
+        }),
+      };
+    }
+  }
   if (kind === "pool") {
     if (action === "voidUnmatchedPool") {
       return {
@@ -624,21 +1074,123 @@ function buildEvmSimulation(contracts, kind, action, marketId, proofHex) {
   throw new Error(`Unsupported EVM keeper action ${action} for ${kind}`);
 }
 
-async function broadcastEvmTransaction(client, chainId, privateKey, transaction) {
+function gweiToWei(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return 0n;
+  return BigInt(Math.round(numeric * 1e9));
+}
+
+function weiToGweiString(wei) {
+  const value = BigInt(wei);
+  const whole = value / 1_000_000_000n;
+  const fraction = (value % 1_000_000_000n).toString().padStart(9, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+function formatDecimalUnits(value, decimals) {
+  const negative = value < 0n;
+  const absolute = negative ? -value : value;
+  const base = 10n ** BigInt(decimals);
+  const whole = absolute / base;
+  const fraction = (absolute % base).toString().padStart(decimals, "0").replace(/0+$/, "");
+  return `${negative ? "-" : ""}${whole}${fraction ? `.${fraction}` : ""}`;
+}
+
+function isUrgentDeadline(resolveDeadline, nowSec, windowSeconds) {
+  if (resolveDeadline === null || resolveDeadline === undefined) return false;
+  let deadline;
+  try {
+    deadline = BigInt(resolveDeadline);
+  } catch {
+    return false;
+  }
+  const now = BigInt(Math.floor(nowSec ?? Date.now() / 1000));
+  const remaining = deadline - now;
+  if (remaining < 0n) return false;
+  return remaining <= BigInt(Math.max(0, Math.floor(Number(windowSeconds) || 0)));
+}
+
+function scaleBigIntByMultiplier(value, multiplier) {
+  const numeric = Number(multiplier);
+  if (!Number.isFinite(numeric) || numeric <= 0) return value;
+  return (value * BigInt(Math.round(numeric * 1000))) / 1000n;
+}
+
+async function broadcastEvmTransaction(
+  client,
+  chainId,
+  privateKey,
+  transaction,
+  feeOptions = {},
+) {
   const account = privateKeyToAccount(privateKey);
   const nonce = await client.getTransactionCount(account.address, "pending");
-  const gas = await client.estimateGas({ from: account.address, to: transaction.to, data: transaction.data });
-  const gasPrice = await client.gasPrice();
+  const gas = await client.estimateGas({
+    from: account.address,
+    to: transaction.to,
+    data: transaction.data,
+  });
+  const gasPriceWei = await client.gasPrice();
+  let priorityFeeWei = null;
+  try {
+    const rawPriority = await client.request("eth_maxPriorityFeePerGas", []);
+    if (rawPriority !== undefined && rawPriority !== null) {
+      priorityFeeWei = BigInt(rawPriority);
+    }
+  } catch {
+    priorityFeeWei = null;
+  }
+  if (priorityFeeWei === null || priorityFeeWei < 0n) {
+    priorityFeeWei = gasPriceWei < 1_000_000_000n ? gasPriceWei : 1_000_000_000n;
+  }
+  const urgent = Boolean(feeOptions.urgent);
+  const urgentMultiplier = feeOptions.urgentPriorityMultiplier ?? 2;
+  if (urgent) {
+    priorityFeeWei = scaleBigIntByMultiplier(priorityFeeWei, urgentMultiplier);
+  }
+  if (
+    feeOptions.maxPriorityFeeGwei !== undefined &&
+    feeOptions.maxPriorityFeeGwei !== null &&
+    feeOptions.maxPriorityFeeGwei !== ""
+  ) {
+    const priorityCapWei = gweiToWei(feeOptions.maxPriorityFeeGwei);
+    if (priorityFeeWei > priorityCapWei) priorityFeeWei = priorityCapWei;
+  }
+  const maxFeePerGas = gasPriceWei + priorityFeeWei;
+  const ceilingGwei = urgent ? feeOptions.urgentMaxFeeGwei ?? 150 : feeOptions.maxFeeGwei ?? 50;
+  const ceilingWei = gweiToWei(ceilingGwei);
+  if (maxFeePerGas > ceilingWei || gasPriceWei > ceilingWei) {
+    return {
+      skippedGasCeiling: true,
+      maxFeePerGas: maxFeePerGas.toString(),
+      maxPriorityFeePerGas: priorityFeeWei.toString(),
+      gasPriceGwei: weiToGweiString(maxFeePerGas),
+      gasCeilingGwei: String(ceilingGwei),
+      urgent,
+    };
+  }
   const signed = await account.signTransaction({
     to: transaction.to,
     data: transaction.data,
     nonce,
     gas,
-    gasPrice,
     chainId: Number(chainId),
-    type: "legacy",
+    type: "eip1559",
+    maxFeePerGas,
+    maxPriorityFeePerGas: priorityFeeWei,
   });
-  return client.sendRawTransaction(signed);
+  const txHash = await client.sendRawTransaction(signed);
+  return {
+    skippedGasCeiling: false,
+    txHash,
+    nonce,
+    gas,
+    maxFeePerGas: maxFeePerGas.toString(),
+    maxPriorityFeePerGas: priorityFeeWei.toString(),
+    gasPriceGwei: weiToGweiString(maxFeePerGas),
+    gasCeilingGwei: String(ceilingGwei),
+    urgent,
+  };
 }
 
 async function resolveEvmChainNow(client, chainCfg, config) {
@@ -672,6 +1224,8 @@ async function finalizeEvmDecision({
   decision,
   simulation,
   dryRun,
+  resolveDeadline = null,
+  nowSec = null,
 }) {
   if (!simulation) return decision;
   try {
@@ -699,8 +1253,46 @@ async function finalizeEvmDecision({
     return { ...readyDecision, reason: readyDecision.reason ?? "dry_run" };
   }
   try {
-    const txHash = await broadcastEvmTransaction(client, chainCfg.chainId, privateKey, simulation);
-    return { ...readyDecision, executed: true, txHash };
+    const urgent = isUrgentDeadline(
+      resolveDeadline,
+      nowSec,
+      chainCfg.urgentWindowSeconds ?? config.urgentWindowSeconds ?? 1800,
+    );
+    const broadcast = await broadcastEvmTransaction(
+      client,
+      chainCfg.chainId,
+      privateKey,
+      simulation,
+      {
+        urgent,
+        maxFeeGwei: chainCfg.maxFeeGwei ?? config.maxFeeGwei ?? 50,
+        maxPriorityFeeGwei: chainCfg.maxPriorityFeeGwei ?? config.maxPriorityFeeGwei,
+        urgentMaxFeeGwei: chainCfg.urgentMaxFeeGwei ?? config.urgentMaxFeeGwei ?? 150,
+        urgentPriorityMultiplier:
+          chainCfg.urgentPriorityMultiplier ?? config.urgentPriorityMultiplier ?? 2,
+      },
+    );
+    if (broadcast.skippedGasCeiling) {
+      return {
+        ...readyDecision,
+        status: "skipped_gas_ceiling",
+        reason: "gas_ceiling_exceeded",
+        executed: false,
+        gasPriceGwei: broadcast.gasPriceGwei,
+        gasCeilingGwei: broadcast.gasCeilingGwei,
+        urgent: broadcast.urgent,
+      };
+    }
+    return {
+      ...readyDecision,
+      executed: true,
+      txHash: broadcast.txHash,
+      gasPriceGwei: broadcast.gasPriceGwei,
+      maxFeePerGas: broadcast.maxFeePerGas,
+      maxPriorityFeePerGas: broadcast.maxPriorityFeePerGas,
+      gasCeilingGwei: broadcast.gasCeilingGwei,
+      urgent: broadcast.urgent,
+    };
   } catch (error) {
     return {
       ...readyDecision,
@@ -722,10 +1314,16 @@ async function evaluateEvmMarketResolver({
   nowSec,
 }) {
   const observationStart =
-    kind === "core" ? BigInt(market.lockedAt) : BigInt(market.bettingCloseTime);
+    kind === "core"
+      ? BigInt(market.lockedAt)
+      : kind === "order"
+        ? BigInt(market.fillCloseTime ?? market.fill_close_time ?? 0n)
+        : BigInt(market.bettingCloseTime);
   const expiry = BigInt(market.expiry);
   const resolveDeadline = BigInt(market.resolveDeadline);
   const resolver = String(market.resolver).toLowerCase();
+  const targetContract =
+    kind === "core" ? contracts.core : kind === "pool" ? contracts.pool : contracts.order;
   const decoded = decodeResolverConfig({
     resolverAddress: resolver,
     resolverData: market.resolverData,
@@ -766,7 +1364,7 @@ async function evaluateEvmMarketResolver({
           chainId: chainCfg.chainId,
           kind,
           marketId: String(marketId),
-          contract: kind === "core" ? contracts.core : contracts.pool,
+          contract: targetContract,
           resolver: "chainlink",
           action: "resolve",
           proof: serializeProof(proofResult.proof),
@@ -783,7 +1381,7 @@ async function evaluateEvmMarketResolver({
           chainId: chainCfg.chainId,
           kind,
           marketId: String(marketId),
-          contract: kind === "core" ? contracts.core : contracts.pool,
+          contract: targetContract,
           resolver: "chainlink",
           action: "resolve",
           status: "rpc_error",
@@ -799,7 +1397,7 @@ async function evaluateEvmMarketResolver({
           chainId: chainCfg.chainId,
           kind,
           marketId: String(marketId),
-          contract: kind === "core" ? contracts.core : contracts.pool,
+          contract: targetContract,
           resolver: "chainlink",
           action: "resolve",
           status: "touch_scan_truncated",
@@ -815,7 +1413,7 @@ async function evaluateEvmMarketResolver({
         chainId: chainCfg.chainId,
         kind,
         marketId: String(marketId),
-        contract: kind === "core" ? contracts.core : contracts.pool,
+        contract: targetContract,
         resolver: "chainlink",
         action: "resolve",
         status: "not_ready",
@@ -832,7 +1430,7 @@ async function evaluateEvmMarketResolver({
         address: optimisticAddress,
         abi: OPTIMISTIC_BOND_RESOLVER_ABI,
         functionName: "getProposal",
-        args: [kind === "core" ? contracts.core : contracts.pool, BigInt(marketId)],
+        args: [targetContract, BigInt(marketId)],
       });
     } catch (error) {
       return {
@@ -842,7 +1440,7 @@ async function evaluateEvmMarketResolver({
           chainId: chainCfg.chainId,
           kind,
           marketId: String(marketId),
-          contract: kind === "core" ? contracts.core : contracts.pool,
+          contract: targetContract,
           resolver: "optimistic",
           action: "resolve",
           status: isRevertLike(error) ? "not_ready" : "rpc_error",
@@ -862,7 +1460,7 @@ async function evaluateEvmMarketResolver({
           chainId: chainCfg.chainId,
           kind,
           marketId: String(marketId),
-          contract: kind === "core" ? contracts.core : contracts.pool,
+          contract: targetContract,
           resolver: "optimistic",
           action: "resolve",
           status: "not_ready",
@@ -885,7 +1483,7 @@ async function evaluateEvmMarketResolver({
         chainId: chainCfg.chainId,
         kind,
         marketId: String(marketId),
-        contract: kind === "core" ? contracts.core : contracts.pool,
+        contract: targetContract,
         resolver: "optimistic",
         action: "resolve",
         outcome,
@@ -904,7 +1502,7 @@ async function evaluateEvmMarketResolver({
       chainId: chainCfg.chainId,
       kind,
       marketId: String(marketId),
-      contract: kind === "core" ? contracts.core : contracts.pool,
+      contract: targetContract,
       resolver: decoded.kind,
       action: "resolve",
       status: "not_ready",
@@ -914,10 +1512,12 @@ async function evaluateEvmMarketResolver({
 }
 
 async function evaluateEvmChain(chainCfg, config, fetchImpl) {
-  const client = new EvmJsonRpcClient({
-    url: chainCfg.rpcUrl,
+  const client = new EvmRpcPool({
+    urls: [chainCfg.rpcUrl, ...(chainCfg.rpcFallbacks ?? [])],
     fetchImpl,
     timeoutMs: config.timeoutMs ?? 30_000,
+    chainId: chainCfg.chainId,
+    cooldownMs: Number.isFinite(config.rpcCooldownMs) ? config.rpcCooldownMs : undefined,
   });
   const decisions = [];
   let nowSec;
@@ -931,30 +1531,35 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
     chainCfg.dryRun === true ||
     !(chainCfg.privateKey ?? config.privateKey);
 
-  let nextBetId;
-  let nextPoolId;
+  let nextBetId = 1n;
+  let nextPoolId = 1n;
   try {
-    nextBetId = BigInt(
-      await client.readContract({
-        address: chainCfg.contracts.core,
-        abi: OPENBET_CORE_ABI,
-        functionName: "nextBetId",
-        args: [],
-      }),
-    );
-    nextPoolId = BigInt(
-      await client.readContract({
-        address: chainCfg.contracts.pool,
-        abi: OPENBET_POOL_ABI,
-        functionName: "nextPoolId",
-        args: [],
-      }),
-    );
+    if (chainCfg.contracts.core) {
+      nextBetId = BigInt(
+        await client.readContract({
+          address: chainCfg.contracts.core,
+          abi: OPENBET_CORE_ABI,
+          functionName: "nextBetId",
+          args: [],
+        }),
+      );
+    }
+    if (chainCfg.contracts.pool) {
+      nextPoolId = BigInt(
+        await client.readContract({
+          address: chainCfg.contracts.pool,
+          abi: OPENBET_POOL_ABI,
+          functionName: "nextPoolId",
+          args: [],
+        }),
+      );
+    }
   } catch (error) {
     return {
       chainId: chainCfg.chainId,
       dryRun: effectiveDryRun,
       rpcUrl: redactRpcUrl(chainCfg.rpcUrl),
+      rpcHealth: client.getPoolHealth(),
       decisions: [
         {
           family: "evm",
@@ -1019,6 +1624,8 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
           },
           simulation,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -1053,6 +1660,8 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
         decision: resolverResult.decisionBase,
         simulation,
         dryRun: effectiveDryRun,
+        resolveDeadline: resolveDeadline.toString(),
+        nowSec,
       }),
     );
   }
@@ -1108,6 +1717,8 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
           },
           simulation,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -1136,6 +1747,8 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
           },
           simulation,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -1184,14 +1797,191 @@ async function evaluateEvmChain(chainCfg, config, fetchImpl) {
         decision: resolverResult.decisionBase,
         simulation,
         dryRun: effectiveDryRun,
+        resolveDeadline: resolveDeadline.toString(),
+        nowSec,
       }),
     );
   }
 
+  if (chainCfg.contracts.order) {
+    let nextOrderId = 1n;
+    try {
+      nextOrderId = BigInt(
+        await client.readContract({
+          address: chainCfg.contracts.order,
+          abi: OPENBET_ORDER_ABI,
+          functionName: "nextOrderId",
+          args: [],
+        }),
+      );
+    } catch (error) {
+      decisions.push({
+        family: "evm",
+        chainId: chainCfg.chainId,
+        kind: "order",
+        contract: chainCfg.contracts.order,
+        action: "scan",
+        status: isRevertLike(error) ? "not_ready" : "rpc_error",
+        reason: "order_scan_failed",
+        error: safeErrorMessage(error),
+      });
+    }
+    for (let id = 1n; id < nextOrderId; id += 1n) {
+      const marketId = id.toString();
+      let order;
+      try {
+        order = await client.readContract({
+          address: chainCfg.contracts.order,
+          abi: OPENBET_ORDER_ABI,
+          functionName: "getOrder",
+          args: [id],
+        });
+      } catch (error) {
+        decisions.push({
+          family: "evm",
+          chainId: chainCfg.chainId,
+          kind: "order",
+          marketId,
+          contract: chainCfg.contracts.order,
+          action: "evaluate",
+          status: isRevertLike(error) ? "not_ready" : "rpc_error",
+          reason: isRevertLike(error) ? "market_read_reverted" : "market_read_rpc_error",
+        });
+        continue;
+      }
+      const status = Number(order.status);
+      if (status !== 1) continue; // OpenBetOrder.OrderStatus.OPEN
+      const fillCloseTime = BigInt(order.fillCloseTime);
+      const resolveDeadline = BigInt(order.resolveDeadline);
+      const filledTakerStake = BigInt(order.filledTakerStake);
+
+      if (BigInt(nowSec) > resolveDeadline) {
+        const simulation = buildEvmSimulation(
+          chainCfg.contracts,
+          "order",
+          "triggerTimeoutVoid",
+          marketId,
+        );
+        decisions.push(
+          await finalizeEvmDecision({
+            client,
+            chainCfg,
+            config,
+            decision: {
+              family: "evm",
+              chainId: chainCfg.chainId,
+              kind: "order",
+              marketId,
+              contract: chainCfg.contracts.order,
+              action: "triggerTimeoutVoid",
+              reason: "resolve_deadline_passed",
+            },
+            simulation,
+            dryRun: effectiveDryRun,
+            resolveDeadline: resolveDeadline.toString(),
+            nowSec,
+          }),
+        );
+        continue;
+      }
+
+      if (BigInt(nowSec) >= fillCloseTime && filledTakerStake === 0n) {
+        const simulation = buildEvmSimulation(
+          chainCfg.contracts,
+          "order",
+          "voidUnmatchedOrder",
+          marketId,
+        );
+        decisions.push(
+          await finalizeEvmDecision({
+            client,
+            chainCfg,
+            config,
+            decision: {
+              family: "evm",
+              chainId: chainCfg.chainId,
+              kind: "order",
+              marketId,
+              contract: chainCfg.contracts.order,
+              action: "voidUnmatchedOrder",
+              reason: "unmatched_order",
+            },
+            simulation,
+            dryRun: effectiveDryRun,
+            resolveDeadline: resolveDeadline.toString(),
+            nowSec,
+          }),
+        );
+        continue;
+      }
+
+      if (BigInt(nowSec) < fillCloseTime) {
+        decisions.push({
+          family: "evm",
+          chainId: chainCfg.chainId,
+          kind: "order",
+          marketId,
+          contract: chainCfg.contracts.order,
+          action: "resolve",
+          status: "not_ready",
+          reason: "filling_not_closed",
+        });
+        continue;
+      }
+
+      const resolverResult = await evaluateEvmMarketResolver({
+        client,
+        chainCfg,
+        config,
+        kind: "order",
+        marketId,
+        contracts: chainCfg.contracts,
+        market: order,
+        nowSec,
+      });
+      if (resolverResult.kind === "decision") {
+        decisions.push(resolverResult.decision);
+        continue;
+      }
+      const simulation = buildEvmSimulation(
+        chainCfg.contracts,
+        "order",
+        resolverResult.action,
+        marketId,
+        resolverResult.proofHex,
+      );
+      decisions.push(
+        await finalizeEvmDecision({
+          client,
+          chainCfg,
+          config,
+          decision: resolverResult.decisionBase,
+          simulation,
+          dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
+        }),
+      );
+    }
+  }
+
+  const balances = {};
+  const rawPrivateKey = chainCfg.privateKey ?? config.privateKey ?? null;
+  if (rawPrivateKey) {
+    try {
+      const signer = privateKeyToAccount(rawPrivateKey);
+      const hexBalance = await client.request("eth_getBalance", [signer.address, "latest"]);
+      balances[`evm:${chainCfg.chainId}`] = formatDecimalUnits(BigInt(hexBalance), 18);
+    } catch {
+      // Balance observability is best effort and must never fail a cycle.
+    }
+  }
   return {
     chainId: chainCfg.chainId,
     dryRun: effectiveDryRun,
     rpcUrl: redactRpcUrl(chainCfg.rpcUrl),
+    rpcHealth: client.getPoolHealth(),
+    balances,
     decisions,
   };
 }
@@ -1257,6 +2047,7 @@ function decodeProgramAccountEntries(entries, programId) {
   const result = {
     bets: [],
     pools: [],
+    orders: [],
     witnessSets: new Map(),
     optimisticStates: new Map(),
     optimisticTallies: [],
@@ -1271,6 +2062,8 @@ function decodeProgramAccountEntries(entries, programId) {
         result.bets.push({ address: entry.pubkey, account: decodeBetAccount(entry.data) });
       } else if (header === bytesToHex(POOL_DISCRIMINATOR)) {
         result.pools.push({ address: entry.pubkey, account: decodePoolAccount(entry.data) });
+      } else if (header === bytesToHex(ORDER_DISCRIMINATOR)) {
+        result.orders.push({ address: entry.pubkey, account: decodeOrderAccount(entry.data) });
       } else if (header === bytesToHex(OPTIMISTIC_STATE_DISCRIMINATOR)) {
         const state = decodeOptimisticStateAccount(entry.data);
         result.optimisticStates.set(`${state.market}`, { address: entry.pubkey, account: state });
@@ -1437,7 +2230,13 @@ async function evaluatePythMarket({
   const cfg = market.resolver.config;
   const expiry = BigInt(market.expiry);
   const observationStart =
-    kind === "core" ? BigInt(market.lockedAt) : BigInt(market.bettingCloseTime);
+    kind === "core"
+      ? BigInt(market.lockedAt)
+      : kind === "order"
+        ? BigInt(market.fillCloseTime ?? market.fill_close_time ?? 0n)
+        : BigInt(market.bettingCloseTime);
+  const action =
+    kind === "core" ? "ResolveBet" : kind === "pool" ? "ResolvePool" : "ResolveOrder";
   const maxStaleness = BigInt(cfg.maxStaleness);
   const touchChallengeWindow = BigInt(cfg.touchChallengeWindow ?? 0n);
   const targetPrice = BigInt(cfg.targetPrice);
@@ -1453,7 +2252,7 @@ async function evaluatePythMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         status: "rpc_error",
         reason: "pyth_account_scan_failed",
       },
@@ -1488,7 +2287,7 @@ async function evaluatePythMarket({
     if (touchUpdate) {
       return {
         kind: "candidate",
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         proofAccount: touchUpdate.address,
         outcomeOrFlag: 1,
         decisionBase: {
@@ -1497,7 +2296,7 @@ async function evaluatePythMarket({
           programId: clusterCfg.programId,
           kind,
           marketId: marketAddress,
-          action: kind === "core" ? "ResolveBet" : "ResolvePool",
+          action,
           resolver: "pyth",
           proofAccount: touchUpdate.address,
           outcomeOrFlag: 1,
@@ -1515,7 +2314,7 @@ async function evaluatePythMarket({
           programId: clusterCfg.programId,
           kind,
           marketId: marketAddress,
-          action: kind === "core" ? "ResolveBet" : "ResolvePool",
+          action,
           resolver: "pyth",
           status: "not_ready",
           reason: "touch_challenge_window_active",
@@ -1531,7 +2330,7 @@ async function evaluatePythMarket({
           programId: clusterCfg.programId,
           kind,
           marketId: marketAddress,
-          action: kind === "core" ? "ResolveBet" : "ResolvePool",
+          action,
           resolver: "pyth",
           status: "touch_scan_truncated",
           reason: "price_history_coverage_incomplete",
@@ -1540,7 +2339,7 @@ async function evaluatePythMarket({
     }
     return {
       kind: "candidate",
-      action: kind === "core" ? "ResolveBet" : "ResolvePool",
+      action,
       proofAccount: marketAddress,
       outcomeOrFlag: 0,
       decisionBase: {
@@ -1549,7 +2348,7 @@ async function evaluatePythMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "pyth",
         proofAccount: marketAddress,
         outcomeOrFlag: 0,
@@ -1568,7 +2367,7 @@ async function evaluatePythMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "pyth",
         status: "not_ready",
         reason: "expiry_not_reached",
@@ -1607,7 +2406,7 @@ async function evaluatePythMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "pyth",
         status: "not_ready",
         reason: hermesAvailable ? "hermes_update_available_needs_post" : "no_onchain_price_update",
@@ -1618,7 +2417,7 @@ async function evaluatePythMarket({
   const outcome = resolveExpiryOutcome(mode, anchor.price, targetPrice);
   return {
     kind: "candidate",
-    action: kind === "core" ? "ResolveBet" : "ResolvePool",
+    action,
     proofAccount: anchor.address,
     outcomeOrFlag: outcome,
     decisionBase: {
@@ -1627,7 +2426,7 @@ async function evaluatePythMarket({
       programId: clusterCfg.programId,
       kind,
       marketId: marketAddress,
-      action: kind === "core" ? "ResolveBet" : "ResolvePool",
+      action,
       resolver: "pyth",
       proofAccount: anchor.address,
       outcomeOrFlag: outcome,
@@ -1643,6 +2442,8 @@ function evaluateOptimisticSolanaMarket({
   nowSec,
   optimisticStates,
 }) {
+  const action =
+    kind === "core" ? "ResolveBet" : kind === "pool" ? "ResolvePool" : "ResolveOrder";
   const entry = optimisticStates.get(marketAddress);
   if (!entry) {
     return {
@@ -1653,7 +2454,7 @@ function evaluateOptimisticSolanaMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "optimistic",
         status: "not_ready",
         reason: "optimistic_not_finalized",
@@ -1665,7 +2466,7 @@ function evaluateOptimisticSolanaMarket({
   if (state.status === "Proposed" && now > state.challengeDeadline) {
     return {
       kind: "candidate",
-      action: kind === "core" ? "ResolveBet" : "ResolvePool",
+      action,
       proofAccount: entry.address,
       outcomeOrFlag: state.proposedOutcome,
       decisionBase: {
@@ -1674,7 +2475,7 @@ function evaluateOptimisticSolanaMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "optimistic",
         proofAccount: entry.address,
         outcome: state.proposedOutcome,
@@ -1687,7 +2488,7 @@ function evaluateOptimisticSolanaMarket({
   if (state.status === "Arbitrated") {
     return {
       kind: "candidate",
-      action: kind === "core" ? "ResolveBet" : "ResolvePool",
+      action,
       proofAccount: entry.address,
       outcomeOrFlag: state.finalOutcome,
       decisionBase: {
@@ -1696,7 +2497,7 @@ function evaluateOptimisticSolanaMarket({
         programId: clusterCfg.programId,
         kind,
         marketId: marketAddress,
-        action: kind === "core" ? "ResolveBet" : "ResolvePool",
+        action,
         resolver: "optimistic",
         proofAccount: entry.address,
         outcome: state.finalOutcome,
@@ -1714,7 +2515,7 @@ function evaluateOptimisticSolanaMarket({
       programId: clusterCfg.programId,
       kind,
       marketId: marketAddress,
-      action: kind === "core" ? "ResolveBet" : "ResolvePool",
+      action,
       resolver: "optimistic",
       status: "not_ready",
       reason:
@@ -1757,7 +2558,76 @@ function buildSolanaInstructionForDecision({
       outcomeOrFlag,
     });
   }
+  if (action === "VoidUnmatchedOrder") {
+    return buildVoidUnmatchedOrderInstruction({ programId, order: marketAddress });
+  }
+  if (action === "ResolveOrder") {
+    return buildResolveOrderInstruction({
+      programId,
+      order: marketAddress,
+      proof: proofAccount,
+      outcomeOrFlag,
+    });
+  }
+  if (action === "TriggerTimeoutVoidOrder") {
+    return buildTriggerTimeoutVoidOrderInstruction({ programId, order: marketAddress });
+  }
   throw new Error(`Unsupported Solana keeper action: ${action}`);
+}
+
+async function computeSolanaPriorityFee({
+  client,
+  clusterCfg,
+  config,
+  marketAddress,
+  nowSec,
+  resolveDeadline,
+}) {
+  const min = BigInt(clusterCfg.minPriorityMicroLamports ?? config.minPriorityMicroLamports ?? 0);
+  const max = BigInt(clusterCfg.maxPriorityMicroLamports ?? config.maxPriorityMicroLamports ?? 1_000_000);
+  let fee = 0n;
+  try {
+    fee = BigInt(clusterCfg.defaultMicroLamports ?? config.defaultMicroLamports ?? 0);
+  } catch {
+    fee = 0n;
+  }
+  try {
+    if (typeof client.getRecentPrioritizationFees === "function") {
+      const recent = await client.getRecentPrioritizationFees([marketAddress]);
+      const values = (Array.isArray(recent) ? recent : [])
+        .map((entry) => {
+          try {
+            return BigInt(entry?.prioritizationFee ?? entry ?? 0);
+          } catch {
+            return 0n;
+          }
+        })
+        .filter((value) => value >= 0n)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      if (values.length > 0) {
+        const middle = Math.floor(values.length / 2);
+        fee = values.length % 2 === 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2n;
+      }
+    }
+  } catch {
+    // Fall back to the configured default when the RPC does not support
+    // getRecentPrioritizationFees.
+  }
+  if (fee < min) fee = min;
+  if (fee > max) fee = max;
+  const urgent = isUrgentDeadline(
+    resolveDeadline,
+    nowSec,
+    clusterCfg.urgentWindowSeconds ?? config.urgentWindowSeconds ?? 1800,
+  );
+  if (urgent) {
+    fee = scaleBigIntByMultiplier(
+      fee,
+      clusterCfg.urgentPriorityMultiplier ?? config.urgentPriorityMultiplier ?? 2,
+    );
+    if (fee > max) fee = max;
+  }
+  return { feeMicroLamports: fee, urgent };
 }
 
 async function finalizeSolanaDecision({
@@ -1767,7 +2637,33 @@ async function finalizeSolanaDecision({
   decision,
   instruction,
   dryRun,
+  resolveDeadline = null,
+  nowSec = null,
 }) {
+  let priorityFeeMicroLamports = 0n;
+  let urgent = false;
+  try {
+    const feeInfo = await computeSolanaPriorityFee({
+      client,
+      clusterCfg,
+      config,
+      marketAddress: decision.marketId,
+      nowSec,
+      resolveDeadline,
+    });
+    priorityFeeMicroLamports = feeInfo.feeMicroLamports;
+    urgent = feeInfo.urgent;
+  } catch {
+    priorityFeeMicroLamports = 0n;
+  }
+  const computeUnitLimit = clusterCfg.computeUnitLimit ?? config.computeUnitLimit ?? null;
+  const computeBudgetInstructions = [];
+  if (computeUnitLimit !== null && computeUnitLimit !== undefined) {
+    computeBudgetInstructions.push(buildSetComputeUnitLimitInstruction(Number(computeUnitLimit)));
+  }
+  if (priorityFeeMicroLamports > 0n) {
+    computeBudgetInstructions.push(buildSetComputeUnitPriceInstruction(priorityFeeMicroLamports));
+  }
   const ready = {
     ...decision,
     status: "ready",
@@ -1777,6 +2673,14 @@ async function finalizeSolanaDecision({
       isSigner: Boolean(key.isSigner),
       isWritable: Boolean(key.isWritable),
     })),
+    priorityFeeMicroLamports: priorityFeeMicroLamports.toString(),
+    urgent,
+    computeBudget: {
+      computeUnitLimit: computeUnitLimit === null || computeUnitLimit === undefined ? null : Number(computeUnitLimit),
+      priorityFeeMicroLamports: priorityFeeMicroLamports.toString(),
+      urgent,
+      prependedInstructions: computeBudgetInstructions.length,
+    },
     executed: false,
   };
   const secretKey = clusterCfg.secretKey ?? config.solanaSecretKey ?? null;
@@ -1786,7 +2690,7 @@ async function finalizeSolanaDecision({
       client,
       secretKey,
       clusterCfg.programId,
-      [instruction],
+      [...computeBudgetInstructions, instruction],
     );
     return { ...ready, executed: true, txSignature };
   } catch (error) {
@@ -1800,10 +2704,11 @@ async function finalizeSolanaDecision({
 }
 
 async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
-  const client = new SolanaRpcClient({
-    url: clusterCfg.rpcUrl,
+  const client = new SolanaRpcPool({
+    urls: [clusterCfg.rpcUrl, ...(clusterCfg.rpcFallbacks ?? [])],
     fetchImpl,
     timeoutMs: config.timeoutMs ?? 30_000,
+    cooldownMs: Number.isFinite(config.rpcCooldownMs) ? config.rpcCooldownMs : undefined,
   });
   const effectiveDryRun =
     config.dryRun === true ||
@@ -1832,6 +2737,7 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
       programId: clusterCfg.programId,
       dryRun: effectiveDryRun,
       rpcUrl: redactRpcUrl(clusterCfg.rpcUrl),
+      rpcHealth: client.getPoolHealth(),
       decisions: [
         {
           family: "solana",
@@ -1850,7 +2756,7 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
   const decoded = decodeProgramAccountEntries(entries, clusterCfg.programId);
   const optimisticStates = decodeOptimisticStates(entries, clusterCfg.programId);
 
-  const needsPyth = [...decoded.bets, ...decoded.pools].some(
+  const needsPyth = [...decoded.bets, ...decoded.pools, ...decoded.orders].some(
     (item) => item.account.resolver?.kind === "PythPrice",
   );
   let pythUpdates = [];
@@ -1895,6 +2801,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           },
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -1928,6 +2836,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           decision: result.decisionBase,
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -1966,6 +2876,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           decision: result.decisionBase,
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -2013,6 +2925,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           },
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -2041,6 +2955,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           },
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -2088,6 +3004,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           decision: result.decisionBase,
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -2139,6 +3057,8 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
           decision: result.decisionBase,
           instruction,
           dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
         }),
       );
       continue;
@@ -2156,11 +3076,197 @@ async function evaluateSolanaCluster(clusterCfg, config, fetchImpl) {
     });
   }
 
+  for (const orderEntry of decoded.orders) {
+    const order = orderEntry.account;
+    if (order.status !== "Open") continue;
+    const marketAddress = orderEntry.address;
+    const fillCloseTime = order.fillCloseTime;
+    const resolveDeadline = order.resolveDeadline;
+    const filledTakerStake = order.filledTakerStake;
+
+    if (BigInt(nowSec) > resolveDeadline) {
+      const instruction = buildSolanaInstructionForDecision({
+        programId: clusterCfg.programId,
+        kind: "order",
+        marketAddress,
+        action: "TriggerTimeoutVoidOrder",
+      });
+      decisions.push(
+        await finalizeSolanaDecision({
+          client,
+          clusterCfg,
+          config,
+          decision: {
+            family: "solana",
+            cluster: clusterCfg.cluster,
+            programId: clusterCfg.programId,
+            kind: "order",
+            marketId: marketAddress,
+            action: "TriggerTimeoutVoidOrder",
+            reason: "resolve_deadline_passed",
+          },
+          instruction,
+          dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
+        }),
+      );
+      continue;
+    }
+
+    if (BigInt(nowSec) >= fillCloseTime && filledTakerStake === 0n) {
+      const instruction = buildSolanaInstructionForDecision({
+        programId: clusterCfg.programId,
+        kind: "order",
+        marketAddress,
+        action: "VoidUnmatchedOrder",
+      });
+      decisions.push(
+        await finalizeSolanaDecision({
+          client,
+          clusterCfg,
+          config,
+          decision: {
+            family: "solana",
+            cluster: clusterCfg.cluster,
+            programId: clusterCfg.programId,
+            kind: "order",
+            marketId: marketAddress,
+            action: "VoidUnmatchedOrder",
+            reason: "unmatched_order",
+          },
+          instruction,
+          dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
+        }),
+      );
+      continue;
+    }
+
+    if (BigInt(nowSec) < fillCloseTime) {
+      decisions.push({
+        family: "solana",
+        cluster: clusterCfg.cluster,
+        programId: clusterCfg.programId,
+        kind: "order",
+        marketId: marketAddress,
+        action: "ResolveOrder",
+        status: "not_ready",
+        reason: "filling_not_closed",
+      });
+      continue;
+    }
+
+    if (order.resolver.kind === "OptimisticBond") {
+      const result = evaluateOptimisticSolanaMarket({
+        clusterCfg,
+        kind: "order",
+        marketAddress,
+        nowSec,
+        optimisticStates,
+      });
+      if (result.kind === "decision") {
+        decisions.push(result.decision);
+        continue;
+      }
+      const instruction = buildSolanaInstructionForDecision({
+        programId: clusterCfg.programId,
+        kind: "order",
+        marketAddress,
+        action: result.action,
+        proofAccount: result.proofAccount,
+        outcomeOrFlag: result.outcomeOrFlag,
+      });
+      decisions.push(
+        await finalizeSolanaDecision({
+          client,
+          clusterCfg,
+          config,
+          decision: result.decisionBase,
+          instruction,
+          dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
+        }),
+      );
+      continue;
+    }
+
+    if (order.resolver.kind === "PythPrice") {
+      const result = await evaluatePythMarket({
+        client,
+        clusterCfg,
+        config,
+        fetchImpl,
+        kind: "order",
+        marketAddress,
+        market: order,
+        nowSec,
+        pythUpdates,
+        pythError,
+      });
+      if (result.kind === "decision") {
+        decisions.push(result.decision);
+        continue;
+      }
+      const instruction = buildSolanaInstructionForDecision({
+        programId: clusterCfg.programId,
+        kind: "order",
+        marketAddress,
+        action: result.action,
+        proofAccount: result.proofAccount,
+        outcomeOrFlag: result.outcomeOrFlag,
+      });
+      decisions.push(
+        await finalizeSolanaDecision({
+          client,
+          clusterCfg,
+          config,
+          decision: result.decisionBase,
+          instruction,
+          dryRun: effectiveDryRun,
+          resolveDeadline: resolveDeadline.toString(),
+          nowSec,
+        }),
+      );
+      continue;
+    }
+
+    decisions.push({
+      family: "solana",
+      cluster: clusterCfg.cluster,
+      programId: clusterCfg.programId,
+      kind: "order",
+      marketId: marketAddress,
+      action: "ResolveOrder",
+      status: "not_ready",
+      reason: "unsupported_resolver",
+    });
+  }
+
+  const balances = {};
+  const rawSecretKey = clusterCfg.secretKey ?? config.solanaSecretKey ?? null;
+  if (rawSecretKey) {
+    try {
+      const material = decodeSecretKeyMaterial(rawSecretKey);
+      const balanceResult = await client.request("getBalance", [material.publicKey]);
+      const lamportsValue =
+        balanceResult && typeof balanceResult === "object" && "value" in balanceResult
+          ? balanceResult.value
+          : balanceResult;
+      balances[`solana:${clusterCfg.cluster}`] = formatDecimalUnits(BigInt(lamportsValue ?? 0), 9);
+    } catch {
+      // Balance observability is best effort and must never fail a cycle.
+    }
+  }
   return {
     cluster: clusterCfg.cluster,
     programId: clusterCfg.programId,
     dryRun: effectiveDryRun,
     rpcUrl: redactRpcUrl(clusterCfg.rpcUrl),
+    rpcHealth: client.getPoolHealth(),
+    balances,
     decisions,
   };
 }
@@ -2183,6 +3289,7 @@ export async function runKeeperCycle(config = {}) {
   };
 
   const execute = async () => {
+    const tickStartedAt = Date.now();
     const evmChains = normalizeKeeperEvmChains(config);
     const solanaClusters = normalizeKeeperSolanaClusters(config);
     const hasAnyKey =
@@ -2204,12 +3311,106 @@ export async function runKeeperCycle(config = {}) {
       ...evm.flatMap((group) => group.decisions),
       ...solana.flatMap((group) => group.decisions),
     ];
+    const rpcFailovers =
+      evm.reduce((sum, group) => sum + Number(group?.rpcHealth?.failoversTotal ?? 0), 0) +
+      solana.reduce((sum, group) => sum + Number(group?.rpcHealth?.failoversTotal ?? 0), 0);
+    const actionsExecuted = decisions.filter((decision) => decision?.executed === true).length;
+    const actionsSkippedGas = decisions.filter(
+      (decision) => decision?.status === "skipped_gas_ceiling",
+    ).length;
+    const errors = decisions.filter((decision) => decision?.status === "rpc_error").length;
+    const registry = config.metricsRegistry ?? config.registry ?? defaultKeeperMetricsRegistry;
+    const stackOf = (decision) =>
+      decision?.family === "solana"
+        ? "solana"
+        : decision?.family === "evm"
+          ? "evm"
+          : String(decision?.family ?? "unknown");
+    bumpRegistryCounter(registry, "cyclesTotal", 1);
+    bumpRegistryCounter(registry, "ticksTotal", 1);
+    bumpRegistryCounter(registry, "actionsExecutedTotal", actionsExecuted);
+    bumpRegistryCounter(registry, "actionsSkippedGasTotal", actionsSkippedGas);
+    bumpRegistryCounter(registry, "gasSkippedTotal", actionsSkippedGas);
+    bumpRegistryCounter(registry, "errorsTotal", errors);
+    bumpRegistryCounter(registry, "rpcFailoversTotal", rpcFailovers);
+    for (const decision of decisions) {
+      const action = typeof decision?.action === "string" ? decision.action : "unknown";
+      const result =
+        typeof decision?.status === "string"
+          ? decision.status
+          : decision?.executed === true
+            ? "executed"
+            : "unknown";
+      bumpActionCounter(registry, stackOf(decision), action, result, 1);
+    }
+    const pendingMarkets = { evm: new Set(), solana: new Set() };
+    for (const decision of decisions) {
+      const stack = stackOf(decision);
+      if (stack !== "evm" && stack !== "solana") continue;
+      if (!["core", "pool", "order"].includes(decision?.kind)) continue;
+      if (decision?.executed === true) continue;
+      pendingMarkets[stack].add(`${decision.kind}:${decision.marketId}`);
+    }
+    const balances = {};
+    for (const group of evm) {
+      if (isPlainObject(group?.balances)) Object.assign(balances, group.balances);
+    }
+    for (const group of solana) {
+      if (isPlainObject(group?.balances)) Object.assign(balances, group.balances);
+    }
+    const rpcHealth = { evm: {}, solana: {} };
+    for (const group of evm) {
+      if (group?.chainId !== undefined) {
+        rpcHealth.evm[String(group.chainId)] = group.rpcHealth ?? null;
+      }
+    }
+    for (const group of solana) {
+      if (group?.cluster !== undefined) {
+        rpcHealth.solana[String(group.cluster)] = group.rpcHealth ?? null;
+      }
+    }
+    const previousBalances = isPlainObject(registry.balances) ? registry.balances : {};
+    const mergedBalances = { ...previousBalances, ...balances };
+    const previousRpcHealth = isPlainObject(registry.rpcHealth)
+      ? registry.rpcHealth
+      : { evm: {}, solana: {} };
+    const mergedRpcHealth = {
+      evm: {
+        ...(isPlainObject(previousRpcHealth.evm) ? previousRpcHealth.evm : {}),
+        ...rpcHealth.evm,
+      },
+      solana: {
+        ...(isPlainObject(previousRpcHealth.solana) ? previousRpcHealth.solana : {}),
+        ...rpcHealth.solana,
+      },
+    };
+    const lowBalanceThresholdRaw = Number(
+      config.lowBalanceThreshold ?? config.minBalanceNative ?? 0,
+    );
+    const lowBalanceThreshold = Number.isFinite(lowBalanceThresholdRaw)
+      ? lowBalanceThresholdRaw
+      : 0;
+    const lowBalance = Object.values(mergedBalances).some((value) => {
+      const numeric = Number(value);
+      return Number.isFinite(numeric) && numeric <= lowBalanceThreshold;
+    });
+    registry.balances = mergedBalances;
+    registry.rpcHealth = mergedRpcHealth;
+    registry.pendingMarkets = {
+      evm: pendingMarkets.evm.size,
+      solana: pendingMarkets.solana.size,
+    };
+    registry.lowBalance = lowBalance;
+    registry.lastTickDurationMs = Date.now() - tickStartedAt;
+    registry.lastCycleAt = Date.now();
     return {
       ok: true,
       dryRun: effectiveDryRun,
       evm,
       solana,
       decisions,
+      rpcFailovers,
+      metrics: snapshotKeeperMetrics(registry),
     };
   };
 
@@ -2233,11 +3434,25 @@ function usage() {
     "  --lock-file <path>                  Single-instance lockfile (default: OS tmpdir)",
     "  --config <path>                     Load a JSON keeper config file",
     "  --evm-rpc <chainId=url>             Configure an EVM RPC (repeatable)",
+    "  --evm-rpc-fallbacks <chainId=urls>  Comma-separated fallback EVM RPC URLs (repeatable)",
     "  --evm-deployment <path>             Deployment manifest/registry JSON path (repeatable)",
     "  --solana-rpc <cluster=url>          Configure a Solana RPC (repeatable)",
+    "  --solana-rpc-fallbacks <cluster=urls> Comma-separated fallback Solana RPC URLs (repeatable)",
     "  --solana-program <cluster=programId> Configure an OpenBet Solana program id (repeatable)",
     "  --private-key <0x...>               EVM keeper key (omit to run dry-run)",
     "  --solana-secret-key <key>           Solana fee-payer key (omit to run dry-run)",
+    "  --max-fee-gwei <gwei>               Normal EVM max fee ceiling (default: 50; env: KEEPER_MAX_FEE_GWEI)",
+    "  --max-priority-fee-gwei <gwei>      EVM EIP-1559 maxPriorityFeePerGas cap (env: KEEPER_MAX_PRIORITY_FEE_GWEI)",
+    "  --urgent-max-fee-gwei <gwei>        Urgent EVM max fee ceiling (default: 150)",
+    "  --urgent-window-seconds <seconds>   Deadline window for urgent fees (default: 1800)",
+    "  --urgent-priority-multiplier <n>    Urgent priority fee multiplier (default: 2)",
+    "  --default-micro-lamports <n>        Fallback Solana priority fee (default: 0)",
+    "  --min-priority-micro-lamports <n>   Solana priority fee floor (default: 0)",
+    "  --max-priority-micro-lamports <n>   Solana priority fee cap (default: 1000000; env: KEEPER_SOLANA_MAX_PRIORITY_MICRO_LAMPORTS / KEEPER_MAX_PRIORITY_MICRO_LAMPORTS)",
+    "  --solana-max-priority-micro-lamports <n> Alias for --max-priority-micro-lamports",
+    "  --compute-unit-limit <n>            Optional Solana ComputeBudget limit instruction",
+    "  --metrics-port <port>               Serve keeper /health and /metrics on HTTP (env: KEEPER_METRICS_PORT)",
+    "  --metrics-host <host>               Metrics bind host (default: 127.0.0.1)",
     "  --hermes-url <url>                  Optional Pyth Hermes v2 base URL",
     "  --now <unixSeconds>                 Override wall/chain clock for deterministic runs",
     "  -h, --help                          Show this help",
@@ -2246,6 +3461,18 @@ function usage() {
 
 export function parseKeeperCliArgs(argv) {
   const envInterval = Number(process.env.KEEPER_INTERVAL_MS ?? 15_000);
+  const readEnvNumber = (name) => {
+    const raw = process.env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) ? numeric : undefined;
+  };
+  const envMaxFeeGwei = readEnvNumber("KEEPER_MAX_FEE_GWEI");
+  const envMaxPriorityFeeGwei = readEnvNumber("KEEPER_MAX_PRIORITY_FEE_GWEI");
+  const envMaxPriorityMicroLamports =
+    readEnvNumber("KEEPER_SOLANA_MAX_PRIORITY_MICRO_LAMPORTS") ??
+    readEnvNumber("KEEPER_MAX_PRIORITY_MICRO_LAMPORTS");
+  const envMetricsPort = readEnvNumber("KEEPER_METRICS_PORT");
   const options = {
     once: false,
     loop: false,
@@ -2253,9 +3480,17 @@ export function parseKeeperCliArgs(argv) {
     dryRun: process.env.KEEPER_DRY_RUN === "true" || process.env.KEEPER_DRY_RUN === "1",
     lockFile: process.env.KEEPER_LOCK_FILE || undefined,
     evmRpc: {},
+    evmRpcFallbacks: {},
     evmDeployment: [],
     solanaRpc: {},
+    solanaRpcFallbacks: {},
     solanaProgram: {},
+    ...(envMaxFeeGwei !== undefined ? { maxFeeGwei: envMaxFeeGwei } : {}),
+    ...(envMaxPriorityFeeGwei !== undefined ? { maxPriorityFeeGwei: envMaxPriorityFeeGwei } : {}),
+    ...(envMaxPriorityMicroLamports !== undefined
+      ? { maxPriorityMicroLamports: envMaxPriorityMicroLamports }
+      : {}),
+    ...(envMetricsPort !== undefined ? { metricsPort: envMetricsPort } : {}),
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -2284,18 +3519,52 @@ export function parseKeeperCliArgs(argv) {
       "--solana-secret-key": "solanaSecretKey",
       "--hermes-url": "hermesUrl",
       "--now": "nowSec",
+      "--max-fee-gwei": "maxFeeGwei",
+      "--max-priority-fee-gwei": "maxPriorityFeeGwei",
+      "--urgent-max-fee-gwei": "urgentMaxFeeGwei",
+      "--urgent-window-seconds": "urgentWindowSeconds",
+      "--urgent-priority-multiplier": "urgentPriorityMultiplier",
+      "--default-micro-lamports": "defaultMicroLamports",
+      "--min-priority-micro-lamports": "minPriorityMicroLamports",
+      "--max-priority-micro-lamports": "maxPriorityMicroLamports",
+      "--solana-max-priority-micro-lamports": "maxPriorityMicroLamports",
+      "--compute-unit-limit": "computeUnitLimit",
+      "--metrics-port": "metricsPort",
+      "--metrics-host": "metricsHost",
     };
     if (valueFlags[arg]) {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       const key = valueFlags[arg];
       if (key === "evmDeployment") options.evmDeployment.push(value);
-      else if (["intervalMs", "nowSec"].includes(key)) options[key] = Number(value);
-      else options[key] = value;
+      else if (
+        [
+          "intervalMs",
+          "nowSec",
+          "maxFeeGwei",
+          "maxPriorityFeeGwei",
+          "urgentMaxFeeGwei",
+          "urgentWindowSeconds",
+          "urgentPriorityMultiplier",
+          "defaultMicroLamports",
+          "minPriorityMicroLamports",
+          "maxPriorityMicroLamports",
+          "computeUnitLimit",
+          "metricsPort",
+        ].includes(key)
+      ) {
+        options[key] = Number(value);
+      } else options[key] = value;
       i += 1;
       continue;
     }
-    if (arg === "--evm-rpc" || arg === "--solana-rpc" || arg === "--solana-program") {
+    if (
+      arg === "--evm-rpc" ||
+      arg === "--evm-rpc-fallbacks" ||
+      arg === "--solana-rpc" ||
+      arg === "--solana-rpc-fallbacks" ||
+      arg === "--solana-program"
+    ) {
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
       const eq = value.indexOf("=");
@@ -2304,9 +3573,13 @@ export function parseKeeperCliArgs(argv) {
       const target =
         arg === "--evm-rpc"
           ? options.evmRpc
-          : arg === "--solana-rpc"
-            ? options.solanaRpc
-            : options.solanaProgram;
+          : arg === "--evm-rpc-fallbacks"
+            ? options.evmRpcFallbacks
+            : arg === "--solana-rpc"
+              ? options.solanaRpc
+              : arg === "--solana-rpc-fallbacks"
+                ? options.solanaRpcFallbacks
+                : options.solanaProgram;
       target[key] = value.slice(eq + 1);
       i += 1;
       continue;
@@ -2341,8 +3614,29 @@ async function main() {
     ...(cli.lockFile ? { lockFile: cli.lockFile } : {}),
     ...(cli.hermesUrl ? { hermesUrl: cli.hermesUrl } : {}),
     ...(cli.nowSec !== undefined ? { nowSec: cli.nowSec } : {}),
+    ...(cli.maxFeeGwei !== undefined ? { maxFeeGwei: cli.maxFeeGwei } : {}),
+    ...(cli.maxPriorityFeeGwei !== undefined
+      ? { maxPriorityFeeGwei: cli.maxPriorityFeeGwei }
+      : {}),
+    ...(cli.urgentMaxFeeGwei !== undefined ? { urgentMaxFeeGwei: cli.urgentMaxFeeGwei } : {}),
+    ...(cli.urgentWindowSeconds !== undefined ? { urgentWindowSeconds: cli.urgentWindowSeconds } : {}),
+    ...(cli.urgentPriorityMultiplier !== undefined
+      ? { urgentPriorityMultiplier: cli.urgentPriorityMultiplier }
+      : {}),
+    ...(cli.defaultMicroLamports !== undefined
+      ? { defaultMicroLamports: cli.defaultMicroLamports }
+      : {}),
+    ...(cli.minPriorityMicroLamports !== undefined
+      ? { minPriorityMicroLamports: cli.minPriorityMicroLamports }
+      : {}),
+    ...(cli.maxPriorityMicroLamports !== undefined
+      ? { maxPriorityMicroLamports: cli.maxPriorityMicroLamports }
+      : {}),
+    ...(cli.computeUnitLimit !== undefined ? { computeUnitLimit: cli.computeUnitLimit } : {}),
     evmRpc: { ...(config.evmRpc ?? {}), ...cli.evmRpc },
+    evmRpcFallbacks: { ...(config.evmRpcFallbacks ?? {}), ...cli.evmRpcFallbacks },
     solanaRpc: { ...(config.solanaRpc ?? {}), ...cli.solanaRpc },
+    solanaRpcFallbacks: { ...(config.solanaRpcFallbacks ?? {}), ...cli.solanaRpcFallbacks },
     solanaProgram: { ...(config.solanaProgram ?? {}), ...cli.solanaProgram },
     evmDeployment: [
       ...(Array.isArray(config.evmDeployment)
@@ -2353,6 +3647,15 @@ async function main() {
       ...cli.evmDeployment,
     ],
   };
+
+  let metricsServer = null;
+  if (cli.metricsPort !== undefined) {
+    metricsServer = await startKeeperMetricsServer({
+      port: cli.metricsPort,
+      host: cli.metricsHost ?? "127.0.0.1",
+    });
+    console.error(`OpenBet keeper metrics listening on ${metricsServer.url}`);
+  }
 
   const runOnce = async () => {
     const result = await runKeeperCycle(config);

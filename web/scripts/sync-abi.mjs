@@ -13,11 +13,14 @@ const checkOnly = process.argv.includes("--check");
 const TARGETS = [
   { artifact: "OpenBetCore.sol/OpenBetCore.json", exportName: "OpenBetCoreABI", outFile: "OpenBetCore.ts" },
   { artifact: "OpenBetPool.sol/OpenBetPool.json", exportName: "OpenBetPoolABI", outFile: "OpenBetPool.ts" },
+  { artifact: "OpenBetOrder.sol/OpenBetOrder.json", exportName: "OpenBetOrderABI", outFile: "OpenBetOrder.ts" },
+  { artifact: "OpenBetNativeRouter.sol/OpenBetNativeRouter.json", exportName: "OpenBetNativeRouterABI", outFile: "OpenBetNativeRouter.ts" },
   { artifact: "SocialMultisigResolver.sol/SocialMultisigResolver.json", exportName: "SocialMultisigResolverABI", outFile: "SocialMultisigResolver.ts" },
   { artifact: "ChainlinkPriceResolver.sol/ChainlinkPriceResolver.json", exportName: "ChainlinkPriceResolverABI", outFile: "ChainlinkPriceResolver.ts" },
   { artifact: "OptimisticBondResolver.sol/OptimisticBondResolver.json", exportName: "OptimisticBondResolverABI", outFile: "OptimisticBondResolver.ts" },
   { artifact: "AggregatorV3Interface.sol/AggregatorV3Interface.json", exportName: "AggregatorV3InterfaceABI", outFile: "AggregatorV3Interface.ts" },
   { artifact: "IERC20Metadata.sol/IERC20Metadata.json", exportName: "IERC20MetadataABI", outFile: "IERC20Metadata.ts" },
+  { artifact: "IERC20PermitMinimal.sol/IERC20PermitMinimal.json", exportName: "IERC20PermitMinimalABI", outFile: "IERC20PermitMinimal.ts" },
   { artifact: "draft-IERC6093.sol/IERC20Errors.json", exportName: "IERC20ErrorsABI", outFile: "IERC20Errors.ts" },
   { artifact: "IERC1271.sol/IERC1271.json", exportName: "IERC1271ABI", outFile: "IERC1271.ts" },
 ];

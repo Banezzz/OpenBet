@@ -640,6 +640,14 @@ struct WorkAccount {
     executable: bool,
 }
 
+/// Layout prefix expected by `AccountInfo::original_data_len` (reads 4 bytes
+/// immediately before `key`).
+#[repr(C)]
+struct KeySlot {
+    original_data_len: u32,
+    key: Pubkey,
+}
+
 impl WorkAccount {
     fn fresh(key: Pubkey) -> Self {
         Self {
@@ -1066,6 +1074,8 @@ fn run_one(
     }
 
     let mut updates: Vec<(Pubkey, usize, Pubkey)> = Vec::with_capacity(instruction.accounts.len());
+    let mut padded_buffers: Vec<(Pubkey, Vec<u8>)> = Vec::new();
+    let mut key_slots: Vec<Box<KeySlot>> = Vec::new();
     let result: ProgramResult = {
         // Split the working set into disjoint mutable borrows (one per distinct key);
         // duplicate keys in an instruction share the same cloned `AccountInfo`.
@@ -1096,9 +1106,29 @@ fn run_one(
                 .iter()
                 .filter(|meta| meta.pubkey == *key)
                 .any(|meta| meta.is_writable);
-            let data_slice: &mut [u8] = data.as_mut_slice();
+            let initial_len = data.len();
+            // Mirror the runtime serialized-account layout: 8-byte length prefix
+            // immediately before data (used by `AccountInfo::realloc`).
+            let mut padded = Vec::with_capacity(8 + MAX_DATA_CAPACITY.max(initial_len));
+            padded.extend_from_slice(&(initial_len as u64).to_le_bytes());
+            padded.extend_from_slice(data);
+            let data_ptr = padded.as_mut_ptr();
+            padded_buffers.push((*key, padded));
+            // SAFETY: `padded_buffers` is kept alive and untouched until after
+            // `process_instruction`; the slice points into the Vec's heap buffer.
+            let data_slice: &mut [u8] =
+                unsafe { std::slice::from_raw_parts_mut(data_ptr.add(8), initial_len) };
+            let key_slot = Box::new(KeySlot {
+                original_data_len: initial_len as u32,
+                key: *wa_key,
+            });
+            let key_ptr: *const KeySlot = &*key_slot;
+            key_slots.push(key_slot);
+            // SAFETY: the Box stays allocated in `key_slots` until `run_one`
+            // returns, after all `AccountInfo`s have been dropped.
+            let key_ref: &Pubkey = unsafe { &(*key_ptr).key };
             unique_infos.push(AccountInfo::new(
-                wa_key,
+                key_ref,
                 is_signer,
                 is_writable,
                 lamports,
@@ -1151,16 +1181,23 @@ fn run_one(
             .iter_mut()
             .find(|wa| wa.key == key)
             .expect("account ensured above");
-        if data_len > wa.data.capacity() {
+        let padded = padded_buffers
+            .iter()
+            .find(|(buffered_key, _)| *buffered_key == key)
+            .map(|(_, buffer)| buffer)
+            .expect("padded buffer exists");
+        if 8 + data_len > padded.capacity() || data_len > wa.data.capacity() {
             return Err(ProgramError::AccountDataTooSmall);
         }
-        // SAFETY: `data_len` was produced from a slice into this exact buffer and
-        // never exceeds capacity; `resize_account_data` zero-initialises grown bytes.
-        unsafe {
-            wa.data.set_len(data_len);
-        }
+        // SAFETY: `data_len` was produced from the slice into this exact padded
+        // buffer and stays within its capacity.
+        let new_bytes = unsafe { std::slice::from_raw_parts(padded.as_ptr().add(8), data_len) };
+        wa.data.clear();
+        wa.data.extend_from_slice(new_bytes);
         *wa.owner = owner;
     }
+    // Keep key slots alive through the commit loop (referenced by AccountInfos).
+    drop(key_slots);
     Ok(())
 }
 
@@ -1791,7 +1828,7 @@ pub fn claim_pool_ix(
         OpenBetInstruction::ClaimPool,
         vec![
             signer(bettor),
-            readonly(pdas.pool),
+            writable(pdas.pool),
             writable(position),
             readonly(pdas.vault_auth),
             writable(pdas.vault),
@@ -2104,6 +2141,321 @@ pub fn close_optimistic_tally_ix(
             readonly(market),
             readonly(state),
             writable(tally),
+            writable(destination),
+        ],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// v1.2 tombstone closure & partial-fill order builders
+// ---------------------------------------------------------------------------
+
+/// Derived PDAs for an `OrderAccount`.
+pub struct OrderPdas {
+    pub order: Pubkey,
+    pub order_bump: u8,
+    pub vault_auth: Pubkey,
+    pub auth_bump: u8,
+    pub vault: Pubkey,
+    pub vault_bump: u8,
+}
+
+/// Derive all order PDAs for `(maker, order_seed)`.
+pub fn order_pdas(maker: &Pubkey, order_seed: u64) -> OrderPdas {
+    let program_id = openbet_solana::id();
+    let (order, order_bump) = openbet_solana::pda::derive_order_pda(&program_id, maker, order_seed);
+    let (vault_auth, auth_bump) = openbet_solana::pda::derive_order_auth_pda(&program_id, &order);
+    let (vault, vault_bump) = openbet_solana::pda::derive_order_vault_pda(&program_id, &order);
+    OrderPdas {
+        order,
+        order_bump,
+        vault_auth,
+        auth_bump,
+        vault,
+        vault_bump,
+    }
+}
+
+/// Derive the order fill PDA for `(order, filler)`.
+pub fn order_fill_pda(order: &Pubkey, filler: &Pubkey) -> (Pubkey, u8) {
+    let program_id = openbet_solana::id();
+    openbet_solana::pda::derive_order_fill_pda(&program_id, order, filler)
+}
+
+/// Parameters of `CreateOrder`.
+#[derive(Clone)]
+pub struct OrderParams {
+    pub order_seed: u64,
+    pub gate_signer: Pubkey,
+    pub total_maker_stake: u64,
+    pub total_taker_stake: u64,
+    pub min_fill_amount: u64,
+    pub max_fill_per_user: u64,
+    pub fill_close_time: i64,
+    pub expiry: i64,
+    pub resolve_deadline: i64,
+    pub terms_hash: [u8; 32],
+    pub resolver: ResolverSpec,
+}
+
+/// Build `CreateOrder`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_order_ix(
+    mint: Pubkey,
+    maker: Pubkey,
+    pdas: &OrderPdas,
+    maker_ata: Pubkey,
+    params: &OrderParams,
+    optional: Option<AccountMeta>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer_writable(maker),
+        writable(pdas.order),
+        readonly(pdas.vault_auth),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(maker_ata),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+        system_meta(),
+        readonly(solana_program::sysvar::rent::ID),
+    ];
+    if let Some(meta) = optional {
+        accounts.push(meta);
+    }
+    ix(
+        OpenBetInstruction::CreateOrder {
+            order_seed: params.order_seed,
+            gate_signer: params.gate_signer,
+            total_maker_stake: params.total_maker_stake,
+            total_taker_stake: params.total_taker_stake,
+            min_fill_amount: params.min_fill_amount,
+            max_fill_per_user: params.max_fill_per_user,
+            fill_close_time: params.fill_close_time,
+            expiry: params.expiry,
+            resolve_deadline: params.resolve_deadline,
+            terms_hash: params.terms_hash,
+            resolver: params.resolver.clone(),
+        },
+        accounts,
+    )
+}
+
+/// Build `FillOrder`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_order_ix(
+    filler: Pubkey,
+    pdas: &OrderPdas,
+    order_fill: Pubkey,
+    mint: Pubkey,
+    filler_ata: Pubkey,
+    amount: u64,
+    expected_user_fill_before: Option<u64>,
+    gate_deadline: i64,
+    ed25519_ix_index: Option<u8>,
+    extra_accounts: Vec<AccountMeta>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer_writable(filler),
+        writable(pdas.order),
+        writable(order_fill),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(filler_ata),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+        system_meta(),
+    ];
+    accounts.extend(extra_accounts);
+    ix(
+        OpenBetInstruction::FillOrder {
+            amount,
+            expected_user_fill_before,
+            gate_deadline,
+            ed25519_ix_index,
+        },
+        accounts,
+    )
+}
+
+/// Build `CancelOrder`.
+pub fn cancel_order_ix(
+    maker: Pubkey,
+    pdas: &OrderPdas,
+    mint: Pubkey,
+    recipient: Pubkey,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::CancelOrder,
+        vec![
+            signer(maker),
+            writable(pdas.order),
+            readonly(pdas.vault_auth),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(recipient),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+    )
+}
+
+/// Build `VoidUnmatchedOrder`.
+pub fn void_unmatched_order_ix(order: Pubkey) -> Instruction {
+    ix(
+        OpenBetInstruction::VoidUnmatchedOrder,
+        vec![writable(order)],
+    )
+}
+
+/// Build `WithdrawUnmatchedOrder`.
+pub fn withdraw_unmatched_order_ix(
+    maker: Pubkey,
+    pdas: &OrderPdas,
+    mint: Pubkey,
+    recipient: Pubkey,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::WithdrawUnmatchedOrder,
+        vec![
+            signer(maker),
+            writable(pdas.order),
+            readonly(pdas.vault_auth),
+            writable(pdas.vault),
+            readonly(mint),
+            writable(recipient),
+            readonly(SPL_TOKEN_PROGRAM_ID),
+        ],
+    )
+}
+
+/// Build `ResolveOrder`.
+pub fn resolve_order_ix(order: Pubkey, proof: Pubkey, outcome_or_flag: u8) -> Instruction {
+    ix(
+        OpenBetInstruction::ResolveOrder { outcome_or_flag },
+        vec![writable(order), readonly(proof)],
+    )
+}
+
+/// Build `TriggerTimeoutVoidOrder`.
+pub fn trigger_timeout_void_order_ix(order: Pubkey) -> Instruction {
+    ix(
+        OpenBetInstruction::TriggerTimeoutVoidOrder,
+        vec![writable(order)],
+    )
+}
+
+/// Build `ClaimOrder`.
+pub fn claim_order_ix(
+    claimant: Pubkey,
+    pdas: &OrderPdas,
+    mint: Pubkey,
+    recipient: Pubkey,
+    order_fill: Option<Pubkey>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer(claimant),
+        writable(pdas.order),
+        readonly(pdas.vault_auth),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(recipient),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+    ];
+    if let Some(fill) = order_fill {
+        accounts.push(writable(fill));
+    }
+    ix(OpenBetInstruction::ClaimOrder, accounts)
+}
+
+/// Build `CloseBet`.
+#[allow(clippy::too_many_arguments)]
+pub fn close_bet_ix(
+    maker: Pubkey,
+    pdas: &BetPdas,
+    mint: Pubkey,
+    dust_recipient: Pubkey,
+    destination: Pubkey,
+    optimistic_state: Option<Pubkey>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer(maker),
+        writable(pdas.bet),
+        readonly(pdas.vault_auth),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(dust_recipient),
+        writable(destination),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+    ];
+    if let Some(state) = optimistic_state {
+        accounts.push(readonly(state));
+    }
+    ix(OpenBetInstruction::CloseBet, accounts)
+}
+
+/// Build `ClosePool`.
+#[allow(clippy::too_many_arguments)]
+pub fn close_pool_ix(
+    creator: Pubkey,
+    pdas: &PoolPdas,
+    mint: Pubkey,
+    dust_recipient: Pubkey,
+    destination: Pubkey,
+    optimistic_state: Option<Pubkey>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer(creator),
+        writable(pdas.pool),
+        readonly(pdas.vault_auth),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(dust_recipient),
+        writable(destination),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+    ];
+    if let Some(state) = optimistic_state {
+        accounts.push(readonly(state));
+    }
+    ix(OpenBetInstruction::ClosePool, accounts)
+}
+
+/// Build `CloseOrder`.
+#[allow(clippy::too_many_arguments)]
+pub fn close_order_ix(
+    maker: Pubkey,
+    pdas: &OrderPdas,
+    mint: Pubkey,
+    dust_recipient: Pubkey,
+    destination: Pubkey,
+    optimistic_state: Option<Pubkey>,
+) -> Instruction {
+    let mut accounts = vec![
+        signer(maker),
+        writable(pdas.order),
+        readonly(pdas.vault_auth),
+        writable(pdas.vault),
+        readonly(mint),
+        writable(dust_recipient),
+        writable(destination),
+        readonly(SPL_TOKEN_PROGRAM_ID),
+    ];
+    if let Some(state) = optimistic_state {
+        accounts.push(readonly(state));
+    }
+    ix(OpenBetInstruction::CloseOrder, accounts)
+}
+
+/// Build `CloseOrderFill`.
+pub fn close_order_fill_ix(
+    filler: Pubkey,
+    order: Pubkey,
+    order_fill: Pubkey,
+    destination: Pubkey,
+) -> Instruction {
+    ix(
+        OpenBetInstruction::CloseOrderFill,
+        vec![
+            signer(filler),
+            readonly(order),
+            writable(order_fill),
             writable(destination),
         ],
     )

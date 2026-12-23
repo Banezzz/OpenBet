@@ -1,11 +1,13 @@
-# OpenBet v1.1 Security Specification & Formal Verification Report
+# OpenBet v1.2 Security Specification & Formal Verification Report
 
 **Repository:** `OpenBet` (Dual-Stack EVM + Solana)
-**Baseline commit:** `ba53ae213c113ad2f9c15f6ee7b05498b58c711f`
-**Document status:** Engineering audit specification and exhaustive formal verification report for Wave 1C (coupled Core/Pool escrow, `OptimisticBondResolver`, and Solana optimistic-vault dust/close semantics).
+**Baseline commit:** `ad34be74ff0ccfeaf7c70b5dc7670e1a0e3f6889`
+**Document status:** Engineering audit specification and exhaustive formal verification report for OpenBet v1.2 (coupled Core/Pool escrow, `OptimisticBondResolver`, Solana optimistic-vault dust/close semantics, fixed-odds partial-fill `OpenBetOrder` / `OrderAccount`, `OpenBetNativeRouter`, and 9-byte `OBCLOSED` tombstone rent reclamation).
 **Verification gate:** `node formal/verify-statechart.mjs --check` (zero npm dependencies, Node.js 22+).
 
 <!-- formal-verify-counts: states=78578 transitions=186680 -->
+<!-- formal-verify-order-counts: states=1486 transitions=4601 -->
+<!-- formal-verify-mutations: optimistic=5/5 order=3/3 total=8/8 -->
 
 ---
 
@@ -13,14 +15,14 @@
 
 OpenBet is an adminless, non-upgradeable, zero-external-protocol-dependency prediction and peer-to-peer wagering protocol. It ships two execution stacks sharing one protocol model:
 
-* **EVM (`src/`)**: `OpenBetCore` (1v1 fixed-odds escrow), `OpenBetPool` (2..32-outcome pari-mutuel pool), `SocialMultisigResolver` (M-of-N off-chain witnesses), `ChainlinkPriceResolver` (European expiry anchoring and American touch mode), and the v1.1 `OptimisticBondResolver` (bonded optimistic proposal, challenge, arbitration, unchallenged finality, and deadlock timeout).
-* **Solana (`solana/programs/openbet-solana`)**: native Rust program mirroring the 1v1 Core and multi-outcome Pool on Classic SPL Token accounts, with Ed25519/M-of-N witnesses, Pyth `PriceUpdateV2` resolution, and v1.1 optimistic-vault dust sweep and close semantics.
+* **EVM (`src/`)**: `OpenBetCore` (1v1 fixed-odds escrow), `OpenBetPool` (2..32-outcome pari-mutuel pool), `SocialMultisigResolver` (M-of-N off-chain witnesses), `ChainlinkPriceResolver` (European expiry anchoring and American touch mode), the v1.1 `OptimisticBondResolver` (bonded optimistic proposal, challenge, arbitration, unchallenged finality, and deadlock timeout), and the v1.2 `OpenBetOrder` fixed-odds partial-fill order core with the immutable `OpenBetNativeRouter` bidirectional binding.
+* **Solana (`solana/programs/openbet-solana`)**: native Rust program mirroring the 1v1 Core, multi-outcome Pool, and v1.2 `OrderAccount` on Classic SPL Token accounts, with Ed25519/M-of-N witnesses, Pyth `PriceUpdateV2` resolution, v1.1 optimistic-vault dust sweep and close semantics, and v1.2 9-byte `OBCLOSED` tombstone rent reclamation.
 
 There are no owner roles, no upgrade proxies, no pause switches, no protocol fees, no emergency withdrawal functions, and no privileged deployment scripts. All payouts are pull-based, and every deposit enforces exact token-account balance deltas.
 
 ### 1.1 Exhaustive Formal Verification Result
 
-The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker parses `OptimisticEscrow.tla` and `OptimisticEscrow.cfg` into a full AST, validates lexical scope across all operators (including `Spec`), directly evaluates the parsed TLA+ `Init`/`Next`/invariant AST 1-for-1 against 100% of reachable states and transitions, runs five intentional negative bug mutations, and proves `AG EF TerminalQuiescent` by reverse reachability:
+The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ `formal/OptimisticEscrow.cfg`) and the v1.2 order/tombstone lifecycle in `formal/OrderTombstone.tla` (+ `formal/OrderTombstone.cfg`), and exhaustively checked by the zero-dependency executable model checker `formal/verify-statechart.mjs`. The checker parses both `.tla`/`.cfg` pairs into full ASTs, validates lexical scope across all operators (including `Spec`), directly evaluates the parsed TLA+ `Init`/`Next`/invariant ASTs 1-for-1 against 100% of reachable states and transitions, runs eight intentional negative bug mutations (A-E and F-H), and proves both branching-time recovery properties by reverse reachability:
 
 | Metric | Verified value |
 | --- | --- |
@@ -36,9 +38,27 @@ The coupled protocol lifecycle is specified in `formal/OptimisticEscrow.tla` (+ 
 | Safety invariants (`MarketSolvency`, `BondVaultSolvency`, `NoPrematureProposal`, `ChallengeWindowIntegrity`, `UnchallengedProposalResolvability`) | **5 / 5 PASS** |
 | Negative mutation self-tests (A–E) | **5 / 5 caught with shortest counterexample traces** |
 
-Machine-readable count marker (verified by `--check` against the generated model):
+Machine-readable count markers (verified by `--check` against the generated models and mutation suite):
 
-`states=78578 transitions=186680`
+`states=78578 transitions=186680` (OptimisticEscrow), `states=1486 transitions=4601` (OrderTombstone), `optimistic=5/5 order=3/3 total=8/8` (negative mutations).
+
+### 1.1.1 Exhaustive v1.2 Order + Tombstone Verification Result
+
+`formal/OrderTombstone.tla` (+ `formal/OrderTombstone.cfg`) is exhaustively checked by the same zero-dependency checker using direct TLA+ AST parity across 100% of reachable states:
+
+| Metric | Verified value |
+| --- | --- |
+| Model bounds | `TotalMakerStake = 4`, `TotalTakerStake = 2`, `MatchedSlice = 2`, `Outcomes = {0,1,2}`, `MaxVaultDust = 1`, two independent fillers `f1`/`f2`, optional `OptimisticState ∈ {NONE, PROPOSED, SETTLED_UNCLAIMED, CLOSED}` |
+| Reachable states | **1,486** |
+| Reachable transitions (including terminal stutter self-loops) | **4,601** |
+| Non-stutter transitions (`4,601 - 24`) | **4,577** |
+| Terminal stutter self-loops | **24** |
+| Quiescent terminal states (`AllAccountsReclaimed`) | **24** |
+| Deadlocked states (`NoDeadlock`) | **0** |
+| Unrecoverable states (`AG EF AllAccountsReclaimed`) | **0** |
+| Safety invariants (`OrderVaultSolvency`, `NoDoubleUnmatchedPayout`, `TombstoneAntiResurrection`, `NoPrematureTombstone`, `OrderIndependentChildClosure`) | **5 / 5 PASS** |
+| Negative mutation self-tests (F–H) | **3 / 3 caught with shortest counterexample traces** |
+| Combined negative mutation self-tests (A–H) | **8 / 8 caught** |
 
 ### 1.2 Key Conclusions
 
@@ -47,6 +67,9 @@ Machine-readable count marker (verified by `--check` against the generated model
 3. **Bond and market-locked funds are conserved and cannot be double-claimed.** `bondClaimed <= bondDeposited` and per-party payouts never exceed deposited bonds. Mutation C (omitting `proposerClaimed = true` on a `TIMEOUT_VOID` refund) is caught by `BondVaultSolvency` after a second `ClaimProposerBond` (`bondClaimed = 4 > bondDeposited = 2`).
 4. **Adversarial Solana vault dust cannot strand funds or brick account closure.** `CloseOptimisticState` / `SweepDustAndCloseOptimisticVault` atomically sweeps all unsolicited SPL token dust and closes the vault after owed bonds are settled, rather than requiring the token balance to already be zero. Mutation D (gating close on `vaultDust == 0` without sweeping) is caught by `UniversalFundRecovery` (`AG EF TerminalQuiescent`) with shortest trace `[DonateUnsolicitedVaultDust]`.
 5. **Every reachable state can eventually reach a fully settled quiescent state.** Reverse BFS over the complete 78,578-state graph reaches 100% of states from the 5,192 quiescent terminal states (`unrecoverableStates = 0`), and no state is deadlocked (`deadlockedStates = 0`).
+6. **v1.2 partial-fill fixed-odds accounting is zero-dust and non-double-payable.** Each fill matches an additive `matchedSlice = 2` against maker stake and `1` taker unit; across VOID, `MAKER_WINS`, and `TAKERS_WIN`, total withdrawals equal `TotalMakerStake + filledTakerStake` exactly when the vault closes (`OrderVaultSolvency`). `WithdrawUnmatchedMaker` and `ClaimMaker` share the `unmatchedWithdrawn` latch in either order (`NoDoubleUnmatchedPayout`). Mutation F (omitting the latch inside `ClaimMaker`) is caught with trace `[FillF1 -> CloseFillingWindow -> ResolveOrder(1) -> ClaimMaker -> WithdrawUnmatchedMaker]` (`unmatchedPaid = 4 > 2`, `totalWithdrawn = 7 > 5`).
+7. **9-byte `OBCLOSED` tombstone prevents same-seed resurrection.** Normal closure writes the 9-byte `OBCLOSED` tombstone instead of closing to a 0-byte `system_program` `EMPTY` account, so `AttemptReinitSameSeed` is permanently rejected (`TombstoneAntiResurrection`: `reinitSucceeded = FALSE` in every state). Mutation G (closing to 0-byte `EMPTY` while `VoteTally` is open) is caught with trace `[CancelUnfilled -> CloseOrderToTombstone -> AttemptReinitSameSeed]`.
+8. **Tombstoning cannot strand optimistic rent or child-account rent.** `NoPrematureTombstone` requires `(cancelled \/ resolved)`, all owed maker/filler payouts settled, `optState ∈ {NONE, CLOSED}`, and `vaultOpen = FALSE`; `CloseF1Child`, `CloseF2Child`, and `CloseVoteTally` remain callable after tombstone (`OrderIndependentChildClosure`), and reverse BFS proves `AG EF AllAccountsReclaimed` (`unrecoverableStates = 0`). Mutation H (allowing `CloseOrderToTombstone` while `optState = SETTLED_UNCLAIMED`) is caught by both `NoPrematureTombstone` and `UniversalRentRecovery`.
 
 ---
 
@@ -61,6 +84,8 @@ Machine-readable count marker (verified by `--check` against the generated model
 | `SocialMultisigResolver` | `src/resolvers/SocialMultisigResolver.sol` | Stateless M-of-N witness resolver with EIP-712 domain binding, duplicate-signer bitmap, optional staked-witness exclusion | None; immutable, no proxy |
 | `ChainlinkPriceResolver` | `src/resolvers/ChainlinkPriceResolver.sol` | Stateless price resolver: `EXPIRY_GTE/LTE` with successor-round anchoring and cross-phase migrations; `TOUCH_GTE/LTE` with challenge window; L2 sequencer grace checks | None; immutable, no proxy |
 | `OptimisticBondResolver` (v1.1) | v1.1 optimistic layer, formally specified in `formal/OptimisticEscrow.tla` | Bonded optimistic proposal -> challenge -> arbitration; unchallenged finality after challenge deadline; `MutualResolve` 1v1 bypass; `TriggerTimeoutVoid` after `ResolveDeadlineEpoch`; proposer/challenger bond claims | None; immutable, no proxy |
+| `OpenBetOrder` / `OrderAccount` (v1.2) | EVM order core + Solana `OrderAccount`; formally specified in `formal/OrderTombstone.tla` | Fixed-odds partial-fill order with additive `matchedSlice = 2` per 1-unit fill, independent `OrderFill` children, `WithdrawUnmatchedMaker`/`ClaimMaker` shared latch, optional optimistic state, and 9-byte `OBCLOSED` tombstone rent reclamation | None; immutable, no admin |
+| `OpenBetNativeRouter` (v1.2) | v1.2 immutable native-asset router | Bidirectional immutable binding between router and `OpenBetOrder`; exact native/wrapped-token forwarding; no custody of user funds between calls; rejects mismatched or unbound counterparties | None; immutable, no proxy |
 | `openbet-solana` | `solana/programs/openbet-solana/src/*` | Native Solana program: Core/Pool, Classic SPL Token vaults, Ed25519/M-of-N witnesses, Pyth `PriceUpdateV2`, closed-account rent reclaim | None; mainnet `ProgramData.upgrade_authority_address == None` enforced |
 | Web / SDK / Relay clients | `web/src/`, off-chain Companion/Relay | Client-side codecs, EIP-712/Ed25519 construction and re-verification, RPC/deployment checks, transaction submission | Untrusted coordination only; never custodial |
 
@@ -78,13 +103,13 @@ The protocol's security rests on the following explicit assumptions:
    * SocialMultisig witnesses and optimistic arbitrators satisfy their configured threshold/arbitration trust model; bond economics are assumed to make false proposals/challenges uneconomic at deployment time (bond sizing is an operational parameter, not proven economically here).
 4. **Cryptographic assumptions.** EIP-712 typed-data digests, ECDSA, ERC-1271 smart-wallet validation, Solana Ed25519, and SHA-256/Pyth verification behave as specified.
 5. **Off-chain infrastructure is untrusted.** RPC providers, indexers, API servers, Companion/Relay coordinators, and the web frontend can censor, delay, or lie, but cannot forge signatures or bypass on-chain validation. Clients and on-chain programs must independently recompute hashes/messages and validate proofs.
-6. **Finite formal model abstraction.** The TLA+ model and JS checker verify a complete abstract coupled state machine over discrete epochs `0..6`, outcomes `{0,1,2}`, one aggregated market escrow, one optimistic proposal lifecycle, and bounded unsolicited vault dust. See §8 for scope limits.
+6. **Finite formal model abstraction.** The TLA+ models and JS checker verify two complete abstract state machines: OptimisticEscrow over discrete epochs `0..6`, outcomes `{0,1,2}`, one aggregated market escrow, one optimistic proposal lifecycle, and bounded unsolicited vault dust; and OrderTombstone over fixed `TotalMakerStake = 4`, `TotalTakerStake = 2`, `MatchedSlice = 2`, two independent fillers, outcomes `{0,1,2}`, optional optimistic state, bounded vault dust, and one parent order account with two `OrderFill` children plus one `VoteTally`. See §9 for scope limits.
 
 ### 2.3 Adminless and Immutability Guarantees
 
 #### EVM
 
-* No `Ownable`, `AccessControl`, `Pausable`, upgradeability proxy, delegatecall surface, protocol fee, or emergency withdrawal path exists in `OpenBetCore`, `OpenBetPool`, `SocialMultisigResolver`, `ChainlinkPriceResolver`, or the v1.1 `OptimisticBondResolver`.
+* No `Ownable`, `AccessControl`, `Pausable`, upgradeability proxy, delegatecall surface, protocol fee, or emergency withdrawal path exists in `OpenBetCore`, `OpenBetPool`, `SocialMultisigResolver`, `ChainlinkPriceResolver`, the v1.1 `OptimisticBondResolver`, or the v1.2 `OpenBetOrder` / `OpenBetNativeRouter`.
 * Resolver parameters are committed per market at creation (`validateConfig` fails fast at creation; resolver contracts are stateless and immutable once deployed).
 * The only state-changing entry points are user-driven market lifecycle actions (`create*`, `accept*`/`placeBet`, `cancel*`, `voidUnmatchedPool`, optimistic `Propose`/`Challenge`/`Arbitrate*`/`ResolveViaOptimistic`/`MutualResolve`/`TriggerTimeoutVoid`, and pull claims). Funds can leave only through explicitly authorized refund/claim paths.
 * EIP-712 domains bind `chainId` and `verifyingContract`; resolver vote domains additionally bind the calling core contract (`ctx.core`) and `marketId`/outcome.
@@ -92,10 +117,11 @@ The protocol's security rests on the following explicit assumptions:
 
 #### Solana
 
-* No admin, pause, fee, or emergency instruction exists in the `OpenBetInstruction` enum (tags `0..26`).
+* No admin, pause, fee, or emergency instruction exists in the `OpenBetInstruction` enum (v1.1 tags `0..26` plus the v1.2 order, native-router arrival accounting, and tombstone/child rent-reclamation instructions).
 * Mainnet immutability is enforced operationally and programmatically: `solana program deploy --final` / `set-upgrade-authority --final` clears `ProgramData.upgrade_authority_address`; `web/scripts/sync-solana-deployment.mjs` refuses to publish a mainnet receipt with a non-null upgrade authority; the web app inspects live `BPFLoaderUpgradeable` `ProgramData` and flags any active upgrade authority.
-* Deterministic PDA seeds, 8-byte ASCII account discriminators, permanent tombstones for `BetAccount`/`PoolAccount`, and frozen `WitnessSetAccount` prevent account substitution or seed replay.
-* v1.1 optimistic bond recovery and vault closure have zero admin keys: `ClaimOptimisticBond` (`Tag 24`) is independently pull-claimable by proposer and challenger as soon as their entitlement becomes finalizable, and `CloseOptimisticState` (`Tag 25`) is signed by `state.proposer` (who originally funded the `OptimisticStateAccount` and `OptimisticVault` rent at proposal time) once the market is terminal and all owed bonds are settled, atomically sweeping any unsolicited SPL token dust and reclaiming the state and vault rent lamports.
+* Deterministic PDA seeds, 8-byte ASCII account discriminators, permanent tombstones for `BetAccount`/`PoolAccount`, the v1.2 9-byte `OBCLOSED` `OrderAccount` tombstone, and frozen `WitnessSetAccount` prevent account substitution or seed replay.
+* v1.1/v1.2 optimistic bond recovery and vault closure have zero admin keys: `ClaimOptimisticBond` (`Tag 24`) is independently pull-claimable by proposer and challenger as soon as their entitlement becomes finalizable, and `CloseOptimisticState` (`Tag 25`) is callable by `state.proposer` (to any destination) or permissionlessly by any signer when `destination == state.proposer` once the market is terminal and all owed bonds are settled, atomically sweeping any unsolicited SPL token dust and reclaiming the state and vault rent lamports without letting an unresponsive proposer block `CloseBet` / `ClosePool` / `CloseOrder`.
+* v1.2 `OpenBetNativeRouter` binding is immutable and bidirectional (`WETH`, `CORE`, `POOL`, `ORDER`, `OPTIMISTIC_RESOLVER` immutables on the router; `TRUSTED_ROUTER` immutable on `OpenBetCore`, `OpenBetPool`, `OpenBetOrder`, and `OptimisticBondResolver`); both directions are checked on every native routed path, and no contract has an admin or upgrade surface.
 
 ---
 
@@ -198,19 +224,73 @@ Required invariants (proven on every reachable state):
   * `VoteTallyAccount` only after the market is `Resolved` or `Cancelled`.
   * `BetAccount` and `PoolAccount` are never closed (permanent tombstones prevent seed replay).
   * `WitnessSetAccount` is never closed once frozen.
+  * v1.2 `OrderAccount` is closed only into a 9-byte `OBCLOSED` tombstone (`system_program`-owned `EMPTY` is forbidden); `OrderFill` children and `VoteTally` remain independently closeable before or after the parent tombstone.
+
+### 3.5 Fixed-Odds Partial-Fill Order Zero-Dust Conservation (`OpenBetOrder` / `OrderAccount`)
+
+Let an order have:
+
+* maker stake `M = TotalMakerStake` (formal bound `M = 4`);
+* total taker stake `T = TotalTakerStake` (formal bound `T = 2`, i.e. 2:1 odds);
+* two independent fillers `f1`, `f2`, each filling `t_i = 1` taker unit and matching an additive maker `matchedSlice = 2` per fill;
+* filled taker stake `F = sum_i t_i ∈ {0,1,2}`;
+* matched maker stake `M_matched = sum_i m_i = 2F` (where `m_i = 2` if filler `i` filled, else `0`);
+* unmatched maker stake `M_unmatched = M - M_matched = 4 - 2F` (values `4, 2, 0`).
+
+Outcome payouts:
+
+| Outcome | Maker entitlement | Filler `i` entitlement | Total payout |
+| --- | --- | --- | --- |
+| `VOID (0)` | `M` (`4`) | `t_i` (`1`) | `M + F` |
+| `MAKER_WINS (1)` | `M + F` (`4 + F`) | `0` | `M + F` |
+| `TAKERS_WIN (2)` | `M_unmatched` (`4 - 2F`) | `t_i + m_i` (`3`) | `M + F` |
+
+Every path distributes exactly `M + F = TotalMakerStake + filledTakerStake` with zero rounding dust:
+
+* `VOID`: `4 + F`.
+* `MAKER_WINS`: maker `4 + F`, fillers `0`.
+* `TAKERS_WIN`: maker `(4 - 2F) + 3F = 4 + F`.
+
+The cumulative accounting variables are `unmatchedPaid`, `makerPaid`, `f1Paid`, `f2Paid`:
+
+```
+totalWithdrawn = unmatchedPaid + makerPaid + f1Paid + f2Paid
+OrderVaultSolvency:
+    totalWithdrawn <= TotalMakerStake + filledTakerStake
+    (~vaultOpen) => totalWithdrawn = TotalMakerStake + filledTakerStake
+```
+
+`WithdrawUnmatchedMaker` pays `M_unmatched` and latches `unmatchedWithdrawn = TRUE`. `ClaimMaker` pays the remaining `unmatched` component (if not already withdrawn) plus `makerMatchedEntitlement` (`M_matched` for VOID, `M_matched + F` for MAKER_WINS, `0` for TAKERS_WIN) and also latches `unmatchedWithdrawn = TRUE`. Therefore:
+
+```
+NoDoubleUnmatchedPayout:
+    unmatchedPaid <= M_unmatched
+    unmatchedWithdrawn => unmatchedPaid = M_unmatched
+```
+
+holds for either ordering of `WithdrawUnmatchedMaker` and `ClaimMaker`. A losing filler (`MAKER_WINS`, entitlement `0`) is considered settled for tombstone gating; a child account may be closed if claimed or losing.
+
+### 3.6 9-Byte `OBCLOSED` Tombstone and Rent-Reclamation Lifecycle
+
+* **Tombstone anti-resurrection:** normal `CloseOrderToTombstone` transitions the parent `OrderAccount` from `LIVE` to a **9-byte `OBCLOSED` tombstone** owned by the program, not to a 0-byte `EMPTY` account owned by `system_program`. The 9-byte tombstone prevents any later `AttemptReinitSameSeed`/PDA reallocation at the same deterministic seed. `TombstoneAntiResurrection` requires `reinitSucceeded = FALSE` in every reachable state; Mutation G (closing to 0-byte `EMPTY`) is caught when `AttemptReinitSameSeed` succeeds.
+* **No premature tombstone:** `CloseOrderToTombstone` requires `(cancelled \/ resolved)`, all owed maker/filler claims settled, `optState ∈ {NONE, CLOSED}`, and an open vault ready for atomic dust sweep. It atomically sweeps `vaultDust` and sets `vaultOpen = FALSE` while writing the tombstone. `NoPrematureTombstone` enforces `marketAccountState = TOMBSTONED ⇒ (cancelled ∨ resolved) ∧ allOwedClaimsSettled ∧ optState ∈ {NONE,CLOSED} ∧ ¬vaultOpen`.
+* **Optional optimistic lifecycle:** `NONE -> PROPOSED` (`OpenOptimisticProposal`), `PROPOSED -> SETTLED_UNCLAIMED` (`SettleOptimisticBonds` after resolution), `SETTLED_UNCLAIMED -> CLOSED` (`CloseOptimisticStateAnyCaller`, permissionless). A tombstone cannot be written while optimistic state is merely `SETTLED_UNCLAIMED`; Mutation H is caught by `NoPrematureTombstone` and `UniversalRentRecovery`.
+* **Order-independent child closure:** `OrderFill` child accounts for `f1`/`f2` and the `VoteTally` account remain independently closeable regardless of parent `marketAccountState`, including after `TOMBSTONED`. `CloseF1Child`/`CloseF2Child` require the child to be filled and either claimed or losing; `CloseVoteTally` requires cancellation, resolution, closed optimistic state, or tombstone. The target `AllAccountsReclaimed` is reached from 100% of the 1,486 reachable states (`deadlockedStates = 0`, `unrecoverableStates = 0`).
 
 ---
 
-## 4. Formal Specification: `OptimisticEscrow.tla` and `verify-statechart.mjs`
+## 4. Formal Specification: `OptimisticEscrow.tla`, `OrderTombstone.tla`, and `verify-statechart.mjs`
 
 ### 4.1 Artifacts and Executable Mirror
 
 | File | Purpose |
 | --- | --- |
 | `formal/OptimisticEscrow.tla` | Standard TLA+ coupled state machine (`EXTENDS Naturals, FiniteSets`): market phases, optimistic resolver lifecycle, pull claims, bond entitlements, unsolicited vault dust donation, sweep-and-close, and terminal stutter |
-| `formal/OptimisticEscrow.cfg` | TLC configuration matching all JS model bounds and safety invariants |
-| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing full `.tla`/`.cfg` AST parsing, scope checking, direct 1-for-1 TLA+ transition & invariant evaluation against the JS transition relation, exhaustive forward BFS, all five safety invariants, five negative mutation self-tests, reverse BFS for `AG EF TerminalQuiescent`, and deterministic `formal/statechart.mmd` generation/checking |
-| `formal/statechart.mmd` | Generated business-readable grouped Mermaid `stateDiagram-v2` with verified counts |
+| `formal/OptimisticEscrow.cfg` | TLC configuration matching all OptimisticEscrow JS bounds and safety invariants |
+| `formal/OrderTombstone.tla` | Standard TLA+ v1.2 state machine: fixed-odds partial-fill `OpenBetOrder`/`OrderAccount`, two independent fillers, additive `MatchedSlice = 2`, optional optimistic state, 9-byte `OBCLOSED` tombstone closure, child/tally rent recovery, and terminal stutter |
+| `formal/OrderTombstone.cfg` | TLC configuration matching all OrderTombstone JS bounds and safety invariants |
+| `formal/verify-statechart.mjs` | Zero-dependency Node.js 22 ES module implementing full `.tla`/`.cfg` AST parsing, scope checking, direct 1-for-1 TLA+ transition & invariant evaluation against both JS transition relations, exhaustive forward BFS for both models, all ten safety invariants, eight negative mutation self-tests (A-E, F-H), reverse BFS for `AG EF TerminalQuiescent` and `AG EF AllAccountsReclaimed`, and deterministic `formal/statechart.mmd` generation/checking (`--write` / `--check`) |
+| `formal/statechart.mmd` | Generated business-readable grouped Mermaid `stateDiagram-v2` covering both v1.1 OptimisticEscrow and v1.2 OrderTombstone with verified counts |
 
 ### 4.2 Model State and Bounds
 
@@ -339,15 +419,21 @@ In TLA+, `TerminalQuiescent` is the target predicate and the CTL branching-time 
 The diagram below is embedded byte-for-byte from `formal/statechart.mmd` and is verified by `node formal/verify-statechart.mjs --check`.
 
 ```mermaid
-%% OpenBet v1.1 coupled optimistic escrow + optimistic bond resolver + Solana vault dust/close
+%% OpenBet v1.2 coupled optimistic escrow + fixed-odds partial-fill Order + 9-byte OBCLOSED tombstone
 %% Generated by formal/verify-statechart.mjs; edit the model or template, never this file.
-%% Bounds: Outcomes={0,1,2}, ExpiryEpoch=2, ChallengeDuration=1, SettlementBuffer=1, ResolveDeadlineEpoch=5, clock=0..6
-%% allowEarlyPropose={false,true}; MarketDeposited=10; WinnerCount=2; RoundingDust=1; MaxVaultDust=1
-%% Reachable states: 78578
-%% Reachable transitions (including terminal stutter): 186680
-%% Terminal stutter self-loops: 5192
-%% Deadlocked states: 0
-%% Unrecoverable states (AG EF TerminalQuiescent): 0
+%% OptimisticEscrow bounds: Outcomes={0,1,2}, ExpiryEpoch=2, ChallengeDuration=1, SettlementBuffer=1, ResolveDeadlineEpoch=5, clock=0..6
+%% OptimisticEscrow allowEarlyPropose={false,true}; MarketDeposited=10; WinnerCount=2; RoundingDust=1; MaxVaultDust=1
+%% OptimisticEscrow reachable states: 78578
+%% OptimisticEscrow reachable transitions (including terminal stutter): 186680
+%% OptimisticEscrow terminal stutter self-loops: 5192
+%% OptimisticEscrow deadlocked states: 0
+%% OptimisticEscrow unrecoverable states (AG EF TerminalQuiescent): 0
+%% OrderTombstone bounds: TotalMakerStake=4, TotalTakerStake=2, MatchedSlice=2, Outcomes={0,1,2}, MaxVaultDust=1
+%% OrderTombstone reachable states: 1486
+%% OrderTombstone reachable transitions (including terminal stutter): 4601
+%% OrderTombstone terminal stutter self-loops: 24
+%% OrderTombstone deadlocked states: 0
+%% OrderTombstone unrecoverable states (AG EF AllAccountsReclaimed): 0
 stateDiagram-v2
     direction LR
 
@@ -394,13 +480,56 @@ stateDiagram-v2
         VAULT_OPEN --> VAULT_CLOSED : SweepDustAndCloseOptimisticVault (terminal + bonds settled)
     }
 
+    state "OrderTombstone Lifecycle (OpenBetOrder / OrderAccount)" as OrderLifecycle {
+        state "FILLING_OPEN (2 fillers, matchedSlice=2 per unit)" as ORDER_FILLING
+        state "FILLING_CLOSED / CANCELLED" as ORDER_CLOSED
+        state "RESOLVED (VOID / MAKER_WINS / TAKERS_WIN)" as ORDER_RESOLVED
+        state "TOMBSTONED (9-byte OBCLOSED)" as ORDER_TOMBSTONED
+        state "EMPTY (mutation G only)" as ORDER_EMPTY
+
+        [*] --> ORDER_FILLING
+        ORDER_FILLING --> ORDER_FILLING : FillF1 / FillF2 / DonateVaultDust
+        ORDER_FILLING --> ORDER_CLOSED : CancelUnfilled / CloseFillingWindow
+        ORDER_CLOSED --> ORDER_CLOSED : WithdrawUnmatchedMaker / DonateVaultDust / OpenOptimisticProposal
+        ORDER_CLOSED --> ORDER_RESOLVED : ResolveOrder(0..2) / TriggerTimeoutVoid
+        ORDER_RESOLVED --> ORDER_RESOLVED : ClaimMaker / ClaimF1 / ClaimF2 / DonateVaultDust
+        ORDER_RESOLVED --> ORDER_TOMBSTONED : CloseOrderToTombstone (claims settled, opt closed, vault swept)
+        ORDER_TOMBSTONED --> ORDER_TOMBSTONED : CloseF1Child / CloseF2Child / CloseVoteTally / TerminalStutter
+        ORDER_TOMBSTONED --> ORDER_EMPTY : Mutation G (0-byte EMPTY while VoteTally open)
+        ORDER_EMPTY --> ORDER_TOMBSTONED : AttemptReinitSameSeed rejected normally
+    }
+
+    state "Order Optional Optimistic State" as OrderOptimisticState {
+        state "NONE" as ORDER_OPT_NONE
+        state "PROPOSED" as ORDER_OPT_PROPOSED
+        state "SETTLED_UNCLAIMED" as ORDER_OPT_SETTLED
+        state "CLOSED" as ORDER_OPT_CLOSED
+
+        ORDER_OPT_NONE --> ORDER_OPT_PROPOSED : OpenOptimisticProposal
+        ORDER_OPT_PROPOSED --> ORDER_OPT_SETTLED : SettleOptimisticBonds (resolved)
+        ORDER_OPT_SETTLED --> ORDER_OPT_CLOSED : CloseOptimisticStateAnyCaller
+    }
+
+    state "Order Tombstone Child Rent Recovery" as OrderChildren {
+        state "F1 OrderFill open" as ORDER_F1_OPEN
+        state "F1 OrderFill closed" as ORDER_F1_CLOSED
+        state "F2 OrderFill open" as ORDER_F2_OPEN
+        state "F2 OrderFill closed" as ORDER_F2_CLOSED
+        state "VoteTally open" as ORDER_TALLY_OPEN
+        state "VoteTally closed" as ORDER_TALLY_CLOSED
+
+        ORDER_F1_OPEN --> ORDER_F1_CLOSED : CloseF1Child (claimed or losing; allowed after tombstone)
+        ORDER_F2_OPEN --> ORDER_F2_CLOSED : CloseF2Child (claimed or losing; allowed after tombstone)
+        ORDER_TALLY_OPEN --> ORDER_TALLY_CLOSED : CloseVoteTally (allowed after tombstone)
+    }
+
     note right of OPT_PROPOSED
         Propose requires LOCKED_ACTIVE, (allowEarlyPropose or clock >= ExpiryEpoch),
         and clock + ChallengeDuration + SettlementBuffer <= ResolveDeadlineEpoch.
         Therefore challengeDeadline < ResolveDeadlineEpoch always holds.
     end note
     note right of RESOLVED
-        Verified reachable states: 78578
+        OptimisticEscrow verified reachable states: 78578
         Verified reachable transitions (incl. TerminalStutter): 186680
         Invariants: MarketSolvency, BondVaultSolvency, NoPrematureProposal,
         ChallengeWindowIntegrity, UnchallengedProposalResolvability.
@@ -409,6 +538,14 @@ stateDiagram-v2
     note right of VAULT_CLOSED
         CloseOptimisticState sweeps all vaultDust before closing; gating on
         vaultDust == 0 without sweeping leaves adversarial dust unrecoverable.
+    end note
+    note right of ORDER_TOMBSTONED
+        OrderTombstone verified reachable states: 1486
+        Verified reachable transitions (incl. TerminalStutter): 4601
+        Invariants: OrderVaultSolvency, NoDoubleUnmatchedPayout, TombstoneAntiResurrection,
+        NoPrematureTombstone, OrderIndependentChildClosure.
+        Graph: deadlockedStates=0, unrecoverableStates=0.
+        Normal close writes the 9-byte OBCLOSED tombstone; 0-byte EMPTY would allow seed reinit.
     end note
 ```
 
@@ -419,17 +556,85 @@ export PATH="/opt/homebrew/opt/node@22/bin:$PATH"
 node formal/verify-statechart.mjs --check
 ```
 
-Expected exit code `0`, with `.tla`/`.cfg` syntax & parity validation, all 5 invariants, `NoDeadlock`, `UniversalFundRecovery`, all 5 negative mutations, and the statechart/audit drift checks passing. To regenerate `formal/statechart.mmd` after a model change, run:
+Expected exit code `0`, with both `.tla`/`.cfg` syntax & parity validations, all 10 invariants across both models, `NoDeadlock`, `UniversalFundRecovery`, `UniversalRentRecovery`, all 8 negative mutations (A-H), and the statechart/audit drift checks passing. To regenerate `formal/statechart.mmd` after a model change, run:
 
 ```bash
-node formal/verify-statechart.mjs
+node formal/verify-statechart.mjs --write
 ```
 
-The script runs in well under 200 ms with zero npm dependencies. Optional independent TLA+ verification (requires a TLA+ Toolbox/TLC installation, not required by the CI gate):
+The script runs in a few seconds with zero npm dependencies. Optional independent TLA+ verification (requires a TLA+ Toolbox/TLC installation, not required by the CI gate):
 
 ```bash
 tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
+tlc -config formal/OrderTombstone.cfg formal/OrderTombstone.tla
 ```
+
+### 4.8 v1.2 Formal Specification: `OrderTombstone.tla`
+
+`formal/OrderTombstone.tla` models the `OpenBetOrder` / Solana `OrderAccount` partial-fill lifecycle and the 9-byte `OBCLOSED` tombstone rent-reclamation path. It is parsed, scope-checked, and directly AST-evaluated by `formal/verify-statechart.mjs` on 100% of reachable states and transitions.
+
+**Finite bounds (TLA+ constants and JS constants):**
+
+```
+TotalMakerStake        = 4
+TotalTakerStake        = 2
+MatchedSlice           = 2          (additive maker stake matched per 1-unit filler fill)
+Outcomes               = {0, 1, 2}  (0 = VOID, 1 = MAKER_WINS, 2 = TAKERS_WIN)
+MaxVaultDust           = 1          (one adversarial 1-unit unsolicited SPL dust transfer)
+```
+
+**State variables:** `fillingOpen`, `cancelled`, `f1Filled`, `f2Filled`, `resolved`, `resolvedOutcome`, `optState` (`NONE`, `PROPOSED`, `SETTLED_UNCLAIMED`, `CLOSED`), `unmatchedWithdrawn`, `makerClaimed`, `f1Claimed`, `f2Claimed`, `f1ChildClosed`, `f2ChildClosed`, `tallyClosed`, `marketAccountState` (`LIVE`, `TOMBSTONED`), `vaultOpen`, `vaultDust`, `reinitSucceeded`, `unmatchedPaid`, `makerPaid`, `f1Paid`, `f2Paid`.
+
+**Derived accounting:**
+
+* `filledTakerStake = (f1Filled ? 1 : 0) + (f2Filled ? 1 : 0)`.
+* `matchedMakerStake = (f1Filled ? MatchedSlice : 0) + (f2Filled ? MatchedSlice : 0)`.
+* `unmatchedMakerStake = TotalMakerStake - matchedMakerStake`.
+* `totalWithdrawn = unmatchedPaid + makerPaid + f1Paid + f2Paid`.
+* `f1Entitlement` / `f2Entitlement`: `1` for `VOID`, `0` for `MAKER_WINS`, `1 + MatchedSlice = 3` for `TAKERS_WIN` (when filled).
+* `makerMatchedEntitlement`: `matchedMakerStake` for `VOID`, `matchedMakerStake + filledTakerStake` for `MAKER_WINS`, `0` for `TAKERS_WIN`.
+* `makerRemainingPayout = makerMatchedEntitlement + (unmatchedWithdrawn ? 0 : unmatchedMakerStake)`.
+* `allOwedClaimsSettled = (cancelled ∨ (resolved ∧ (makerClaimed ∨ makerRemainingPayout = 0) ∧ (unmatchedWithdrawn ∨ unmatchedMakerStake = 0))) ∧ (f1Filled ⇒ (f1Claimed ∨ (resolved ∧ resolvedOutcome = 1))) ∧ (f2Filled ⇒ (f2Claimed ∨ (resolved ∧ resolvedOutcome = 1)))`.
+* `AllAccountsReclaimed`: `TOMBSTONED ∧ ¬vaultOpen ∧ vaultDust = 0 ∧ optState ∈ {NONE,CLOSED} ∧ (¬f1Filled ∨ f1ChildClosed) ∧ (¬f2Filled ∨ f2ChildClosed) ∧ tallyClosed ∧ allOwedClaimsSettled`.
+
+**Transition relation (exact mirror in `verify-statechart.mjs`):**
+
+| Action | Guards | Effects |
+| --- | --- | --- |
+| `FillF1` / `FillF2` | `fillingOpen ∧ ¬cancelled ∧ ¬resolved ∧ ¬f1Filled` / symmetric | set `f1Filled = TRUE` / `f2Filled = TRUE` |
+| `CancelUnfilled` | `¬cancelled ∧ ¬resolved ∧ ¬f1Filled ∧ ¬f2Filled ∧ vaultOpen ∧ LIVE` | `fillingOpen = FALSE`, `cancelled = TRUE`, `makerClaimed = TRUE`, `unmatchedWithdrawn = TRUE`, `unmatchedPaid += TotalMakerStake` |
+| `CloseFillingWindow` | `fillingOpen` | `fillingOpen = FALSE` |
+| `WithdrawUnmatchedMaker` | `¬cancelled ∧ filledTakerStake > 0 ∧ (¬fillingOpen ∨ (f1Filled ∧ f2Filled)) ∧ unmatchedMakerStake > 0 ∧ ¬unmatchedWithdrawn ∧ vaultOpen ∧ LIVE` | `unmatchedPaid += unmatchedMakerStake`, `unmatchedWithdrawn = TRUE` |
+| `OpenOptimisticProposal` | `¬fillingOpen ∧ ¬cancelled ∧ ¬resolved ∧ filledTakerStake > 0 ∧ optState = NONE ∧ LIVE ∧ vaultOpen` | `optState = PROPOSED` |
+| `SettleOptimisticBonds` | `optState = PROPOSED ∧ resolved ∧ LIVE ∧ vaultOpen` | `optState = SETTLED_UNCLAIMED` |
+| `CloseOptimisticStateAnyCaller` | `optState = SETTLED_UNCLAIMED ∧ LIVE` | `optState = CLOSED` |
+| `ResolveOrder(o)` | `o ∈ Outcomes ∧ ¬fillingOpen ∧ ¬cancelled ∧ ¬resolved ∧ filledTakerStake > 0 ∧ LIVE ∧ vaultOpen` | `resolved = TRUE`, `resolvedOutcome = o` |
+| `TriggerTimeoutVoid` | `¬fillingOpen ∧ ¬cancelled ∧ ¬resolved ∧ LIVE ∧ vaultOpen` | `resolved = TRUE`, `resolvedOutcome = 0` |
+| `ClaimMaker` | `resolved ∧ ¬cancelled ∧ ¬makerClaimed ∧ makerRemainingPayout > 0 ∧ vaultOpen ∧ LIVE` | pays unmatched component if not withdrawn (latching `unmatchedWithdrawn = TRUE`), adds `makerMatchedEntitlement` to `makerPaid`, sets `makerClaimed = TRUE` |
+| `ClaimF1` / `ClaimF2` | `resolved ∧ ¬cancelled ∧ f1Filled ∧ ¬f1Claimed ∧ f1Entitlement > 0 ∧ vaultOpen ∧ LIVE` / symmetric | adds entitlement (`1` or `3`) to `f1Paid`/`f2Paid`, sets `f1Claimed`/`f2Claimed = TRUE` |
+| `DonateVaultDust` | `vaultOpen ∧ vaultDust < MaxVaultDust` | `vaultDust += 1` |
+| `CloseOrderToTombstone` | `LIVE ∧ vaultOpen ∧ (cancelled ∨ resolved) ∧ allOwedClaimsSettled ∧ optState ∈ {NONE, CLOSED}` | `marketAccountState = TOMBSTONED` (9-byte `OBCLOSED`), `vaultOpen = FALSE`, `vaultDust = 0` (atomic dust sweep) |
+| `CloseF1Child` / `CloseF2Child` | filled ∧ child open ∧ (`f1Claimed ∨ (resolved ∧ resolvedOutcome = MAKER_WINS)`) / symmetric | `f1ChildClosed = TRUE` / `f2ChildClosed = TRUE`; enabled regardless of parent `marketAccountState` |
+| `CloseVoteTally` | `¬tallyClosed ∧ (cancelled ∨ resolved ∨ optState = CLOSED ∨ marketAccountState = TOMBSTONED)` | `tallyClosed = TRUE`; enabled after tombstone |
+| `AttemptReinitSameSeed` | `marketAccountState = EMPTY ∧ ¬reinitSucceeded` (normal model never reaches `EMPTY`; only Mutation G) | would set `marketAccountState = LIVE`, `reinitSucceeded = TRUE` |
+| `TerminalStutter` | `AllAccountsReclaimed` | state unchanged (self-loop only on valid quiescent states) |
+
+**Safety and liveness properties (proven on every reachable state):**
+
+1. `OrderVaultSolvency`: `totalWithdrawn <= TotalMakerStake + filledTakerStake`, and `¬vaultOpen ⇒ totalWithdrawn = TotalMakerStake + filledTakerStake` (exact zero-dust conservation at terminal vault closure).
+2. `NoDoubleUnmatchedPayout`: `unmatchedPaid <= unmatchedMakerStake` and `unmatchedWithdrawn ⇒ unmatchedPaid = unmatchedMakerStake`.
+3. `TombstoneAntiResurrection`: `reinitSucceeded = FALSE` in every reachable state, and `marketAccountState = TOMBSTONED ⇒ reinitSucceeded = FALSE`.
+4. `NoPrematureTombstone`: `marketAccountState = TOMBSTONED ⇒ (cancelled ∨ resolved) ∧ allOwedClaimsSettled ∧ optState ∈ {NONE, CLOSED} ∧ ¬vaultOpen`.
+5. `OrderIndependentChildClosure`: after `TOMBSTONED`, filled child accounts are either closed or closable (`f1ChildClosable`/`f2ChildClosable`) and the vote tally is closed or closable (`tallyClosable`).
+6. `UniversalRentRecovery` (`CTL: AG EF AllAccountsReclaimed`): reverse BFS over the complete 1,486-state graph reaches 100% of states from 24 quiescent `AllAccountsReclaimed` states (`deadlockedStates = 0`, `unrecoverableStates = 0`).
+
+**Negative mutation self-tests (F–H), all caught:**
+
+| ID | Injected bug | Caught by | Shortest counterexample trace | Violating state evidence |
+| --- | --- | --- | --- | --- |
+| F | Omit setting `unmatchedWithdrawn' = TRUE` inside `ClaimMaker` | `NoDoubleUnmatchedPayout` + `OrderVaultSolvency` | `[FillF1 -> CloseFillingWindow -> ResolveOrder(1) -> ClaimMaker -> WithdrawUnmatchedMaker]` | `ClaimMaker(MAKER_WINS)` pays matched `3` + unmatched `2`; `WithdrawUnmatchedMaker` pays unmatched `2` again: `unmatchedPaid=4 > 2`, `totalWithdrawn=7 > 5` |
+| G | Close `OrderAccount` to 0-byte `EMPTY` (`system_program`) instead of 9-byte `TOMBSTONED` (`OBCLOSED`) while `VoteTally` remains open | `TombstoneAntiResurrection` | `[CancelUnfilled -> CloseOrderToTombstone -> AttemptReinitSameSeed]` | `marketAccountState=LIVE`, `reinitSucceeded=true`, `vaultOpen=false` |
+| H | Allow `CloseOrderToTombstone` while `optState = SETTLED_UNCLAIMED` | `NoPrematureTombstone` + `UniversalRentRecovery` | `[FillF1 -> CloseFillingWindow -> OpenOptimisticProposal -> ResolveOrder(1) -> SettleOptimisticBonds -> ClaimMaker -> CloseOrderToTombstone]` | `marketAccountState=TOMBSTONED`, `optState=SETTLED_UNCLAIMED`, `vaultOpen=false`; optimistic state cannot be closed because parent is no longer `LIVE` |
 
 ---
 
@@ -455,6 +660,10 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 | 16 | **Pull-payment blacklist, double-claim, zero-recipient, reentrancy** | Token blacklists a claimant; reentrancy during claim; double claim; zero recipient burns funds; zero payout claim drains gas or leaves state inconsistent | Pull-payment `claim(marketId, recipient)` allows arbitrary non-zero `recipient` (claimant remains the rightful beneficiary); `claimed` flag set before transfer; `nonReentrant`; `NothingToClaim` and `AlreadyClaimed` checks; `resolve`/`voidUnmatchedPool`/`triggerTimeoutVoid` never push tokens; Solana claims require beneficiary signer and destination != vault | `src/OpenBetCore.sol`, `src/OpenBetPool.sol`, `solana/programs/openbet-solana/src/processor.rs`, `solana/SPEC.md` §1–2, tests |
 | 17 | **Admin / upgrade / pause backdoor** | Operator pauses markets, upgrades code to drain funds, adds fee, or rescues user funds | No admin roles, proxy, pause, fee, or emergency withdrawal in EVM contracts; Solana mainnet program must be finalized (`upgrade_authority_address == None`) and sync script refuses upgradeable mainnet receipts; live UI inspects `ProgramData` and flags non-immutable programs; deterministic deploy scripts | `src/`, `solana/`, `DEPLOYMENT.md`, `web/scripts/sync-solana-deployment.mjs`, `web/src/solana/rpc.ts` |
 | 18 | **Frontend / RPC / deployment confusion** | Wrong chain/cluster, spoofed deployment manifest, stale Pyth exponent formatting, truncated ProgramData authority, misleading UI state | Chain/cluster-bound RPC and deployment manifests; genesis hash check; confirmed RPC reads; ProgramData immutability inspection; Pyth inspect guard and exponent bounds; UI state reset guards; no secrets in client; receipt-verified deployment sync | `web/src/config/*`, `web/scripts/sync-*.mjs`, `web/src/solana/*`, web Vitest suites |
+| 19 | **v1.2 partial-fill order double unmatched payout / zero-dust drift** | Maker calls `ClaimMaker` in `TAKERS_WIN` (or any outcome) and then `WithdrawUnmatchedMaker` (or reverse), receiving `TotalMakerStake - matchedMakerStake` twice; rounding or per-fill payout drift strands dust or over-withdraws | `WithdrawUnmatchedMaker` and `ClaimMaker` share the `unmatchedWithdrawn` latch; `ClaimMaker` sets `unmatchedWithdrawn = TRUE` even when paying the unmatched component; `OrderVaultSolvency` and `NoDoubleUnmatchedPayout` proven across 1,486 states (4,601 transitions); Mutation F caught | `formal/OrderTombstone.tla`, `formal/verify-statechart.mjs` §4.8 |
+| 20 | **v1.2 0-byte `EMPTY` OrderAccount reinit / seed resurrection** | Close path zeroes `OrderAccount` and assigns it to `system_program` (`EMPTY`) instead of writing the 9-byte `OBCLOSED` tombstone, allowing a later same-seed create/reinit to resurrect the order | `CloseOrderToTombstone` writes 9-byte `OBCLOSED` tombstone (program-owned); `AttemptReinitSameSeed` is only reachable from mutation-only `EMPTY`; `TombstoneAntiResurrection` proves `reinitSucceeded = FALSE` across all states; Mutation G caught | `formal/OrderTombstone.tla`, `formal/verify-statechart.mjs` §4.8 |
+| 21 | **v1.2 premature tombstone / optimistic-state and child rent stranding** | Parent `OrderAccount` is tombstoned while an owed payout or `SETTLED_UNCLAIMED` optimistic state or open vault remains, preventing optimistic-state closure or child `OrderFill`/`VoteTally` rent recovery | `CloseOrderToTombstone` requires resolved + all owed claims settled + `optState ∈ {NONE,CLOSED}` + vault sweep; `NoPrematureTombstone` proven; child closures remain enabled after tombstone (`OrderIndependentChildClosure`); `AG EF AllAccountsReclaimed` proven; Mutation H caught by both invariants | `formal/OrderTombstone.tla`, `formal/verify-statechart.mjs` §4.8 |
+| 22 | **v1.2 `OpenBetNativeRouter` spoofing / one-sided binding** | A forged or mismatched router/order pair forwards native value to the wrong order or bypasses order authorization, or a one-sided binding leaves one side mutable | `OpenBetNativeRouter` ↔ `OpenBetOrder` binding is immutable and bidirectional (each side commits the other's address and validates it on every path); zero-address/unbound/mismatched counterparty reverts; router holds no user funds between calls; creator/order address check precedes forwarding | SPEC.md §10, `OpenBetNativeRouter`, `OpenBetOrder` deployment/interface checks |
 
 ---
 
@@ -472,6 +681,11 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 | Solana vault dust sweep/close | `DonateUnsolicitedVaultDust` + `SweepDustAndCloseOptimisticVault` | PASS; Mutation D caught |
 | Mutual resolve bypass at any clock while locked | `MutualResolve(o)` any clock in `LOCKED_ACTIVE` + dual-signature off-chain binding | Verified in model and EVM/Solana tests |
 | Timeout void and bond refunds after deadline | `TriggerTimeoutVoid` (`clock > ResolveDeadlineEpoch`) + bond entitlement refund paths | PASS and exercised by Mutation C trace |
+| v1.2 per-fill zero-dust fixed-odds conservation | `OrderVaultSolvency` + `matchedMakerStake = 2F` + exact outcome payout equations | PASS on 1,486 states; exact equality when `vaultOpen = FALSE` |
+| v1.2 unmatched maker double-payout prevention | `NoDoubleUnmatchedPayout` + shared `unmatchedWithdrawn` latch | PASS; Mutation F caught with `unmatchedPaid = 4 > 2` |
+| v1.2 9-byte `OBCLOSED` anti-resurrection | `TombstoneAntiResurrection` + `CloseOrderToTombstone` writes `TOMBSTONED`, not `EMPTY` | PASS; Mutation G caught by `AttemptReinitSameSeed` |
+| v1.2 no premature tombstone / optimistic-state ordering | `NoPrematureTombstone` + `optState ∈ {NONE,CLOSED}` + vault sweep guard | PASS; Mutation H caught by `NoPrematureTombstone` and `UniversalRentRecovery` |
+| v1.2 order-independent child/tally rent recovery | `OrderIndependentChildClosure` + post-tombstone `CloseF1Child`/`CloseF2Child`/`CloseVoteTally` | PASS; `AG EF AllAccountsReclaimed`, `unrecoverableStates = 0`, `deadlockedStates = 0` |
 
 ---
 
@@ -492,20 +706,41 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 
 ---
 
-## 8. Residual Risks, Limitations, and Out-of-Scope
+## 8. v1.2 Component Audit: `OpenBetNativeRouter` and `OpenBetOrder`
 
-1. **Finite abstraction bounds.** The exhaustive model checks `Outcomes = {0,1,2}`, epochs `0..6`, one aggregated market, one optimistic proposal lifecycle, fixed bond/deposit amounts, and `MaxVaultDust = 1`. Real deployments may have larger uint256/u64 amounts, up to 32 pool outcomes, many concurrent markets, multiple dust transfers (dust is unbounded in reality, but the monotonic dust argument "sweep entire balance before close" covers any value), and long timestamp horizons. The invariants are parametric/structural, but the state-count proof is exact only for the documented finite bounds.
-2. **Economic security.** Bond sizing, arbitrator incentives, and cost-of-attack are deployment/parameter choices, not formally proven here. Operators must choose `ProposerBond`/`ChallengerBond` and arbitration response times appropriate to the chain and market values.
-3. **Oracle and witness trust.** Chainlink/Pyth feed correctness, sequencer uptime feed behavior, and witness/arbitrator threshold honesty are trusted assumptions. Oracle outages are handled by deadlines and `triggerTimeoutVoid` refunds, but prolonged outage cannot be disproven by the protocol.
-4. **Token behavior.** EVM exact-deposit checks reject fee-on-transfer/rebasing tokens, and Solana rejects Token-2022. Tokens with external transfer restrictions or blacklists can still prevent a specific user from transferring to a recipient; pull-payment supports arbitrary non-zero recipients to mitigate recipient-side blacklists, but cannot override issuer-level freeze of the user's own accounts.
-5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `.cfg` are provided as a standard TLA+ specification matching the executable JS model. Because Java/TLC (`tla2tools.jar`) is not preinstalled in the default developer/CI runtime, the CI gate executes `node formal/verify-statechart.mjs --check`, which parses `formal/OptimisticEscrow.tla` and `formal/OptimisticEscrow.cfg` into a full AST, checks lexical scope on every operator (including `Spec`), directly evaluates the parsed TLA+ `Init`, `Next`, and `INVARIANT` formulas 1-for-1 across 100% of reachable states against the executable state space (`78,578` states, `186,680` transitions, `5/5` negative mutations caught), and proves `AG EF TerminalQuiescent` via reverse BFS. Reviewers with Java 11+ and `tla2tools.jar` can also run `tlc2.TLC` directly on `formal/OptimisticEscrow.tla`.
-6. **v1.1 implementation parity.** The formal model reflects the shipped coupled semantics of `OpenBetCore`/`OpenBetPool`, `OptimisticBondResolver` (EVM), and `openbet-solana` (`Tags 20..=26`), including immediate post-window bond claims before market resolution, path-independent `ARBITRATED` bond distribution across `RESOLVER`/`MUTUAL`/`TIMEOUT_VOID`, and proposer-signed `CloseOptimisticState` dust sweep + rent recovery.
-7. **Unmodeled liveness under adversarial scheduling.** The model proves every reachable state has a finite path to `TerminalQuiescent` and no deadlocks; it does not prove that an adversary cannot delay termination indefinitely (standard fairness is not assumed). Users can always permissionlessly advance time, resolve/void, pull-claim their own stakes and bonds, and reclaim rent on accounts they funded.
-8. **Deployment and operational security.** Contract/program immutability, RPC integrity, key management, and upgrade-authority finalization depend on operational discipline and deployment receipt checks documented in `DEPLOYMENT.md`.
+### 8.1 `OpenBetNativeRouter` immutable bidirectional binding
+
+`OpenBetNativeRouter` is an adminless, non-upgradeable periphery for single-transaction native ETH and EIP-2612 permit entry/exit across `OpenBetCore`, `OpenBetPool`, `OpenBetOrder`, and `OptimisticBondResolver`. Its security boundary is its immutable bidirectional binding:
+
+* **Router → Escrow/Resolver binding:** the router stores `WETH`, `CORE`, `POOL`, `ORDER`, and `OPTIMISTIC_RESOLVER` as immutable deployment values (`WETH()`, `CORE()`, `POOL()`, `ORDER()`, `OPTIMISTIC_RESOLVER()`), and every state-changing route targets those exact addresses without ever accepting caller-supplied approval target contracts.
+* **Escrow/Resolver → Router binding:** `OpenBetCore`, `OpenBetPool`, `OpenBetOrder`, and `OptimisticBondResolver` store the bound router address as an immutable value (`TRUSTED_ROUTER()`) and recognize `*FromRouter` calls only when `msg.sender == TRUSTED_ROUTER`; direct unauthorized calls revert `UnauthorizedCaller()`. The two bindings are deployed atomically via deterministic `CREATE` address prediction in `DeployOpenBet.s.sol`, so neither side can be replaced independently and no upgrade/admin path can re-point either side.
+* **Exact value forwarding:** the router accepts native ETH only on `*WithEth` deposits or from `WETH` during atomic unwrap claims (`receive()` reverts `DirectEthTransferForbidden()` on unsolicited direct ETH transfers), wraps/unwraps strictly through `WETH`, enforces exact balance deltas (`permit.value == exactStake` with front-run-resilient `try/catch`), and retains zero residual user funds between calls.
+* **Replay isolation:** bindings include the deployment's router and escrow addresses (and the wrapped-native token), so a calldata flow for one router/escrow set cannot be replayed against another deployment.
+
+### 8.2 `OpenBetOrder` / Solana `OrderAccount` invariants
+
+* **Escrow isolation:** order vault liabilities are tracked by explicit accounting (`unmatchedPaid + makerPaid + f1Paid + f2Paid`) and never by raw token balance, so unsolicited dust cannot be mistaken for claimable stake. `OrderVaultSolvency` proves total withdrawals never exceed `TotalMakerStake + filledTakerStake` and equal it exactly when the vault closes.
+* **Shared unmatched latch:** `WithdrawUnmatchedMaker` and `ClaimMaker` both read and write the single `unmatchedWithdrawn` latch; `CLAIM`-first and `WITHDRAW`-first orderings both conserve funds and can never pay `TotalMakerStake - matchedMakerStake` twice (`NoDoubleUnmatchedPayout`).
+* **Per-fill additive accounting:** two independent fillers each add `1` taker unit and `MatchedSlice = 2` maker matched stake; per-fill slices accumulate without rounding or overwrite, and claims are independently pull-based (`ClaimMaker`, `ClaimF1`, `ClaimF2`).
+* **Tombstone ordering:** `CloseOrderToTombstone` is gated on terminal market (`cancelled \/ resolved`), all owed claims settled, `optState ∈ {NONE, CLOSED}`, and open-vault sweep; it writes the 9-byte `OBCLOSED` tombstone and sets `vaultOpen = FALSE`, `vaultDust = 0`. `AttemptReinitSameSeed` cannot succeed on a `TOMBSTONED` account.
+* **Rent recovery independence:** `CloseF1Child`/`CloseF2Child` and `CloseVoteTally` do not depend on `marketAccountState = LIVE`, so every reachable state converges to `AllAccountsReclaimed` (24 quiescent states; 0 deadlocks; 0 unrecoverable states).
 
 ---
 
-## 9. Verification Checklist
+## 9. Residual Risks, Limitations, and Out-of-Scope
+
+1. **Finite abstraction bounds.** The OptimisticEscrow model checks `Outcomes = {0,1,2}`, epochs `0..6`, one aggregated market, one optimistic proposal lifecycle, fixed bond/deposit amounts, and `MaxVaultDust = 1`. The OrderTombstone model checks fixed `TotalMakerStake = 4`, `TotalTakerStake = 2`, `MatchedSlice = 2`, two independent 1-unit fillers, outcomes `{0,1,2}`, optional optimistic state, one order vault, two `OrderFill` children, one `VoteTally`, and `MaxVaultDust = 1`. Real deployments may have larger uint256/u64 amounts, up to 32 pool outcomes, many concurrent markets, multiple dust transfers (dust is unbounded in reality, but the monotonic dust argument "sweep entire balance before close" covers any value), and long timestamp horizons. The invariants are parametric/structural, but the state-count proofs are exact only for the documented finite bounds.
+2. **Economic security.** Bond sizing, arbitrator incentives, and cost-of-attack are deployment/parameter choices, not formally proven here. Operators must choose `ProposerBond`/`ChallengerBond` and arbitration response times appropriate to the chain and market values.
+3. **Oracle and witness trust.** Chainlink/Pyth feed correctness, sequencer uptime feed behavior, and witness/arbitrator threshold honesty are trusted assumptions. Oracle outages are handled by deadlines and `triggerTimeoutVoid` refunds, but prolonged outage cannot be disproven by the protocol.
+4. **Token behavior.** EVM exact-deposit checks reject fee-on-transfer/rebasing tokens, and Solana rejects Token-2022. Tokens with external transfer restrictions or blacklists can still prevent a specific user from transferring to a recipient; pull-payment supports arbitrary non-zero recipients to mitigate recipient-side blacklists, but cannot override issuer-level freeze of the user's own accounts.
+5. **TLA+ tooling.** `formal/OptimisticEscrow.tla` and `formal/OrderTombstone.tla` (with matching `.cfg` files) are standard TLA+ specifications matching the executable JS models. Because Java/TLC (`tla2tools.jar`) is not preinstalled in the default developer/CI runtime, the CI gate executes `node formal/verify-statechart.mjs --check`, which parses both `.tla`/`.cfg` pairs into full ASTs, checks lexical scope on every operator (including `Spec`), directly evaluates the parsed TLA+ `Init`, `Next`, and `INVARIANT` formulas 1-for-1 across 100% of reachable states (`78,578` states / `186,680` transitions for OptimisticEscrow; `1,486` states / `4,601` transitions for OrderTombstone), and proves `AG EF TerminalQuiescent` and `AG EF AllAccountsReclaimed` via reverse BFS (`8/8` negative mutations caught).
+6. **v1.1/v1.2 implementation parity.** The formal models reflect the shipped coupled semantics of `OpenBetCore`/`OpenBetPool`, `OptimisticBondResolver` (EVM), and `openbet-solana` (`Tags 20..=26`) plus v1.2 `OpenBetOrder`/`OrderAccount`, `OpenBetNativeRouter` bidirectional binding, zero-dust per-fill fixed-odds accounting, and 9-byte `OBCLOSED` tombstone rent reclamation. Exact ABI/instruction layouts are documented in `SPEC.md` §10 and deployment verification.
+7. **Unmodeled liveness under adversarial scheduling.** The models prove every reachable state has a finite path to `TerminalQuiescent`/`AllAccountsReclaimed` and no deadlocks; they do not prove that an adversary cannot delay termination indefinitely (standard fairness is not assumed). Users can always permissionlessly advance time, resolve/void, pull-claim their own stakes/bonds/fills, and reclaim rent on accounts they funded.
+8. **Deployment and operational security.** Contract/program immutability, RPC integrity, key management, and upgrade-authority finalization depend on operational discipline and deployment receipt checks documented in `DEPLOYMENT.md`. Native router binding immutability must be verified from deployment receipts and on-chain `CORE()`/`POOL()`/`ORDER()`/`OPTIMISTIC_RESOLVER()`/`TRUSTED_ROUTER()` reads.
+
+---
+
+## 10. Verification Checklist
 
 - [x] `formal/OptimisticEscrow.tla` models Core/Pool escrow, `OptimisticBondResolver`, Solana vault dust/close, and terminal stutter with bounded constants.
 - [x] `formal/OptimisticEscrow.cfg` matches the executable model bounds and lists all safety invariants.
@@ -513,5 +748,11 @@ tlc -config formal/OptimisticEscrow.cfg formal/OptimisticEscrow.tla
 - [x] Reverse BFS proves `AG EF TerminalQuiescent` over the complete reachable graph: 5,192 quiescent terminal states, 0 deadlocks, 0 unrecoverable states.
 - [x] Five negative mutation self-tests (A premature proposal, B zero settlement buffer, C double-claim on timeout refund, D dust-stranding close, E non-monotonic `FakeCore` reopen after early refund) each fail with a shortest concrete counterexample trace.
 - [x] `formal/statechart.mmd` is generated deterministically and matches the embedded Mermaid diagram in this document byte-for-byte.
-- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=78578 transitions=186680`), `verify-statechart.mjs --check` parses and evaluates `.tla`/`.cfg` AST parity, and `node formal/verify-statechart.mjs --check` exits `0`.
-- [x] Cross-layer threat matrix covers token hooks/fees, cross-contract/cross-cluster replay, ERC-1271/Ed25519 offset attacks, Chainlink cross-phase/sequencer checks, Pyth Full verification/crossing anchor, 1-lamport PDA pre-funding, Companion/Relay untrusted server re-verification, EIP-5792/wSOL atomic safety, and optimistic resolver/vault risks.
+- [x] `formal/OrderTombstone.tla` models the v1.2 fixed-odds partial-fill `OpenBetOrder` / `OrderAccount` (`TotalMakerStake = 4`, `TotalTakerStake = 2`, `MatchedSlice = 2`, two independent fillers, optional optimistic state, 9-byte `OBCLOSED` tombstone, child/tally recovery).
+- [x] `formal/OrderTombstone.cfg` matches the executable v1.2 model bounds and lists `TypeOK` plus all five v1.2 safety invariants.
+- [x] Forward BFS and direct TLA+ AST evaluation check 5 v1.2 safety invariants (+ `TypeOK`) on 100% of 1,486 reachable states (4,601 transitions including 24 terminal stutter self-loops, 4,577 non-stutter transitions).
+- [x] Reverse BFS proves `AG EF AllAccountsReclaimed` over the complete v1.2 reachable graph: 24 quiescent terminal states, 0 deadlocks, 0 unrecoverable states.
+- [x] Three v1.2 negative mutation self-tests (F omitted latch in `ClaimMaker`, G 0-byte `EMPTY` instead of 9-byte `OBCLOSED`, H premature tombstone while `SETTLED_UNCLAIMED`) are caught with shortest concrete counterexample traces; combined A-H mutation detection is 8/8.
+- [x] `formal/statechart.mmd` is generated deterministically by `--write` and matches the embedded Mermaid diagram in this document byte-for-byte.
+- [x] `SECURITY_AUDIT.md` records the exact verified counts (`states=78578 transitions=186680`, `states=1486 transitions=4601`, `optimistic=5/5 order=3/3 total=8/8`), `verify-statechart.mjs --check` parses and evaluates both `.tla`/`.cfg` AST pairs, and exits `0`.
+- [x] Cross-layer threat matrix covers token hooks/fees, cross-contract/cross-cluster replay, ERC-1271/Ed25519 offset attacks, Chainlink cross-phase/sequencer checks, Pyth Full verification/crossing anchor, 1-lamport PDA pre-funding, Companion/Relay untrusted server re-verification, EIP-5792/wSOL atomic safety, optimistic resolver/vault risks, v1.2 order double-payout, 0-byte seed resurrection, premature tombstone/rent stranding, and `OpenBetNativeRouter` binding spoofing.

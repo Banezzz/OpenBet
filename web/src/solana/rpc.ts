@@ -28,13 +28,24 @@ import {
   BET_DISCRIMINATOR,
   BET_OUTCOME_CODES,
   BET_STATUS_CODES,
+  CLOSED_MARKET_DISCRIMINATOR,
+  CLOSED_MARKET_TOMBSTONE_LEN,
+  MARKET_KIND_CODES,
+  ORDER_ACCOUNT_LEN,
+  ORDER_DISCRIMINATOR,
+  ORDER_FILL_ACCOUNT_LEN,
+  ORDER_FILL_DISCRIMINATOR,
   decodeBetAccount,
+  decodeClosedMarketTombstone,
   decodeOptimisticStateAccount,
   decodeOptimisticTallyAccount,
+  decodeOrderAccount,
+  decodeOrderFillAccount,
   decodePoolAccount,
   decodePoolPositionAccount,
   decodeVoteTallyAccount,
   decodeWitnessSetAccount,
+  isTombstonedMarketData,
   OPTIMISTIC_STATE_ACCOUNT_LEN,
   OPTIMISTIC_STATE_DISCRIMINATOR,
   OPTIMISTIC_TALLY_ACCOUNT_LEN,
@@ -51,6 +62,8 @@ import {
   type BetStatus,
   type OptimisticStateAccountData,
   type OptimisticTallyAccountData,
+  type OrderAccountData,
+  type OrderFillAccountData,
   type PoolAccountData,
   type PoolPositionAccountData,
   type PoolStatus,
@@ -61,6 +74,8 @@ import {
   deriveBetPda,
   deriveOptimisticStatePda,
   deriveOptimisticTallyPda,
+  deriveOrderFillPda,
+  deriveOrderPda,
   derivePositionPda,
   derivePoolPda,
   deriveProgramDataAddress,
@@ -216,9 +231,43 @@ export interface SolanaPoolMarketSummary {
 /** Header bytes returned by the explorer `dataSlice` (both markets fit in 167 bytes). */
 export const MARKET_EXPLORER_SLICE_LENGTH = 168;
 
+/** Inspected 9-byte `*b"OBCLOSED"` tombstone status for a closed market PDA. */
+export interface SolanaMarketTombstone {
+  readonly tombstoned: true;
+  readonly marketKind: 1 | 2 | 3;
+  readonly kindName: "core" | "pool" | "order";
+}
+
 export interface SolanaUserAccount<T> {
   readonly address: string;
   readonly account: T;
+  /** True when the parent market PDA is a 9-byte `OBCLOSED` tombstone. */
+  readonly parentTombstoned?: boolean;
+  /** True when the child PDA can be closed immediately because its parent is tombstoned. */
+  readonly immediatelyClosable?: boolean;
+  /** Alias for `immediatelyClosable` used by portfolio rent-reclaim views. */
+  readonly rentReclaimable?: boolean;
+  /** Parsed parent tombstone when `parentTombstoned` is true. */
+  readonly parentTombstone?: SolanaMarketTombstone;
+}
+
+export type SolanaClosableChildKind =
+  | "pool_position"
+  | "order_fill"
+  | "vote_tally"
+  | "optimistic_tally";
+
+export interface SolanaClosableChildAccount {
+  readonly kind: SolanaClosableChildKind;
+  readonly address: string;
+  readonly parent: string;
+  readonly parentMarketKind: 1 | 2 | 3;
+  readonly parentKindName: "core" | "pool" | "order";
+  readonly account:
+    | PoolPositionAccountData
+    | OrderFillAccountData
+    | VoteTallyAccountData
+    | OptimisticTallyAccountData;
 }
 
 export interface SolanaUserPositionsAndDuties {
@@ -228,8 +277,28 @@ export interface SolanaUserPositionsAndDuties {
   readonly optimisticStates: readonly SolanaUserAccount<OptimisticStateAccountData>[];
   readonly bets: readonly SolanaUserAccount<BetAccountData>[];
   readonly pools: readonly SolanaUserAccount<PoolAccountData>[];
+  readonly orders: readonly SolanaUserAccount<OrderAccountData>[];
+  readonly orderFills: readonly SolanaUserAccount<OrderFillAccountData>[];
+  /**
+   * Child accounts whose parent market PDA is already a 9-byte `OBCLOSED`
+   * tombstone and can therefore be closed immediately for rent reclamation.
+   */
+  readonly immediatelyClosableAccounts: readonly SolanaClosableChildAccount[];
   /** True when `getProgramAccounts` was rejected (e.g. rate limited). */
   readonly rpcLimited: boolean;
+}
+
+export interface SolanaProgramMarketTombstone {
+  readonly address: string;
+  readonly marketKind: 1 | 2 | 3;
+  readonly kindName: "core" | "pool" | "order";
+}
+
+export interface SolanaProgramMarkets {
+  readonly bets: readonly SolanaUserAccount<BetAccountData>[];
+  readonly pools: readonly SolanaUserAccount<PoolAccountData>[];
+  readonly orders: readonly SolanaUserAccount<OrderAccountData>[];
+  readonly tombstones: readonly SolanaProgramMarketTombstone[];
 }
 
 export interface SendAndConfirmParams {
@@ -390,6 +459,38 @@ export class SolanaRpcClient {
 
   async getBlockHeight(commitment: SolanaCommitment = this.defaultCommitment): Promise<number> {
     return this.request<number>("getBlockHeight", [{ commitment }]);
+  }
+
+  /**
+   * Reads recent prioritization fees from the cluster. `addresses` is optional
+   * and capped at the RPC limit of 128 account addresses.
+   */
+  async getRecentPrioritizationFees(
+    addresses?: readonly string[],
+  ): Promise<Array<{ slot: bigint; prioritizationFee: bigint }>> {
+    let params: unknown[] = [];
+    if (addresses !== undefined) {
+      if (!Array.isArray(addresses)) {
+        throw new SolanaRpcError("getRecentPrioritizationFees addresses must be an array");
+      }
+      if (addresses.length > 128) {
+        throw new SolanaRpcError(
+          `getRecentPrioritizationFees supports at most 128 addresses, got ${addresses.length}`,
+        );
+      }
+      const canonical = addresses.map((address) => requirePubkey(address, "address"));
+      if (canonical.length > 0) params = [canonical];
+    }
+    const result = await this.request<
+      Array<{ slot?: number | string; prioritizationFee?: number | string }>
+    >("getRecentPrioritizationFees", params);
+    if (!Array.isArray(result)) {
+      throw new SolanaRpcError("getRecentPrioritizationFees returned a malformed result");
+    }
+    return result.map((entry) => ({
+      slot: toBigInt(entry?.slot),
+      prioritizationFee: toBigInt(entry?.prioritizationFee),
+    }));
   }
 
   async getLatestBlockhash(
@@ -741,7 +842,10 @@ export class SolanaRpcClient {
   ): Promise<BetAccountData | null> {
     const info = await this.getAccountInfo(betPda);
     if (info === null || isUninitializedPdaAccount(info)) return null;
-    if (expectedProgramId === undefined) return decodeBetAccount(info.data);
+    if (expectedProgramId === undefined) {
+      if (isTombstonedMarketData(info.data)) return null;
+      return decodeBetAccount(info.data);
+    }
 
     const program = requirePubkey(expectedProgramId, "expectedProgramId");
     if (info.owner !== program) {
@@ -749,6 +853,7 @@ export class SolanaRpcClient {
         `Account ${betPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
       );
     }
+    if (isTombstonedMarketData(info.data)) return null;
     const bet = decodeBetAccount(info.data);
     const canonicalPda = requirePubkey(betPda, "betPda");
     if (deriveBetPda(program, bet.maker, bet.betSeed) !== canonicalPda) {
@@ -759,13 +864,24 @@ export class SolanaRpcClient {
     return bet;
   }
 
+  /** Alias for `getBetAccount` used by tombstone-aware callers. */
+  async fetchBetAccount(
+    betPda: string,
+    expectedProgramId?: string,
+  ): Promise<BetAccountData | null> {
+    return this.getBetAccount(betPda, expectedProgramId);
+  }
+
   async getPoolAccount(
     poolPda: string,
     expectedProgramId?: string,
   ): Promise<PoolAccountData | null> {
     const info = await this.getAccountInfo(poolPda);
     if (info === null || isUninitializedPdaAccount(info)) return null;
-    if (expectedProgramId === undefined) return decodePoolAccount(info.data);
+    if (expectedProgramId === undefined) {
+      if (isTombstonedMarketData(info.data)) return null;
+      return decodePoolAccount(info.data);
+    }
 
     const program = requirePubkey(expectedProgramId, "expectedProgramId");
     if (info.owner !== program) {
@@ -773,6 +889,7 @@ export class SolanaRpcClient {
         `Account ${poolPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
       );
     }
+    if (isTombstonedMarketData(info.data)) return null;
     const pool = decodePoolAccount(info.data);
     const canonicalPda = requirePubkey(poolPda, "poolPda");
     if (derivePoolPda(program, pool.creator, pool.poolSeed) !== canonicalPda) {
@@ -781,6 +898,93 @@ export class SolanaRpcClient {
       );
     }
     return pool;
+  }
+
+  /** Alias for `getPoolAccount` used by tombstone-aware callers. */
+  async fetchPoolAccount(
+    poolPda: string,
+    expectedProgramId?: string,
+  ): Promise<PoolAccountData | null> {
+    return this.getPoolAccount(poolPda, expectedProgramId);
+  }
+
+  /**
+   * Inspects a market PDA for a 9-byte `*b"OBCLOSED"` tombstone so detail views
+   * can render a clean "Closed & Rent Reclaimed" state instead of failing.
+   */
+  async fetchMarketTombstone(address: string): Promise<SolanaMarketTombstone | null> {
+    const canonical = requirePubkey(address, "address");
+    const info = await this.getAccountInfo(canonical);
+    if (info === null || isUninitializedPdaAccount(info)) return null;
+    const tombstone = decodeClosedMarketTombstone(info.data);
+    if (tombstone === null) return null;
+    return {
+      tombstoned: true,
+      marketKind: tombstone.marketKind as 1 | 2 | 3,
+      kindName: tombstone.kindName,
+    };
+  }
+
+  /** Reads a v1.2 `OrderAccount` PDA; tombstoned or uninitialized PDAs return `null`. */
+  async fetchOrderAccount(
+    orderPda: string,
+    expectedProgramId?: string,
+  ): Promise<OrderAccountData | null> {
+    const canonicalPda = requirePubkey(orderPda, "orderPda");
+    const info = await this.getAccountInfo(canonicalPda);
+    if (info === null || isUninitializedPdaAccount(info)) return null;
+    if (expectedProgramId === undefined) {
+      if (isTombstonedMarketData(info.data)) return null;
+      return decodeOrderAccount(info.data);
+    }
+
+    const program = requirePubkey(expectedProgramId, "expectedProgramId");
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${canonicalPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    if (isTombstonedMarketData(info.data)) return null;
+    const order = decodeOrderAccount(info.data);
+    if (deriveOrderPda(program, order.maker, order.orderSeed).address !== canonicalPda) {
+      throw new SolanaRpcError(
+        `OrderAccount ${canonicalPda} is not the canonical PDA for maker ${order.maker} and orderSeed ${order.orderSeed}`,
+      );
+    }
+    return order;
+  }
+
+  /** Alias for `fetchOrderAccount` mirroring `getBetAccount`/`getPoolAccount`. */
+  async getOrderAccount(
+    orderPda: string,
+    expectedProgramId?: string,
+  ): Promise<OrderAccountData | null> {
+    return this.fetchOrderAccount(orderPda, expectedProgramId);
+  }
+
+  /** Reads a v1.2 `OrderFillAccount` PDA, or `null` when closed/uninitialized. */
+  async fetchOrderFillAccount(
+    orderFillPda: string,
+    expectedProgramId?: string,
+  ): Promise<OrderFillAccountData | null> {
+    const canonicalPda = requirePubkey(orderFillPda, "orderFillPda");
+    const info = await this.getAccountInfo(canonicalPda);
+    if (info === null || isUninitializedPdaAccount(info)) return null;
+    if (expectedProgramId === undefined) return decodeOrderFillAccount(info.data);
+
+    const program = requirePubkey(expectedProgramId, "expectedProgramId");
+    if (info.owner !== program) {
+      throw new SolanaRpcError(
+        `Account ${canonicalPda} is owned by ${info.owner}, expected OpenBet program ${program}`,
+      );
+    }
+    const fill = decodeOrderFillAccount(info.data);
+    if (deriveOrderFillPda(program, fill.order, fill.filler).address !== canonicalPda) {
+      throw new SolanaRpcError(
+        `OrderFillAccount ${canonicalPda} is not the canonical PDA for order ${fill.order} and filler ${fill.filler}`,
+      );
+    }
+    return fill;
   }
 
   async getPoolPositionAccount(
@@ -915,6 +1119,131 @@ export class SolanaRpcClient {
     return results;
   }
 
+  private async listDecodedAccounts<T>(
+    programId: string,
+    discriminator: Uint8Array,
+    dataSliceLength: number,
+    decode: (data: Uint8Array) => T,
+    extraFilters: ReadonlyArray<{
+      readonly memcmp: { readonly offset: number; readonly bytes: string };
+    }> = [],
+  ): Promise<SolanaUserAccount<T>[]> {
+    const program = requirePubkey(programId, "programId");
+    const entries = await this.getProgramAccountsEntries(
+      program,
+      [{ memcmp: { offset: 0, bytes: encodeBase58(discriminator) } }, ...extraFilters],
+      dataSliceLength,
+    );
+    const accounts: SolanaUserAccount<T>[] = [];
+    for (const entry of entries) {
+      if (entry.account === null) continue;
+      // Never crash on a 9-byte OBCLOSED tombstone even if an RPC ignores filters.
+      if (isTombstonedMarketData(entry.account.data)) continue;
+      try {
+        accounts.push({ address: entry.pubkey, account: decode(entry.account.data) });
+      } catch {
+        // Ignore malformed accounts so one bad entry cannot break listings.
+      }
+    }
+    return accounts;
+  }
+
+  async listBetAccounts(programId: string): Promise<SolanaUserAccount<BetAccountData>[]> {
+    return this.listDecodedAccounts(
+      programId,
+      BET_DISCRIMINATOR,
+      BET_ACCOUNT_LEN,
+      decodeBetAccount,
+    );
+  }
+
+  /**
+   * Lists every active `PoolAccount`, accepting legacy 1015-byte, v1.2
+   * 1023-byte (with `claimed_eligible_stake` tail), and Borsh-sized accounts.
+   */
+  async listPoolAccounts(programId: string): Promise<SolanaUserAccount<PoolAccountData>[]> {
+    return this.listDecodedAccounts(
+      programId,
+      POOL_DISCRIMINATOR,
+      POOL_ACCOUNT_LEN,
+      decodePoolAccount,
+    );
+  }
+
+  async listOrderAccounts(programId: string): Promise<SolanaUserAccount<OrderAccountData>[]> {
+    return this.listDecodedAccounts(
+      programId,
+      ORDER_DISCRIMINATOR,
+      ORDER_ACCOUNT_LEN,
+      decodeOrderAccount,
+    );
+  }
+
+  async listOrderFillAccountsForFiller(
+    programId: string,
+    filler: string,
+  ): Promise<SolanaUserAccount<OrderFillAccountData>[]> {
+    const canonicalFiller = requirePubkey(filler, "filler");
+    return this.listDecodedAccounts(
+      programId,
+      ORDER_FILL_DISCRIMINATOR,
+      ORDER_FILL_ACCOUNT_LEN,
+      decodeOrderFillAccount,
+      [{ memcmp: { offset: 42, bytes: encodeBase58(pubkeyToBytes(canonicalFiller)) } }],
+    );
+  }
+
+  async listOrderFillAccountsForOrder(
+    programId: string,
+    orderPda: string,
+  ): Promise<SolanaUserAccount<OrderFillAccountData>[]> {
+    const canonicalOrder = requirePubkey(orderPda, "orderPda");
+    return this.listDecodedAccounts(
+      programId,
+      ORDER_FILL_DISCRIMINATOR,
+      ORDER_FILL_ACCOUNT_LEN,
+      decodeOrderFillAccount,
+      [{ memcmp: { offset: 10, bytes: encodeBase58(pubkeyToBytes(canonicalOrder)) } }],
+    );
+  }
+
+  /**
+   * Lists all live markets (bets, pools, orders) plus any 9-byte `OBCLOSED`
+   * tombstones. Tombstoned accounts are never passed to Borsh decoders.
+   */
+  async listProgramMarkets(programId: string): Promise<SolanaProgramMarkets> {
+    const program = requirePubkey(programId, "programId");
+    const [bets, pools, orders, tombstoneEntries] = await Promise.all([
+      this.listBetAccounts(program),
+      this.listPoolAccounts(program),
+      this.listOrderAccounts(program),
+      this.getProgramAccountsEntries(
+        program,
+        [
+          {
+            memcmp: {
+              offset: 0,
+              bytes: encodeBase58(CLOSED_MARKET_DISCRIMINATOR),
+            },
+          },
+        ],
+        CLOSED_MARKET_TOMBSTONE_LEN,
+      ),
+    ]);
+    const tombstones: SolanaProgramMarketTombstone[] = [];
+    for (const entry of tombstoneEntries) {
+      if (entry.account === null) continue;
+      const parsed = decodeClosedMarketTombstone(entry.account.data);
+      if (parsed === null) continue;
+      tombstones.push({
+        address: entry.pubkey,
+        marketKind: parsed.marketKind as 1 | 2 | 3,
+        kindName: parsed.kindName,
+      });
+    }
+    return { bets, pools, orders, tombstones };
+  }
+
   /**
    * Lists every account tied to a wallet via bounded `getProgramAccounts`
    * `memcmp` filters: pool positions, witness/arbiter tallies, optimistic
@@ -937,6 +1266,8 @@ export class SolanaRpcClient {
       optimisticStates: SolanaUserAccount<OptimisticStateAccountData>[];
       bets: SolanaUserAccount<BetAccountData>[];
       pools: SolanaUserAccount<PoolAccountData>[];
+      orders: SolanaUserAccount<OrderAccountData>[];
+      orderFills: SolanaUserAccount<OrderFillAccountData>[];
       rpcLimited: boolean;
     } = {
       poolPositions: [],
@@ -945,6 +1276,8 @@ export class SolanaRpcClient {
       optimisticStates: [],
       bets: [],
       pools: [],
+      orders: [],
+      orderFills: [],
       rpcLimited: false,
     };
 
@@ -1044,7 +1377,129 @@ export class SolanaRpcClient {
       decodePoolAccount,
       result.pools,
     );
-    return result;
+    await queryAccounts(
+      ORDER_FILL_DISCRIMINATOR,
+      42,
+      ORDER_FILL_ACCOUNT_LEN,
+      decodeOrderFillAccount,
+      result.orderFills,
+    );
+    await queryAccounts(
+      ORDER_DISCRIMINATOR,
+      43,
+      ORDER_ACCOUNT_LEN,
+      decodeOrderAccount,
+      result.orders,
+    );
+
+    // Tombstone rent-reclaim discovery: a child PDA whose parent is already a
+    // 9-byte OBCLOSED tombstone is immediately closable (CloseClaimedPosition /
+    // CloseOrderFill / CloseVoteTally / CloseOptimisticTally).
+    const activeParentAddresses = new Set<string>([
+      ...result.bets.map((entry) => entry.address),
+      ...result.pools.map((entry) => entry.address),
+      ...result.orders.map((entry) => entry.address),
+    ]);
+    const candidateParents = new Set<string>();
+    const addCandidateParent = (address: string) => {
+      if (!activeParentAddresses.has(address)) candidateParents.add(address);
+    };
+    for (const entry of result.poolPositions) addCandidateParent(entry.account.pool);
+    for (const entry of result.orderFills) addCandidateParent(entry.account.order);
+    for (const entry of result.voteTallies) addCandidateParent(entry.account.market);
+    for (const entry of result.optimisticTallies) addCandidateParent(entry.account.market);
+
+    const tombstonesByParent = new Map<string, SolanaMarketTombstone>();
+    const unknownParents = Array.from(candidateParents);
+    if (!result.rpcLimited && unknownParents.length > 0) {
+      let infos: Array<SolanaRpcAccountInfo | null> | null = null;
+      try {
+        infos = await this.getMultipleAccountsInfo(unknownParents);
+      } catch {
+        infos = null;
+      }
+      if (infos === null) {
+        infos = await Promise.all(
+          unknownParents.map(async (address) => {
+            try {
+              return await this.getAccountInfo(address);
+            } catch {
+              return null;
+            }
+          }),
+        );
+      }
+      unknownParents.forEach((address, index) => {
+        const info = infos?.[index] ?? null;
+        if (info === null) return;
+        const parsed = decodeClosedMarketTombstone(info.data);
+        if (parsed === null) return;
+        tombstonesByParent.set(address, {
+          tombstoned: true,
+          marketKind: parsed.marketKind as 1 | 2 | 3,
+          kindName: parsed.kindName,
+        });
+      });
+    }
+
+    const immediatelyClosableAccounts: SolanaClosableChildAccount[] = [];
+    const annotate = <T>(
+      entry: SolanaUserAccount<T>,
+      parent: string,
+      kind: SolanaClosableChildKind,
+      expectedMarketKind: number,
+    ): SolanaUserAccount<T> => {
+      const tombstone = tombstonesByParent.get(parent);
+      if (tombstone === undefined || tombstone.marketKind !== expectedMarketKind) {
+        return entry;
+      }
+      immediatelyClosableAccounts.push({
+        kind,
+        address: entry.address,
+        parent,
+        parentMarketKind: tombstone.marketKind,
+        parentKindName: tombstone.kindName,
+        account: entry.account as SolanaClosableChildAccount["account"],
+      });
+      return {
+        ...entry,
+        parentTombstoned: true,
+        immediatelyClosable: true,
+        rentReclaimable: true,
+        parentTombstone: tombstone,
+      };
+    };
+
+    return {
+      poolPositions: result.poolPositions.map((entry) =>
+        annotate(entry, entry.account.pool, "pool_position", MARKET_KIND_CODES.Pool),
+      ),
+      voteTallies: result.voteTallies.map((entry) =>
+        annotate(
+          entry,
+          entry.account.market,
+          "vote_tally",
+          MARKET_KIND_CODES[entry.account.marketKind],
+        ),
+      ),
+      optimisticTallies: result.optimisticTallies.map((entry) =>
+        annotate(
+          entry,
+          entry.account.market,
+          "optimistic_tally",
+          MARKET_KIND_CODES[entry.account.marketKind],
+        ),
+      ),
+      optimisticStates: result.optimisticStates,
+      bets: result.bets,
+      pools: result.pools,
+      orders: result.orders,
+      orderFills: result.orderFills.map((entry) =>
+        annotate(entry, entry.account.order, "order_fill", MARKET_KIND_CODES.Order),
+      ),
+      immediatelyClosableAccounts,
+      rpcLimited: result.rpcLimited,
+    };
   }
 
   /**
@@ -1201,6 +1656,82 @@ export function listUserPositionsAndDuties(
   walletPubkey: string,
 ): Promise<SolanaUserPositionsAndDuties> {
   return rpcClient.listUserPositionsAndDuties(programId, walletPubkey);
+}
+
+/** Functional wrapper around `SolanaRpcClient.fetchMarketTombstone`. */
+export function fetchMarketTombstone(
+  rpcClient: SolanaRpcClient,
+  address: string,
+): Promise<SolanaMarketTombstone | null> {
+  return rpcClient.fetchMarketTombstone(address);
+}
+
+/** Functional wrapper around `SolanaRpcClient.fetchOrderAccount`. */
+export function fetchOrderAccount(
+  rpcClient: SolanaRpcClient,
+  orderPda: string,
+  expectedProgramId?: string,
+): Promise<OrderAccountData | null> {
+  return rpcClient.fetchOrderAccount(orderPda, expectedProgramId);
+}
+
+/** Functional wrapper around `SolanaRpcClient.fetchOrderFillAccount`. */
+export function fetchOrderFillAccount(
+  rpcClient: SolanaRpcClient,
+  orderFillPda: string,
+  expectedProgramId?: string,
+): Promise<OrderFillAccountData | null> {
+  return rpcClient.fetchOrderFillAccount(orderFillPda, expectedProgramId);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listBetAccounts`. */
+export function listBetAccounts(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+): Promise<SolanaUserAccount<BetAccountData>[]> {
+  return rpcClient.listBetAccounts(programId);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listPoolAccounts`. */
+export function listPoolAccounts(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+): Promise<SolanaUserAccount<PoolAccountData>[]> {
+  return rpcClient.listPoolAccounts(programId);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listOrderAccounts`. */
+export function listOrderAccounts(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+): Promise<SolanaUserAccount<OrderAccountData>[]> {
+  return rpcClient.listOrderAccounts(programId);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listOrderFillAccountsForFiller`. */
+export function listOrderFillAccountsForFiller(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+  filler: string,
+): Promise<SolanaUserAccount<OrderFillAccountData>[]> {
+  return rpcClient.listOrderFillAccountsForFiller(programId, filler);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listOrderFillAccountsForOrder`. */
+export function listOrderFillAccountsForOrder(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+  orderPda: string,
+): Promise<SolanaUserAccount<OrderFillAccountData>[]> {
+  return rpcClient.listOrderFillAccountsForOrder(programId, orderPda);
+}
+
+/** Functional wrapper around `SolanaRpcClient.listProgramMarkets`. */
+export function listProgramMarkets(
+  rpcClient: SolanaRpcClient,
+  programId: string,
+): Promise<SolanaProgramMarkets> {
+  return rpcClient.listProgramMarkets(programId);
 }
 
 function decodeBetSummary(address: string, data: Uint8Array): SolanaBetMarketSummary {

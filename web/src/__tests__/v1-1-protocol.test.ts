@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   concat,
   decodeFunctionData,
@@ -17,6 +17,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 
 import { IERC20MetadataABI } from "../abi/IERC20Metadata";
+import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
 import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { readPublicEnv } from "../config/env";
 import {
@@ -48,6 +49,9 @@ import {
   buildArbitrateDisputeTypedData,
   buildEvmTicketMarketKey,
   buildMarketQuery,
+  buildNativeRouterEthDepositCall,
+  buildNativeRouterEthUnwrapCall,
+  buildNativeRouterPermitDepositCall,
   buildSolanaMarketQuery,
   buildSolanaTicketMarketKey,
   cacheVerifiedTermsPayload,
@@ -76,11 +80,17 @@ import {
   resolveTermsFromRemote,
   serializeOptimisticArbitrateTicket,
   simulatePariMutuelSlippage,
+  subscribeCompanionEvents,
+  verifyNativeRouterBinding,
   verifyOptimisticArbitrateSignature,
   waitForEvmBatchConfirmation,
+  type CompanionSseEvent,
+  type CompanionSseStatus,
   type OptimisticArbitrateTicket,
   type OptimisticConfig,
 } from "../lib";
+import { eventMatches, marketKeysMatch } from "../components/shared/companion-live-sync";
+import { buildWagmiConnectors } from "../components/Providers";
 
 const addr = (byte: string): Address => getAddress(`0x${byte.repeat(20)}`);
 
@@ -179,6 +189,7 @@ describe("v1.1 env and deployment registry", () => {
       "NEXT_PUBLIC_OPENBET_IPFS_GATEWAY_URL",
       "NEXT_PUBLIC_EVM_PAYMASTER_URL",
       "NEXT_PUBLIC_PYTH_HERMES_URL",
+      "NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID",
     ] as const;
     const originals = new Map<string, string | undefined>();
     for (const key of keys) {
@@ -736,6 +747,8 @@ describe("zero-trust ticket relay client", () => {
       "solana-pool-invite",
       "solana-witness-vote",
       "solana-optimistic-arbitrate",
+      "evm-order-invite",
+      "solana-order-invite",
     ]);
   });
 
@@ -1571,5 +1584,793 @@ describe("pari-mutuel slippage simulator and v1.1 i18n keys", () => {
         request: async () => ({ status: 200, receipts: [] }),
       }),
     ).rejects.toBeInstanceOf(EvmBatchPendingTimeoutError);
+  });
+});
+
+describe("v1.2 order and native router env, binding and call planners", () => {
+  const ORDER = addr("91");
+  const ROUTER = addr("92");
+  const WETH_LOCAL = addr("0a");
+
+  it("reads ORDER and NATIVE_ROUTER public env variables through static accesses", () => {
+    const keys = [
+      "NEXT_PUBLIC_OPENBET_ORDER_ADDRESS",
+      "NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS",
+    ] as const;
+    const originals = new Map<string, string | undefined>();
+    for (const key of keys) {
+      originals.set(key, process.env[key]);
+      process.env[key] = `value-${key}`;
+    }
+    try {
+      const env = readPublicEnv();
+      for (const key of keys) {
+        expect(env[key]).toBe(`value-${key}`);
+      }
+    } finally {
+      for (const [key, value] of originals) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("verifies bidirectional native router bindings and fails closed", async () => {
+    const addresses: Record<string, Address> = {
+      WETH: WETH_LOCAL,
+      CORE: CORE,
+      POOL: POOL,
+      ORDER,
+      OPTIMISTIC_RESOLVER: OPTIMISTIC,
+      TRUSTED_ROUTER: ROUTER,
+    };
+    let revert = false;
+    const client = {
+      readContract: async ({ functionName }: { functionName: string }) => {
+        if (revert) throw new Error("revert");
+        const address = addresses[functionName];
+        if (!address) throw new Error(`unexpected ${functionName}`);
+        return address;
+      },
+    } as unknown as PublicClient;
+
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "order",
+        targetAddress: ORDER,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "core",
+        targetAddress: CORE,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "pool",
+        targetAddress: POOL,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "optimisticResolver",
+        targetAddress: OPTIMISTIC,
+      }),
+    ).toBe(true);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: W1,
+        targetKind: "order",
+        targetAddress: ORDER,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "order",
+        targetAddress: CORE,
+      }),
+    ).toBe(false);
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "order",
+        targetAddress: "not-an-address" as Address,
+      }),
+    ).toBe(false);
+    revert = true;
+    expect(
+      await verifyNativeRouterBinding({
+        publicClient: client,
+        routerAddress: ROUTER,
+        expectedWeth: WETH_LOCAL,
+        targetKind: "order",
+        targetAddress: ORDER,
+      }),
+    ).toBe(false);
+  });
+
+  it("builds all 7 native ETH deposit, 7 permit deposit, and 7 unwrap calls", () => {
+    const createBetParams = {
+      taker: W1,
+      token: WETH_LOCAL,
+      resolver: CORE,
+      makerStake: 100n,
+      takerStake: 250n,
+      acceptDeadline: 1_000n,
+      expiry: 2_000n,
+      resolveDeadline: 3_000n,
+      termsHash: zeroHash,
+      resolverData: "0x" as Hex,
+    };
+    const createOrderParams = {
+      token: WETH_LOCAL,
+      resolver: CORE,
+      gateSigner: W2,
+      totalMakerStake: 400n,
+      totalTakerStake: 200n,
+      minFillAmount: 50n,
+      maxFillPerUser: 100n,
+      fillCloseTime: 1_500n,
+      expiry: 2_000n,
+      resolveDeadline: 3_000n,
+      termsHash: zeroHash,
+      resolverData: "0x" as Hex,
+    };
+    const permit = {
+      value: 100n,
+      deadline: 1_900_000_000n,
+      v: 27,
+      r: `0x${"11".repeat(32)}` as Hex,
+      s: `0x${"22".repeat(32)}` as Hex,
+    };
+    const decode = (call: { data: Hex }) =>
+      decodeFunctionData({ abi: OpenBetNativeRouterABI, data: call.data });
+
+    const createBet = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      entrypoint: "createBetWithEth",
+      params: createBetParams,
+    });
+    expect(createBet.to).toBe(ROUTER);
+    expect(BigInt(createBet.value ?? 0n)).toBe(100n);
+    expect(decode(createBet)).toEqual({ functionName: "createBetWithEth", args: [createBetParams] });
+
+    const acceptBet = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      action: "acceptBetWithEth",
+      args: [7n],
+      value: 250n,
+    });
+    expect(BigInt(acceptBet.value ?? 0n)).toBe(250n);
+    expect(decode(acceptBet)).toEqual({ functionName: "acceptBetWithEth", args: [7n] });
+
+    const placeBet = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      kind: "placeBetWithEth",
+      poolId: 3n,
+      outcomeId: 1,
+      gateDeadline: 0n,
+      gateSig: "0x",
+      amount: 50n,
+    });
+    expect(BigInt(placeBet.value ?? 0n)).toBe(50n);
+    expect(decode(placeBet)).toEqual({
+      functionName: "placeBetWithEth",
+      args: [3n, 1, 0n, "0x"],
+    });
+
+    const createOrder = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      entrypoint: "createOrderWithEth",
+      params: createOrderParams,
+    });
+    expect(BigInt(createOrder.value ?? 0n)).toBe(400n);
+    expect(decode(createOrder)).toEqual({
+      functionName: "createOrderWithEth",
+      args: [createOrderParams],
+    });
+
+    const fillOrder = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      entrypoint: "fillOrderWithEth",
+      orderId: 9n,
+      gateDeadline: 0n,
+      gateSig: "0x",
+      fillAmount: 25n,
+    });
+    expect(BigInt(fillOrder.value ?? 0n)).toBe(25n);
+    expect(decode(fillOrder)).toEqual({
+      functionName: "fillOrderWithEth",
+      args: [9n, 0n, "0x"],
+    });
+
+    const propose = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      entrypoint: "proposeOutcomeWithEth",
+      core: CORE,
+      marketKind: 3,
+      marketId: 9n,
+      proposedOutcome: 1,
+      bondAmount: 75n,
+    });
+    expect(BigInt(propose.value ?? 0n)).toBe(75n);
+    expect(decode(propose)).toEqual({
+      functionName: "proposeOutcomeWithEth",
+      args: [CORE, 3, 9n, 1],
+    });
+
+    const challenge = buildNativeRouterEthDepositCall({
+      routerAddress: ROUTER,
+      entrypoint: "challengeWithEth",
+      core: CORE,
+      marketId: 9n,
+      value: 75n,
+    });
+    expect(BigInt(challenge.value ?? 0n)).toBe(75n);
+    expect(decode(challenge)).toEqual({ functionName: "challengeWithEth", args: [CORE, 9n] });
+
+    const permitCases: Array<{ call: ReturnType<typeof buildNativeRouterPermitDepositCall>; name: string }> = [
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "createBetWithPermit",
+          params: createBetParams,
+          permit,
+        }),
+        name: "createBetWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "acceptBetWithPermit",
+          betId: 7n,
+          permit,
+        }),
+        name: "acceptBetWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "placeBetWithPermit",
+          poolId: 3n,
+          outcomeId: 1,
+          amount: 50n,
+          gateDeadline: 0n,
+          gateSig: "0x",
+          permit,
+        }),
+        name: "placeBetWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "createOrderWithPermit",
+          params: createOrderParams,
+          permit,
+        }),
+        name: "createOrderWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "fillOrderWithPermit",
+          orderId: 9n,
+          fillAmount: 25n,
+          gateDeadline: 0n,
+          gateSig: "0x",
+          permit,
+        }),
+        name: "fillOrderWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "proposeOutcomeWithPermit",
+          core: CORE,
+          marketKind: 3,
+          marketId: 9n,
+          proposedOutcome: 1,
+          permit,
+        }),
+        name: "proposeOutcomeWithPermit",
+      },
+      {
+        call: buildNativeRouterPermitDepositCall({
+          routerAddress: ROUTER,
+          entrypoint: "challengeWithPermit",
+          core: CORE,
+          marketId: 9n,
+          permit,
+        }),
+        name: "challengeWithPermit",
+      },
+    ];
+    for (const { call, name } of permitCases) {
+      expect(call.to).toBe(ROUTER);
+      expect(call.value).toBeUndefined();
+      const decoded = decode(call);
+      expect(decoded.functionName).toBe(name);
+      const args = decoded.args as readonly unknown[];
+      expect(args[args.length - 1]).toEqual(permit);
+    }
+    expect((decode(permitCases[2].call).args as readonly unknown[]).slice(0, 5)).toEqual([
+      3n,
+      1,
+      50n,
+      0n,
+      "0x",
+    ]);
+
+    const unwrapCases: Array<{ call: ReturnType<typeof buildNativeRouterEthUnwrapCall>; name: string; args: unknown[] }> = [
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "cancelBetWithEth",
+          betId: 1n,
+          recipient: W1,
+        }),
+        name: "cancelBetWithEth",
+        args: [1n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "claimBetWithEth",
+          args: [1n, W1],
+        }),
+        name: "claimBetWithEth",
+        args: [1n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "claimPoolWithEth",
+          poolId: 2n,
+          recipient: W1,
+        }),
+        name: "claimPoolWithEth",
+        args: [2n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "cancelOrderWithEth",
+          orderId: 9n,
+          recipient: W1,
+        }),
+        name: "cancelOrderWithEth",
+        args: [9n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "withdrawUnmatchedOrderWithEth",
+          orderId: 9n,
+          recipient: W1,
+        }),
+        name: "withdrawUnmatchedOrderWithEth",
+        args: [9n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "claimOrderWithEth",
+          orderId: 9n,
+          recipient: W1,
+        }),
+        name: "claimOrderWithEth",
+        args: [9n, W1],
+      },
+      {
+        call: buildNativeRouterEthUnwrapCall({
+          routerAddress: ROUTER,
+          entrypoint: "claimOptimisticBondWithEth",
+          core: CORE,
+          marketId: 9n,
+          recipient: W1,
+        }),
+        name: "claimOptimisticBondWithEth",
+        args: [CORE, 9n, W1],
+      },
+    ];
+    for (const { call, name, args } of unwrapCases) {
+      expect(call.to).toBe(ROUTER);
+      expect(call.value).toBeUndefined();
+      expect(decode(call)).toEqual({ functionName: name, args });
+    }
+    expect(() =>
+      buildNativeRouterEthDepositCall({
+        routerAddress: ROUTER,
+        entrypoint: "acceptBetWithEth",
+        betId: 7n,
+      }),
+    ).toThrow();
+    expect(() =>
+      buildNativeRouterPermitDepositCall({
+        routerAddress: ROUTER,
+        entrypoint: "acceptBetWithPermit",
+        betId: 7n,
+      }),
+    ).toThrow();
+  });
+
+  it("matches order market keys across 4-part and 5-part relay keys", async () => {
+    const composite = buildEvmTicketMarketKey(8453, CORE, 7n);
+    const typed = `evm:8453:order:${CORE.toLowerCase()}:7`;
+    const rawTicket = JSON.stringify({ marketKey: composite, ticketKind: "evm-order-invite" });
+    const fetchMock = (async () =>
+      new Response(
+        JSON.stringify({
+          tickets: [{ ticketKind: "evm-order-invite", marketKey: typed, rawTicket }],
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    const tickets = await fetchTicketsFromRelay({
+      companionUrl: "https://companion.test",
+      ticketKind: "evm-order-invite",
+      marketKey: typed,
+      verifyTicket: async () => true,
+      fetchImpl: fetchMock,
+    });
+    expect(tickets).toEqual([rawTicket]);
+  });
+});
+
+describe("v1.2 companion SSE subscription", () => {
+  class FakeEventSource {
+    static instances: FakeEventSource[] = [];
+    readonly url: string;
+    closed = false;
+    onopen: ((event: unknown) => void) | null = null;
+    onmessage: ((event: unknown) => void) | null = null;
+    onerror: ((event: unknown) => void) | null = null;
+    onclose: ((event: unknown) => void) | null = null;
+    readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+    constructor(url: string) {
+      this.url = url;
+      FakeEventSource.instances.push(this);
+    }
+
+    addEventListener(type: string, listener: (event: unknown) => void): void {
+      const set = this.listeners.get(type) ?? new Set();
+      set.add(listener);
+      this.listeners.set(type, set);
+    }
+
+    removeEventListener(type: string, listener: (event: unknown) => void): void {
+      this.listeners.get(type)?.delete(listener);
+    }
+
+    close(): void {
+      this.closed = true;
+    }
+
+    dispatch(type: string, event: unknown): void {
+      for (const listener of this.listeners.get(type) ?? []) {
+        listener(event);
+      }
+      const property =
+        type === "open"
+          ? this.onopen
+          : type === "message"
+            ? this.onmessage
+            : type === "error"
+              ? this.onerror
+              : type === "close"
+                ? this.onclose
+                : null;
+      property?.(event);
+    }
+  }
+
+  it("reports disabled and polling-fallback when unavailable", () => {
+    const disabled: CompanionSseStatus[] = [];
+    const disabledSub = subscribeCompanionEvents({
+      companionUrl: "   ",
+      onStatusChange: (status) => disabled.push(status),
+    });
+    expect(disabledSub.status).toBe("disabled");
+    expect(disabled).toEqual(["disabled"]);
+    disabledSub.unsubscribe();
+
+    const original = (globalThis as { EventSource?: unknown }).EventSource;
+    (globalThis as { EventSource?: unknown }).EventSource = undefined;
+    try {
+      const statuses: CompanionSseStatus[] = [];
+      const sub = subscribeCompanionEvents({
+        companionUrl: "https://companion.test",
+        onStatusChange: (status) => statuses.push(status),
+      });
+      expect(sub.status).toBe("polling-fallback");
+      expect(statuses).toEqual(["polling-fallback"]);
+      sub.unsubscribe();
+    } finally {
+      (globalThis as { EventSource?: unknown }).EventSource = original;
+    }
+  });
+
+  it("parses frames, reconnects with bounded backoff, and cleans up on unsubscribe", () => {
+    FakeEventSource.instances = [];
+    vi.useFakeTimers();
+    try {
+      const statuses: CompanionSseStatus[] = [];
+      const events: CompanionSseEvent[] = [];
+      const sub = subscribeCompanionEvents({
+        companionUrl: "https://companion.test/",
+        marketKey: `evm:8453:order:${CORE.toLowerCase()}:7`,
+        family: "evm",
+        chainId: 8453,
+        EventSourceImpl: FakeEventSource as unknown as new (url: string) => {
+          addEventListener?: (type: string, listener: (event: unknown) => void) => void;
+          removeEventListener?: (type: string, listener: (event: unknown) => void) => void;
+          close?: () => void;
+        },
+        onEvent: (event) => events.push(event),
+        onStatusChange: (status) => statuses.push(status),
+        baseDelayMs: 100,
+        maxDelayMs: 250,
+      });
+
+      expect(sub.status).toBe("reconnecting");
+      expect(FakeEventSource.instances).toHaveLength(1);
+      const first = FakeEventSource.instances[0];
+      expect(first.url).toBe(
+        `https://companion.test/v1/events?marketKey=${encodeURIComponent(
+          `evm:8453:order:${CORE.toLowerCase()}:7`,
+        )}&family=evm&chainId=8453`,
+      );
+
+      first.dispatch("open", {});
+      expect(sub.status).toBe("connected");
+      expect(statuses).toEqual(["connected"]);
+
+      first.dispatch("message", {
+        data: JSON.stringify({ type: "market.updated", marketKey: "k" }),
+      });
+      first.dispatch("message", { data: "{malformed" });
+      first.dispatch("message", { data: JSON.stringify({ type: "unknown.event" }) });
+      first.dispatch("proposal.updated", {
+        data: JSON.stringify({ type: "proposal.updated", marketId: "7" }),
+      });
+      first.dispatch("ticket.published", {
+        data: JSON.stringify({ ticketKind: "evm-order-invite" }),
+      });
+      first.dispatch("terms.published", { data: JSON.stringify({ termsHash: "0xabc" }) });
+      first.dispatch("connected", { data: JSON.stringify({ type: "connected" }) });
+
+      expect(events.map((event) => event.type)).toEqual([
+        "market.updated",
+        "proposal.updated",
+        "ticket.published",
+        "terms.published",
+        "connected",
+      ]);
+      expect(events[0]?.data).toEqual({ type: "market.updated", marketKey: "k" });
+
+      first.dispatch("error", {});
+      expect(sub.status).toBe("polling-fallback");
+      expect(statuses[statuses.length - 1]).toBe("polling-fallback");
+      vi.advanceTimersByTime(99);
+      expect(FakeEventSource.instances).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      expect(sub.status).toBe("reconnecting");
+
+      const second = FakeEventSource.instances[1];
+      second.dispatch("open", {});
+      expect(sub.status).toBe("connected");
+      second.dispatch("error", {});
+      vi.advanceTimersByTime(99);
+      expect(FakeEventSource.instances).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(FakeEventSource.instances).toHaveLength(3);
+
+      // Consecutive failures without a successful open grow exponentially and are bounded.
+      const thirdBeforeError = FakeEventSource.instances[2];
+      thirdBeforeError.dispatch("error", {});
+      vi.advanceTimersByTime(199);
+      expect(FakeEventSource.instances).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      expect(FakeEventSource.instances).toHaveLength(4);
+      const fourthBeforeError = FakeEventSource.instances[3];
+      fourthBeforeError.dispatch("error", {});
+      vi.advanceTimersByTime(249);
+      expect(FakeEventSource.instances).toHaveLength(4);
+      vi.advanceTimersByTime(1);
+      expect(FakeEventSource.instances).toHaveLength(5);
+
+      const third = FakeEventSource.instances[4];
+      sub.unsubscribe();
+      expect(third.closed).toBe(true);
+      const eventCount = events.length;
+      third.dispatch("message", {
+        data: JSON.stringify({ type: "market.updated", marketKey: "after-unsubscribe" }),
+      });
+      expect(events).toHaveLength(eventCount);
+      vi.advanceTimersByTime(10_000);
+      expect(FakeEventSource.instances).toHaveLength(5);
+
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("pre-hydration locale initialization", () => {
+  it("restores allowlisted openbet.locale onto documentElement.lang and ignores hostile values", () => {
+    const source = fs.readFileSync(new URL("../app/layout.tsx", import.meta.url), "utf8");
+    const match = source.match(/const THEME_INIT_SCRIPT = `([\s\S]*?)`;/);
+    expect(match).not.toBeNull();
+    const script = match![1];
+    const run = (savedLocale: string | null, initialLang = "en"): string => {
+      const classes = new Set<string>();
+      const dataset: Record<string, string> = {};
+      const documentElement = {
+        lang: initialLang,
+        classList: {
+          add: (name: string) => classes.add(name),
+          remove: (name: string) => classes.delete(name),
+        },
+        dataset,
+      };
+      const window = {
+        location: { search: "" },
+        matchMedia: () => ({ matches: false }),
+      };
+      const localStorage = {
+        getItem: (key: string) => (key === "openbet.locale" ? savedLocale : null),
+      };
+      new Function("window", "document", "localStorage", script)(
+        window,
+        { documentElement },
+        localStorage,
+      );
+      return documentElement.lang;
+    };
+    expect(run("ko")).toBe("ko");
+    expect(run("zh-TW")).toBe("zh-TW");
+    expect(run("<script>")).toBe("en");
+    expect(run("en-US")).toBe("en");
+    expect(run(null)).toBe("en");
+  });
+});
+
+describe("optional WalletConnect connector configuration", () => {
+  type ConnectorFactory = (config: never) => { id?: string; type?: string };
+
+  it("registers only injected by default and adds walletConnect when a project id is configured", () => {
+    const defaultConnectors = buildWagmiConnectors({});
+    expect(defaultConnectors).toHaveLength(1);
+    const injectedConnector = (defaultConnectors[0] as unknown as ConnectorFactory)(
+      {} as never,
+    );
+    expect(injectedConnector.id).toBe("injected");
+    expect(injectedConnector.type).toBe("injected");
+
+    const withWalletConnect = buildWagmiConnectors({
+      NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: "demo-project-id",
+    });
+    expect(withWalletConnect).toHaveLength(2);
+    const firstConnector = (withWalletConnect[0] as unknown as ConnectorFactory)({} as never);
+    expect(firstConnector.id).toBe("injected");
+    expect(firstConnector.type).toBe("injected");
+    const walletConnectConnector = (
+      withWalletConnect[1] as unknown as ConnectorFactory
+    )({} as never);
+    expect(walletConnectConnector.id).toBe("walletConnect");
+    expect(walletConnectConnector.type).toBe("walletConnect");
+  });
+});
+
+describe("companion live sync market key alias matching", () => {
+  const SOLANA_PROGRAM = "Bet1111111111111111111111111111111111111111";
+  const SOLANA_MARKET = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
+
+  it("matches 4-part and 5-part EVM market keys with kind agreement", () => {
+    const five = `evm:8453:order:${CORE.toLowerCase()}:7`;
+    const four = `evm:8453:${CORE.toLowerCase()}:7`;
+    expect(marketKeysMatch(five, four)).toBe(true);
+    expect(marketKeysMatch(four, five)).toBe(true);
+    expect(marketKeysMatch(five, `evm:8453:pool:${CORE.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:1:order:${CORE.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:8453:order:${POOL.toLowerCase()}:7`)).toBe(false);
+    expect(marketKeysMatch(five, `evm:8453:order:${CORE.toLowerCase()}:8`)).toBe(false);
+
+    const marketWildcard = `evm:8453:market:${CORE.toLowerCase()}:7`;
+    expect(marketKeysMatch(marketWildcard, `evm:8453:core:${CORE.toLowerCase()}:7`)).toBe(true);
+    expect(marketKeysMatch(`evm:8453:pool:${CORE.toLowerCase()}:7`, marketWildcard)).toBe(true);
+    expect(marketKeysMatch(marketWildcard, five)).toBe(true);
+    expect(marketKeysMatch(marketWildcard, four)).toBe(true);
+    expect(marketKeysMatch(`evm:8453:core:${CORE.toLowerCase()}:7`, `evm:8453:order:${CORE.toLowerCase()}:7`)).toBe(false);
+  });
+
+  it("matches 3-part and 4-part Solana market keys while preserving Base58 case", () => {
+    const four = `solana:localnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`;
+    const three = `solana:${SOLANA_PROGRAM}:${SOLANA_MARKET}`;
+    expect(marketKeysMatch(four, three, "localnet")).toBe(true);
+    expect(marketKeysMatch(three, four, "localnet")).toBe(true);
+    expect(marketKeysMatch(four, three.toLowerCase())).toBe(false);
+    expect(marketKeysMatch(four, `solana:devnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`)).toBe(false);
+  });
+
+  it("accepts terms.published by termsHash without marketKeys and market.updated by marketKey without termsHash", () => {
+    const termsHash = `0x${"ab".repeat(32)}`;
+    const params = {
+      marketKey: `evm:31337:core:${CORE.toLowerCase()}:1`,
+      termsHash,
+      family: "evm",
+      chainId: 31337,
+    };
+    expect(
+      eventMatches(params, {
+        type: "terms.published",
+        data: { termsHash },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKeys: [`evm:31337:${CORE.toLowerCase()}:1`] },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "proposal.updated",
+        data: { marketKey: `evm:31337:core:${CORE.toLowerCase()}:1` },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "terms.published",
+        data: { termsHash: `0x${"cd".repeat(32)}` },
+      }),
+    ).toBe(false);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKeys: [`evm:31337:${CORE.toLowerCase()}:2`] },
+      }),
+    ).toBe(false);
+  });
+
+  it("accepts Solana market updates keyed without a cluster when the subscription cluster matches", () => {
+    const params = {
+      marketKey: `solana:localnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}`,
+      family: "solana",
+      cluster: "localnet",
+    };
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKey: `solana:${SOLANA_PROGRAM}:${SOLANA_MARKET}` },
+      }),
+    ).toBe(true);
+    expect(
+      eventMatches(params, {
+        type: "market.updated",
+        data: { marketKey: `solana:devnet:${SOLANA_PROGRAM}:${SOLANA_MARKET}` },
+      }),
+    ).toBe(false);
   });
 });

@@ -33,6 +33,7 @@ import {
   buildProposeOptimisticOutcomeInstruction,
   buildRecordArbitrateVotesInstruction,
   buildResolveBetInstruction,
+  buildResolveOrderInstruction,
   buildResolvePoolInstruction,
   decodeOptimisticTallyAccount,
   formatSolanaArbitrateVoteMessage,
@@ -56,6 +57,7 @@ import {
   deriveOptimisticStatePda,
   deriveOptimisticTallyPda,
   deriveOptimisticVaultPda,
+  deriveOrderFillPda,
   derivePositionPda,
 } from "../../solana/pda";
 import { SolanaRpcClient } from "../../solana/rpc";
@@ -99,7 +101,7 @@ const ARBITRATE_VOTES_PER_BATCH = 2;
 export interface SolanaOptimisticStudioProps {
   cluster: SolanaCluster;
   programId: string;
-  marketKind: "Core" | "Pool";
+  marketKind: "Core" | "Pool" | "Order";
   marketPda: string;
   marketVaultPda: string;
   marketAuthPda?: string;
@@ -117,6 +119,10 @@ export interface SolanaOptimisticStudioProps {
   config: OptimisticConfig;
   writeAllowed: boolean;
   onUpdated?: () => void | Promise<void>;
+  /** Filled taker stake for `MARKET_KIND_ORDER = 3` optimistic proposals. */
+  orderFilledTakerStake?: bigint | null;
+  /** True when the parent market PDA is already a 9-byte OBCLOSED tombstone. */
+  parentTombstoned?: boolean;
 }
 
 interface BondEntitlements {
@@ -281,6 +287,8 @@ export function SolanaOptimisticStudio({
   config,
   writeAllowed,
   onUpdated,
+  orderFilledTakerStake,
+  parentTombstoned,
 }: SolanaOptimisticStudioProps) {
   const { dict } = useI18n();
   const { companionUrl } = useRuntimeEndpoints();
@@ -366,11 +374,13 @@ export function SolanaOptimisticStudio({
 
   const isNativeMint = isNativeSolMint(mint);
   const marketUnresolved =
-    marketKind === "Core"
+    parentTombstoned !== true &&
+    (marketKind === "Core"
       ? marketStatus === "Locked"
-      : marketStatus === "Open";
+      : marketStatus === "Open");
   const deadlinePassed = clockNow !== null && clockNow > resolveDeadline;
   const marketTerminal =
+    parentTombstoned === true ||
     marketStatus === "Resolved" ||
     marketStatus === "Cancelled" ||
     deadlinePassed;
@@ -650,8 +660,8 @@ export function SolanaOptimisticStudio({
     tally.refundBothBonds === tallyRefund;
   const seenMask = tallyMatchesParams ? tally.seenMask : 0;
   const seenCount = popcount32(seenMask);
-  const expectedTicketKind: "core" | "pool" =
-    marketKind === "Core" ? "core" : "pool";
+  const expectedTicketKind: "core" | "pool" | "order" =
+    marketKind === "Core" ? "core" : marketKind === "Pool" ? "pool" : "order";
 
   const pendingTickets = useMemo(
     () =>
@@ -732,21 +742,66 @@ export function SolanaOptimisticStudio({
         ) {
           next.add(betTaker);
         }
-      } else if (typeof clusterRpc.getPoolPositionAccount === "function") {
-        await Promise.all(
-          arbiterList.map(async (arbiter) => {
-            try {
-              const pos = await clusterRpc.getPoolPositionAccount(
-                programId,
-                marketPda,
-                arbiter,
-              );
-              if (pos && pos.totalStake > 0n) next.add(arbiter);
-            } catch {
-              // Ignore missing position PDAs.
-            }
-          }),
-        );
+      } else if (marketKind === "Pool") {
+        if (typeof clusterRpc.getPoolPositionAccount === "function") {
+          await Promise.all(
+            arbiterList.map(async (arbiter) => {
+              try {
+                const pos = await clusterRpc.getPoolPositionAccount(
+                  programId,
+                  marketPda,
+                  arbiter,
+                );
+                if (pos && pos.totalStake > 0n) next.add(arbiter);
+              } catch {
+                // Ignore missing position PDAs.
+              }
+            }),
+          );
+        }
+      } else {
+        let orderMaker = maker ?? null;
+        if (
+          orderMaker === null &&
+          typeof clusterRpc.fetchOrderAccount === "function"
+        ) {
+          try {
+            const order = await clusterRpc.fetchOrderAccount(marketPda, programId);
+            if (order) orderMaker = order.maker;
+          } catch {
+            // Best-effort read; on-chain program still enforces stake exclusion.
+          }
+        }
+        if (orderMaker && marketStatus !== "Cancelled") next.add(orderMaker);
+        if (typeof clusterRpc.fetchOrderFillAccount === "function") {
+          await Promise.all(
+            arbiterList.map(async (arbiter) => {
+              try {
+                if (orderMaker && arbiter === orderMaker) {
+                  next.add(arbiter);
+                  return;
+                }
+                const fillPda = deriveOrderFillPda(
+                  programId,
+                  marketPda,
+                  arbiter,
+                ).address;
+                const fill = await clusterRpc.fetchOrderFillAccount(
+                  fillPda,
+                  programId,
+                );
+                if (
+                  fill &&
+                  (fill.takerStake > 0n || fill.matchedMakerStake > 0n)
+                ) {
+                  next.add(arbiter);
+                }
+              } catch {
+                // Ignore missing fill PDAs.
+              }
+            }),
+          );
+        }
       }
       if (!cancelled) {
         setStakedArbiters((prev) => {
@@ -814,6 +869,10 @@ export function SolanaOptimisticStudio({
     (config.allowEarlyPropose || clockNow >= expiry) &&
     clockNow + config.challengeWindow + config.settlementBuffer <=
       resolveDeadline &&
+    (marketKind !== "Order" ||
+      orderFilledTakerStake === undefined ||
+      orderFilledTakerStake === null ||
+      orderFilledTakerStake > 0n) &&
     proposedOutcome >= 0 &&
     proposedOutcome <= numOutcomes &&
     actionPending === null;
@@ -939,14 +998,15 @@ export function SolanaOptimisticStudio({
     }
   }, [connected, mint]);
   const showCloseState =
-    (optimisticState !== null && isProposer && marketTerminal) ||
-    (optimisticState === null && marketTerminal);
+    (optimisticState !== null && marketTerminal) ||
+    (optimisticState === null &&
+      marketTerminal &&
+      parentTombstoned !== true);
   const closeStateDisabled =
     !writeAllowed ||
     connected === null ||
     actionPending !== null ||
     optimisticState === null ||
-    !isProposer ||
     !marketTerminal ||
     !allOwedBondsClaimed ||
     dustRecipientAta === null;
@@ -1429,6 +1489,14 @@ export function SolanaOptimisticStudio({
                 ),
               }
             : {}),
+          ...(marketKind === "Order" && config.forbidStakedArbiter
+            ? {
+                orderFillProofAccounts: batch.map(
+                  (entry) =>
+                    deriveOrderFillPda(programId, marketPda, entry.pubkey).address,
+                ),
+              }
+            : {}),
           args: {
             marketKind,
             rulingOutcome,
@@ -1534,12 +1602,19 @@ export function SolanaOptimisticStudio({
               proofAccount: optimisticStatePda,
               args: { outcomeOrFlag: resolvedOutcome },
             })
-          : buildResolvePoolInstruction({
-              programId,
-              poolPda: marketPda,
-              proofAccount: optimisticStatePda,
-              args: { outcomeOrFlag: resolvedOutcome },
-            });
+          : marketKind === "Pool"
+            ? buildResolvePoolInstruction({
+                programId,
+                poolPda: marketPda,
+                proofAccount: optimisticStatePda,
+                args: { outcomeOrFlag: resolvedOutcome },
+              })
+            : buildResolveOrderInstruction({
+                programId,
+                orderPda: marketPda,
+                proofAccount: optimisticStatePda,
+                args: { outcomeOrFlag: resolvedOutcome },
+              });
       await submitInstructions([instruction], { cluster });
       setActionSuccess(dict.solana.tx.success);
       refreshAll();
@@ -1602,6 +1677,7 @@ export function SolanaOptimisticStudio({
     if (
       closeStateDisabled ||
       connected === null ||
+      optimisticState === null ||
       optimisticStatePda === "" ||
       optimisticAuthPda === "" ||
       optimisticVaultPda === "" ||
@@ -1611,6 +1687,9 @@ export function SolanaOptimisticStudio({
     }
     setActionPending("close-state");
     try {
+      const proposer = optimisticState.proposer;
+      const callerIsProposer = connected === proposer;
+      const destination = callerIsProposer ? connected : proposer;
       const createAtaIx = buildCreateAssociatedTokenAccountIdempotentInstruction(
         {
           payer: connected,
@@ -1621,14 +1700,15 @@ export function SolanaOptimisticStudio({
       );
       const closeIx = buildCloseOptimisticStateInstruction({
         programId,
-        proposer: connected,
+        caller: connected,
+        proposer,
         marketPda,
         optimisticStatePda,
         optimisticAuthPda,
         optimisticVaultPda,
         mint,
         dustRecipientTokenAccount: dustRecipientAta,
-        destinationLamports: connected,
+        destinationLamports: destination,
         args: { marketKind },
       });
       await submitInstructions([createAtaIx, closeIx], { cluster });
@@ -2197,6 +2277,13 @@ export function SolanaOptimisticStudio({
               <InlineAlert tone="plain">
                 {dict.errors.solana.OptimisticBondsUnclaimed}
               </InlineAlert>
+            ) : null}
+            {optimisticState !== null &&
+            connected !== null &&
+            connected !== optimisticState.proposer ? (
+              <p className="text-xs text-[var(--muted)]">
+                {dict.rentReclaim.description}
+              </p>
             ) : null}
             <button
               type="button"

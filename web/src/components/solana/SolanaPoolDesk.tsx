@@ -61,6 +61,7 @@ import { SolanaResolverForm, createInitialSolanaResolverFormState, resolveSolana
 import type { SolanaResolverFormState } from "./SolanaResolverForm";
 import { useSolana } from "./SolanaProvider";
 import {
+  buildSolanaSocialSharePreviewUrl,
   canWriteAgainstSolanaMarket,
   isLegacyMarketProgram,
   useSplMintState,
@@ -192,7 +193,7 @@ function describeError(
 
 export function SolanaPoolDesk() {
   const { dict } = useI18n();
-  const { companionUrl } = useRuntimeEndpoints();
+  const { companionUrl, autoPublishTerms } = useRuntimeEndpoints();
   const solana = useSolana();
   const navigateQuery = useNavigateQuery();
 
@@ -550,7 +551,7 @@ export function SolanaPoolDesk() {
         termsPayload.termsHash,
         solanaMarketStorageKey(ref),
       );
-      if (companionUrl) {
+      if (companionUrl && autoPublishTerms) {
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,
@@ -608,6 +609,12 @@ export function SolanaPoolDesk() {
   };
 
   const shareUrl = created ? buildShareUrl(created.query) : null;
+  const socialShareUrl =
+    created && companionUrl
+      ? buildSolanaSocialSharePreviewUrl(companionUrl, created.ref, {
+          payload: created.payload,
+        })
+      : null;
   const showUnverifiedProgramWarning = programVerification === "unverified-program";
   const showUpgradeableProgramWarning =
     activeCluster === "mainnet-beta" &&
@@ -1130,6 +1137,24 @@ export function SolanaPoolDesk() {
                 </button>
               </div>
             </div>
+            {socialShareUrl ? (
+              <div className="space-y-1">
+                <p className="text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+                  {dict.socialShare.title}
+                </p>
+                <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+                  {socialShareUrl}
+                </p>
+                <CopyButton
+                  value={socialShareUrl}
+                  label={dict.socialShare.copyPreviewLink}
+                  className={SECONDARY_BUTTON_CLASS}
+                />
+                <p className="text-xs text-[var(--muted)]">
+                  {dict.socialShare.privacyNote}
+                </p>
+              </div>
+            ) : null}
           </div>
         </Card>
       ) : null}

@@ -11,6 +11,7 @@ import {BetTypes} from "../libraries/BetTypes.sol";
 import {IMarketStakeQuery} from "../interfaces/IMarketStakeQuery.sol";
 import {IOpenBetCore} from "../interfaces/IOpenBetCore.sol";
 import {IOpenBetPool} from "../interfaces/IOpenBetPool.sol";
+import {IOpenBetOrder} from "../interfaces/IOpenBetOrder.sol";
 import {IOptimisticBondResolver} from "../interfaces/IOptimisticBondResolver.sol";
 
 /// @title OptimisticBondResolver
@@ -27,6 +28,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
     uint64 public constant override MIN_SETTLEMENT_BUFFER = 1 hours;
     uint8 public constant override MARKET_KIND_CORE = 1;
     uint8 public constant override MARKET_KIND_POOL = 2;
+    uint8 public constant override MARKET_KIND_ORDER = 3;
 
     bytes32 public constant override ARBITRATE_DISPUTE_TYPEHASH =
         keccak256("ArbitrateDispute(address core,uint256 marketId,uint8 rulingOutcome,bool refundBothBonds)");
@@ -40,9 +42,13 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         bytes resolverData;
     }
 
+    address public immutable override TRUSTED_ROUTER;
+
     mapping(bytes32 => Proposal) private _proposals;
 
-    constructor() EIP712("OpenBetOptimisticBondResolver", "1") {}
+    constructor(address trustedRouter) EIP712("OpenBetOptimisticBondResolver", "1") {
+        TRUSTED_ROUTER = trustedRouter;
+    }
 
     // -------------------------------------------------------------------------
     // EIP-712 helpers
@@ -113,8 +119,28 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         override
         nonReentrant
     {
+        _proposeOutcome(msg.sender, core, marketKind, marketId, proposedOutcome);
+    }
+
+    function proposeOutcomeFromRouter(
+        address proposer,
+        address core,
+        uint256 marketId,
+        uint8 marketKind,
+        uint8 proposedOutcome
+    ) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _proposeOutcome(proposer, core, marketKind, marketId, proposedOutcome);
+    }
+
+    function _proposeOutcome(address proposer, address core, uint8 marketKind, uint256 marketId, uint8 proposedOutcome)
+        private
+    {
+        if (proposer == address(0)) revert ZeroAddress();
         if (core == address(0) || core.code.length == 0) revert InvalidCoreContract();
-        if (marketKind != MARKET_KIND_CORE && marketKind != MARKET_KIND_POOL) revert InvalidMarketKind();
+        if (marketKind != MARKET_KIND_CORE && marketKind != MARKET_KIND_POOL && marketKind != MARKET_KIND_ORDER) {
+            revert InvalidMarketKind();
+        }
 
         bytes32 key = computeProposalKey(core, marketId);
         if (_proposals[key].status != ProposalStatus.NONE) revert ProposalAlreadyExists();
@@ -141,7 +167,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         p.proposerClaimed = false;
         p.challengerClaimed = false;
         p.token = market.token;
-        p.proposer = msg.sender;
+        p.proposer = proposer;
         p.challenger = address(0);
         p.bondAmount = cfg.bondAmount;
         p.observationStart = market.observationStart;
@@ -152,11 +178,21 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         _pullExactTokens(market.token, msg.sender, cfg.bondAmount);
 
         emit OutcomeProposed(
-            core, marketId, msg.sender, marketKind, proposedOutcome, cfg.bondAmount, uint64(challengeDeadlineU256)
+            core, marketId, proposer, marketKind, proposedOutcome, cfg.bondAmount, uint64(challengeDeadlineU256)
         );
     }
 
     function challengeOutcome(address core, uint256 marketId) external override nonReentrant {
+        _challengeOutcome(msg.sender, core, marketId);
+    }
+
+    function challengeFromRouter(address challenger, address core, uint256 marketId) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _challengeOutcome(challenger, core, marketId);
+    }
+
+    function _challengeOutcome(address challenger, address core, uint256 marketId) private {
+        if (challenger == address(0)) revert ZeroAddress();
         if (core == address(0) || core.code.length == 0) revert InvalidCoreContract();
 
         Proposal storage p = _proposals[computeProposalKey(core, marketId)];
@@ -164,18 +200,18 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         if (p.status != ProposalStatus.PROPOSED) revert ProposalNotProposed();
         if (p.proposerClaimed || p.challengerClaimed) revert MarketAlreadySettled();
         if (block.timestamp > uint256(p.challengeDeadline)) revert ChallengeWindowClosed();
-        if (msg.sender == p.proposer) revert SelfChallengeForbidden();
+        if (challenger == p.proposer) revert SelfChallengeForbidden();
         if (!_isMarketStillUnresolved(p.marketKind, core, marketId)) revert MarketAlreadySettled();
 
         uint256 bondAmount = p.bondAmount;
         address token = p.token;
 
         p.status = ProposalStatus.CHALLENGED;
-        p.challenger = msg.sender;
+        p.challenger = challenger;
 
         _pullExactTokens(token, msg.sender, bondAmount);
 
-        emit OutcomeChallenged(core, marketId, msg.sender, bondAmount);
+        emit OutcomeChallenged(core, marketId, challenger, bondAmount);
     }
 
     function arbitrateDispute(
@@ -222,18 +258,35 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         nonReentrant
         returns (uint256 payout)
     {
-        if (recipient == address(0)) revert ZeroAddress();
+        return _claimBond(msg.sender, core, marketId, recipient);
+    }
+
+    function claimBondFromRouter(address claimant, address core, uint256 marketId, address recipient)
+        external
+        override
+        nonReentrant
+        returns (uint256 payout)
+    {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        return _claimBond(claimant, core, marketId, recipient);
+    }
+
+    function _claimBond(address account, address core, uint256 marketId, address recipient)
+        private
+        returns (uint256 payout)
+    {
+        if (account == address(0) || recipient == address(0)) revert ZeroAddress();
         if (core == address(0) || core.code.length == 0) revert InvalidCoreContract();
 
         Proposal storage p = _proposals[computeProposalKey(core, marketId)];
         if (p.status == ProposalStatus.NONE) revert NothingToClaim();
 
-        bool isProposer = msg.sender == p.proposer;
-        bool isChallenger = p.challenger != address(0) && msg.sender == p.challenger;
+        bool isProposer = account == p.proposer;
+        bool isChallenger = p.challenger != address(0) && account == p.challenger;
         if (isProposer && p.proposerClaimed) revert AlreadyClaimed();
         if (isChallenger && p.challengerClaimed) revert AlreadyClaimed();
 
-        payout = _claimableBond(p, core, marketId, msg.sender);
+        payout = _claimableBond(p, core, marketId, account);
         if (payout == 0) revert NothingToClaim();
 
         uint256 maxRemaining = p.challenger == address(0)
@@ -254,7 +307,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
 
         IERC20(p.token).safeTransfer(recipient, payout);
 
-        emit OptimisticBondClaimed(core, marketId, msg.sender, recipient, payout);
+        emit OptimisticBondClaimed(core, marketId, account, recipient, payout);
     }
 
     // -------------------------------------------------------------------------
@@ -325,7 +378,7 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
                 resolveDeadline: bet.resolveDeadline,
                 resolverData: bet.resolverData
             });
-        } else {
+        } else if (marketKind == MARKET_KIND_POOL) {
             BetTypes.Pool memory pool = IOpenBetPool(core).getPool(marketId);
             if (pool.resolver != address(this)) revert MarketResolverMismatch();
             if (pool.status != BetTypes.PoolStatus.OPEN) revert MarketNotOpenForProposal();
@@ -340,6 +393,23 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
                 resolveDeadline: pool.resolveDeadline,
                 resolverData: pool.resolverData
             });
+        } else if (marketKind == MARKET_KIND_ORDER) {
+            BetTypes.Order memory order = IOpenBetOrder(core).getOrder(marketId);
+            if (order.resolver != address(this)) revert MarketResolverMismatch();
+            if (order.status != BetTypes.OrderStatus.OPEN) revert InvalidMarketStatus();
+            if (block.timestamp < uint256(order.fillCloseTime)) revert BettingNotClosed();
+            if (order.filledTakerStake == 0) revert OrderUnmatched();
+
+            market = MarketSnapshot({
+                token: order.token,
+                numOutcomes: 2,
+                observationStart: order.fillCloseTime,
+                expiry: order.expiry,
+                resolveDeadline: order.resolveDeadline,
+                resolverData: order.resolverData
+            });
+        } else {
+            revert InvalidMarketKind();
         }
     }
 
@@ -356,6 +426,10 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
             BetTypes.Pool memory pool = IOpenBetPool(core).getPool(marketId);
             return (pool.numOutcomes, pool.expiry, pool.resolverData);
         }
+        if (marketKind == MARKET_KIND_ORDER) {
+            BetTypes.Order memory order = IOpenBetOrder(core).getOrder(marketId);
+            return (2, order.expiry, order.resolverData);
+        }
         revert InvalidMarketKind();
     }
 
@@ -365,6 +439,9 @@ contract OptimisticBondResolver is IOptimisticBondResolver, EIP712, ReentrancyGu
         }
         if (marketKind == MARKET_KIND_POOL) {
             return IOpenBetPool(core).getPool(marketId).status == BetTypes.PoolStatus.OPEN;
+        }
+        if (marketKind == MARKET_KIND_ORDER) {
+            return IOpenBetOrder(core).getOrder(marketId).status == BetTypes.OrderStatus.OPEN;
         }
         return false;
     }

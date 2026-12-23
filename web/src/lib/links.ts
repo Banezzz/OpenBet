@@ -16,7 +16,7 @@ import { isSolanaCluster, type SolanaCluster } from "../config/solana";
 import { isBase58Signature, parseSolanaPubkey } from "../solana/base58";
 import type { PythConfig } from "../solana/codecs";
 
-export type MarketKind = "core" | "pool";
+export type MarketKind = "core" | "pool" | "order";
 
 export interface MarketRef {
   chainId: number;
@@ -117,8 +117,8 @@ export function marketStorageKey(ref: MarketRef): string {
 export function buildMarketQuery(params: MarketQueryParams): string {
   const chainId = parsePositiveSafeInt(params.chainId);
   if (chainId === null) throw new RangeError("chainId must be a positive safe integer");
-  if (params.kind !== "core" && params.kind !== "pool") {
-    throw new RangeError("kind must be 'core' or 'pool'");
+  if (params.kind !== "core" && params.kind !== "pool" && params.kind !== "order") {
+    throw new RangeError("kind must be 'core', 'pool', or 'order'");
   }
   const contract = parseNonZeroAddress(params.contract);
   if (!contract) throw new RangeError("contract must be a valid non-zero address");
@@ -186,7 +186,8 @@ export function parseMarketQuery(input: URLSearchParams | string): ParsedMarketQ
   const chainId = parsePositiveSafeInt(chainRaw);
   if (chainId === null) return null;
 
-  const kind: MarketKind | null = kindRaw === "core" ? "core" : kindRaw === "pool" ? "pool" : null;
+  const kind: MarketKind | null =
+    kindRaw === "core" ? "core" : kindRaw === "pool" ? "pool" : kindRaw === "order" ? "order" : null;
   if (!kind) return null;
 
   const contract = parseNonZeroAddress(contractRaw);
@@ -608,8 +609,8 @@ export function buildSolanaMarketQuery(params: SolanaMarketQueryParams): string 
   if (!isSolanaCluster(params.cluster)) {
     throw new RangeError("cluster must be 'mainnet-beta', 'devnet', or 'localnet'");
   }
-  if (params.kind !== "core" && params.kind !== "pool") {
-    throw new RangeError("kind must be 'core' or 'pool'");
+  if (params.kind !== "core" && params.kind !== "pool" && params.kind !== "order") {
+    throw new RangeError("kind must be 'core', 'pool', or 'order'");
   }
   const program = parseSolanaMarketPubkey(params.program);
   if (!program) throw new RangeError("program must be a valid non-default Base58 pubkey");
@@ -657,6 +658,78 @@ export function buildSolanaMarketQuery(params: SolanaMarketQueryParams): string 
 }
 
 const EVM_ONLY_QUERY_KEYS = ["chain", "contract", "id"] as const;
+const SOLANA_ONLY_QUERY_KEYS = ["cluster", "program", "market"] as const;
+
+function readQuerySearch(input: URLSearchParams | string): URLSearchParams | null {
+  if (typeof input === "string") {
+    return new URLSearchParams(input.startsWith("?") ? input.slice(1) : input);
+  }
+  if (input instanceof URLSearchParams) return input;
+  return null;
+}
+
+/**
+ * Derives the chain family from a deep-link query for pre-hydration init.
+ * Returns null for missing, unknown, or mixed-family queries so callers keep
+ * their fail-closed default instead of guessing across chains.
+ */
+export function deriveChainFamilyFromQuery(
+  input: URLSearchParams | string,
+): "evm" | "solana" | null {
+  const search = readQuerySearch(input);
+  if (!search) return null;
+
+  const family = search.get("family");
+  if (family !== null && family !== "evm" && family !== "solana") return null;
+
+  const hasEvmOnlyKeys = EVM_ONLY_QUERY_KEYS.some((key) => search.has(key));
+  const hasSolanaOnlyKeys = SOLANA_ONLY_QUERY_KEYS.some((key) => search.has(key));
+  if (hasEvmOnlyKeys && hasSolanaOnlyKeys) return null;
+
+  if (family === "solana") {
+    if (hasEvmOnlyKeys) return null;
+    return "solana";
+  }
+  if (family === "evm") {
+    if (hasSolanaOnlyKeys) return null;
+    return "evm";
+  }
+  if (hasSolanaOnlyKeys) {
+    return parseSolanaMarketQuery(search) ? "solana" : null;
+  }
+  if (hasEvmOnlyKeys) return "evm";
+  return null;
+}
+
+const INVITE_SECRET_QUERY_KEYS = ["inviteSig", "inviteBettor", "inviteDeadline"] as const;
+
+/**
+ * Removes private invite parameters from a deep-link query before it is used
+ * in public social share or OG image URLs.
+ */
+export function stripInviteSecretsFromQuery(input: URLSearchParams | string): string {
+  const search = readQuerySearch(input);
+  if (!search) return "";
+  const sanitized = new URLSearchParams(search);
+  for (const key of INVITE_SECRET_QUERY_KEYS) {
+    sanitized.delete(key);
+  }
+  return sanitized.toString();
+}
+
+/** Builds a public social share URL with invite secrets stripped. */
+export function buildSocialShareUrl(
+  companionUrl: string,
+  marketQuery: URLSearchParams | string,
+): string {
+  if (typeof companionUrl !== "string") {
+    throw new RangeError("companionUrl must be a non-empty URL");
+  }
+  const base = companionUrl.trim().replace(/\/+$/, "");
+  if (!base) throw new RangeError("companionUrl must be a non-empty URL");
+  const sanitized = stripInviteSecretsFromQuery(marketQuery);
+  return sanitized ? `${base}/v1/share?${sanitized}` : `${base}/v1/share`;
+}
 
 /**
  * Parses a Solana market deep-link query. Returns null when family, cluster,
@@ -685,7 +758,8 @@ export function parseSolanaMarketQuery(
   if (!clusterRaw || !kindRaw || !programRaw || !marketRaw) return null;
   if (!isSolanaCluster(clusterRaw)) return null;
 
-  const kind: MarketKind | null = kindRaw === "core" ? "core" : kindRaw === "pool" ? "pool" : null;
+  const kind: MarketKind | null =
+    kindRaw === "core" ? "core" : kindRaw === "pool" ? "pool" : kindRaw === "order" ? "order" : null;
   if (!kind) return null;
 
   const program = parseSolanaMarketPubkey(programRaw);

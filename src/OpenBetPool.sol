@@ -21,6 +21,7 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
     bytes32 public constant POOL_INVITE_TYPEHASH =
         keccak256("PoolInvite(uint256 poolId,address bettor,uint256 deadline)");
 
+    address public immutable override TRUSTED_ROUTER;
     address public immutable override WETH;
     address public immutable override USDC;
     address public immutable override USDT;
@@ -33,8 +34,9 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
 
     uint256 public override nextPoolId = 1;
 
-    constructor(address weth, address usdc, address usdt) EIP712("OpenBetPool", "1") {
+    constructor(address weth, address usdc, address usdt, address trustedRouter) EIP712("OpenBetPool", "1") {
         if (weth == address(0) && usdc == address(0) && usdt == address(0)) revert ZeroAddress();
+        TRUSTED_ROUTER = trustedRouter;
         WETH = weth;
         USDC = usdc;
         USDT = usdt;
@@ -103,6 +105,30 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
         override
         nonReentrant
     {
+        _placeBet(msg.sender, poolId, outcomeId, amount, gateDeadline, gateSig);
+    }
+
+    function placeBetFromRouter(
+        address bettor,
+        uint256 poolId,
+        uint8 outcomeId,
+        uint256 amount,
+        uint256 gateDeadline,
+        bytes calldata gateSig
+    ) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _placeBet(bettor, poolId, outcomeId, amount, gateDeadline, gateSig);
+    }
+
+    function _placeBet(
+        address bettor,
+        uint256 poolId,
+        uint8 outcomeId,
+        uint256 amount,
+        uint256 gateDeadline,
+        bytes calldata gateSig
+    ) private {
+        if (bettor == address(0)) revert ZeroAddress();
         BetTypes.Pool storage pool = _pools[poolId];
         if (pool.status != BetTypes.PoolStatus.OPEN) {
             revert InvalidStatus(BetTypes.PoolStatus.OPEN, pool.status);
@@ -112,11 +138,11 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
         if (amount == 0) revert ZeroAmount();
 
         if (pool.gateSigner != address(0)) {
-            _verifyInvite(poolId, msg.sender, pool.gateSigner, gateDeadline, gateSig);
+            _verifyInvite(poolId, bettor, pool.gateSigner, gateDeadline, gateSig);
         }
 
         uint256 maxStake = pool.maxStakePerUser;
-        if (maxStake != 0 && (amount > maxStake || userTotalStake[poolId][msg.sender] > maxStake - amount)) {
+        if (maxStake != 0 && (amount > maxStake || userTotalStake[poolId][bettor] > maxStake - amount)) {
             revert MaxStakeExceeded();
         }
 
@@ -127,12 +153,12 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
         outcomePool[poolId][outcomeId] = newOutcomeTotal;
         if (previousOutcomeTotal == 0) pool.activeOutcomesCount += 1;
 
-        userOutcomeStake[poolId][outcomeId][msg.sender] += amount;
-        userTotalStake[poolId][msg.sender] += amount;
+        userOutcomeStake[poolId][outcomeId][bettor] += amount;
+        userTotalStake[poolId][bettor] += amount;
         uint256 newPoolTotal = pool.totalPool + amount;
         pool.totalPool = newPoolTotal;
 
-        emit BetPlaced(poolId, msg.sender, outcomeId, amount, newOutcomeTotal, newPoolTotal);
+        emit BetPlaced(poolId, bettor, outcomeId, amount, newOutcomeTotal, newPoolTotal);
     }
 
     function voidUnmatchedPool(uint256 poolId) external override nonReentrant {
@@ -193,29 +219,38 @@ contract OpenBetPool is IOpenBetPool, EIP712, ReentrancyGuard {
     }
 
     function claim(uint256 poolId, address recipient) external override nonReentrant {
+        _claim(msg.sender, poolId, recipient);
+    }
+
+    function claimFromRouter(address account, uint256 poolId, address recipient) external override nonReentrant {
+        if (msg.sender != TRUSTED_ROUTER) revert UnauthorizedCaller();
+        _claim(account, poolId, recipient);
+    }
+
+    function _claim(address account, uint256 poolId, address recipient) private {
+        if (account == address(0) || recipient == address(0)) revert ZeroAddress();
         BetTypes.Pool storage pool = _pools[poolId];
         if (pool.status != BetTypes.PoolStatus.RESOLVED) {
             revert InvalidStatus(BetTypes.PoolStatus.RESOLVED, pool.status);
         }
-        if (recipient == address(0)) revert ZeroAddress();
-        if (claimed[poolId][msg.sender]) revert AlreadyClaimed();
+        if (claimed[poolId][account]) revert AlreadyClaimed();
 
         uint8 finalOutcome = pool.finalOutcome;
         uint256 payout = 0;
         if (finalOutcome == BetTypes.OUTCOME_VOID) {
-            payout = userTotalStake[poolId][msg.sender];
+            payout = userTotalStake[poolId][account];
         } else {
-            uint256 winStake = userOutcomeStake[poolId][finalOutcome][msg.sender];
+            uint256 winStake = userOutcomeStake[poolId][finalOutcome][account];
             if (winStake != 0) {
                 payout = Math.mulDiv(winStake, pool.totalPool, outcomePool[poolId][finalOutcome]);
             }
         }
         if (payout == 0) revert NothingToClaim();
 
-        claimed[poolId][msg.sender] = true;
+        claimed[poolId][account] = true;
         IERC20(pool.token).safeTransfer(recipient, payout);
 
-        emit PoolClaimed(poolId, msg.sender, recipient, payout);
+        emit PoolClaimed(poolId, account, recipient, payout);
     }
 
     // -------------------------------------------------------------------------

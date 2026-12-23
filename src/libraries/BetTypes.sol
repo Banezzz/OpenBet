@@ -33,6 +33,13 @@ library BetTypes {
         TOUCH_LTE
     }
 
+    enum OrderStatus {
+        NONE,
+        OPEN,
+        CANCELLED,
+        RESOLVED
+    }
+
     /// @notice Passed by core contracts to IResolver.verifyResolution
     struct ResolveContext {
         address core;
@@ -74,6 +81,28 @@ library BetTypes {
         PoolStatus status;
         uint256 maxStakePerUser; // 0 = unlimited
         uint256 totalPool;
+        bytes32 termsHash;
+        bytes resolverData;
+    }
+
+    struct Order {
+        address maker;
+        address token;
+        address resolver;
+        address gateSigner; // address(0) = public; non-zero = EIP-712 OrderInvite required
+        uint256 totalMakerStake;
+        uint256 totalTakerStake;
+        uint256 filledTakerStake;
+        uint256 matchedMakerStake; // sum of floor(fillAmount * totalMakerStake / totalTakerStake) across all fills
+        uint256 minFillAmount; // 0 = any >= 1; tail-clamped to min(minFillAmount, remainingCapacity)
+        uint256 maxFillPerUser; // 0 = unlimited
+        uint64 fillCloseTime;
+        uint64 expiry;
+        uint64 resolveDeadline;
+        OrderStatus status;
+        uint8 finalOutcome; // 0 = VOID, 1 = MAKER_WINS, 2 = TAKERS_WIN
+        bool unmatchedWithdrawn;
+        uint32 fillerCount;
         bytes32 termsHash;
         bytes resolverData;
     }

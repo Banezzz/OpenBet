@@ -7,10 +7,11 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: "OpenBet — Permissionless Peer & Pool Settlement",
-  description: "Adminless, immutable 1v1 fixed-odds and multi-outcome pari-mutuel wagering protocol on EVM L2.",
+  description:
+    "Adminless, immutable dual-stack EVM L2 & Solana 1v1 Core, Pari-Mutuel Pool, and Fixed-Odds Partial-Fill Order settlement.",
 };
 
-const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('openbet.theme');var d=t==='dark'||(t!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.classList.add('dark');else document.documentElement.classList.remove('dark');}catch(e){}})();`;
+const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('openbet.theme');var d=t==='dark'||(t!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);if(d)document.documentElement.classList.add('dark');else document.documentElement.classList.remove('dark');}catch(e){}try{var s=new URLSearchParams(window.location.search);var evm=s.has('chain')||s.has('contract')||s.has('id');var sol=s.has('cluster')||s.has('program')||s.has('market');var fam=null;if(!evm&&(s.get('family')==='solana'||(sol&&!evm)))fam='solana';else if(!sol&&(s.get('family')==='evm'||(evm&&!sol)))fam='evm';if(!fam){var saved=null;try{saved=localStorage.getItem('openbet.family.v1');}catch(e){}fam=saved==='solana'?'solana':'evm';}document.documentElement.dataset.openbetFamily=fam;}catch(e){}try{var loc=localStorage.getItem('openbet.locale');if(loc==='en'||loc==='zh-CN'||loc==='zh-TW'||loc==='ja'||loc==='ko'){document.documentElement.lang=loc;}}catch(e){}})();`;
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (

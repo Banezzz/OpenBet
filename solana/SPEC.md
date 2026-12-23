@@ -1,8 +1,8 @@
-# OpenBet Solana v1 Technical Specification (`solana/SPEC.md`)
+# OpenBet Solana v1.2 Technical Specification (`solana/SPEC.md`)
 
 ## 1. Architectural Invariants & Security Parity with EVM `SPEC.md`
 
-OpenBet Solana v1 (`solana/programs/openbet-solana`) brings the adminless, immutable, zero-fee peer-to-peer (`1v1 Core`) and multi-outcome pari-mutuel (`Pool`) wagering protocol to Solana, preserving every security invariant of `SPEC.md` while eliminating Solana-specific runtime hazards:
+OpenBet Solana v1 (`solana/programs/openbet-solana`) brings the adminless, immutable, zero-fee peer-to-peer (`1v1 Core`), multi-outcome pari-mutuel (`Pool`), and partial-fill fixed-odds (`Order`) wagering protocol to Solana, preserving every security invariant of `SPEC.md` while eliminating Solana-specific runtime hazards:
 
 1. **Adminless & Immutable**:
    - Zero admin keys, zero pause switches, zero protocol fees, zero emergency withdrawal backdoors.
@@ -24,8 +24,21 @@ OpenBet Solana v1 (`solana/programs/openbet-solana`) brings the adminless, immut
    - Proposal always enforces `observation_start` (`bet.locked_at` for Core, `pool.betting_close_time` for Pool, plus `pool.active_outcomes_count >= 2`) even when `allow_early_propose == true`, and `clock + challenge_window + settlement_buffer <= resolve_deadline`.
    - A non-proposer may challenge during the window (`clock <= challenge_deadline`) while the market is still unresolved by posting a matching bond; self-challenge and challenges on already-resolved markets are rejected. Unchallenged proposals resolve only after `clock > challenge_deadline`.
    - Challenged proposals escalate to an M-of-N arbiter set (`Inline` `1..=12` or frozen `WitnessSetAccount` `1..=32`, including 20-of-32 multi-transaction batching): `RecordArbitrateVotes` + `ArbitrateOptimisticOutcome` bind `ruling_outcome` and `refund_both_bonds` into both the `OptimisticTallyAccount` PDA seeds and the canonical `ArbitrateVote` Ed25519 message. `ResolveBet`/`ResolvePool` require `outcome_or_flag == resolved_outcome`.
-   - Bond settlement: unchallenged proposer reclaims `1 * bond_amount`; arbitrated winner takes `2 * bond_amount` (or both sides reclaim `1 * bond_amount` when `refund_both_bonds == true`); a challenged deadlock past `resolve_deadline` or early mutual resolution refunds both sides `1 * bond_amount`. `CloseOptimisticState` requires all owed bonds to be claimed, sweeps any residual SPL balance (defeating 1-unit unsolicited dust donation griefing) to `dust_recipient_token_account`, then closes both the SPL vault and `OptimisticStateAccount`.
+   - Bond settlement: unchallenged proposer reclaims `1 * bond_amount`; arbitrated winner takes `2 * bond_amount` (or both sides reclaim `1 * bond_amount` when `refund_both_bonds == true`); a challenged deadlock past `resolve_deadline` or early mutual resolution refunds both sides `1 * bond_amount`. `CloseOptimisticState` requires all owed bonds to be claimed, sweeps any residual SPL balance (defeating 1-unit unsolicited dust donation griefing) to `dust_recipient_token_account`, then closes both the SPL vault and `OptimisticStateAccount`. Once the market is terminal and all owed bonds are claimed, **any signer** may call `CloseOptimisticState`; if the caller is not `state.proposer`, `destination` MUST equal `state.proposer` so the proposer always receives the state + vault rent (preventing an offline proposer from hostage-locking main-market closure).
    - All optimistic PDA creations use `create_pda_account_safe` / `initialize_vault_token_account`, preserving 1-lamport pre-funding immunity on `OptimisticStateAccount`, `OptimisticVault`, and `OptimisticTallyAccount`.
+6. **Anti-Resurrection 9-Byte `*b"OBCLOSED"` Tombstone Closure (`CloseBet`, `ClosePool`, `CloseOrder`)**:
+   - Once a main market reaches a fully settled state (all required payouts claimed and any optimistic state closed), its maker/creator can reclaim nearly all rent via `CloseBet` (Tag 27), `ClosePool` (Tag 28), or `CloseOrder` (Tag 37).
+   - The SPL vault is swept of any residual/rounding/donated dust to `dust_recipient_token_account` and then **fully closed** (165-byte Classic SPL Token account) via `CloseAccount` to `destination`.
+   - The main market PDA (`BetAccount`, `PoolAccount`, or `OrderAccount`) is **never** assigned back to `system_program` or reduced to zero data. Instead it is shrunk to a permanent 9-byte tombstone owned by the program: `bytes[0..8] = *b"OBCLOSED"` and `bytes[8] = market_kind` (`1 = Core`, `2 = Pool`, `3 = Order`). Surplus lamports above `Rent::minimum_balance(9)` are transferred to `destination`.
+   - Because the PDA stays owned by the program with non-empty data, `create_pda_account_safe` permanently rejects re-creating the same `(maker/creator, seed)` PDA, preventing replay against leftover child PDAs (`VoteTallyAccount`, `OptimisticTallyAccount`, `PoolPositionAccount`, `OrderFillAccount`).
+   - After the parent market is tombstoned, `is_tombstoned_market` treats it as terminal and 100% winner-settled: `CloseClaimedPosition` (Tag 18), `CloseVoteTally` (Tag 19), `CloseOptimisticTally` (Tag 26), and `CloseOrderFill` (Tag 38) allow losing bettors, losing/unclaimed fillers, and third-party tally rent payers to close their child PDAs in any order.
+7. **Partial-Fill Fixed-Odds Orders (`OrderAccount` / `OrderFillAccount`, Tags 29..=38)**:
+   - `CreateOrder` locks `total_maker_stake` in the per-order `OrderVault` and sets `total_taker_stake`, `min_fill_amount` (tail-clamped to remaining capacity), `max_fill_per_user`, deadlines (`fill_close_time < expiry < resolve_deadline`), optional `gate_signer`, and a 2-outcome `ResolverSpec` (`SocialMultisig*`, `PythPrice`, or `OptimisticBond`).
+   - `FillOrder` accepts partial fills until `fill_close_time`: per-fill matched maker slice is `floor(amount * total_maker_stake / total_taker_stake)` (must be `> 0` else `FillTooSmall`); each filler has one `OrderFillAccount` tracking cumulative `taker_stake` and `matched_maker_stake` with CAS `expected_user_fill_before` and optional direct/Ed25519 `OrderInvite` gate.
+   - Unmatched maker stake (`total_maker_stake - matched_maker_stake`) can be withdrawn early once fully filled or after `fill_close_time` (`WithdrawUnmatchedOrder`); unfilled orders can be cancelled by the maker (`CancelOrder`) or permissionlessly voided after `fill_close_time` (`VoidUnmatchedOrder`); timeout voids past `resolve_deadline` (`TriggerTimeoutVoidOrder`).
+   - `ClaimOrder`: maker payout = `u_rem + matched_maker_stake` (VOID), `u_rem + matched_maker_stake + filled_taker_stake` (MakerWins), or `u_rem` (TakersWin), where `u_rem = 0` if unmatched was already withdrawn else `total_maker_stake - matched_maker_stake`; filler payout = `taker_stake` (VOID), `0` (MakerWins), or `taker_stake + matched_maker_stake` (TakersWin). Filler claims increment `claimed_filler_stake += taker_stake`.
+   - `CloseOrder` requires `status == Cancelled`, or `status == Resolved` with maker payout zero/claimed, unmatched stake withdrawn or fully matched, and `claimed_filler_stake == (0 if MakerWins else filled_taker_stake)`; then sweeps vault dust, closes `OrderVault`, and tombstones `OrderAccount`. `CloseOrderFill` lets each filler reclaim `OrderFillAccount` rent once `fill.claimed` or `MakerWins`, or after the order tombstone.
+   - `RecordWitnessVotes` (Tag 6) and `OptimisticBond` (Tags 20..=26) support `market_kind = 3` (`"order"` Ed25519 kind string); `forbid_staked_witness`/`forbid_staked_arbiter` forbid `order.maker` and any signer with a non-empty `OrderFillAccount` (`taker_stake > 0` or `matched_maker_stake > 0`), verified via non-signer PDA proof accounts in remaining accounts.
 
 ---
 
@@ -36,14 +49,18 @@ All program accounts start with an **8-byte ASCII magic discriminator**:
 | Account Type | 8-Byte Discriminator | PDA Seeds | Closeable? |
 | --- | --- | --- | --- |
 | `WitnessSetAccount` | `*b"OBWSETv1"` | `["witness_set", creator, &set_seed_le_u64]` | Never once `frozen == true` |
-| `BetAccount` | `*b"OBBET1v1"` | `["bet", maker, &bet_seed_le_u64]` | Never (permanent tombstone prevents seed replay) |
-| `PoolAccount` | `*b"OBPOOLv1"` | `["pool", creator, &pool_seed_le_u64]` | Never (permanent tombstone prevents seed replay) |
-| `PoolPositionAccount` | `*b"OBPOS1v1"` | `["position", pool_pda, bettor]` | Yes, via `CloseClaimedPosition` ONLY when `pool.status == Resolved` and either `position.claimed` or `compute_pool_payout(pool, position) == 0` |
-| `VoteTallyAccount` | `*b"OBTALYv1"` | `["tally", market_pda, &[outcome]]` | Yes, via `CloseVoteTally` ONLY when market is `Resolved` or `Cancelled` |
-| `OptimisticStateAccount` | `*b"OBOPTIv1"` | `["optimistic", market_pda]` | Yes, via `CloseOptimisticState` ONLY when market is terminal (`Resolved`/`Cancelled` or `clock > resolve_deadline`) and all owed bond entitlements are claimed |
-| `OptimisticTallyAccount` | `*b"OBOTALv1"` | `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]` | Yes, via `CloseOptimisticTally` ONLY when market is `Resolved`/`Cancelled` or `clock > resolve_deadline`, or `OptimisticStateAccount` is `Arbitrated`/already closed |
-| `BetVault` (SPL Token Account) | SPL `165B` | `["bet_vault", bet_pda]`, authority PDA `["bet_auth", bet_pda]` | Managed by program |
-| `PoolVault` (SPL Token Account) | SPL `165B` | `["pool_vault", pool_pda]`, authority PDA `["pool_auth", pool_pda]` | Managed by program |
+| `BetAccount` | `*b"OBBET1v1"` | `["bet", maker, &bet_seed_le_u64]` | Shrunk by `CloseBet` to a 9-byte `*b"OBCLOSED"` tombstone (`kind = 1`) |
+| `PoolAccount` | `*b"OBPOOLv1"` | `["pool", creator, &pool_seed_le_u64]` | Shrunk by `ClosePool` to a 9-byte `*b"OBCLOSED"` tombstone (`kind = 2`) |
+| `OrderAccount` | `*b"OBORDRv1"` | `["order", maker, &order_seed_le_u64]` | Shrunk by `CloseOrder` to a 9-byte `*b"OBCLOSED"` tombstone (`kind = 3`) |
+| `PoolPositionAccount` | `*b"OBPOS1v1"` | `["position", pool_pda, bettor]` | Yes, via `CloseClaimedPosition` when `pool.status == Resolved` and (`position.claimed` or `compute_pool_payout == 0`), OR when the pool is tombstoned |
+| `OrderFillAccount` | `*b"OBFILLv1"` | `["order_fill", order_pda, filler]` | Yes, via `CloseOrderFill` when order is `Resolved` and (`fill.claimed` or `final_outcome == 1`), OR when the order is tombstoned |
+| `VoteTallyAccount` | `*b"OBTALYv1"` | `["tally", market_pda, &[outcome]]` | Yes, via `CloseVoteTally` when market is `Resolved`/`Cancelled`, order is `Resolved`/`Cancelled`, OR parent market is tombstoned |
+| `OptimisticStateAccount` | `*b"OBOPTIv1"` | `["optimistic", market_pda]` | Yes, via `CloseOptimisticState` when market is terminal (`Resolved`/`Cancelled` or `clock > resolve_deadline`) and all owed bond entitlements are claimed; caller may be anyone if `destination == state.proposer` |
+| `OptimisticTallyAccount` | `*b"OBOTALv1"` | `["opt_tally", market_pda, &[ruling_outcome, u8::from(refund_both_bonds)]]` | Yes, via `CloseOptimisticTally` when market is `Resolved`/`Cancelled`, `clock > resolve_deadline`, `OptimisticStateAccount` is `Arbitrated`/closed, OR parent market is tombstoned |
+| `ClosedMarketTombstone` | `*b"OBCLOSED"` + `u8` kind | Same PDA as the closed main market | Permanent (`9` bytes, owned by program, retains `Rent::minimum_balance(9)`); `kind`: `1 = Core`, `2 = Pool`, `3 = Order` |
+| `BetVault` (SPL Token Account) | SPL `165B` | `["bet_vault", bet_pda]`, authority PDA `["bet_auth", bet_pda]` | Closed by `CloseBet` after dust sweep |
+| `PoolVault` (SPL Token Account) | SPL `165B` | `["pool_vault", pool_pda]`, authority PDA `["pool_auth", pool_pda]` | Closed by `ClosePool` after dust sweep |
+| `OrderVault` (SPL Token Account) | SPL `165B` | `["order_vault", order_pda]`, authority PDA `["order_auth", order_pda]` | Closed by `CloseOrder` after dust sweep |
 | `OptimisticVault` (SPL Token Account) | SPL `165B` | `["optimistic_vault", market_pda]`, authority PDA `["optimistic_auth", market_pda]` | Closed by `CloseOptimisticState` after dust sweep |
 
 ### 2.1 `ResolverSpec` & Supporting Structs
@@ -150,7 +167,7 @@ Both `BetAccount` and `PoolAccount` place fixed-width metadata before variable-l
   26. `taker_mutual_deadline: i64`
   27. `resolver: ResolverSpec`
 
-- **`PoolAccount`**:
+- **`PoolAccount`** (v1.2 account size `PoolAccount::LEN = 1023`: Borsh payload up to `POOL_ACCOUNT_V1_1_LEN = 1015` bytes followed by an 8-byte little-endian `claimed_eligible_stake: u64` tail at offset `1015..1023`; `PoolAccount::save` preserves this tail across rewrites, and legacy 1015-byte pools remain readable):
   1. `discriminator: [u8; 8]` (`*b"OBPOOLv1"`)
   2. `bump: u8`
   3. `auth_bump: u8`
@@ -195,7 +212,7 @@ Both `BetAccount` and `PoolAccount` place fixed-width metadata before variable-l
 - **`VoteTallyAccount`**:
   1. `discriminator: [u8; 8]` (`*b"OBTALYv1"`)
   2. `bump: u8`
-  3. `market_kind: u8` (`1 = Core, 2 = Pool`)
+  3. `market_kind: u8` (`1 = Core, 2 = Pool, 3 = Order`)
   4. `outcome: u8`
   5. `payer: Pubkey`
   6. `market: Pubkey`
@@ -206,7 +223,7 @@ Both `BetAccount` and `PoolAccount` place fixed-width metadata before variable-l
   2. `bump: u8`
   3. `auth_bump: u8`
   4. `vault_bump: u8`
-  5. `market_kind: u8` (`1 = Core, 2 = Pool`)
+  5. `market_kind: u8` (`1 = Core, 2 = Pool, 3 = Order`)
   6. `status: u8` (`1 = Proposed, 2 = Challenged, 3 = Arbitrated`)
   7. `proposed_outcome: u8` (`0..=num_outcomes`)
   8. `final_outcome: u8` (`0..=num_outcomes`)
@@ -224,12 +241,56 @@ Both `BetAccount` and `PoolAccount` place fixed-width metadata before variable-l
 - **`OptimisticTallyAccount`** (`80` bytes):
   1. `discriminator: [u8; 8]` (`*b"OBOTALv1"`)
   2. `bump: u8`
-  3. `market_kind: u8` (`1 = Core, 2 = Pool`)
+  3. `market_kind: u8` (`1 = Core, 2 = Pool, 3 = Order`)
   4. `ruling_outcome: u8` (`0..=num_outcomes`)
   5. `refund_both_bonds: bool`
   6. `payer: Pubkey`
   7. `market: Pubkey`
   8. `seen_mask: u32` (bit `i` = `arbiters[i]` signed this ruling/refund pair)
+
+- **`OrderAccount`** (`ORDER_ACCOUNT_FIXED_LEN = 283` bytes before `resolver`; `OrderAccount::LEN = 803` max):
+  1. `discriminator: [u8; 8]` (`*b"OBORDRv1"`)
+  2. `bump: u8`
+  3. `auth_bump: u8`
+  4. `vault_bump: u8`
+  5. `status: u8` (`1 = Open, 3 = Cancelled, 4 = Resolved`)
+  6. `final_outcome: u8` (`0 = Void, 1 = MakerWins, 2 = TakersWin`)
+  7. `maker_claimed: bool`
+  8. `unmatched_withdrawn: bool`
+  9. `filler_count: u32`
+  10. `order_seed: u64`
+  11. `created_slot: u64`
+  12. `created_at: i64`
+  13. `maker: Pubkey`
+  14. `mint: Pubkey`
+  15. `vault: Pubkey`
+  16. `gate_signer: Pubkey` (`Pubkey::default()` = public order)
+  17. `total_maker_stake: u64`
+  18. `total_taker_stake: u64`
+  19. `filled_taker_stake: u64`
+  20. `matched_maker_stake: u64`
+  21. `claimed_filler_stake: u64`
+  22. `min_fill_amount: u64`
+  23. `max_fill_per_user: u64` (`0` = unlimited)
+  24. `fill_close_time: i64`
+  25. `expiry: i64`
+  26. `resolve_deadline: i64`
+  27. `terms_hash: [u8; 32]`
+  28. `resolver: ResolverSpec`
+
+- **`OrderFillAccount`** (`90` bytes):
+  1. `discriminator: [u8; 8]` (`*b"OBFILLv1"`)
+  2. `bump: u8`
+  3. `claimed: bool`
+  4. `order: Pubkey`
+  5. `filler: Pubkey`
+  6. `taker_stake: u64`
+  7. `matched_maker_stake: u64`
+
+- **`ClosedMarketTombstone`** (`9` bytes, replaces `BetAccount` / `PoolAccount` / `OrderAccount` data after `CloseBet` / `ClosePool` / `CloseOrder`):
+  1. `discriminator: [u8; 8]` (`*b"OBCLOSED"`)
+  2. `market_kind: u8` (`1 = Core, 2 = Pool, 3 = Order`)
+  The tombstone remains owned by the program and retains exactly `Rent::minimum_balance(9)` lamports; all remaining lamports are transferred to `destination`.
 
 ---
 
@@ -259,7 +320,7 @@ All off-chain Ed25519 messages are **strictly printable ASCII UTF-8** (no `\x00`
    ```text
    OpenBet Solana v1 - WitnessVote
    program: <base58_program_id>
-   kind: <core|pool>
+   kind: <core|pool|order>
    market: <base58_market_pda>
    slot: <decimal_created_slot>
    outcome: <decimal_outcome>
@@ -268,13 +329,23 @@ All off-chain Ed25519 messages are **strictly printable ASCII UTF-8** (no `\x00`
    ```text
    OpenBetSolanaArbitrateVote v1
    program: <base58_program_id>
-   kind: <core|pool>
+   kind: <core|pool|order>
    market: <base58_market_pda>
    slot: <decimal_created_slot>
    ruling: <decimal_ruling_outcome>
    refund_both_bonds: <0|1>
    ```
    Exact 7 lines joined by `\n`, no trailing newline, binding `program_id`, `market_kind`, `market_pda`, `created_slot`, `ruling_outcome`, and `refund_both_bonds` into every arbiter signature.
+5. **`OrderInvite` (Gated Order)**:
+   ```text
+   OpenBetSolanaOrderInvite
+   program: <base58_program_id>
+   order: <base58_order_pda>
+   created_slot: <decimal_created_slot>
+   filler: <base58_filler_pubkey>
+   deadline: <decimal_gate_deadline>
+   ```
+   Exact 6 lines joined by `\n`, no trailing newline.
 
 ### Ed25519 Sysvar Introspection Rules
 When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1nstructions1111111111111111111111111`):
@@ -314,14 +385,14 @@ When verifying off-chain Ed25519 signatures via `sysvar::instructions` (`Sysvar1
      - **Creation-Time Overflow Guard**: for `ExpiryGte` / `ExpiryLte`, `CreateBet` / `CreatePool` validate `expiry.checked_add(i64::try_from(config.max_staleness))` and reject any `i64` overflow immediately at creation with `InvalidPythConfig`, so the crossing-anchor window is always computable at resolution.
      - Outcome: `ExpiryGte`: `if price >= target_price { 1 } else { 2 }`; `ExpiryLte`: `if price <= target_price { 1 } else { 2 }`.
    - **`TouchGte` / `TouchLte`**:
-     - When `is_touch_claim == true`: requires `observation_start <= publish_time && publish_time <= expiry` (`observation_start = bet.locked_at` for Core, `pool.betting_close_time` for Pool) and touch condition met (`price >= target_price` for `TouchGte`, `price <= target_price` for `TouchLte`) -> returns `1`.
+     - When `is_touch_claim == true`: requires `observation_start <= publish_time && publish_time <= expiry` (`observation_start = bet.locked_at` for Core, `pool.betting_close_time` for Pool, `order.fill_close_time` for Order) and touch condition met (`price >= target_price` for `TouchGte`, `price <= target_price` for `TouchLte`) -> returns `1`.
      - When `is_touch_claim == false`: requires `clock.unix_timestamp >= expiry` first (else `ExpiryNotReached`), then `clock.unix_timestamp >= expiry + touch_challenge_window` (with checked `i64::try_from(config.touch_challenge_window)` and `checked_add`; else `TouchChallengeWindowActive`) -> returns `2` (no oracle account read needed at no-touch settlement since creation preflight already proved feed configuration validity!).
 
 ---
 
-## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=26`)
+## 5. Exact Borsh Instruction Set (`OpenBetInstruction`, Variants `0..=38`)
 
-All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=26` followed by Borsh payload fields in exact declaration order):
+All instructions serialize via Borsh `OpenBetInstruction` enum (1-byte variant index `0..=38` followed by Borsh payload fields in exact declaration order):
 
 ```rust
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -392,7 +463,7 @@ pub enum OpenBetInstruction {
     /// Supports direct on-chain witness signers AND/OR off-chain Ed25519 precompile instruction!
     /// Accounts:
     ///   [0] payer (signer, writable)
-    ///   [1] market_pda                  — BetAccount (market_kind=1) or PoolAccount (market_kind=2)
+    ///   [1] market_pda                  — BetAccount (market_kind=1), PoolAccount (2), or OrderAccount (3)
     ///   [2] tally_pda (writable)        — `["tally", market_pda, &[outcome]]`
     ///   [3] system_program
     ///   Remaining accounts:
@@ -400,8 +471,11 @@ pub enum OpenBetInstruction {
     ///     - If `ed25519_ix_index.is_some()`: next remaining account MUST be `instructions_sysvar`
     ///     - Zero or more direct on-chain witness `Signer` accounts (`is_signer == true`)
     ///     - If `market_kind == 2` and `forbid_staked_witness == true`: for EVERY witness being newly counted in this call, their derived `["position", pool_pda, witness]` PDA MUST appear in remaining accounts (verified uninitialized or `total_stake == 0`)!
+    ///     - If `market_kind == 3` and `forbid_staked_witness == true`: `order.maker` is forbidden and for EVERY new witness their derived `["order_fill", order_pda, witness]` PDA MUST appear as a non-signer proof account (verified uninitialized or `taker_stake == 0 && matched_maker_stake == 0`).
+    ///   Gates: Core `status == Locked`; Pool `status == Open && clock >= betting_close_time`; Order `status == Open && clock >= fill_close_time`;
+    ///   all enforce `clock <= resolve_deadline` and `allow_early_resolve || clock >= expiry`. Witness Ed25519 kind is `"core"`, `"pool"`, or `"order"`.
     RecordWitnessVotes {
-        market_kind: u8,              // 1 = Core, 2 = Pool
+        market_kind: u8,              // 1 = Core, 2 = Pool, 3 = Order
         outcome: u8,                  // 0..=num_outcomes
         ed25519_ix_index: Option<u8>, // Optional Ed25519SigVerify instruction index in same tx
     },
@@ -511,23 +585,31 @@ pub enum OpenBetInstruction {
     /// Tag 17 — Pull-Payment Claim on Resolved Pool
     /// Accounts:
     ///   [0] bettor (signer)
-    ///   [1] pool_pda
+    ///   [1] pool_pda (writable to enable v1.2 tail tracking; legacy read-only txs remain accepted)
     ///   [2] position_pda (writable)
     ///   [3] vault_auth_pda
     ///   [4] vault_pda (writable)
     ///   [5] mint
     ///   [6] recipient_token_account (writable, != vault_pda)
     ///   [7] token_program
+    ///   When `pool_pda` is writable and `data_len >= PoolAccount::LEN (1023)`, atomically increments the
+    ///   little-endian tail `claimed_eligible_stake` (offset 1015..1023) by the position's eligible piece:
+    ///   `position.total_stake` for `VOID`, else `position.outcome_stakes[final_outcome - 1]`.
+    ///   Legacy 1015-byte pools and read-only `pool_pda` transactions skip the tail update without failing.
     ClaimPool,
 
     /// Tag 18 — Close PoolPositionAccount to Reclaim Rent
     /// Requires `pool.status == Resolved` and `position.claimed || compute_pool_payout(pool, position) == 0`:
     /// unclaimed positive-payout positions (winners and unclaimed VOID-pool bettors) are rejected with `InvalidStatus`,
     /// while claimed winners and zero-payout losing bettors can reclaim 100% of the position's rent lamports.
+    /// If `pool_pda` is a 9-byte `*b"OBCLOSED"` tombstone (`MARKET_KIND_POOL`), the pool is terminal and 100% settled:
+    /// any remaining position may close in any order.
     /// Accounts: [0] bettor (signer), [1] pool_pda, [2] position_pda (writable), [3] destination_lamports (writable)
     CloseClaimedPosition,
 
-    /// Tag 19 — Close Settled VoteTallyAccount to Reclaim Rent (market `status == Resolved | Cancelled`)
+    /// Tag 19 — Close Settled VoteTallyAccount to Reclaim Rent
+    /// Allowed when the parent market is tombstoned (`is_tombstoned_market` with `tally.market_kind`), OR
+    /// Core `Resolved | Cancelled`, Pool `Resolved`, Order `Resolved | Cancelled`.
     /// Accounts: [0] payer (signer, matches `tally.payer`), [1] market_pda, [2] tally_pda (writable), [3] destination_lamports (writable)
     CloseVoteTally,
 
@@ -587,33 +669,170 @@ pub enum OpenBetInstruction {
     ClaimOptimisticBond { market_kind: u8 },
 
     /// Tag 25 — Close a settled `OptimisticStateAccount` and its vault (dust-proof rent reclamation).
-    /// Accounts: [0] proposer (signer, matches `state.proposer`), [1] market_pda, [2] optimistic_state_pda (writable),
+    /// Accounts: [0] caller (signer), [1] market_pda, [2] optimistic_state_pda (writable),
     ///   [3] optimistic_auth_pda, [4] optimistic_vault_pda (writable), [5] mint, [6] dust_recipient_token_account (writable,
     ///   Classic SPL account of market mint, `!= optimistic_vault_pda`), [7] destination (writable lamport recipient),
     ///   [8] token_program.
-    /// Requires market terminal (`Core: Resolved | Cancelled`, `Pool: Resolved`, OR `clock > resolve_deadline`) and all
-    /// non-zero bond entitlements claimed (`OptimisticBondsUnclaimed`). Sweeps any residual vault SPL balance (e.g. unsolicited
-    /// dust donation) to `dust_recipient_token_account` FIRST, then closes `optimistic_vault_pda` via SPL `CloseAccount` and
-    /// `optimistic_state_pda` via `close_pda_account`, sending both rents to `destination`.
+    /// Requires market terminal (`Core: Resolved | Cancelled`, `Pool: Resolved`, `Order: Resolved | Cancelled`, OR
+    /// `clock > resolve_deadline`) and all non-zero bond entitlements claimed (`OptimisticBondsUnclaimed`).
+    /// If `caller != state.proposer`, `destination` MUST equal `state.proposer` (else `UnauthorizedCaller`), letting
+    /// makers/creators/keepers trigger closure while still routing all state + vault rents to the proposer. The proposer
+    /// may choose any destination. Sweeps any residual vault SPL balance to `dust_recipient_token_account` FIRST, then
+    /// closes `optimistic_vault_pda` via SPL `CloseAccount` and `optimistic_state_pda` via `close_pda_account`, sending
+    /// both rents to `destination`.
     CloseOptimisticState { market_kind: u8 },
 
     /// Tag 26 — Close a settled `OptimisticTallyAccount` to reclaim rent.
     /// Accounts: [0] payer (signer, matches `tally.payer`), [1] market_pda, [2] optimistic_state_pda,
     ///   [3] opt_tally_pda (writable), [4] destination (writable). `[2] optimistic_state_pda` may be omitted when
     ///   gating solely via market terminal status or `clock > resolve_deadline`.
-    /// Allowed when market is `Resolved`/`Cancelled`, OR `clock > resolve_deadline`, OR `optimistic_state_pda` is `Arbitrated`
+    /// Allowed when the parent market is tombstoned (`is_tombstoned_market(market_kind)`), OR market is
+    /// `Resolved`/`Cancelled` (`Order` included), OR `clock > resolve_deadline`, OR `optimistic_state_pda` is `Arbitrated`
     /// or already closed.
     CloseOptimisticTally {
         market_kind: u8,
         ruling_outcome: u8,
         refund_both_bonds: bool,
     },
+
+    /// Tag 27 — Close a fully settled 1v1 Bet into a 9-byte `*b"OBCLOSED"` tombstone.
+    /// Accounts: [0] maker (signer, must equal `bet.maker`), [1] bet_pda (writable), [2] vault_auth_pda,
+    ///   [3] vault_pda (writable), [4] mint, [5] dust_recipient_token_account (writable, Classic SPL account of
+    ///   `bet.mint`, `!= vault_pda`), [6] destination (writable, `!= bet_pda && != vault_pda`), [7] token_program,
+    ///   and if `bet.resolver` is `OptimisticBond`: [8] `optimistic_state_pda` (derived `["optimistic", bet_pda]`,
+    ///   must be system-owned + empty; else `OptimisticBondsUnclaimed` if owed bonds remain or `OptimisticNotFinalized`).
+    /// Settlement required: `status == Cancelled && maker_claimed`, OR `status == Resolved` with
+    ///   `final_outcome == 0 => maker_claimed && taker_claimed`, `1 => maker_claimed`, `2 => taker_claimed`
+    ///   (else `MarketPayoutsUnclaimed`). Sweeps residual vault SPL balance to `dust_recipient_token_account`, closes
+    ///   `vault_pda` to `destination`, then calls `tombstone_market_pda(bet_pda, destination, 1)`.
+    CloseBet,
+
+    /// Tag 28 — Close a fully settled Pool into a 9-byte `*b"OBCLOSED"` tombstone.
+    /// Accounts: [0] creator (signer, must equal `pool.creator`), [1] pool_pda (writable), [2] vault_auth_pda,
+    ///   [3] vault_pda (writable), [4] mint, [5] dust_recipient_token_account (writable, `!= vault_pda`),
+    ///   [6] destination (writable, `!= pool_pda && != vault_pda`), [7] token_program, and if `OptimisticBond`:
+    ///   [8] `optimistic_state_pda` (system-owned + empty).
+    /// Requires `status == Resolved`. `required_eligible_stake = total_pool` if `final_outcome == 0`, else
+    /// `outcome_pools[final_outcome - 1]`. If `required_eligible_stake > 0`, requires `pool_pda.is_writable` and
+    /// `PoolAccount::read_claimed_eligible_stake(pool_pda) == Some(required_eligible_stake)` (else
+    /// `MarketPayoutsUnclaimed`). Sweeps residual vault SPL dust, closes `vault_pda`, then tombstones `pool_pda` with
+    /// kind `2`.
+    ClosePool,
+
+    /// Tag 29 — Create a partial-fill fixed-odds Order (`OrderAccount` + `OrderVault`).
+    /// Accounts: [0] maker (signer, writable), [1] order_pda (writable), [2] vault_auth_pda, [3] vault_pda (writable),
+    ///   [4] mint, [5] maker_token_account (writable), [6] token_program, [7] system_program, [8] rent_sysvar,
+    ///   optional [9] witness_set_account (for `SocialMultisigSet`) OR pyth_price_account (for `PythPrice` preflight).
+    /// Validates `require_supported_mint`, `total_maker_stake > 0`, `total_taker_stake > 0`,
+    /// `total_maker_stake.checked_add(total_taker_stake).is_some()`, `min_fill_amount <= total_taker_stake`,
+    /// `max_fill_per_user == 0 || min_fill_amount <= max_fill_per_user` (`InvalidFillLimits`),
+    /// `clock < fill_close_time < expiry < resolve_deadline`, and `preflight_resolver(2 outcomes, ...)`; pulls
+    /// `total_maker_stake` into `OrderVault`.
+    CreateOrder {
+        order_seed: u64,
+        gate_signer: Pubkey, // Pubkey::default() for a public order
+        total_maker_stake: u64, // > 0
+        total_taker_stake: u64, // > 0
+        min_fill_amount: u64,   // <= total_taker_stake; tail-clamped to remaining at fill time
+        max_fill_per_user: u64, // 0 = unlimited; non-zero >= min_fill_amount
+        fill_close_time: i64,   // clock < fill_close_time < expiry < resolve_deadline
+        expiry: i64,
+        resolve_deadline: i64,
+        terms_hash: [u8; 32],
+        resolver: ResolverSpec,
+    },
+
+    /// Tag 30 — Fill an Open Order (partial fills until `fill_close_time`).
+    /// Accounts: [0] filler (signer, writable), [1] order_pda (writable), [2] order_fill_pda (writable),
+    ///   [3] vault_pda (writable), [4] mint, [5] filler_token_account (writable), [6] token_program,
+    ///   [7] system_program, optional [8..] instructions_sysvar (for Ed25519 `OrderInvite`) and/or direct
+    ///   `gate_signer` signer.
+    /// Requires `status == Open`, `clock < fill_close_time`, `filler != order.maker`, `amount > 0`,
+    /// `amount <= total_taker_stake - filled_taker_stake` (`OrderAlreadyFilled` if remaining == 0 else
+    /// `OrderCapacityExceeded`), tail-clamped `effective_min = min_fill_amount.min(remaining)` (`BelowMinFill`),
+    /// per-filler cap `taker_stake + amount <= max_fill_per_user` if non-zero (`OrderCapacityExceeded`), CAS
+    /// `expected_user_fill_before == existing_fill.taker_stake` (`CasStakeMismatch`), optional `OrderInvite` gate.
+    /// Computes `matched_slice = floor(amount * total_maker_stake / total_taker_stake)`; `matched_slice == 0` returns
+    /// `FillTooSmall`. Pulls `amount` into `OrderVault`, updates `OrderFillAccount` (`taker_stake += amount`,
+    /// `matched_maker_stake += matched_slice`) and `OrderAccount` (`filled_taker_stake += amount`,
+    /// `matched_maker_stake += matched_slice`, `filler_count += 1` on the filler's first fill).
+    FillOrder {
+        amount: u64,
+        expected_user_fill_before: Option<u64>,
+        gate_deadline: i64,
+        ed25519_ix_index: Option<u8>,
+    },
+
+    /// Tag 31 — Cancel an Open Order with zero fills (maker only; refunds `total_maker_stake`).
+    /// Accounts: [0] maker (signer), [1] order_pda (writable), [2] vault_auth_pda, [3] vault_pda (writable),
+    ///   [4] mint, [5] recipient_token_account (writable), [6] token_program.
+    /// Requires `status == Open` (`InvalidStatus`) and `filled_taker_stake == 0` (`OrderAlreadyFilled`); sets
+    /// `status = Cancelled`, `maker_claimed = true` before payout.
+    CancelOrder,
+
+    /// Tag 32 — Permissionlessly void an unfilled Open Order after `fill_close_time`.
+    /// Accounts: [0] order_pda (writable).
+    /// Requires `status == Open`, `clock >= fill_close_time` (`BettingNotClosed`), `filled_taker_stake == 0`
+    /// (`OrderAlreadyFilled`); sets `status = Resolved`, `final_outcome = Void`.
+    VoidUnmatchedOrder,
+
+    /// Tag 33 — Maker withdraws unmatched maker stake (`total_maker_stake - matched_maker_stake`).
+    /// Accounts: [0] maker (signer), [1] order_pda (writable), [2] vault_auth_pda, [3] vault_pda (writable),
+    ///   [4] mint, [5] recipient_token_account (writable), [6] token_program.
+    /// Requires `status == Open | Resolved`, `filled_taker_stake > 0` (`OrderUnmatched`),
+    /// `clock >= fill_close_time || filled_taker_stake == total_taker_stake` (`BettingNotClosed`),
+    /// `!unmatched_withdrawn` (`AlreadyClaimed`), `unmatched > 0` (`NothingToClaim`); sets
+    /// `unmatched_withdrawn = true` before payout.
+    WithdrawUnmatchedOrder,
+
+    /// Tag 34 — Resolve a filled Open Order (`SocialMultisig*`, `PythPrice`, or `OptimisticBond`).
+    /// Accounts: [0] order_pda (writable), [1] proof_account (`VoteTallyAccount` / `PriceUpdateV2` /
+    ///   `OptimisticStateAccount`).
+    /// Requires `status == Open`, `fill_close_time <= clock <= resolve_deadline`, `filled_taker_stake > 0`
+    /// (`OrderUnmatched`), and valid 2-outcome proof (`MARKET_KIND_ORDER = 3`; Pyth `observation_start =
+    /// fill_close_time`). Sets `status = Resolved`, `final_outcome = resolved_outcome`.
+    ResolveOrder { outcome_or_flag: u8 },
+
+    /// Tag 35 — Permissionlessly timeout-void an Open Order past `resolve_deadline`.
+    /// Accounts: [0] order_pda (writable).
+    /// Requires `status == Open` and `clock > resolve_deadline` (`ResolveDeadlineNotReached`); sets
+    /// `status = Resolved`, `final_outcome = Void`.
+    TriggerTimeoutVoidOrder,
+
+    /// Tag 36 — Pull-payment claim for the maker or a filler on a resolved Order.
+    /// Accounts: [0] claimant (signer), [1] order_pda (writable), [2] vault_auth_pda, [3] vault_pda (writable),
+    ///   [4] mint, [5] recipient_token_account (writable), [6] token_program, and when `claimant != order.maker`:
+    ///   [7] order_fill_pda (writable).
+    /// Requires `status == Resolved`. Maker: `u_rem = 0` if `unmatched_withdrawn` else `total_maker_stake -
+    /// matched_maker_stake`; payout = `u_rem + matched_maker_stake` (VOID), `u_rem + matched_maker_stake +
+    /// filled_taker_stake` (MakerWins), `u_rem` (TakersWin), else `NothingToClaim`; marks `maker_claimed = true`
+    /// and if `u_rem > 0` sets `unmatched_withdrawn = true`. Filler: payout = `taker_stake` (VOID), `0`
+    /// (MakerWins -> `NothingToClaim`), `taker_stake + matched_maker_stake` (TakersWin); marks `fill.claimed = true`
+    /// and increments `order.claimed_filler_stake += fill.taker_stake`.
+    ClaimOrder,
+
+    /// Tag 37 — Close a fully settled Order into a 9-byte `*b"OBCLOSED"` tombstone.
+    /// Accounts: [0] maker (signer), [1] order_pda (writable), [2] vault_auth_pda, [3] vault_pda (writable),
+    ///   [4] mint, [5] dust_recipient_token_account (writable, `!= vault_pda`), [6] destination (writable,
+    ///   `!= order_pda && != vault_pda`), [7] token_program, and if `OptimisticBond`: [8] `optimistic_state_pda`
+    ///   (system-owned + empty).
+    /// Requires `status == Cancelled`, OR `status == Resolved` with `(maker_payout == 0 || maker_claimed)`,
+    /// `(unmatched_withdrawn || total_maker_stake == matched_maker_stake)`, and
+    /// `claimed_filler_stake == (0 if final_outcome == 1 else filled_taker_stake)` (else `MarketPayoutsUnclaimed`).
+    /// Sweeps residual vault SPL dust, closes `vault_pda`, then tombstones `order_pda` with kind `3`.
+    CloseOrder,
+
+    /// Tag 38 — Close a filler's `OrderFillAccount` to reclaim rent.
+    /// Accounts: [0] filler (signer, must equal `fill.filler`), [1] order_pda, [2] order_fill_pda (writable),
+    ///   [3] destination (writable). Allowed when the parent order is tombstoned (`MARKET_KIND_ORDER`), OR the
+    ///   order is `Resolved` and (`fill.claimed || final_outcome == 1`).
+    CloseOrderFill,
 }
 ```
 
 **`OptimisticBond` resolution (`ResolveBet` Tag 7 / `ResolvePool` Tag 15):**
 
-- `proof_account` MUST be `["optimistic", market_pda]`, owned by the program, discriminator `*b"OBOPTIv1"`, with `state.market == market_pda`.
+- `proof_account` MUST be `["optimistic", market_pda]`, owned by the program, discriminator `*b"OBOPTIv1"`, with `state.market == market_pda`. `OptimisticBond` also supports `MARKET_KIND_ORDER = 3` (`ProposeOptimisticOutcome` on Order requires `status == Open && clock >= fill_close_time && filled_taker_stake > 0 && outcome <= 2`, and `ResolveOrder` uses `proof_account = optimistic_state_pda`).
 - If `state.status == Proposed`: requires `clock > state.challenge_deadline` (else `ChallengeWindowActive`), `resolved_outcome = state.proposed_outcome`.
 - If `state.status == Arbitrated`: `resolved_outcome = state.final_outcome`.
 - If `state.status == Challenged` (unarbitrated) or the state account is missing/empty: `OptimisticNotFinalized`.
@@ -670,4 +889,12 @@ pub enum OpenBetInstruction {
 | `42` | `ChallengeWindowActive` | `clock <= challenge_deadline` when resolving/claiming unchallenged, or `clock > challenge_deadline` when challenging |
 | `43` | `SelfChallengeForbidden` | Challenger equals the proposer |
 | `44` | `OptimisticNotFinalized` | `ResolveBet`/`ResolvePool` while `Challenged` and unarbitrated, or credit/claim while challenged before deadline, or `OptimisticStateAccount` missing |
-| `45` | `OptimisticBondsUnclaimed` | `CloseOptimisticState` attempted before all owed bond entitlements are claimed |
+| `45` | `OptimisticBondsUnclaimed` | `CloseOptimisticState` / main-market closure attempted before all owed optimistic bond entitlements are claimed |
+| `46` | `UnsupportedMint` | SPL mint is not in the `{SOL/wSOL, USDC, USDT}` collateral allowlist |
+| `47` | `MarketPayoutsUnclaimed` | `CloseBet` / `ClosePool` / `CloseOrder` attempted before required payouts / claimed-stake tracking are complete, or the optimistic state is still open with bonds outstanding |
+| `48` | `InvalidFillLimits` | `CreateOrder` invalid `min_fill_amount` / `max_fill_per_user` bounds (`min_fill_amount > total_taker_stake` or non-zero `max_fill_per_user < min_fill_amount`) |
+| `49` | `OrderCapacityExceeded` | `FillOrder` exceeds remaining taker capacity or the per-filler `max_fill_per_user` cap |
+| `50` | `BelowMinFill` | `FillOrder` `amount < min_fill_amount.min(remaining)` |
+| `51` | `FillTooSmall` | `FillOrder` matched maker slice rounds down to zero |
+| `52` | `OrderAlreadyFilled` | `CancelOrder` / `VoidUnmatchedOrder` attempted after a fill, or `FillOrder` attempted with zero remaining capacity |
+| `53` | `OrderUnmatched` | `WithdrawUnmatchedOrder` / `ResolveOrder` / optimistic proposal attempted before any taker stake is filled |

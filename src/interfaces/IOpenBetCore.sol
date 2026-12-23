@@ -57,8 +57,11 @@ interface IOpenBetCore is IMarketStakeQuery {
 
     // --- Functions ---
     function createBet(CreateBetParams calldata params) external returns (uint256 betId);
+    function createBetFromRouter(address maker, CreateBetParams calldata params) external returns (uint256 betId);
     function acceptBet(uint256 betId) external;
+    function acceptBetFromRouter(address taker, uint256 betId) external;
     function cancelBet(uint256 betId, address recipient) external;
+    function cancelBetFromRouter(address maker, uint256 betId, address recipient) external;
     function resolve(uint256 betId, bytes calldata proof) external;
     function mutualResolve(
         uint256 betId,
@@ -69,9 +72,11 @@ interface IOpenBetCore is IMarketStakeQuery {
     ) external;
     function triggerTimeoutVoid(uint256 betId) external;
     function claim(uint256 betId, address recipient) external;
+    function claimFromRouter(address account, uint256 betId, address recipient) external;
 
     function getBet(uint256 betId) external view returns (BetTypes.Bet memory);
     function nextBetId() external view returns (uint256);
+    function TRUSTED_ROUTER() external view returns (address);
     function WETH() external view returns (address);
     function USDC() external view returns (address);
     function USDT() external view returns (address);

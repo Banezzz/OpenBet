@@ -76,6 +76,8 @@ const REQUIRED_CONTRACT_KEYS = [
 const DISPLAY_CONTRACT_KEYS: Array<keyof ChainContracts> = [
   ...REQUIRED_CONTRACT_KEYS,
   "optimisticBondResolver",
+  "order",
+  "nativeRouter",
 ];
 
 interface OverrideInputs {
@@ -84,6 +86,8 @@ interface OverrideInputs {
   socialMultisigResolver: string;
   chainlinkPriceResolver: string;
   optimisticBondResolver: string;
+  order: string;
+  nativeRouter: string;
 }
 
 type OverrideErrors = Partial<Record<keyof OverrideInputs, string>>;
@@ -95,6 +99,8 @@ function emptyOverrideInputs(): OverrideInputs {
     socialMultisigResolver: "",
     chainlinkPriceResolver: "",
     optimisticBondResolver: "",
+    order: "",
+    nativeRouter: "",
   };
 }
 
@@ -120,6 +126,22 @@ function emptyEndpointInputs(): EndpointInputs {
 }
 
 const HTTP_URL_PATTERN = /^https?:\/\/\S+$/i;
+
+/**
+ * Preserves the stored `autoPublishTerms` toggle while saving the four service
+ * endpoint fields from the settings modal.
+ */
+export function withPreservedAutoPublishTerms(
+  overrides: RuntimeEndpointOverrides,
+  existing: RuntimeEndpointOverrides,
+): RuntimeEndpointOverrides {
+  return {
+    ...overrides,
+    ...(typeof existing.autoPublishTerms === "boolean"
+      ? { autoPublishTerms: existing.autoPublishTerms }
+      : {}),
+  };
+}
 
 export function ContractSettingsModal({
   open,
@@ -183,6 +205,8 @@ export function ContractSettingsModal({
       socialMultisigResolver: contracts?.socialMultisigResolver ?? "",
       chainlinkPriceResolver: contracts?.chainlinkPriceResolver ?? "",
       optimisticBondResolver: contracts?.optimisticBondResolver ?? "",
+      order: contracts?.order ?? "",
+      nativeRouter: contracts?.nativeRouter ?? "",
     });
     setInputErrors({});
     setFaucetError(null);
@@ -267,6 +291,17 @@ export function ContractSettingsModal({
         parsed.optimisticBondResolver = parsedOptimistic;
       }
     }
+    for (const key of ["order", "nativeRouter"] as const) {
+      const optionalInput = inputs[key].trim();
+      if (optionalInput !== "") {
+        const parsedOptional = parseAddressField(optionalInput);
+        if (!parsedOptional) {
+          errors[key] = dict.common.invalidInput;
+        } else {
+          parsed[key] = parsedOptional;
+        }
+      }
+    }
     setInputErrors(errors);
     if (Object.keys(errors).length > 0) return;
     setChainOverride(activeChainId, parsed as ChainContracts);
@@ -288,11 +323,18 @@ export function ContractSettingsModal({
     }
     setEndpointErrors(errors);
     if (Object.keys(errors).length > 0) return;
-    writeRuntimeEndpoints(overrides);
+    writeRuntimeEndpoints(
+      withPreservedAutoPublishTerms(overrides, readStoredEndpointOverrides()),
+    );
   };
 
   const handleResetEndpoints = () => {
-    clearRuntimeEndpoints();
+    const existing = readStoredEndpointOverrides();
+    if (typeof existing.autoPublishTerms === "boolean") {
+      writeRuntimeEndpoints({ autoPublishTerms: existing.autoPublishTerms });
+    } else {
+      clearRuntimeEndpoints();
+    }
     setEndpointErrors({});
     setEndpointInputs(emptyEndpointInputs());
   };
@@ -565,6 +607,42 @@ export function ContractSettingsModal({
                         setInputs((previous) => ({
                           ...previous,
                           optimisticBondResolver: event.target.value,
+                        }))
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </Field>
+                  <Field
+                    label={`order · ${dict.common.address} (${dict.common.optional})`}
+                    error={inputErrors.order}
+                  >
+                    <input
+                      type="text"
+                      value={inputs.order}
+                      onChange={(event) =>
+                        setInputs((previous) => ({
+                          ...previous,
+                          order: event.target.value,
+                        }))
+                      }
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </Field>
+                  <Field
+                    label={`nativeRouter · ${dict.common.address} (${dict.common.optional})`}
+                    error={inputErrors.nativeRouter}
+                  >
+                    <input
+                      type="text"
+                      value={inputs.nativeRouter}
+                      onChange={(event) =>
+                        setInputs((previous) => ({
+                          ...previous,
+                          nativeRouter: event.target.value,
                         }))
                       }
                       spellCheck={false}

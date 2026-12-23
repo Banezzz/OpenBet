@@ -44,6 +44,8 @@ import {
   assembleTransactionWithOptionalEd25519,
   buildClaimPoolInstruction,
   buildCloseClaimedPositionInstruction,
+  buildCloseOptimisticTallyInstruction,
+  buildCloseVoteTallyInstruction,
   buildEd25519VerifyInstruction,
   buildPlaceBetInstruction,
   buildTriggerTimeoutVoidPoolInstruction,
@@ -51,6 +53,7 @@ import {
   bytesToHex,
   decodeSolanaOpenBetError,
   deriveAssociatedTokenAddress,
+  deriveOptimisticStatePda,
   derivePoolAuthPda,
   derivePositionPda,
   formatSolanaPoolInviteMessage,
@@ -61,9 +64,11 @@ import {
   planWsolFundingInstructions,
   serializeSolanaPoolInviteTicket,
   verifySolanaPoolInviteTicket,
+  type OptimisticStateAccountData,
   type PoolAccountData,
   type PoolPositionAccountData,
   type SolanaInstruction,
+  type SolanaMarketTombstone,
   type SolanaPoolInviteTicket,
 } from "../../solana";
 import { useI18n } from "../Providers";
@@ -97,14 +102,23 @@ import * as SolanaProviderModule from "./SolanaProvider";
 import { useSolana } from "./SolanaProvider";
 import { SolanaWitnessStudio } from "./SolanaWitnessStudio";
 import {
+  buildMainMarketCloseInstructions,
   buildSolanaOutcomeLabels,
+  buildSolanaSocialShareUrlForMarket,
   canWriteAgainstSolanaMarket,
+  computeOptimisticChallengeCountdown,
+  computePythTouchChallengeCountdown,
+  computeSolanaMarketWriteAllowed,
   createSolanaRecipientAtaState,
+  formatCountdownRemaining,
+  formatSolanaLiveSyncLabel,
   isLegacyMarketProgram,
+  isPoolCloseSettled,
   preValidateSolanaPoolInvite,
   readWsolFundingContext,
   reduceSolanaRecipientAtaState,
   selectSplFundingTokenAccount,
+  useSolanaLiveSync,
   useSplMintState,
   type SolanaPoolInvitePrecheckFailureCode,
   type SolanaRecipientAtaState,
@@ -295,6 +309,28 @@ export function SolanaPoolDetail({
   const inviteDeadlineInit = useRef(false);
 
   const mintState = useSplMintState(pool?.mint ?? "", rawWalletPublicKey, market.cluster);
+  const [tombstone, setTombstone] = useState<SolanaMarketTombstone | null>(null);
+  const liveMarketKey = (() => {
+    try {
+      return buildSolanaTicketMarketKey(
+        market.cluster,
+        market.program,
+        market.market,
+      );
+    } catch {
+      return null;
+    }
+  })();
+  const liveSync = useSolanaLiveSync({
+    companionUrl,
+    marketKey: liveMarketKey,
+    termsHash: pool?.termsHash ?? null,
+    cluster: market.cluster,
+    onRefresh: () => setRefreshNonce((value) => value + 1),
+  });
+  const [optimisticState, setOptimisticState] =
+    useState<OptimisticStateAccountData | null>(null);
+  const [optimisticChecked, setOptimisticChecked] = useState(false);
   const poolMint = pool?.mint ?? null;
   const isNativeMint = isNativeSolMint(pool?.mint ?? null);
   const mintMatchesPool =
@@ -389,7 +425,27 @@ export function SolanaPoolDetail({
         );
         if (cancelled) return;
         setPool(fetchedPool);
-        if (fetchedPool !== null && connected !== null) {
+        if (fetchedPool === null) {
+          let fetchedTombstone: SolanaMarketTombstone | null = null;
+          try {
+            fetchedTombstone = await clusterRpc.fetchMarketTombstone(
+              market.market,
+            );
+          } catch {
+            fetchedTombstone = null;
+          }
+          if (cancelled) return;
+          setTombstone(
+            fetchedTombstone !== null && fetchedTombstone.marketKind === 2
+              ? fetchedTombstone
+              : null,
+          );
+          setPosition(null);
+          setIsLoading(false);
+          return;
+        }
+        setTombstone(null);
+        if (connected !== null) {
           const fetchedPosition = await clusterRpc.getPoolPositionAccount(
             market.program,
             market.market,
@@ -517,6 +573,29 @@ export function SolanaPoolDetail({
     pool !== null
       ? (dict.solana.poolDetail.status[pool.status] ?? dict.common.unknown)
       : dict.common.unknown;
+  const optimisticClosed =
+    pool === null ||
+    pool.resolver.kind !== "OptimisticBond" ||
+    (optimisticChecked && optimisticState === null);
+  const showClosePool =
+    pool !== null &&
+    isResolved &&
+    connected !== null &&
+    connected === pool.creator &&
+    isPoolCloseSettled(pool) &&
+    optimisticClosed;
+  const optimisticChallenge = computeOptimisticChallengeCountdown(
+    optimisticState,
+    solanaClockNow,
+  );
+  const touchChallenge =
+    pool !== null
+      ? computePythTouchChallengeCountdown(
+          pool.resolver,
+          pool.expiry,
+          solanaClockNow,
+        )
+      : null;
 
   const rawUrlPayload = market.payload ?? null;
   const typedPayload = userPayload.trim() !== "" ? userPayload.trim() : null;
@@ -630,6 +709,50 @@ export function SolanaPoolDetail({
   const outcomeLabelAt = (outcome: number): string =>
     outcomeLabels[outcome - 1] ??
     formatTemplate(dict.solana.poolDetail.outcomeLabel, { index: outcome });
+  const socialShareUrl = buildSolanaSocialShareUrlForMarket(
+    companionUrl,
+    market,
+    effectivePayload,
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (pool === null || pool.resolver.kind !== "OptimisticBond") {
+      setOptimisticState(null);
+      setOptimisticChecked(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (typeof solana.rpc?.fetchOptimisticState !== "function") {
+      setOptimisticState(null);
+      setOptimisticChecked(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+    setOptimisticChecked(false);
+    void (async () => {
+      try {
+        const state = await solana.rpc.fetchOptimisticState(
+          market.program,
+          market.market,
+        );
+        if (!cancelled) {
+          setOptimisticState(state);
+          setOptimisticChecked(true);
+        }
+      } catch {
+        if (!cancelled) {
+          setOptimisticState(null);
+          setOptimisticChecked(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pool, market.program, market.market, solana.rpc, liveSync.refreshCount]);
 
   const pythConfig =
     pool !== null && pool.resolver.kind === "PythPrice" ? pool.resolver.config : null;
@@ -1414,6 +1537,10 @@ export function SolanaPoolDetail({
     }
   };
 
+  if (pool === null && tombstone !== null) {
+    return <SolanaPoolTombstoneView market={market} tombstone={tombstone} />;
+  }
+
   if (isLoading && pool === null) {
     return (
       <div className="flex items-center gap-2 text-sm text-[var(--muted)]">
@@ -1683,6 +1810,10 @@ export function SolanaPoolDetail({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <StatusPill>{statusLabel}</StatusPill>
+          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
+            liveSync.status,
+            dict,
+          )}`}</StatusPill>
           {programUnverified ? (
             <StatusPill>{dict.solana.warnings.unverifiedProgramBadge}</StatusPill>
           ) : null}
@@ -1697,6 +1828,37 @@ export function SolanaPoolDetail({
           ) : null}
         </div>
       </div>
+
+      {optimisticChallenge ? (
+        <InlineAlert
+          tone="strong"
+          title={
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
+              {dict.challengeAlert.optimisticTitle}
+            </span>
+          }
+        >
+          {formatTemplate(dict.challengeAlert.optimisticDescription, {
+            remaining: formatCountdownRemaining(optimisticChallenge.remainingSeconds),
+          })}
+        </InlineAlert>
+      ) : null}
+      {touchChallenge ? (
+        <InlineAlert
+          tone="strong"
+          title={
+            <span className="inline-flex flex-wrap items-center gap-2">
+              <StatusPill>{dict.challengeAlert.urgentBadge}</StatusPill>
+              {dict.challengeAlert.touchTitle}
+            </span>
+          }
+        >
+          {formatTemplate(dict.challengeAlert.touchDescription, {
+            remaining: formatCountdownRemaining(touchChallenge.remainingSeconds),
+          })}
+        </InlineAlert>
+      ) : null}
 
       {activeCluster !== market.cluster ? (
         <InlineAlert tone="strong" title={dict.wallet.switchNetwork}>
@@ -1936,6 +2098,24 @@ export function SolanaPoolDetail({
           </dl>
         </div>
       </Card>
+
+      {socialShareUrl ? (
+        <Card title={dict.socialShare.title}>
+          <div className="space-y-2">
+            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+              {socialShareUrl}
+            </p>
+            <CopyButton
+              value={socialShareUrl}
+              label={dict.socialShare.copyPreviewLink}
+              className={SECONDARY_BUTTON_CLASS}
+            />
+            <p className="text-xs text-[var(--muted)]">
+              {dict.socialShare.privacyNote}
+            </p>
+          </div>
+        </Card>
+      ) : null}
 
       <Card
         title={dict.solana.poolDetail.title}
@@ -2522,6 +2702,15 @@ export function SolanaPoolDetail({
         </div>
       ) : null}
 
+      {showClosePool ? (
+        <PoolClosePoolCard
+          market={market}
+          pool={pool}
+          writeAllowed={writeAllowed}
+          onClosed={refreshAfterTx}
+        />
+      ) : null}
+
       {isResolved &&
       (pool.resolver.kind === "SocialMultisigInline" ||
         pool.resolver.kind === "SocialMultisigSet") ? (
@@ -2540,6 +2729,380 @@ export function SolanaPoolDetail({
           cluster={market.cluster}
           marketStatus={pool.status}
         />
+      ) : null}
+    </div>
+  );
+}
+
+function PoolClosePoolCard({
+  market,
+  pool,
+  writeAllowed,
+  onClosed,
+}: {
+  market: ParsedSolanaMarketQuery;
+  pool: PoolAccountData;
+  writeAllowed: boolean;
+  onClosed: () => void;
+}) {
+  const { dict } = useI18n();
+  const { rpc, submitInstructions, solanaWallet } = useSolana();
+  const connectedRaw =
+    typeof solanaWallet?.publicKey === "string" ? solanaWallet.publicKey : null;
+  const connected = connectedRaw !== null ? parseSolanaPubkey(connectedRaw) : null;
+
+  const [destinationInput, setDestinationInput] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  const destinationValue =
+    destinationInput.trim() !== "" ? destinationInput.trim() : (connected ?? "");
+  const parsedDestination = parseSolanaPubkey(destinationValue);
+  const destinationError =
+    destinationValue.trim() !== "" && parsedDestination === null
+      ? dict.solana.tx.invalidPubkey
+      : null;
+  const destinationInvalid =
+    parsedDestination === null ||
+    parsedDestination === market.market ||
+    parsedDestination === pool.vault;
+  const disabled =
+    !writeAllowed || connected === null || pending || destinationInvalid;
+
+  const handleClosePool = async () => {
+    setError(null);
+    setSuccess(null);
+    if (disabled || connected === null || parsedDestination === null) return;
+    setPending(true);
+    try {
+      if (typeof submitInstructions !== "function") {
+        throw new Error(dict.solana.tx.notConnected);
+      }
+      const instructions = await buildMainMarketCloseInstructions({
+        rpc,
+        programId: market.program,
+        kind: "pool",
+        marketPda: market.market,
+        mint: pool.mint,
+        signer: connected,
+        destinationLamports: parsedDestination,
+        optimisticStatePda:
+          pool.resolver.kind === "OptimisticBond"
+            ? deriveOptimisticStatePda(market.program, market.market)
+            : undefined,
+      });
+      await submitInstructions(instructions, { cluster: market.cluster });
+      setSuccess(dict.rentReclaim.success);
+      onClosed();
+    } catch (closeError) {
+      setError(describeError(closeError, dict, market.program));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <Card
+      title={dict.rentReclaim.closePool}
+      description={dict.rentReclaim.description}
+    >
+      <div className="space-y-3">
+        <Field
+          label={dict.solana.rent.destinationLabel}
+          hint={dict.solana.rent.destinationHint}
+          error={destinationError ?? undefined}
+        >
+          <input
+            type="text"
+            value={destinationValue}
+            onChange={(event) => setDestinationInput(event.target.value)}
+            spellCheck={false}
+            autoComplete="off"
+            className={`${INPUT_CLASS} font-mono-tabular`}
+          />
+        </Field>
+        <button
+          type="button"
+          onClick={() => void handleClosePool()}
+          disabled={disabled}
+          className={SECONDARY_BUTTON_CLASS}
+        >
+          {pending ? <Spinner /> : null}
+          {dict.rentReclaim.closePool}
+        </button>
+        {error ? <InlineAlert tone="plain">{error}</InlineAlert> : null}
+        {success ? <InlineAlert tone="plain">{success}</InlineAlert> : null}
+      </div>
+    </Card>
+  );
+}
+
+function SolanaPoolTombstoneView({
+  market,
+  tombstone,
+}: {
+  market: ParsedSolanaMarketQuery;
+  tombstone: SolanaMarketTombstone;
+}) {
+  const { dict } = useI18n();
+  const { companionUrl } = useRuntimeEndpoints();
+  const {
+    submitInstructions,
+    solanaWallet,
+    activeCluster,
+    resolvedSolanaDeployment,
+    resolveDeploymentForCluster,
+    programImmutability,
+    programImmutabilityByKey,
+  } = useSolana();
+  const connectedRaw =
+    typeof solanaWallet?.publicKey === "string" ? solanaWallet.publicKey : null;
+  const connected = useMemo(
+    () => (connectedRaw !== null ? parseSolanaPubkey(connectedRaw) : null),
+    [connectedRaw],
+  );
+  const deployment =
+    typeof resolveDeploymentForCluster === "function"
+      ? resolveDeploymentForCluster(market.cluster)
+      : resolvedSolanaDeployment ?? null;
+  const writeAllowed = computeSolanaMarketWriteAllowed({
+    cluster: market.cluster,
+    program: market.program,
+    activeCluster,
+    deployment,
+    immutability: programImmutability ?? null,
+    immutabilityByKey: programImmutabilityByKey,
+  });
+
+  const [position, setPosition] = useState<PoolPositionAccountData | null>(null);
+  const [loadingPosition, setLoadingPosition] = useState(false);
+  const [positionError, setPositionError] = useState<string | null>(null);
+  const [destinationInput, setDestinationInput] = useState("");
+  const [pending, setPending] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const marketKey = (() => {
+    try {
+      return buildSolanaTicketMarketKey(
+        market.cluster,
+        market.program,
+        market.market,
+      );
+    } catch {
+      return null;
+    }
+  })();
+  const liveSync = useSolanaLiveSync({
+    companionUrl,
+    marketKey,
+    cluster: market.cluster,
+    onRefresh: () => setRefreshKey((value) => value + 1),
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    if (connected === null) {
+      setPosition(null);
+      setLoadingPosition(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+    setLoadingPosition(true);
+    setPositionError(null);
+    void (async () => {
+      try {
+        const clusterRpc = new SolanaRpcClient({
+          url: getSolanaRpcUrl(market.cluster),
+        });
+        const fetched = await clusterRpc.getPoolPositionAccount(
+          market.program,
+          market.market,
+          connected,
+        );
+        if (!cancelled) setPosition(fetched);
+      } catch (error) {
+        if (!cancelled) {
+          setPositionError(describeError(error, dict, market.program));
+        }
+      } finally {
+        if (!cancelled) setLoadingPosition(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [connected, refreshKey, market.cluster, market.program, market.market, dict]);
+
+  const destinationValue =
+    destinationInput.trim() !== "" ? destinationInput.trim() : (connected ?? "");
+  const parsedDestination = parseSolanaPubkey(destinationValue);
+  const destinationError =
+    destinationValue.trim() !== "" && parsedDestination === null
+      ? dict.solana.tx.invalidPubkey
+      : null;
+  const closeDisabled =
+    !writeAllowed ||
+    connected === null ||
+    position === null ||
+    pending ||
+    parsedDestination === null ||
+    typeof submitInstructions !== "function";
+
+  const handleClosePosition = async () => {
+    setActionError(null);
+    setActionSuccess(null);
+    if (
+      !writeAllowed ||
+      closeDisabled ||
+      connected === null ||
+      parsedDestination === null
+    ) {
+      return;
+    }
+    setPending(true);
+    try {
+      await submitInstructions(
+        [
+          buildCloseClaimedPositionInstruction({
+            programId: market.program,
+            bettor: connected,
+            poolPda: market.market,
+            positionPda: derivePositionPda(
+              market.program,
+              market.market,
+              connected,
+            ),
+            destinationLamports: parsedDestination,
+          }),
+        ],
+        { cluster: market.cluster },
+      );
+      setActionSuccess(dict.solana.poolDetail.closePositionSuccess);
+      setPosition(null);
+      setRefreshKey((value) => value + 1);
+    } catch (error) {
+      setActionError(describeError(error, dict, market.program));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const shareUrl = buildSolanaSocialShareUrlForMarket(companionUrl, market);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">
+            {dict.solana.poolDetail.title}
+          </h1>
+          <p className="mt-1 break-all font-mono-tabular text-xs text-[var(--muted)]">
+            {market.market}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusPill>{dict.rentReclaim.tombstonedBadge}</StatusPill>
+          <StatusPill>{`${dict.liveSync.label}: ${formatSolanaLiveSyncLabel(
+            liveSync.status,
+            dict,
+          )}`}</StatusPill>
+        </div>
+      </div>
+
+      <Card
+        title={dict.rentReclaim.tombstonedBadge}
+        description={dict.rentReclaim.description}
+      >
+        <dl>
+          <DataRow label={dict.solana.program.programIdLabel}>
+            <span className="break-all font-mono-tabular">{market.program}</span>
+          </DataRow>
+          <DataRow label={dict.solana.program.marketPdaLabel}>
+            <span className="break-all font-mono-tabular">{market.market}</span>
+          </DataRow>
+          <DataRow label={dict.solana.program.marketKindLabel}>
+            {tombstone.kindName === "pool"
+              ? dict.solana.program.kindPool
+              : tombstone.kindName === "core"
+                ? dict.solana.program.kindCore
+                : dict.nav.orderDesk}
+          </DataRow>
+        </dl>
+      </Card>
+
+      {!connected ? (
+        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
+          {dict.solana.tx.notConnected}
+        </p>
+      ) : loadingPosition ? (
+        <p className="flex items-center gap-2 text-sm text-[var(--muted)]">
+          <Spinner />
+          {dict.common.loading}
+        </p>
+      ) : positionError ? (
+        <InlineAlert tone="plain">{positionError}</InlineAlert>
+      ) : position === null ? (
+        <p className="border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
+          {dict.common.none}
+        </p>
+      ) : (
+        <Card
+          title={dict.solana.poolDetail.closePositionTitle}
+          description={dict.solana.poolDetail.closePositionDescription}
+        >
+          <div className="space-y-3">
+            <Field
+              label={dict.solana.rent.destinationLabel}
+              hint={dict.solana.rent.destinationHint}
+              error={destinationError ?? undefined}
+            >
+              <input
+                type="text"
+                value={destinationValue}
+                onChange={(event) => setDestinationInput(event.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+                className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+            </Field>
+            <button
+              type="button"
+              onClick={() => void handleClosePosition()}
+              disabled={closeDisabled}
+              className={SECONDARY_BUTTON_CLASS}
+            >
+              {pending ? <Spinner /> : null}
+              {dict.solana.poolDetail.closePositionAction}
+            </button>
+          </div>
+        </Card>
+      )}
+
+      {actionError ? <InlineAlert tone="strong">{actionError}</InlineAlert> : null}
+      {actionSuccess ? (
+        <InlineAlert tone="plain">{actionSuccess}</InlineAlert>
+      ) : null}
+
+      {shareUrl ? (
+        <Card title={dict.socialShare.title}>
+          <div className="space-y-2">
+            <p className="break-all border border-[var(--border)] bg-[var(--surface)] p-2 font-mono-tabular text-xs">
+              {shareUrl}
+            </p>
+            <CopyButton
+              value={shareUrl}
+              label={dict.socialShare.copyPreviewLink}
+              className={SECONDARY_BUTTON_CLASS}
+            />
+            <p className="text-xs text-[var(--muted)]">
+              {dict.socialShare.privacyNote}
+            </p>
+          </div>
+        </Card>
       ) : null}
     </div>
   );

@@ -85,10 +85,10 @@ contract OptimisticBondResolverTest is Test {
     function setUp() public {
         vm.warp(1_000_000);
 
-        resolver = new OptimisticBondResolver();
+        resolver = new OptimisticBondResolver(address(0));
         token = new MockERC20("Test Token", "TST");
-        core = new OpenBetCore(address(0), address(token), address(0));
-        pool = new OpenBetPool(address(0), address(token), address(0));
+        core = new OpenBetCore(address(0), address(token), address(0), address(0));
+        pool = new OpenBetPool(address(0), address(token), address(0), address(0));
 
         maker = vm.addr(PK_MAKER);
         taker = vm.addr(PK_TAKER);
@@ -132,6 +132,7 @@ contract OptimisticBondResolverTest is Test {
         assertEq(resolver.MIN_SETTLEMENT_BUFFER(), 1 hours);
         assertEq(resolver.MARKET_KIND_CORE(), 1);
         assertEq(resolver.MARKET_KIND_POOL(), 2);
+        assertEq(resolver.MARKET_KIND_ORDER(), 3);
         assertEq(resolver.ARBITRATE_DISPUTE_TYPEHASH(), ARBITRATE_DISPUTE_TYPEHASH);
 
         bytes32 expectedDomain = keccak256(
@@ -531,7 +532,7 @@ contract OptimisticBondResolverTest is Test {
         vm.expectRevert(IOptimisticBondResolver.InvalidMarketKind.selector);
         resolver.proposeOutcome(address(core), 0, betId, 1);
         vm.expectRevert(IOptimisticBondResolver.InvalidMarketKind.selector);
-        resolver.proposeOutcome(address(core), 3, betId, 1);
+        resolver.proposeOutcome(address(core), 4, betId, 1);
         vm.expectRevert(IOptimisticBondResolver.InvalidOutcome.selector);
         resolver.proposeOutcome(address(core), 1, betId, 3);
         resolver.proposeOutcome(address(core), 1, betId, 1);
@@ -597,7 +598,7 @@ contract OptimisticBondResolverTest is Test {
 
     function test_FeeOnTransferBondDepositRejected() public {
         MockFeeOnTransferERC20 feeToken = new MockFeeOnTransferERC20("Fee Token", "FEE", 0);
-        OpenBetCore feeCore = new OpenBetCore(address(0), address(token), address(feeToken));
+        OpenBetCore feeCore = new OpenBetCore(address(0), address(token), address(feeToken), address(0));
         address feeMaker = makeAddr("feeMaker");
         address feeTaker = makeAddr("feeTaker");
 

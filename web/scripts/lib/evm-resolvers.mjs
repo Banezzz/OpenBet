@@ -169,6 +169,43 @@ export function computeEvmPoolPayout(pool, position) {
   return (winStake * totalPool) / outcomeTotal;
 }
 
+/**
+ * Computes the claimable payout for `account` on a resolved OpenBetOrder.
+ *
+ * - RESOLVED orders only (`status === 3`), otherwise `0n`.
+ * - Maker: unmatched remainder (unless already withdrawn) + matched maker stake,
+ *   plus the filled taker stake when the maker wins.
+ * - Filler: filled taker stake for VOID, taker + matched maker stake for
+ *   TAKERS_WIN, and `0n` when the maker wins.
+ */
+export function computeEvmOrderPayout(order, userFill, userMatchedMaker, account) {
+  if (!order || typeof account !== "string" || account.length === 0) return 0n;
+  if (Number(order.status) !== 3) return 0n;
+  const normalizedAccount = account.toLowerCase();
+  const maker = order.maker ? String(order.maker).toLowerCase() : "";
+  const finalOutcome = Number(order.finalOutcome ?? order.final_outcome ?? 0);
+  const totalMakerStake = BigInt(order.totalMakerStake ?? order.total_maker_stake ?? 0n);
+  const matchedMakerStake = BigInt(order.matchedMakerStake ?? order.matched_maker_stake ?? 0n);
+  const filledTakerStake = BigInt(order.filledTakerStake ?? order.filled_taker_stake ?? 0n);
+  const unmatchedWithdrawn = Boolean(
+    order.unmatchedWithdrawn ?? order.unmatched_withdrawn ?? false,
+  );
+
+  if (normalizedAccount === maker) {
+    const unmatchedRem = unmatchedWithdrawn ? 0n : totalMakerStake - matchedMakerStake;
+    if (finalOutcome === 0) return unmatchedRem + matchedMakerStake;
+    if (finalOutcome === 1) return unmatchedRem + matchedMakerStake + filledTakerStake;
+    if (finalOutcome === 2) return unmatchedRem;
+    return 0n;
+  }
+
+  const filled = BigInt(userFill ?? 0n);
+  const matched = BigInt(userMatchedMaker ?? 0n);
+  if (finalOutcome === 0) return filled;
+  if (finalOutcome === 2) return filled + matched;
+  return 0n;
+}
+
 export function computeEvmCorePayout(bet, account) {
   if (!bet || !account) return 0n;
   const normalized = account.toLowerCase();

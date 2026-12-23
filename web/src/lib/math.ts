@@ -79,6 +79,122 @@ function formatBpsPercent(bps: bigint): string {
   return `${whole.toString()}.${fraction.toString().padStart(2, "0")}%`;
 }
 
+export interface OrderMakerPayout {
+  unmatchedComponent: bigint;
+  matchedComponent: bigint;
+  totalPayout: bigint;
+}
+
+function assertNonNegativeOrderValue(value: bigint, label: string): bigint {
+  if (typeof value !== "bigint" || value < 0n) {
+    throw new RangeError(`${label} must be a non-negative bigint`);
+  }
+  return value;
+}
+
+function assertOrderOutcome(finalOutcome: number | bigint): number {
+  const normalized =
+    typeof finalOutcome === "bigint"
+      ? finalOutcome >= 0n && finalOutcome <= 2n
+        ? Number(finalOutcome)
+        : Number.NaN
+      : finalOutcome;
+  if (!Number.isInteger(normalized) || normalized < 0 || normalized > 2) {
+    throw new RangeError("finalOutcome must be 0 (VOID), 1 (MAKER_WINS), or 2 (TAKERS_WIN)");
+  }
+  return normalized;
+}
+
+/**
+ * Mirrors OpenBetOrder._fillOrder's floor division:
+ *   matchedSlice = floor(fillAmount * totalMakerStake / totalTakerStake)
+ */
+export function computeOrderMatchedMakerSlice(
+  fillAmount: bigint,
+  totalMakerStake: bigint,
+  totalTakerStake: bigint,
+): bigint {
+  assertNonNegativeOrderValue(fillAmount, "fillAmount");
+  assertNonNegativeOrderValue(totalMakerStake, "totalMakerStake");
+  assertNonNegativeOrderValue(totalTakerStake, "totalTakerStake");
+  if (totalTakerStake === 0n) {
+    throw new RangeError("totalTakerStake must be positive");
+  }
+  return (fillAmount * totalMakerStake) / totalTakerStake;
+}
+
+/**
+ * Mirrors OpenBetOrder's tail-clamped minimum fill:
+ *   minFillAmount == 0 ? 0 : min(minFillAmount, remainingTakerCapacity)
+ */
+export function computeOrderEffectiveMinFill(
+  minFillAmount: bigint,
+  remainingTakerCapacity: bigint,
+): bigint {
+  assertNonNegativeOrderValue(minFillAmount, "minFillAmount");
+  assertNonNegativeOrderValue(remainingTakerCapacity, "remainingTakerCapacity");
+  if (minFillAmount === 0n) return 0n;
+  return minFillAmount < remainingTakerCapacity ? minFillAmount : remainingTakerCapacity;
+}
+
+/**
+ * Mirrors OpenBetOrder._claim for the maker. `unmatchedWithdrawn` shares one
+ * latch across `withdrawUnmatched` and the maker claim so the unmatched slice
+ * is never paid twice.
+ */
+export function computeOrderMakerPayout(params: {
+  totalMakerStake: bigint;
+  matchedMakerStake: bigint;
+  filledTakerStake: bigint;
+  finalOutcome: number | bigint;
+  unmatchedWithdrawn: boolean;
+}): OrderMakerPayout {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("computeOrderMakerPayout requires a params object");
+  }
+  const totalMakerStake = assertNonNegativeOrderValue(params.totalMakerStake, "totalMakerStake");
+  const matchedMakerStake = assertNonNegativeOrderValue(params.matchedMakerStake, "matchedMakerStake");
+  const filledTakerStake = assertNonNegativeOrderValue(params.filledTakerStake, "filledTakerStake");
+  const finalOutcome = assertOrderOutcome(params.finalOutcome);
+  if (matchedMakerStake > totalMakerStake) {
+    throw new RangeError("matchedMakerStake must not exceed totalMakerStake");
+  }
+
+  const unmatchedComponent = params.unmatchedWithdrawn ? 0n : totalMakerStake - matchedMakerStake;
+  let matchedComponent = 0n;
+  if (finalOutcome === 0) {
+    matchedComponent = matchedMakerStake;
+  } else if (finalOutcome === 1) {
+    matchedComponent = matchedMakerStake + filledTakerStake;
+  }
+  return {
+    unmatchedComponent,
+    matchedComponent,
+    totalPayout: unmatchedComponent + matchedComponent,
+  };
+}
+
+/**
+ * Mirrors OpenBetOrder._claim for a filler. VOID refunds the taker fill;
+ * TAKERS_WIN pays the taker fill plus the additive matched maker slice;
+ * MAKER_WINS pays nothing to fillers.
+ */
+export function computeOrderFillerPayout(params: {
+  userFill: bigint;
+  userMatchedMaker: bigint;
+  finalOutcome: number | bigint;
+}): bigint {
+  if (!params || typeof params !== "object") {
+    throw new TypeError("computeOrderFillerPayout requires a params object");
+  }
+  const userFill = assertNonNegativeOrderValue(params.userFill, "userFill");
+  const userMatchedMaker = assertNonNegativeOrderValue(params.userMatchedMaker, "userMatchedMaker");
+  const finalOutcome = assertOrderOutcome(params.finalOutcome);
+  if (finalOutcome === 0) return userFill;
+  if (finalOutcome === 2) return userFill + userMatchedMaker;
+  return 0n;
+}
+
 export interface CoreImpliedOdds {
   totalPot: bigint;
   makerMultiplierBps: bigint;

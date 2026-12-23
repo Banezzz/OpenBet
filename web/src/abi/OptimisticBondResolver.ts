@@ -2,7 +2,13 @@
 export const OptimisticBondResolverABI = [
   {
     "type": "constructor",
-    "inputs": [],
+    "inputs": [
+      {
+        "name": "trustedRouter",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
     "stateMutability": "nonpayable"
   },
   {
@@ -34,6 +40,19 @@ export const OptimisticBondResolverABI = [
   {
     "type": "function",
     "name": "MARKET_KIND_CORE",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "MARKET_KIND_ORDER",
     "inputs": [],
     "outputs": [
       {
@@ -85,6 +104,19 @@ export const OptimisticBondResolverABI = [
   },
   {
     "type": "function",
+    "name": "TRUSTED_ROUTER",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "arbitrateDispute",
     "inputs": [
       {
@@ -123,6 +155,29 @@ export const OptimisticBondResolverABI = [
   },
   {
     "type": "function",
+    "name": "challengeFromRouter",
+    "inputs": [
+      {
+        "name": "challenger",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "core",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "marketId",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "challengeOutcome",
     "inputs": [
       {
@@ -143,6 +198,40 @@ export const OptimisticBondResolverABI = [
     "type": "function",
     "name": "claimBond",
     "inputs": [
+      {
+        "name": "core",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "marketId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "recipient",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "payout",
+        "type": "uint256",
+        "internalType": "uint256"
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "claimBondFromRouter",
+    "inputs": [
+      {
+        "name": "claimant",
+        "type": "address",
+        "internalType": "address"
+      },
       {
         "name": "core",
         "type": "address",
@@ -417,6 +506,39 @@ export const OptimisticBondResolverABI = [
         "name": "marketId",
         "type": "uint256",
         "internalType": "uint256"
+      },
+      {
+        "name": "proposedOutcome",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "proposeOutcomeFromRouter",
+    "inputs": [
+      {
+        "name": "proposer",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "core",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "marketId",
+        "type": "uint256",
+        "internalType": "uint256"
+      },
+      {
+        "name": "marketKind",
+        "type": "uint8",
+        "internalType": "uint8"
       },
       {
         "name": "proposedOutcome",
@@ -760,6 +882,11 @@ export const OptimisticBondResolverABI = [
   },
   {
     "type": "error",
+    "name": "InvalidMarketStatus",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "InvalidOutcome",
     "inputs": []
   },
@@ -812,6 +939,11 @@ export const OptimisticBondResolverABI = [
   {
     "type": "error",
     "name": "ObservationNotStarted",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "OrderUnmatched",
     "inputs": []
   },
   {
@@ -896,6 +1028,11 @@ export const OptimisticBondResolverABI = [
         "internalType": "string"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "UnauthorizedCaller",
+    "inputs": []
   },
   {
     "type": "error",

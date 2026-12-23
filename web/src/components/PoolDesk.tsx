@@ -73,7 +73,7 @@ interface CreatedPool {
 export function PoolDesk() {
   const { dict } = useI18n();
   const { activeChainId, walletChainId, resolvedDeployment } = useDeploymentOverride();
-  const { companionUrl, evmPaymasterUrl } = useRuntimeEndpoints();
+  const { companionUrl, evmPaymasterUrl, autoPublishTerms } = useRuntimeEndpoints();
   const { refreshChainTimestamp, chainNow } = useChainTimestamp(activeChainId);
   const { address, isConnected } = useAccount();
   const { switchChainAsync, isPending: switchingChain } = useSwitchChain();
@@ -400,7 +400,7 @@ export function PoolDesk() {
         contract: poolAddress,
         id: poolId,
       });
-      if (companionUrl) {
+      if (companionUrl && autoPublishTerms) {
         void publishTermsToCompanion({
           companionUrl,
           payload: termsPayload.payload,

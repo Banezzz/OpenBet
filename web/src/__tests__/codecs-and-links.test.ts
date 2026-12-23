@@ -3,10 +3,12 @@ import {
   concat,
   encodeAbiParameters,
   encodeErrorResult,
+  encodeFunctionData,
   getAddress,
   isAddress,
   keccak256,
   toBytes,
+  toFunctionSelector,
   zeroHash,
   type Address,
   type Hex,
@@ -17,7 +19,10 @@ import { privateKeyToAccount } from "viem/accounts";
 import { ChainlinkPriceResolverABI } from "../abi/ChainlinkPriceResolver";
 import { IERC20ErrorsABI } from "../abi/IERC20Errors";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
+import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
+import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
+import { resolveMarketRoute } from "../components/market-routing";
 import { SUPPORTED_CHAINS, getChainRpcUrl, getSupportedChain } from "../config/chains";
 import {
   KNOWN_CHAINLINK_PRICE_FEEDS,
@@ -44,15 +49,26 @@ import {
   type MultisigConfig,
 } from "../lib/codecs";
 import {
+  EIP5267_DOMAIN_ABI,
   ERC6492_MAGIC_BYTES,
   SECP256K1_N,
   aggregateWitnessVotes,
+  buildErc20PermitTypedData,
   buildMutualResolveTypedData,
+  buildOrderInviteTypedData,
   buildPoolInviteTypedData,
   buildWitnessVoteTypedData,
   hashMutualResolveTypedData,
+  hashOrderInviteTypedData,
   hashPoolInviteTypedData,
   hashWitnessVoteTypedData,
+  parseOrderInviteTicket,
+  resolveErc20PermitDomain,
+  serializeOrderInviteTicket,
+  splitPermitSignature,
+  verifyOrderInviteSignature,
+  type OrderInviteTicketV1,
+  type ResolvedErc20PermitDomain,
   inspectAndUnwrapSignature,
   isValidLowSEcdsaSignatureShape,
   verifyOnChainCompatibleTypedSignature,
@@ -61,18 +77,30 @@ import {
 import { decodeOpenBetError } from "../lib/errors";
 import {
   DEFAULT_MAX_TOUCH_SCAN,
+  buildEvmMobileWalletDeepLinks,
   buildMarketQuery,
   buildPhaseRoundId,
+  buildSocialShareUrl,
+  buildSolanaMarketQuery,
+  buildSolanaMobileWalletDeepLinks,
   computeCoreImpliedOdds as computeCoreImpliedOddsForTest,
+  computeOrderEffectiveMinFill,
+  computeOrderFillerPayout,
+  computeOrderMakerPayout,
+  computeOrderMatchedMakerSlice,
   computePoolProjectedPayout as computePoolProjectedPayoutForTest,
+  deriveChainFamilyFromQuery,
   deriveChainlinkOutcomeLabels,
   encodeTermsPayload,
   evaluateDeadlineBuffer,
   findExpiryAnchorRound,
   formatTokenAmount,
+  isMobileUserAgent,
   marketStorageKey,
   parseMarketQuery,
+  parseSolanaMarketQuery,
   parseTokenAmount,
+  stripInviteSecretsFromQuery,
   sanitizeDisplayText,
   scanTouchRound,
   scanTouchRoundDetailed,
@@ -1754,3 +1782,675 @@ describe("context-aware localized error decoding", () => {
   });
 });
 
+
+describe("v1.2 deployments, order deep links, chain family and social sharing", () => {
+  const ORDER = addr("91");
+  const ROUTER = addr("92");
+  const SOLANA_PROGRAM = "Bet1111111111111111111111111111111111111111";
+  const SOLANA_POOL_PDA = "93ZkegoCZ21W4mjcfyBH4yhTkWCumcN2kamGYotqmDiw";
+  const SOLANA_BETTOR = "CktRuQ2mttgRGkXJtyksdKHjUdc2C4TgDzyB98oEzy8";
+
+  it("accepts optional order and nativeRouter deployment addresses without breaking v1.0 fixtures", () => {
+    const baseContracts = {
+      core: CORE,
+      pool: POOL,
+      socialMultisigResolver: SOCIAL,
+      chainlinkPriceResolver: CHAINLINK,
+    };
+    const env = {
+      NEXT_PUBLIC_OPENBET_CHAIN_ID: "8453",
+      NEXT_PUBLIC_OPENBET_CORE_ADDRESS: CORE,
+      NEXT_PUBLIC_OPENBET_POOL_ADDRESS: POOL,
+      NEXT_PUBLIC_OPENBET_MULTISIG_RESOLVER_ADDRESS: SOCIAL,
+      NEXT_PUBLIC_OPENBET_CHAINLINK_RESOLVER_ADDRESS: CHAINLINK,
+      NEXT_PUBLIC_OPENBET_ORDER_ADDRESS: ORDER,
+      NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS: ROUTER,
+    };
+    const resolved = resolveDeployment(8453, {}, env);
+    expect(resolved.source).toBe("env");
+    expect(resolved.contracts?.order).toBe(ORDER);
+    expect(resolved.contracts?.nativeRouter).toBe(ROUTER);
+    expect("optimisticBondResolver" in (resolved.contracts ?? {})).toBe(false);
+
+    const legacy = resolveDeployment(
+      8453,
+      {},
+      { ...env, NEXT_PUBLIC_OPENBET_ORDER_ADDRESS: "", NEXT_PUBLIC_OPENBET_NATIVE_ROUTER_ADDRESS: "" },
+    );
+    expect(legacy.contracts).toEqual(baseContracts);
+    expect("order" in (legacy.contracts ?? {})).toBe(false);
+    expect("nativeRouter" in (legacy.contracts ?? {})).toBe(false);
+
+    const malformedOrder = resolveDeployment(
+      8453,
+      { 8453: { ...baseContracts, order: "0xnot-an-address" as Address } },
+      {},
+    );
+    expect(malformedOrder.source).toBe("unconfigured");
+    const malformedRouter = resolveDeployment(
+      8453,
+      { 8453: { ...baseContracts, nativeRouter: "0x" as Address } },
+      {},
+    );
+    expect(malformedRouter.source).toBe("unconfigured");
+
+    const registry: DeploymentRegistry = {
+      "31337": {
+        contracts: { ...baseContracts, order: ORDER, nativeRouter: ROUTER },
+      },
+    };
+    const local = resolveDeployment(31337, {}, {}, registry);
+    expect(local.contracts?.order).toBe(ORDER);
+    expect(local.contracts?.nativeRouter).toBe(ROUTER);
+  });
+
+  it("round-trips order deep links on EVM and Solana and routes them to order views", () => {
+    const evmQuery = buildMarketQuery({
+      chainId: 8453,
+      kind: "order",
+      contract: ORDER,
+      id: 11n,
+      inviteBettor: W1,
+      inviteDeadline: 1_900_000_000n,
+      inviteSig: "0xdeadbeef",
+    });
+    expect(parseMarketQuery(evmQuery)).toEqual({
+      chainId: 8453,
+      kind: "order",
+      contract: ORDER,
+      id: 11n,
+      inviteBettor: W1,
+      inviteDeadline: 1_900_000_000n,
+      inviteSig: "0xdeadbeef",
+    });
+    expect(marketStorageKey({ chainId: 8453, kind: "order", contract: ORDER, id: 11n })).toBe(
+      `8453:order:${ORDER.toLowerCase()}:11`,
+    );
+    const evmRoute = resolveMarketRoute(evmQuery);
+    expect(evmRoute.view).toBe("order-detail");
+    if (evmRoute.view === "order-detail") {
+      expect(evmRoute.market.kind).toBe("order");
+      expect(evmRoute.market.id).toBe(11n);
+    }
+    expect(resolveMarketRoute("?view=order")).toEqual({ view: "order-desk" });
+
+    const solQuery = buildSolanaMarketQuery({
+      cluster: "devnet",
+      kind: "order",
+      program: SOLANA_PROGRAM,
+      market: SOLANA_POOL_PDA,
+      inviteBettor: SOLANA_BETTOR,
+      inviteDeadline: 1_900_000_000n,
+      inviteSig: "0x" + "ab".repeat(64),
+    });
+    const parsedSol = parseSolanaMarketQuery(solQuery);
+    expect(parsedSol).toEqual({
+      family: "solana",
+      cluster: "devnet",
+      kind: "order",
+      program: SOLANA_PROGRAM,
+      market: SOLANA_POOL_PDA,
+      inviteBettor: SOLANA_BETTOR,
+      inviteDeadline: 1_900_000_000n,
+      inviteSig: "0x" + "ab".repeat(64),
+    });
+    const solRoute = resolveMarketRoute(`?family=solana&${solQuery.replace("family=solana&", "")}`);
+    expect(solRoute.view).toBe("solana-order-detail");
+    if (solRoute.view === "solana-order-detail") {
+      expect(solRoute.market.kind).toBe("order");
+    }
+    expect(resolveMarketRoute("?family=solana&view=order")).toEqual({ view: "solana-order-desk" });
+  });
+
+  it("derives chain family fail-closed from family and family-specific keys", () => {
+    expect(deriveChainFamilyFromQuery("?family=solana")).toBe("solana");
+    expect(deriveChainFamilyFromQuery("?family=solana&view=order")).toBe("solana");
+    expect(deriveChainFamilyFromQuery("family=evm")).toBe("evm");
+    expect(deriveChainFamilyFromQuery("?chain=8453&kind=order&contract=" + ORDER + "&id=1")).toBe(
+      "evm",
+    );
+    expect(deriveChainFamilyFromQuery("?family=solana&chain=8453")).toBeNull();
+    expect(deriveChainFamilyFromQuery("?family=evm&cluster=devnet")).toBeNull();
+    expect(deriveChainFamilyFromQuery("?chain=8453&cluster=devnet")).toBeNull();
+    expect(deriveChainFamilyFromQuery("?family=bitcoin")).toBeNull();
+    expect(deriveChainFamilyFromQuery("?view=core")).toBeNull();
+    expect(
+      deriveChainFamilyFromQuery(
+        `?cluster=devnet&kind=order&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toBeNull();
+    expect(
+      deriveChainFamilyFromQuery(
+        `?family=solana&cluster=devnet&kind=order&program=${SOLANA_PROGRAM}&market=${SOLANA_POOL_PDA}`,
+      ),
+    ).toBe("solana");
+  });
+
+  it("strips private invite secrets from public social share URLs", () => {
+    const rawQuery =
+      `chain=8453&kind=order&contract=${ORDER}&id=11&payload=eyJ2IjoxLCJ0aXRsZSI6IlRlc3QifQ` +
+      `&inviteBettor=${W1}&inviteDeadline=1900000000&inviteSig=0xdeadbeef`;
+    const params = new URLSearchParams(rawQuery);
+    const stripped = stripInviteSecretsFromQuery(params);
+    expect(stripped).toBe(
+      `chain=8453&kind=order&contract=${ORDER}&id=11&payload=eyJ2IjoxLCJ0aXRsZSI6IlRlc3QifQ`,
+    );
+    expect(params.has("inviteSig")).toBe(true);
+    expect(stripInviteSecretsFromQuery(`?${rawQuery}`)).toBe(stripped);
+
+    const shareUrl = buildSocialShareUrl("https://companion.example/", rawQuery);
+    expect(shareUrl).toBe(`https://companion.example/v1/share?${stripped}`);
+    expect(shareUrl).not.toContain("inviteSig");
+    expect(shareUrl).not.toContain("inviteBettor");
+    expect(shareUrl).not.toContain("inviteDeadline");
+    expect(buildSocialShareUrl("https://companion.example", "inviteSig=0xdeadbeef")).toBe(
+      "https://companion.example/v1/share",
+    );
+    expect(() => buildSocialShareUrl("   ", rawQuery)).toThrow(RangeError);
+  });
+});
+
+describe("v1.2 OrderInvite EIP-712, tickets and signature verification", () => {
+  const ORDER = addr("93");
+  const account = privateKeyToAccount(
+    "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+  );
+
+  it("matches the Solidity OrderInvite digest", () => {
+    const params = {
+      chainId: 8453,
+      orderAddress: ORDER,
+      orderId: 17n,
+      filler: W2,
+      deadline: 1_900_000_000n,
+    };
+    const typed = buildOrderInviteTypedData(params);
+    expect(typed.domain).toEqual({
+      name: "OpenBetOrder",
+      version: "1",
+      chainId: 8453,
+      verifyingContract: ORDER,
+    });
+    expect(typed.primaryType).toBe("OrderInvite");
+    const structHash = keccak256(
+      encodeAbiParameters(
+        [{ type: "bytes32" }, { type: "uint256" }, { type: "address" }, { type: "uint256" }],
+        [
+          keccak256(toBytes("OrderInvite(uint256 orderId,address filler,uint256 deadline)")),
+          params.orderId,
+          params.filler,
+          params.deadline,
+        ],
+      ),
+    );
+    const expected = expectedDigest({
+      domainName: "OpenBetOrder",
+      chainId: params.chainId,
+      verifyingContract: ORDER,
+      typeString: "OrderInvite(uint256 orderId,address filler,uint256 deadline)",
+      structHash,
+    });
+    expect(hashOrderInviteTypedData(params)).toBe(expected);
+    expect(hashOrderInviteTypedData({ ...params, filler: W3 })).not.toBe(expected);
+    expect(hashOrderInviteTypedData({ ...params, orderAddress: CORE })).not.toBe(expected);
+  });
+
+  it("serializes, parses and verifies EOA/ERC-1271/ERC-6492 OrderInvite tickets", async () => {
+    const typed = buildOrderInviteTypedData({
+      chainId: 8453,
+      orderAddress: ORDER,
+      orderId: 17n,
+      filler: W2,
+      deadline: 1_900_000_000n,
+    });
+    const signature = await account.signTypedData({
+      domain: typed.domain,
+      types: typed.types,
+      primaryType: typed.primaryType,
+      message: typed.message,
+    });
+    const ticket: OrderInviteTicketV1 = {
+      type: "openbet-evm-order-invite-v1",
+      chainId: 8453,
+      orderAddress: ORDER,
+      orderId: "17",
+      filler: W2,
+      deadline: "1900000000",
+      gateSigner: account.address,
+      signature,
+    };
+    const json = serializeOrderInviteTicket(ticket);
+    expect(parseOrderInviteTicket(json)).toEqual(ticket);
+    expect(() =>
+      serializeOrderInviteTicket({ ...ticket, type: "bad" as OrderInviteTicketV1["type"] }),
+    ).toThrow();
+    expect(() => serializeOrderInviteTicket({ ...ticket, signature: "0x123" as Hex })).toThrow();
+    expect(() =>
+      parseOrderInviteTicket(JSON.stringify({ ...ticket, orderId: "not-a-number" })),
+    ).toThrow();
+    expect(() =>
+      parseOrderInviteTicket(JSON.stringify({ ...ticket, type: "other" })),
+    ).toThrow();
+
+    const eoaClient = { getBytecode: async () => undefined } as unknown as PublicClient;
+    const valid = await verifyOrderInviteSignature({ publicClient: eoaClient, ticket });
+    expect(valid).toEqual({ valid: true, unwrappedSignature: signature, undeployedErc6492: false });
+    const wrongFiller = await verifyOrderInviteSignature({
+      publicClient: eoaClient,
+      ticket: { ...ticket, filler: W3 },
+    });
+    expect(wrongFiller.valid).toBe(false);
+
+    const direct = await verifyOrderInviteSignature({
+      publicClient: eoaClient,
+      chainId: 8453,
+      orderAddress: ORDER,
+      orderId: 17n,
+      filler: W2,
+      deadline: 1_900_000_000n,
+      gateSigner: account.address,
+      signature,
+    });
+    expect(direct.valid).toBe(true);
+
+    const innerSig = `0x${"ab".repeat(65)}` as Hex;
+    const wrapped = `${encodeAbiParameters(
+      [{ type: "address" }, { type: "bytes" }, { type: "bytes" }],
+      [addr("9a"), "0x12345678" as Hex, innerSig],
+    )}${ERC6492_MAGIC_BYTES.slice(2)}` as Hex;
+    const undeployed = await verifyOrderInviteSignature({
+      publicClient: eoaClient,
+      ticket: { ...ticket, signature: wrapped },
+    });
+    expect(undeployed.valid).toBe(false);
+    expect(undeployed.undeployedErc6492).toBe(true);
+
+    const smartClient = {
+      getBytecode: async () => "0x6080",
+      call: async () => ({ data: `0x1626ba7e${"0".repeat(56)}` as Hex }),
+    } as unknown as PublicClient;
+    const smart = await verifyOrderInviteSignature({
+      publicClient: smartClient,
+      ticket: { ...ticket, signature: innerSig },
+    });
+    expect(smart.valid).toBe(true);
+  });
+});
+
+describe("v1.2 dynamic EIP-2612 permit discovery and signature splitting", () => {
+  const TOKEN = addr("94");
+  const OWNER = addr("41");
+  const SPENDER = addr("42");
+  const chainId = 8453;
+  const account = privateKeyToAccount(
+    "0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba",
+  );
+
+  function domainSeparator(name: string, version: string, token: Address = TOKEN): Hex {
+    const typehash = keccak256(
+      toBytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+    );
+    return keccak256(
+      encodeAbiParameters(
+        [
+          { type: "bytes32" },
+          { type: "bytes32" },
+          { type: "bytes32" },
+          { type: "uint256" },
+          { type: "address" },
+        ],
+        [
+          typehash,
+          keccak256(toBytes(name)),
+          keccak256(toBytes(version)),
+          BigInt(chainId),
+          token,
+        ],
+      ),
+    );
+  }
+
+  function makeClient(handlers: Record<string, () => unknown>): PublicClient {
+    return {
+      readContract: async ({ functionName }: { functionName: string }) => {
+        const handler = handlers[functionName];
+        if (!handler) throw new Error(`unsupported ${functionName}`);
+        return handler();
+      },
+    } as unknown as PublicClient;
+  }
+
+  it("declares the canonical ERC-5267 eip712Domain() selector matching OpenBetOrderABI", () => {
+    const domainEntry = EIP5267_DOMAIN_ABI[0];
+    expect(domainEntry.name).toBe("eip712Domain");
+    expect(toFunctionSelector(domainEntry)).toBe("0x84b0196e");
+    const orderDomainEntry = OpenBetOrderABI.find(
+      (entry) => entry.type === "function" && entry.name === "eip712Domain",
+    );
+    expect(orderDomainEntry).toBeDefined();
+    expect(toFunctionSelector(orderDomainEntry!)).toBe("0x84b0196e");
+    expect(
+      encodeFunctionData({
+        abi: EIP5267_DOMAIN_ABI,
+        functionName: "eip712Domain",
+      }),
+    ).toBe(
+      encodeFunctionData({
+        abi: OpenBetOrderABI,
+        functionName: "eip712Domain",
+      }),
+    );
+  });
+
+  it("prefers EIP-5267 domains and verifies the on-chain domain separator", async () => {
+    const client = makeClient({
+      DOMAIN_SEPARATOR: () => domainSeparator("USD Coin", "2"),
+      nonces: () => 7n,
+      eip712Domain: () => ({
+        fields: "0x0f",
+        name: "USD Coin",
+        version: "2",
+        chainId: BigInt(chainId),
+        verifyingContract: TOKEN,
+        salt: zeroHash,
+        extensions: [],
+      }),
+    });
+    const resolved = await resolveErc20PermitDomain({
+      publicClient: client,
+      tokenAddress: TOKEN,
+      owner: OWNER,
+      chainId,
+    });
+    expect(resolved).toEqual({
+      tokenAddress: TOKEN,
+      chainId,
+      name: "USD Coin",
+      version: "2",
+      nonce: 7n,
+      domainSeparator: domainSeparator("USD Coin", "2"),
+    });
+  });
+
+  it("falls back to name() with version 2 when version() reverts or mismatches", async () => {
+    const clientNoVersion = makeClient({
+      DOMAIN_SEPARATOR: () => domainSeparator("USD Coin", "2"),
+      nonces: () => 0n,
+      name: () => "USD Coin",
+    });
+    const resolvedNoVersion = await resolveErc20PermitDomain({
+      publicClient: clientNoVersion,
+      tokenAddress: TOKEN,
+      owner: OWNER,
+      chainId,
+    });
+    expect(resolvedNoVersion?.version).toBe("2");
+    expect(resolvedNoVersion?.name).toBe("USD Coin");
+
+    const clientWrongVersion = makeClient({
+      DOMAIN_SEPARATOR: () => domainSeparator("USD Coin", "2"),
+      nonces: () => 3n,
+      name: () => "USD Coin",
+      version: () => "1",
+    });
+    const resolvedWrongVersion = await resolveErc20PermitDomain({
+      publicClient: clientWrongVersion,
+      tokenAddress: TOKEN,
+      owner: OWNER,
+      chainId,
+    });
+    expect(resolvedWrongVersion?.version).toBe("2");
+    expect(resolvedWrongVersion?.nonce).toBe(3n);
+
+    const clientVersion = makeClient({
+      DOMAIN_SEPARATOR: () => domainSeparator("LocalDevERC20", "2"),
+      nonces: () => 1n,
+      name: () => "LocalDevERC20",
+      version: () => "2",
+    });
+    const resolvedVersion = await resolveErc20PermitDomain({
+      publicClient: clientVersion,
+      tokenAddress: TOKEN,
+      owner: OWNER,
+      chainId,
+    });
+    expect(resolvedVersion?.version).toBe("2");
+  });
+
+  it("returns null for tokens without EIP-2612 or with non-standard/salt domains", async () => {
+    const noPermit = makeClient({
+      DOMAIN_SEPARATOR: () => {
+        throw new Error("missing");
+      },
+      nonces: () => {
+        throw new Error("missing");
+      },
+    });
+    expect(
+      await resolveErc20PermitDomain({
+        publicClient: noPermit,
+        tokenAddress: TOKEN,
+        owner: OWNER,
+        chainId,
+      }),
+    ).toBeNull();
+
+    const noNonces = makeClient({
+      DOMAIN_SEPARATOR: () => domainSeparator("USD Coin", "2"),
+      nonces: () => {
+        throw new Error("missing");
+      },
+    });
+    expect(
+      await resolveErc20PermitDomain({
+        publicClient: noNonces,
+        tokenAddress: TOKEN,
+        owner: OWNER,
+        chainId,
+      }),
+    ).toBeNull();
+
+    const saltBased = makeClient({
+      DOMAIN_SEPARATOR: () => keccak256(toBytes("custom salt domain")),
+      nonces: () => 0n,
+      eip712Domain: () => {
+        throw new Error("missing");
+      },
+      name: () => "Salt Token",
+      version: () => "1",
+    });
+    expect(
+      await resolveErc20PermitDomain({
+        publicClient: saltBased,
+        tokenAddress: TOKEN,
+        owner: OWNER,
+        chainId,
+      }),
+    ).toBeNull();
+  });
+
+  it("builds Permit typed data and splits canonical 65-byte signatures", async () => {
+    const domain: ResolvedErc20PermitDomain = {
+      tokenAddress: TOKEN,
+      chainId,
+      name: "USD Coin",
+      version: "2",
+      nonce: 5n,
+      domainSeparator: domainSeparator("USD Coin", "2"),
+    };
+    const typed = buildErc20PermitTypedData({
+      domain,
+      owner: OWNER,
+      spender: SPENDER,
+      value: 1_000_000n,
+      nonce: 5n,
+      deadline: 1_900_000_000n,
+    });
+    expect(typed.domain).toEqual({
+      name: "USD Coin",
+      version: "2",
+      chainId,
+      verifyingContract: TOKEN,
+    });
+    expect(typed.primaryType).toBe("Permit");
+    expect(typed.types.Permit.map((field) => `${field.name}:${field.type}`)).toEqual([
+      "owner:address",
+      "spender:address",
+      "value:uint256",
+      "nonce:uint256",
+      "deadline:uint256",
+    ]);
+    expect(typed.message).toEqual({
+      owner: OWNER,
+      spender: SPENDER,
+      value: 1_000_000n,
+      nonce: 5n,
+      deadline: 1_900_000_000n,
+    });
+
+    const signature = await account.signTypedData({
+      domain: typed.domain,
+      types: typed.types,
+      primaryType: typed.primaryType,
+      message: typed.message,
+    });
+    const split = splitPermitSignature(signature, 1_000_000n, 1_900_000_000n);
+    expect(split).not.toBeNull();
+    expect(split?.value).toBe(1_000_000n);
+    expect(split?.deadline).toBe(1_900_000_000n);
+    expect([27, 28]).toContain(split?.v);
+    expect(split?.r).toBe(`0x${signature.slice(2, 66)}` as Hex);
+    expect(split?.s).toBe(`0x${signature.slice(66, 130)}` as Hex);
+
+    expect(splitPermitSignature("0x1234", 1n, 1n)).toBeNull();
+    expect(splitPermitSignature(`0x${"ab".repeat(64)}`, 1n, 1n)).toBeNull();
+    expect(splitPermitSignature(`0x${"ab".repeat(65)}`, 1n, 1n)).toBeNull();
+  });
+});
+
+describe("v1.2 fixed-odds order math, error decoding and mobile wallets", () => {
+  it("computes additive matched maker slices and tail-clamped minimum fills", () => {
+    expect(computeOrderMatchedMakerSlice(1n, 4n, 2n)).toBe(2n);
+    expect(computeOrderMatchedMakerSlice(1n, 3n, 2n)).toBe(1n);
+    expect(computeOrderMatchedMakerSlice(0n, 4n, 2n)).toBe(0n);
+    expect(() => computeOrderMatchedMakerSlice(1n, 4n, 0n)).toThrow(RangeError);
+
+    expect(computeOrderEffectiveMinFill(0n, 10n)).toBe(0n);
+    expect(computeOrderEffectiveMinFill(5n, 10n)).toBe(5n);
+    expect(computeOrderEffectiveMinFill(15n, 10n)).toBe(10n);
+    expect(computeOrderEffectiveMinFill(5n, 0n)).toBe(0n);
+  });
+
+  it("matches OpenBetOrder maker and filler payout formulas for every outcome", () => {
+    const base = {
+      totalMakerStake: 4n,
+      matchedMakerStake: 2n,
+      filledTakerStake: 2n,
+      unmatchedWithdrawn: false,
+    };
+    expect(computeOrderMakerPayout({ ...base, finalOutcome: 0 })).toEqual({
+      unmatchedComponent: 2n,
+      matchedComponent: 2n,
+      totalPayout: 4n,
+    });
+    expect(computeOrderMakerPayout({ ...base, finalOutcome: 1 })).toEqual({
+      unmatchedComponent: 2n,
+      matchedComponent: 4n,
+      totalPayout: 6n,
+    });
+    expect(computeOrderMakerPayout({ ...base, finalOutcome: 2 })).toEqual({
+      unmatchedComponent: 2n,
+      matchedComponent: 0n,
+      totalPayout: 2n,
+    });
+    expect(
+      computeOrderMakerPayout({ ...base, finalOutcome: 0, unmatchedWithdrawn: true }),
+    ).toEqual({ unmatchedComponent: 0n, matchedComponent: 2n, totalPayout: 2n });
+    expect(
+      computeOrderMakerPayout({ ...base, finalOutcome: 1, unmatchedWithdrawn: true }),
+    ).toEqual({ unmatchedComponent: 0n, matchedComponent: 4n, totalPayout: 4n });
+    expect(
+      computeOrderMakerPayout({ ...base, finalOutcome: 2, unmatchedWithdrawn: true }),
+    ).toEqual({ unmatchedComponent: 0n, matchedComponent: 0n, totalPayout: 0n });
+    expect(() => computeOrderMakerPayout({ ...base, finalOutcome: 3 })).toThrow(RangeError);
+
+    expect(computeOrderFillerPayout({ userFill: 1n, userMatchedMaker: 2n, finalOutcome: 0 })).toBe(
+      1n,
+    );
+    expect(computeOrderFillerPayout({ userFill: 1n, userMatchedMaker: 2n, finalOutcome: 1 })).toBe(
+      0n,
+    );
+    expect(computeOrderFillerPayout({ userFill: 1n, userMatchedMaker: 2n, finalOutcome: 2 })).toBe(
+      3n,
+    );
+  });
+
+  it("decodes OpenBetOrder and OpenBetNativeRouter errors with order status labels", () => {
+    const dict = getDictionary("en");
+    const statusError = encodeErrorResult({
+      abi: OpenBetOrderABI,
+      errorName: "InvalidStatus",
+      args: [1, 2],
+    });
+    expect(decodeOpenBetError({ data: statusError }, "order", dict)).toBe(
+      formatTemplate(dict.errors.InvalidStatus, {
+        expected: dict.order.status.OPEN,
+        actual: dict.order.status.CANCELLED,
+      }),
+    );
+    const capacityError = encodeErrorResult({
+      abi: OpenBetOrderABI,
+      errorName: "OrderCapacityExceeded",
+    });
+    expect(decodeOpenBetError({ data: capacityError }, "order", dict)).toBe(
+      dict.errors.OrderCapacityExceeded,
+    );
+    const routerError = encodeErrorResult({
+      abi: OpenBetNativeRouterABI,
+      errorName: "RouterMismatch",
+    });
+    expect(decodeOpenBetError({ data: routerError }, "core", dict)).toBe(dict.errors.RouterMismatch);
+    const permitError = encodeErrorResult({
+      abi: OpenBetNativeRouterABI,
+      errorName: "InvalidPermitAmount",
+    });
+    expect(decodeOpenBetError({ data: permitError }, "order", dict)).toBe(
+      dict.errors.InvalidPermitAmount,
+    );
+  });
+
+  it("builds strictly validated EVM and Solana mobile wallet deep links", () => {
+    expect(isMobileUserAgent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148")).toBe(true);
+    expect(isMobileUserAgent("Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile Safari/537.36")).toBe(true);
+    expect(isMobileUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)")).toBe(false);
+    expect(isMobileUserAgent("")).toBe(false);
+
+    const dappUrl = "https://app.openbet.xyz/order?chain=8453&kind=order&contract=0x1&id=1";
+    const evm = buildEvmMobileWalletDeepLinks(dappUrl);
+    expect(evm.metamask).toBe(
+      "https://metamask.app.link/dapp/app.openbet.xyz/order?chain=8453&kind=order&contract=0x1&id=1",
+    );
+    expect(evm.coinbase).toBe(
+      `https://go.cb-w.com/dapp?cb_url=${encodeURIComponent(dappUrl)}`,
+    );
+    expect(evm.rainbow).toBe(`https://rnbwapp.com/dapp?url=${encodeURIComponent(dappUrl)}`);
+    for (const bad of ["javascript:alert(1)", "data:text/html,<script>alert(1)</script>", "ftp://example.com", "/relative"]) {
+      expect(() => buildEvmMobileWalletDeepLinks(bad)).toThrow(RangeError);
+    }
+
+    const sol = buildSolanaMobileWalletDeepLinks("https://app.openbet.xyz/order?family=solana");
+    const origin = "https://app.openbet.xyz";
+    expect(sol.phantom).toBe(
+      `https://phantom.app/ul/browse/${encodeURIComponent("https://app.openbet.xyz/order?family=solana")}?ref=${encodeURIComponent(origin)}`,
+    );
+    expect(sol.solflare).toBe(
+      `https://solflare.com/ul/v1/browse/${encodeURIComponent("https://app.openbet.xyz/order?family=solana")}?ref=${encodeURIComponent(origin)}`,
+    );
+    const customRef = buildSolanaMobileWalletDeepLinks("https://app.openbet.xyz/order", "https://ref.example/");
+    expect(customRef.phantom).toContain(`ref=${encodeURIComponent("https://ref.example")}`);
+    expect(() => buildSolanaMobileWalletDeepLinks("javascript:alert(1)")).toThrow(RangeError);
+    expect(() =>
+      buildSolanaMobileWalletDeepLinks("https://app.openbet.xyz/order", "javascript:alert(1)"),
+    ).toThrow(RangeError);
+  });
+});
