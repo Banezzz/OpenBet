@@ -1189,5 +1189,61 @@ export interface TranslationDictionary {
     openInPhantom: string;
     openInSolflare: string;
   };
+  /**
+   * UI v2 chrome. The lifecycle labels intentionally differ from the on-chain
+   * status names so a static progress rail never matches an exact status query.
+   */
+  uiV2: {
+    step1Title: string;
+    step1Hint: string;
+    step2Title: string;
+    step2Hint: string;
+    step3Title: string;
+    step3Hint: string;
+    livePreviewTitle: string;
+    livePreviewSubtitle: string;
+    preset1h: string;
+    preset24h: string;
+    preset7d: string;
+    quickFill25: string;
+    quickFill50: string;
+    quickFillMax: string;
+    betSlipTitle: string;
+    settlementSlipTitle: string;
+    selectOutcomeLabel: string;
+    impliedProbability: string;
+    payoutMultiplier: string;
+    totalPotLabel: string;
+    escrowedLiquidityLabel: string;
+    fillProgressLabel: string;
+    lifecycleCreated: string;
+    lifecycleOpen: string;
+    lifecycleLocked: string;
+    lifecycleResolved: string;
+    technicalProvenanceTitle: string;
+    heroBadge: string;
+    heroTitle: string;
+    primaryNavLabel: string;
+    chainTimeLabel: string;
+    quickJumpTitle: string;
+    allMarketsTab: string;
+    /** Placeholder: {count} */
+    poolOutcomesCount: string;
+    /** Placeholder: {count} */
+    moreOutcomesCount: string;
+    oracleProtectedBadge: string;
+    oracleConditionLabel: string;
+    awaitingTermsFallback: string;
+    noStakesYet: string;
+    /** Placeholder: {remaining} */
+    closesIn: string;
+    /** Placeholder: {remaining} */
+    expiresIn: string;
+    closedLabel: string;
+    kpiActiveCount: string;
+    kpiPendingCount: string;
+    kpiClaimableCount: string;
+    kpiRentReclaimable: string;
+  };
   errors: ErrorMessages;
 }
