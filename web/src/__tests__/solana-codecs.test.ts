@@ -6526,6 +6526,35 @@ describe("Wallet Standard v1.0 discovery and mobile deep links", () => {
     expect(broadcasted).toBe(true);
     expect(fallbackSignature).toBe(encodeBase58(new Uint8Array(64).fill(9)));
 
+    // Multi-chain Wallet Standard account selects requested cluster instead of first chain.
+    let forwardedChain: string | null = null;
+    const multiChainAccount = {
+      address: signer.pubkey,
+      publicKey: pubkeyToBytes(signer.pubkey),
+      chains: ["solana:mainnet", "solana:devnet"],
+      features: ["solana:signAndSendTransaction"],
+    };
+    const multiChainAdapter = createWalletStandardProviderAdapter({
+      name: "MultiChain Standard Wallet",
+      chains: ["solana:mainnet", "solana:devnet"],
+      accounts: [multiChainAccount],
+      features: {
+        "standard:connect": {
+          connect: async () => ({ accounts: [multiChainAccount] }),
+        },
+        "solana:signAndSendTransaction": {
+          signAndSendTransaction: async ({ chain }: { chain: string }) => {
+            forwardedChain = chain;
+            return [{ signature: new Uint8Array(64).fill(7) }];
+          },
+        },
+      },
+    });
+    await signAndSendSolanaTransaction(multiChainAdapter, unsignedFallbackPacket, {
+      cluster: "devnet",
+    });
+    expect(forwardedChain).toBe("solana:devnet");
+
     expect(() =>
       createWalletStandardProviderAdapter({ name: "No Connect", features: {} }),
     ).toThrow(SolanaWalletError);

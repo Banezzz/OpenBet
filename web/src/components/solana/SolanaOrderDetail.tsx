@@ -1125,7 +1125,7 @@ function SolanaOrderDetailContent({
   const [recipientState, setRecipientState] = useState<SolanaRecipientAtaState>(() =>
     createSolanaRecipientAtaState(connectedRaw, order.mint),
   );
-  const [recipientInput, setRecipientInput] = useState("");
+  const [recipientInput, setRecipientInput] = useState<string | null>(null);
   const [unwrapWsol, setUnwrapWsol] = useState(true);
   const [closeDestinationInput, setCloseDestinationInput] = useState("");
   const [unverifiedProgramAck, setUnverifiedProgramAck] = useState(false);
@@ -2061,14 +2061,16 @@ function SolanaOrderDetailContent({
   // Recipient / wSOL unwrap state for cancel, withdraw, and claim.
   const derivedRecipientAta = recipientState.derivedAta;
   const recipientTokenAccount =
-    recipientInput.trim() !== ""
-      ? recipientInput.trim()
-      : (derivedRecipientAta ?? "");
-  const parsedRecipient = parseSolanaPubkey(recipientTokenAccount);
+    recipientInput !== null
+      ? recipientInput
+      : (recipientState.recipientTokenAccount || (derivedRecipientAta ?? ""));
+  const parsedRecipient = parseSolanaPubkey(recipientTokenAccount.trim());
   const recipientIsVault = parsedRecipient !== null && parsedRecipient === order.vault;
   const recipientError =
     recipientTokenAccount.trim() === ""
-      ? null
+      ? recipientInput !== null
+        ? dict.solana.tx.invalidPubkey
+        : null
       : parsedRecipient === null
         ? dict.solana.tx.invalidPubkey
         : recipientIsVault
@@ -2084,7 +2086,7 @@ function SolanaOrderDetailContent({
     setRecipientInput(value);
   };
   const handleResetRecipient = () => {
-    setRecipientInput("");
+    setRecipientInput(null);
     setRecipientState((previous) =>
       reduceSolanaRecipientAtaState(previous, {
         type: "reset-derived",
@@ -2106,7 +2108,7 @@ function SolanaOrderDetailContent({
         mint: order.mint,
       });
     });
-    setRecipientInput("");
+    setRecipientInput(null);
   }, [connectedRaw, order.mint]);
 
   const canCancel =
@@ -2133,11 +2135,13 @@ function SolanaOrderDetailContent({
     clockNow !== null &&
     (clockNow >= order.fillCloseTime ||
       order.filledTakerStake === order.totalTakerStake) &&
-    vaultAuthPda !== null &&
-    parsedRecipient !== null &&
-    !recipientIsVault;
+    vaultAuthPda !== null;
   const withdrawDisabled =
-    !writeAllowed || actionPending !== null || !canWithdrawUnmatched;
+    !writeAllowed ||
+    actionPending !== null ||
+    !canWithdrawUnmatched ||
+    parsedRecipient === null ||
+    recipientIsVault;
 
   const handleCancelOrder = async () => {
     if (

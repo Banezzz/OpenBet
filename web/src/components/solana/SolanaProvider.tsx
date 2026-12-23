@@ -628,6 +628,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
       const signature = await signAndSendSolanaTransaction(
         selectedWallet.provider,
         createLegacyWalletTransactionAdapter(unsignedPacket, 1),
+        { cluster: options?.cluster ?? activeCluster },
       );
       const startedAt = Date.now();
       for (;;) {

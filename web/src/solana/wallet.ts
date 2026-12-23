@@ -180,7 +180,42 @@ function standardAccountAddress(account: WalletStandardAccount): string | null {
   return null;
 }
 
-function standardAccountChain(wallet: WalletStandardWallet, account: WalletStandardAccount): string {
+function normalizeRequestedSolanaChain(options: unknown): string | null {
+  if (!isRecord(options)) return null;
+  if (typeof options.chain === "string" && isSolanaChain(options.chain.trim())) {
+    return options.chain.trim();
+  }
+  if (typeof options.cluster === "string") {
+    const cluster = options.cluster.trim().toLowerCase();
+    if (cluster === "mainnet" || cluster === "mainnet-beta") return "solana:mainnet";
+    if (cluster === "devnet") return "solana:devnet";
+    if (cluster === "testnet") return "solana:testnet";
+    if (cluster === "localnet") return "solana:localnet";
+  }
+  return null;
+}
+
+function standardAccountChain(
+  wallet: WalletStandardWallet,
+  account: WalletStandardAccount,
+  options?: unknown,
+): string {
+  const requested = normalizeRequestedSolanaChain(options);
+  if (requested !== null) {
+    const accountChains = Array.isArray(account.chains) ? account.chains : [];
+    const walletChains = Array.isArray(wallet.chains) ? wallet.chains : [];
+    const exactMatch =
+      accountChains.find((entry) => entry === requested) ??
+      walletChains.find((entry) => entry === requested);
+    if (exactMatch !== undefined) return exactMatch;
+    if (requested === "solana:mainnet") {
+      const betaMatch =
+        accountChains.find((entry) => entry === "solana:mainnet-beta") ??
+        walletChains.find((entry) => entry === "solana:mainnet-beta");
+      if (betaMatch !== undefined) return betaMatch;
+    }
+    return requested;
+  }
   const fromAccount = Array.isArray(account.chains)
     ? account.chains.find(isSolanaChain)
     : undefined;
@@ -348,10 +383,10 @@ export function createWalletStandardProviderAdapter(
     "signAndSendTransaction",
   );
   if (signAndSendFeature !== null) {
-    adapter.signAndSendTransaction = async (transaction: unknown) => {
+    adapter.signAndSendTransaction = async (transaction: unknown, options?: unknown) => {
       const account = currentAccount();
       const transactionBytes = extractTransactionPacket(transaction);
-      const chain = standardAccountChain(wallet, account);
+      const chain = standardAccountChain(wallet, account, options);
       const result = await signAndSendFeature({
         account,
         transaction: transactionBytes,
