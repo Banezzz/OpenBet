@@ -4313,8 +4313,7 @@ fn claim_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(OpenBetSolanaError::InvalidPda.into());
     }
 
-    let payout: u64;
-    if *claimant.key == order.maker {
+    let payout: u64 = if *claimant.key == order.maker {
         if order.maker_claimed {
             return Err(OpenBetSolanaError::AlreadyClaimed.into());
         }
@@ -4327,7 +4326,7 @@ fn claim_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
             order.unmatched_withdrawn = true;
         }
         order.save(order_info)?;
-        payout = maker_payout;
+        maker_payout
     } else {
         let fill_info = account_at(accounts, 7)?;
         let (expected_fill, fill_bump) =
@@ -4362,8 +4361,8 @@ fn claim_order(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
             .checked_add(fill.taker_stake)
             .ok_or(OpenBetSolanaError::AmountOverflow)?;
         order.save(order_info)?;
-        payout = filler_payout;
-    }
+        filler_payout
+    };
 
     let auth_bump_bytes = [order.auth_bump];
     let seeds: &[&[u8]] = &[ORDER_AUTH_SEED, order_info.key.as_ref(), &auth_bump_bytes];
