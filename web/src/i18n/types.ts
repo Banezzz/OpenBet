@@ -1401,5 +1401,111 @@ export interface TranslationDictionary {
     rpcOfflineHint: string;
     openSettingsAction: string;
   };
+  roleBanner: {
+    resolutionToolsSummary: string;
+    badges: {
+      claimableWinner: string;
+      claimableRefund: string;
+      witnessDue: string;
+      invitedTaker: string;
+      openChallenger: string;
+      makerWaiting: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+    };
+    messages: {
+      claimableWinner: string;
+      /** Placeholder: {payout} */
+      claimableWinnerWithAmount: string;
+      claimableRefund: string;
+      /** Placeholder: {payout} */
+      claimableRefundWithAmount: string;
+      witnessDue: string;
+      invitedTaker: string;
+      /** Placeholders: {stake}, {payout} */
+      invitedTakerWithAmounts: string;
+      openChallenger: string;
+      /** Placeholders: {stake}, {payout} */
+      openChallengerCoreWithAmounts: string;
+      openChallengerPool: string;
+      openChallengerOrder: string;
+      makerWaitingCore: string;
+      makerWaitingOrder: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+      spectatorResolved: string;
+      spectatorCancelled: string;
+    };
+    jumps: {
+      slip: string;
+      claim: string;
+      resolve: string;
+      share: string;
+      timeout: string;
+    };
+  };
+  outcomeReceipt: {
+    heading: string;
+    ifYouWin: string;
+    ifVoidOrTimeout: string;
+    /** Placeholder: {profit} */
+    netProfitInline: string;
+    /** Placeholder: {total} */
+    totalInline: string;
+    /** Placeholder: {refund} */
+    fullRefundInline: string;
+    volatileSettlementDisclaimer: string;
+    poolIrreversibleNote: string;
+    coreLockNote: string;
+    orderLockNote: string;
+  };
+  txSteps: {
+    heading: string;
+    /** Placeholders: {step}, {total} */
+    stepCounter: string;
+    /** Placeholder: {token} */
+    approveTokenTitle: string;
+    approveTokenDetail: string;
+    /** Placeholder: {token} */
+    signPermitTitle: string;
+    signPermitDetail: string;
+    wrapEthTitle: string;
+    wrapEthDetail: string;
+    wrapSolTitle: string;
+    wrapSolDetail: string;
+    confirmStakeDetail: string;
+    confirmStakeAtomicDetail: string;
+    reasons: {
+      connectWallet: string;
+      /** Placeholder: {network} */
+      wrongNetwork: string;
+      securityAckRequired: string;
+      enterValidAmount: string;
+      /** Placeholder: {shortfall} */
+      insufficientBalanceShortfall: string;
+      deadlinePassed: string;
+      makerCannotTake: string;
+      designatedTakerOnly: string;
+      inviteRequired: string;
+      alreadyClaimed: string;
+      nothingToClaim: string;
+      invalidRecipient: string;
+      loadingMetadata: string;
+      orderFullyFilled: string;
+    };
+  };
+  nextSteps: {
+    liveBadge: string;
+    title: string;
+    description: string;
+    copyLinkAction: string;
+    showQrAction: string;
+    enableAlertsAction: string;
+    dismissAction: string;
+  };
   errors: ErrorMessages;
 }

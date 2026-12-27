@@ -57,6 +57,8 @@ import {
   resolveTermsForMarket,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { isAddressInList } from "../lib/market-role";
+import { buildPostCreationEvmKey } from "../lib/post-creation";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -88,15 +90,23 @@ import {
 } from "./guards";
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
+  ActionReasonHint,
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
+  OutcomeReceiptPreview,
+  PostCreationCard,
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   ShareLinkCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
   buildEvmLiveMarketKey,
+  buildFundingTxSteps,
   computeBinaryOdds,
   formatCompactDuration,
+  formatShortfallReason,
   useCompanionLiveSync,
   type OddsSplitBarProps,
 } from "./shared";
@@ -2026,6 +2036,78 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     </SlipCard>
   );
 
+  const acceptTxSteps = buildFundingTxSteps({
+    family: "evm",
+    confirmActionLabel: dict.core.accept.action,
+    tokenSymbol,
+    requiredAmount: bet.takerStake,
+    currentAllowance: tokenInfo.allowance,
+    currentWrappedBalance: tokenInfo.balance,
+    useNativeWrap,
+    nativeRouterVerified,
+    dict,
+  });
+
+  const acceptDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !acceptDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed || !customResolverConfirmed || !unverifiedFeedConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : acceptDeadlinePassed
+            ? { reason: dict.txSteps.reasons.deadlinePassed }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : designatedMismatch
+                ? { reason: dict.txSteps.reasons.designatedTakerOnly }
+                : !useNativeWrap &&
+                    tokenInfo.balance !== null &&
+                    tokenInfo.balance < bet.takerStake
+                  ? {
+                      reason: formatShortfallReason({
+                        balance: tokenInfo.balance,
+                        needed: bet.takerStake,
+                        decimals,
+                        symbol: tokenSymbol,
+                        dict,
+                      }),
+                    }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
+
+  const claimDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !claimDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : claimed
+            ? { reason: dict.txSteps.reasons.alreadyClaimed }
+            : claimPayout === null || claimPayout <= 0n
+              ? { reason: dict.txSteps.reasons.nothingToClaim }
+              : !claimRecipientAddress
+                ? { reason: dict.txSteps.reasons.invalidRecipient }
+                : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const acceptSlip = (
     <SlipCard title={dict.uiV2.betSlipTitle} description={dict.core.accept.description}>
       {feedback}
@@ -2083,6 +2165,18 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       {!connected ? (
         <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
       ) : null}
+      <OutcomeReceiptPreview
+        stake={bet.takerStake}
+        totalPayoutOnWin={totalPot}
+        refundOnVoid={bet.takerStake}
+        decimals={decimals}
+        symbol={tokenSymbol}
+        irreversibleNote={dict.outcomeReceipt.coreLockNote}
+      />
+      <TxStepProgress
+        steps={acceptTxSteps}
+        activeIndex={pendingAction === "accept" ? 0 : null}
+      />
       <button
         type="button"
         onClick={() => void handleAccept()}
@@ -2092,6 +2186,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "accept" ? <Spinner /> : null}
         {pendingAction === "accept" ? dict.core.accept.accepting : dict.core.accept.action}
       </button>
+      <ActionReasonHint
+        reason={acceptDisabledReason?.reason}
+        actionLabel={
+          acceptDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          acceptDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
     </SlipCard>
   );
 
@@ -2162,6 +2270,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "claim" ? <Spinner /> : null}
         {dict.core.claim.action}
       </button>
+      <ActionReasonHint
+        reason={claimDisabledReason?.reason}
+        actionLabel={
+          claimDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          claimDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
       {showUnwrapClaim ? (
         <button
           type="button"
@@ -2176,8 +2298,36 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     </SlipCard>
   );
 
-  const activeSlip = isOpen ? (isMaker ? cancelSlip : acceptSlip) : isLocked ? lockedSlip : null;
-  const postResolutionSlip = isResolved ? claimSlip : null;
+  const activeSlipContent = isOpen ? (isMaker ? cancelSlip : acceptSlip) : isLocked ? lockedSlip : null;
+  const activeSlip = activeSlipContent ? (
+    <div id="market-slip" className="scroll-mt-24 space-y-6">
+      {activeSlipContent}
+    </div>
+  ) : null;
+  const postResolutionSlip = isResolved ? (
+    <div id="market-claim" className="scroll-mt-24 space-y-6">
+      {claimSlip}
+    </div>
+  ) : null;
+
+  const isWitnessOrArbiter =
+    isAddressInList(connected, multisigConfig?.witnesses) ||
+    isAddressInList(connected, optimisticConfig?.arbiters);
+  const canTimeoutVoid = isLocked && chainNow !== null && chainNow > bet.resolveDeadline;
+  const canResolveNow =
+    isLocked &&
+    !canTimeoutVoid &&
+    chainNow !== null &&
+    chainNow <= bet.resolveDeadline &&
+    (multisigConfig
+      ? multisigConfig.allowEarlyResolve || chainNow >= bet.expiry
+      : optimisticConfig
+        ? optimisticConfig.allowEarlyPropose || chainNow >= bet.expiry
+        : chainlinkConfig
+          ? chainlinkConfig.mode === PRICE_MODE.TOUCH_GTE ||
+            chainlinkConfig.mode === PRICE_MODE.TOUCH_LTE ||
+            chainNow >= bet.expiry
+          : chainNow >= bet.expiry);
 
   const proofStudio =
     isLocked &&
@@ -2325,6 +2475,36 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <PostCreationCard
+        marketKey={buildPostCreationEvmKey(market.chainId, "core", market.contract, market.id)}
+        shareQuery={canonicalQuery}
+      />
+
+      <RoleContextBanner
+        input={{
+          kind: "core",
+          status: stage,
+          connected: connected !== null,
+          isMaker,
+          isParticipant: isTaker,
+          isDesignatedTaker: bet.taker !== zeroAddress && isTaker,
+          isDesignatedToOther: bet.taker !== zeroAddress && !isTaker,
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && bet.finalOutcome === 0,
+          alreadyClaimed: claimed,
+          claimablePayout: claimPayout,
+          entryOpen: isOpen && !acceptDeadlinePassed,
+          canResolveNow,
+          canTimeoutVoid,
+          stakeDisplay: formatStake(bet.takerStake),
+          payoutDisplay: isResolved
+            ? claimPayout !== null
+              ? formatStake(claimPayout)
+              : null
+            : formatStake(totalPot),
+        }}
+      />
     </>
   );
 
@@ -2385,22 +2565,24 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       ) : null}
 
       {isLocked && chainNow !== null && chainNow > bet.resolveDeadline ? (
-        <Card title={dict.core.timeoutVoid.title} description={dict.core.timeoutVoid.description}>
-          <div className="space-y-3">
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleTimeoutVoid()}
-              disabled={writeBlocked || pendingAction !== null || !connected}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "timeout" ? <Spinner /> : null}
-              {dict.core.timeoutVoid.action}
-            </button>
-          </div>
-        </Card>
+        <div id="market-timeout" className="scroll-mt-24">
+          <Card title={dict.core.timeoutVoid.title} description={dict.core.timeoutVoid.description}>
+            <div className="space-y-3">
+              {!connected ? (
+                <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleTimeoutVoid()}
+                disabled={writeBlocked || pendingAction !== null || !connected}
+                className={PRIMARY_BUTTON_CLASS}
+              >
+                {pendingAction === "timeout" ? <Spinner /> : null}
+                {dict.core.timeoutVoid.action}
+              </button>
+            </div>
+          </Card>
+        </div>
       ) : null}
 
       {isLocked ? (
@@ -2553,55 +2735,59 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       ) : null}
 
       {chainlinkConfig ? (
-        <Card
-          title={dict.resolvers.chainlinkPrice.title}
-          badge={
-            feedClassification ? (
-              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
-                {feedClassification.verified
-                  ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
-                  : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
-              </StatusPill>
-            ) : null
-          }
-          description={
-            dict.resolvers.chainlinkPrice.modeDescriptions[
-              CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
-            ]
-          }
-        >
-          <dl>
-            <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
-              {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
-            </DataRow>
-            <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              {chainlinkConfig.priceFeed}
-            </DataRow>
-            {feedDecimals !== null ? (
-              <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
-                {`${feedSymbol} · ${feedDecimals}`}
+        <ResolutionRulesDisclosure collapsed={isOpen}>
+          <Card
+            title={dict.resolvers.chainlinkPrice.title}
+            badge={
+              feedClassification ? (
+                <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
+                  {feedClassification.verified
+                    ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                    : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+                </StatusPill>
+              ) : null
+            }
+            description={
+              dict.resolvers.chainlinkPrice.modeDescriptions[
+                CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
+              ]
+            }
+          >
+            <dl>
+              <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
+                {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
               </DataRow>
-            ) : null}
-            <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-              {feedDecimals !== null
-                ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
-                : chainlinkConfig.targetPrice.toString()}
-            </DataRow>
-            {chainlinkDerivedLabels ? (
-              <>
-                <DataRow label={dict.core.outcomeLabels.MAKER_WINS}>
-                  {chainlinkDerivedLabels.outcome1}
+              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                {chainlinkConfig.priceFeed}
+              </DataRow>
+              {feedDecimals !== null ? (
+                <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
+                  {`${feedSymbol} · ${feedDecimals}`}
                 </DataRow>
-                <DataRow label={dict.core.outcomeLabels.TAKER_WINS}>
-                  {chainlinkDerivedLabels.outcome2}
-                </DataRow>
-              </>
-            ) : null}
-          </dl>
-        </Card>
+              ) : null}
+              <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
+                {feedDecimals !== null
+                  ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
+                  : chainlinkConfig.targetPrice.toString()}
+              </DataRow>
+              {chainlinkDerivedLabels ? (
+                <>
+                  <DataRow label={dict.core.outcomeLabels.MAKER_WINS}>
+                    {chainlinkDerivedLabels.outcome1}
+                  </DataRow>
+                  <DataRow label={dict.core.outcomeLabels.TAKER_WINS}>
+                    {chainlinkDerivedLabels.outcome2}
+                  </DataRow>
+                </>
+              ) : null}
+            </dl>
+          </Card>
+        </ResolutionRulesDisclosure>
       ) : null}
 
-      <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      <div id="market-share" className="scroll-mt-24">
+        <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      </div>
 
       <Card title={dict.uiV2.technicalProvenanceTitle}>
         <dl>

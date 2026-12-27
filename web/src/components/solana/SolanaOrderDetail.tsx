@@ -19,6 +19,9 @@ import {
   type ParsedSolanaMarketQuery,
 } from "../../lib/links";
 import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
+import { computeOrderOutcomeReceiptMath } from "../../lib/fiat-reference";
+import { isAddressInList } from "../../lib/market-role";
+import { buildPostCreationSolanaKey } from "../../lib/post-creation";
 import {
   cacheVerifiedTermsPayload,
   getCachedTermsPayload,
@@ -96,9 +99,17 @@ import { useI18n } from "../Providers";
 import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  ActionReasonHint,
+  OutcomeReceiptPreview,
+  PostCreationCard,
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
+  buildFundingTxSteps,
+  formatShortfallReason,
 } from "../shared";
 import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
 import {
@@ -2657,6 +2668,105 @@ function SolanaOrderDetailContent({
       />
     ) : null;
 
+  const preCloseOpen = isOpen && clockNow !== null && clockNow < order.fillCloseTime;
+  const isWitnessOrArbiter =
+    order.resolver.kind === "SocialMultisigInline"
+      ? isAddressInList(connected, order.resolver.config.witnesses, true)
+      : optimisticResolver && optimisticResolver.config.arbiters.kind === "Inline"
+        ? isAddressInList(connected, optimisticResolver.config.arbiters.arbiters, true)
+        : false;
+  const canResolveNowForBanner =
+    canResolveNow &&
+    (order.resolver.kind === "SocialMultisigInline" ||
+    order.resolver.kind === "SocialMultisigSet"
+      ? order.resolver.config.allowEarlyResolve ||
+        (clockNow !== null && clockNow >= order.expiry)
+      : optimisticResolver
+        ? optimisticResolver.config.allowEarlyPropose ||
+          (clockNow !== null && clockNow >= order.expiry)
+        : pythConfig
+          ? pythConfig.mode === "TouchGte" ||
+            pythConfig.mode === "TouchLte" ||
+            (clockNow !== null && clockNow >= order.expiry)
+          : clockNow !== null && clockNow >= order.expiry);
+  const roleStatus = isResolved
+    ? "resolved"
+    : !isOpen
+      ? "cancelled"
+      : fillCloseTimePassed || remainingTakerStake === 0n
+        ? "locked"
+        : "open";
+  const clusterMismatch = activeCluster !== market.cluster;
+  const fillTxSteps =
+    parsedFillAmount !== null && parsedFillAmount > 0n
+      ? buildFundingTxSteps({
+          family: "solana",
+          confirmActionLabel: dict.order.fillAction,
+          tokenSymbol: collateralSymbol ?? "",
+          requiredAmount: parsedFillAmount,
+          useNativeWrap: effectiveFillNativeSol,
+          dict,
+        })
+      : [];
+  const fillDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !fillDisabled || actionPending !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : fillCloseTimePassed
+                ? { reason: dict.txSteps.reasons.deadlinePassed }
+                : remainingTakerStake <= 0n
+                  ? { reason: dict.txSteps.reasons.orderFullyFilled }
+                  : gateRequired && inviteCheck.ok !== true
+                    ? { reason: inviteCheckMessage ?? dict.txSteps.reasons.inviteRequired }
+                    : fillAmountError
+                      ? { reason: fillAmountError }
+                      : parsedFillAmount === null || parsedFillAmount <= 0n
+                        ? { reason: dict.txSteps.reasons.enterValidAmount }
+                        : fillInsufficientBalance && mintState.totalAmount !== null
+                          ? {
+                              reason: formatShortfallReason({
+                                balance: mintState.totalAmount,
+                                needed: parsedFillAmount,
+                                decimals: liveDecimals,
+                                symbol: collateralSymbol ?? "",
+                                dict,
+                              }),
+                            }
+                          : { reason: dict.txSteps.reasons.loadingMetadata };
+  const claimDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !claimDisabled || actionPending !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : connectedAlreadyClaimed
+              ? { reason: dict.txSteps.reasons.alreadyClaimed }
+              : claimRole === null || connectedClaimPayout <= 0n
+                ? { reason: dict.txSteps.reasons.nothingToClaim }
+                : parsedRecipient === null || recipientIsVault
+                  ? { reason: dict.txSteps.reasons.invalidRecipient }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const hero = (
     <SolanaDetailHero
       title={dict.order.detailTitle}
@@ -2748,11 +2858,55 @@ function SolanaOrderDetailContent({
           }}
         />
       ) : null}
+      <PostCreationCard
+        marketKey={buildPostCreationSolanaKey(
+          market.cluster,
+          "order",
+          market.program,
+          market.market,
+        )}
+        shareQuery={(() => {
+          try {
+            return buildSolanaMarketQuery({
+              cluster: market.cluster,
+              kind: market.kind,
+              program: market.program,
+              market: market.market,
+              ...(shareablePayload ? { payload: shareablePayload } : {}),
+              ...(market.cid ? { cid: market.cid } : {}),
+            });
+          } catch {
+            return "";
+          }
+        })()}
+      />
+      <RoleContextBanner
+        input={{
+          kind: "order",
+          status: roleStatus,
+          connected: connected !== null,
+          isMaker,
+          isParticipant: existingUserFillStake > 0n,
+          isInvitedBettor:
+            gateRequired &&
+            (inviteCheck.ok ||
+              (connected !== null && connected === market.inviteBettor)),
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && order.finalOutcome === "Void",
+          alreadyClaimed: connectedAlreadyClaimed,
+          claimablePayout: connectedClaimPayout,
+          entryOpen: isOpen && !fillCloseTimePassed && remainingTakerStake > 0n,
+          canResolveNow: canResolveNowForBanner,
+          canTimeoutVoid: isOpen && resolveDeadlinePassed,
+          payoutDisplay: isResolved ? formatStakeWithSymbol(connectedClaimPayout) : null,
+        }}
+        targetIds={{ resolve: SOLANA_RESOLUTION_ANCHOR }}
+      />
     </SolanaDetailHero>
   );
 
   const activeSlip = isOpen ? (
-    <>
+    <div id="market-slip" className="scroll-mt-24 space-y-6">
       <SolanaSlipCard
         title={dict.uiV2.betSlipTitle}
         badge={
@@ -2864,6 +3018,32 @@ function SolanaOrderDetailContent({
               })}
             </InlineAlert>
           ) : null}
+          {(() => {
+            const orderReceipt =
+              parsedFillAmount !== null &&
+              parsedFillAmount > 0n &&
+              parsedFillAmount <= order.totalTakerStake
+                ? computeOrderOutcomeReceiptMath({
+                    fillAmount: parsedFillAmount,
+                    totalMakerStake: order.totalMakerStake,
+                    totalTakerStake: order.totalTakerStake,
+                  })
+                : null;
+            return orderReceipt ? (
+              <OutcomeReceiptPreview
+                stake={orderReceipt.stake}
+                totalPayoutOnWin={orderReceipt.totalPayoutOnWin}
+                refundOnVoid={orderReceipt.refundOnVoid}
+                decimals={liveDecimals}
+                symbol={collateralSymbol ?? ""}
+                irreversibleNote={dict.outcomeReceipt.orderLockNote}
+              />
+            ) : null;
+          })()}
+          <TxStepProgress
+            steps={fillTxSteps}
+            activeIndex={actionPending === "fill" ? 0 : null}
+          />
           <button
             type="button"
             onClick={() => void handleFillOrder()}
@@ -2873,6 +3053,17 @@ function SolanaOrderDetailContent({
             {actionPending === "fill" ? <Spinner /> : null}
             {dict.order.fillAction}
           </button>
+          <ActionReasonHint
+            reason={fillDisabledReason?.reason}
+            actionLabel={
+              fillDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+            }
+            onAction={
+              fillDisabledReason?.showSwitch
+                ? () => solana.setActiveCluster(market.cluster)
+                : undefined
+            }
+          />
         </div>
 
         {canCancelOpenOrder || canVoidUnmatched || canWithdrawUnmatched ? (
@@ -2914,24 +3105,26 @@ function SolanaOrderDetailContent({
         ) : null}
 
         {resolveDeadlinePassed ? (
-          <SolanaSlipSection
-            title={dict.solana.coreDetail.timeoutVoidTitle}
-            description={dict.solana.poolDetail.timeoutVoidDescription}
-          >
-            <button
-              type="button"
-              onClick={() => void handleTriggerTimeoutVoidOrder()}
-              disabled={!writeAllowed || connected === null || actionPending !== null}
-              className={`${SECONDARY_BUTTON_CLASS} w-full`}
+          <div id="market-timeout" className="scroll-mt-24">
+            <SolanaSlipSection
+              title={dict.solana.coreDetail.timeoutVoidTitle}
+              description={dict.solana.poolDetail.timeoutVoidDescription}
             >
-              {actionPending === "timeout-void" ? <Spinner /> : null}
-              {dict.order.timeoutVoidAction}
-            </button>
-          </SolanaSlipSection>
+              <button
+                type="button"
+                onClick={() => void handleTriggerTimeoutVoidOrder()}
+                disabled={!writeAllowed || connected === null || actionPending !== null}
+                className={`${SECONDARY_BUTTON_CLASS} w-full`}
+              >
+                {actionPending === "timeout-void" ? <Spinner /> : null}
+                {dict.order.timeoutVoidAction}
+              </button>
+            </SolanaSlipSection>
+          </div>
         ) : null}
       </SolanaSlipCard>
       {isGateSigner ? null : inviteStudioCard}
-    </>
+    </div>
   ) : null;
 
   const main = (
@@ -3054,27 +3247,29 @@ function SolanaOrderDetailContent({
         ) : null}
 
         {optimisticResolver ? (
-          <SolanaOptimisticStudio
-            cluster={market.cluster}
-            programId={market.program}
-            marketKind="Order"
-            marketPda={market.market}
-            marketVaultPda={order.vault}
-            maker={order.maker}
-            orderFilledTakerStake={order.filledTakerStake}
-            createdSlot={order.createdSlot}
-            marketStatus={order.status}
-            mint={order.mint}
-            mintDecimals={liveDecimals}
-            numOutcomes={2}
-            outcomeLabels={outcomeLabels}
-            observationStart={order.fillCloseTime}
-            expiry={order.expiry}
-            resolveDeadline={order.resolveDeadline}
-            config={optimisticResolver.config}
-            writeAllowed={writeAllowed && !legacyProgram}
-            onUpdated={refreshAll}
-          />
+          <ResolutionRulesDisclosure collapsed={preCloseOpen}>
+            <SolanaOptimisticStudio
+              cluster={market.cluster}
+              programId={market.program}
+              marketKind="Order"
+              marketPda={market.market}
+              marketVaultPda={order.vault}
+              maker={order.maker}
+              orderFilledTakerStake={order.filledTakerStake}
+              createdSlot={order.createdSlot}
+              marketStatus={order.status}
+              mint={order.mint}
+              mintDecimals={liveDecimals}
+              numOutcomes={2}
+              outcomeLabels={outcomeLabels}
+              observationStart={order.fillCloseTime}
+              expiry={order.expiry}
+              resolveDeadline={order.resolveDeadline}
+              config={optimisticResolver.config}
+              writeAllowed={writeAllowed && !legacyProgram}
+              onUpdated={refreshAll}
+            />
+          </ResolutionRulesDisclosure>
         ) : null}
 
         {isResolved || isCancelled ? witnessStudio : null}
@@ -3082,12 +3277,14 @@ function SolanaOrderDetailContent({
 
       {isOpen && !isGateSigner ? null : inviteStudioCard}
 
-      <SolanaShareCard
-        market={market}
-        payload={shareablePayload}
-        companionUrl={companionUrl}
-        liveStatus={liveSync.status}
-      />
+      <div id="market-share" className="scroll-mt-24">
+        <SolanaShareCard
+          market={market}
+          payload={shareablePayload}
+          companionUrl={companionUrl}
+          liveStatus={liveSync.status}
+        />
+      </div>
 
       <SolanaProvenanceCard
         market={market}
@@ -3121,14 +3318,15 @@ function SolanaOrderDetailContent({
 
   const postResolutionSlip =
     isResolved || showCloseOrder ? (
-      <SolanaSlipCard
-        title={dict.uiV2.settlementSlipTitle}
-        badge={
-          <StatusPill tone={isResolved ? "neutral" : statusTone}>
-            {isResolved ? finalOutcomeLabel : orderStatusText}
-          </StatusPill>
-        }
-      >
+      <div id="market-claim" className="scroll-mt-24 space-y-6">
+        <SolanaSlipCard
+          title={dict.uiV2.settlementSlipTitle}
+          badge={
+            <StatusPill tone={isResolved ? "neutral" : statusTone}>
+              {isResolved ? finalOutcomeLabel : orderStatusText}
+            </StatusPill>
+          }
+        >
         {isResolved ? (
           <SolanaSlipSection
             title={dict.solana.coreDetail.claimTitle}
@@ -3163,6 +3361,17 @@ function SolanaOrderDetailContent({
               {actionPending === "claim" ? <Spinner /> : null}
               {dict.order.claimAction}
             </button>
+            <ActionReasonHint
+              reason={claimDisabledReason?.reason}
+              actionLabel={
+                claimDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+              }
+              onAction={
+                claimDisabledReason?.showSwitch
+                  ? () => solana.setActiveCluster(market.cluster)
+                  : undefined
+              }
+            />
             {withdrawUnmatchedAction}
           </SolanaSlipSection>
         ) : null}
@@ -3208,6 +3417,7 @@ function SolanaOrderDetailContent({
           </SolanaSlipSection>
         ) : null}
       </SolanaSlipCard>
+      </div>
     ) : null;
 
   return (
