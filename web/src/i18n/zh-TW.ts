@@ -1087,6 +1087,18 @@ export const zhTW: TranslationDictionary = {
     kpiClaimableCount: "可領取",
     kpiRentReclaimable: "可回收租金",
   },
+  pwa: {
+    updateAvailable: "OpenBet 新版本已就緒。",
+    updateAction: "重新載入",
+    installTitle: "安裝 OpenBet",
+    installDescription: "將 OpenBet 加入裝置，獲得全螢幕應用體驗，離線時也能開啟。",
+    installAction: "安裝",
+    iosHintTitle: "將 OpenBet 加入主畫面",
+    iosHintBody: "點一下「分享」按鈕，然後選擇「加入主畫面」。",
+    offlineTitle: "目前處於離線狀態",
+    offlineDescription: "已快取的頁面仍可開啟，但鏈上操作、錢包簽名與即時市場資料需要網路連線。",
+    dismiss: "關閉",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

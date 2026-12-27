@@ -1131,6 +1131,19 @@ export const ja: TranslationDictionary = {
     kpiClaimableCount: "受取可能",
     kpiRentReclaimable: "回収可能なレント",
   },
+  pwa: {
+    updateAvailable: "OpenBet の新しいバージョンを利用できます。",
+    updateAction: "再読み込み",
+    installTitle: "OpenBet をインストール",
+    installDescription: "OpenBet をデバイスに追加すると、オフラインでも開けるフルスクリーンアプリとして使えます。",
+    installAction: "インストール",
+    iosHintTitle: "OpenBet をホーム画面に追加",
+    iosHintBody: "共有ボタンをタップし、「ホーム画面に追加」を選択してください。",
+    offlineTitle: "オフラインです",
+    offlineDescription:
+      "保存済みのページは開けますが、オンチェーン操作、ウォレット署名、リアルタイムの市場データには接続が必要です。",
+    dismiss: "閉じる",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

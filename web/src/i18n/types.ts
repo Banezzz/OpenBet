@@ -1245,5 +1245,18 @@ export interface TranslationDictionary {
     kpiClaimableCount: string;
     kpiRentReclaimable: string;
   };
+  /** Installable PWA shell: update, install, iOS hint, and offline banners. */
+  pwa: {
+    updateAvailable: string;
+    updateAction: string;
+    installTitle: string;
+    installDescription: string;
+    installAction: string;
+    iosHintTitle: string;
+    iosHintBody: string;
+    offlineTitle: string;
+    offlineDescription: string;
+    dismiss: string;
+  };
   errors: ErrorMessages;
 }

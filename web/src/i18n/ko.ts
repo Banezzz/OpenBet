@@ -1127,6 +1127,19 @@ export const ko: TranslationDictionary = {
     kpiClaimableCount: "수령 가능",
     kpiRentReclaimable: "회수 가능한 렌트",
   },
+  pwa: {
+    updateAvailable: "OpenBet 새 버전이 준비되었습니다.",
+    updateAction: "새로 고침",
+    installTitle: "OpenBet 설치",
+    installDescription: "OpenBet을 기기에 추가하면 오프라인에서도 열리는 전체 화면 앱으로 사용할 수 있습니다.",
+    installAction: "설치",
+    iosHintTitle: "OpenBet을 홈 화면에 추가",
+    iosHintBody: "공유 버튼을 누른 다음 “홈 화면에 추가”를 선택하세요.",
+    offlineTitle: "오프라인 상태입니다",
+    offlineDescription:
+      "저장된 페이지는 열 수 있지만 온체인 작업, 지갑 서명, 실시간 시장 데이터에는 연결이 필요합니다.",
+    dismiss: "닫기",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

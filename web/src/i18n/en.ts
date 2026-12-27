@@ -1137,6 +1137,19 @@ export const en: TranslationDictionary = {
     kpiClaimableCount: "Claimable",
     kpiRentReclaimable: "Rent to reclaim",
   },
+  pwa: {
+    updateAvailable: "A new version of OpenBet is ready.",
+    updateAction: "Reload",
+    installTitle: "Install OpenBet",
+    installDescription: "Add OpenBet to your device for a full-screen app that opens even when you are offline.",
+    installAction: "Install",
+    iosHintTitle: "Add OpenBet to your Home Screen",
+    iosHintBody: "Tap the Share button, then choose “Add to Home Screen”.",
+    offlineTitle: "You are offline",
+    offlineDescription:
+      "Saved pages still open, but on-chain actions, wallet signing, and live market data need a connection.",
+    dismiss: "Dismiss",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

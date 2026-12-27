@@ -1088,6 +1088,18 @@ export const zhCN: TranslationDictionary = {
     kpiClaimableCount: "可领取",
     kpiRentReclaimable: "可回收租金",
   },
+  pwa: {
+    updateAvailable: "OpenBet 新版本已就绪。",
+    updateAction: "重新加载",
+    installTitle: "安装 OpenBet",
+    installDescription: "将 OpenBet 添加到设备，获得全屏应用体验，离线时也能打开。",
+    installAction: "安装",
+    iosHintTitle: "将 OpenBet 添加到主屏幕",
+    iosHintBody: "点按“分享”按钮，然后选择“添加到主屏幕”。",
+    offlineTitle: "当前处于离线状态",
+    offlineDescription: "已缓存的页面仍可打开，但链上操作、钱包签名和实时市场数据需要网络连接。",
+    dismiss: "关闭",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",
