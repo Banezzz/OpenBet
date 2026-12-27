@@ -49,6 +49,7 @@ import {
 } from "./companion/ticket-verifier.mjs";
 import { createSseHub } from "./companion/sse-hub.mjs";
 import { createShareCardService } from "./companion/share-card.mjs";
+import { DEFAULT_PUSH_SCAN_MS, MAX_PUSH_BODY_BYTES, createPushService } from "./companion/push.mjs";
 import { parseSolanaPubkey } from "./lib/solana-wire.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -932,6 +933,28 @@ export function createCompanionServer(options = {}) {
         : 120,
     resolveNowSeconds,
   });
+  const pushService = createPushService({
+    db,
+    disabled: options.push === false,
+    vapidPublicKey: options.vapidPublicKey,
+    vapidPrivateKey: options.vapidPrivateKey,
+    vapidSubject: options.vapidSubject,
+    webUrl: options.pushWebUrl ?? options.webUrl,
+    sender: options.pushSender,
+    resolveNowSeconds,
+    maxWatchesPerSubscription: options.maxPushWatchesPerSubscription,
+    maxSubscriptions: options.maxPushSubscriptions,
+    scanMs: Number.isFinite(options.pushScanMs)
+      ? Math.max(0, Math.floor(options.pushScanMs))
+      : pollMs > 0
+        ? DEFAULT_PUSH_SCAN_MS
+        : 0,
+    verbose: options.verbose,
+  });
+  const onIndexedMarketUpdate = (payload) => {
+    sseHub.broadcast("market.updated", payload);
+    pushService.handleMarketUpdate(payload);
+  };
   const ticketVerifier = createTicketVerifier({
     db,
     getEvmClient,
@@ -947,7 +970,7 @@ export function createCompanionServer(options = {}) {
     deployments: evmDeployments,
     options,
     resolveNowMs,
-    onMarketUpdate: (payload) => sseHub.broadcast("market.updated", payload),
+    onMarketUpdate: onIndexedMarketUpdate,
     onProposalUpdate: (payload) => sseHub.broadcast("proposal.updated", payload),
   });
   const solanaIndexer = createSolanaIndexer({
@@ -956,7 +979,7 @@ export function createCompanionServer(options = {}) {
     programs: solanaPrograms,
     options,
     resolveNowMs,
-    onMarketUpdate: (payload) => sseHub.broadcast("market.updated", payload),
+    onMarketUpdate: onIndexedMarketUpdate,
     onProposalUpdate: (payload) => sseHub.broadcast("proposal.updated", payload),
   });
   const solanaWsManagers = [];
@@ -3899,6 +3922,7 @@ export function createCompanionServer(options = {}) {
       pollMs,
       rpcHealth,
       sse: sseHub.getStats(),
+      push: pushService.getStats(),
       solanaWs: solanaWsManagers.map((manager) => ({
         cluster: manager.cluster,
         programId: manager.programId,
@@ -4007,6 +4031,34 @@ export function createCompanionServer(options = {}) {
           sendJson(res, 429, { ok: false, error: "too_many_sse_connections" });
         }
         return;
+      }
+
+      if (segments.length === 3 && segments[0] === "v1" && segments[1] === "push") {
+        if (segments[2] === "config" && req.method === "GET") {
+          sendJson(res, 200, pushService.getConfig());
+          return;
+        }
+        if ((segments[2] === "subscribe" || segments[2] === "unsubscribe") && req.method === "POST") {
+          if (!checkRateLimit(clientIp(req))) {
+            throw new CompanionHttpError(429, "rate_limited", "write rate limit exceeded");
+          }
+          const { tooLarge, buffer } = await readLimitedBody(req, MAX_PUSH_BODY_BYTES);
+          if (tooLarge) {
+            throw new CompanionHttpError(
+              413,
+              "payload_too_large",
+              `push body exceeds ${MAX_PUSH_BODY_BYTES} bytes`,
+            );
+          }
+          const body = parseJsonBuffer(buffer, "invalid_push_request");
+          const result =
+            segments[2] === "subscribe" ? pushService.subscribe(body) : pushService.unsubscribe(body);
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        if (segments[2] === "config" || segments[2] === "subscribe" || segments[2] === "unsubscribe") {
+          throw new CompanionHttpError(405, "method_not_allowed", "method not allowed");
+        }
       }
 
       if (segments.length === 2 && segments[0] === "v1" && segments[1] === "og.png" && req.method === "GET") {
@@ -4136,6 +4188,7 @@ export function createCompanionServer(options = {}) {
             // WS failures are retried by the manager.
           }
         }
+        pushService.start();
         resolve(getPort());
       });
     });
@@ -4159,6 +4212,7 @@ export function createCompanionServer(options = {}) {
     } catch {
       // Ignore.
     }
+    pushService.stop();
     for (const manager of solanaWsManagers) {
       try {
         manager.stop();
@@ -4208,6 +4262,7 @@ export function createCompanionServer(options = {}) {
     getRpcHealth,
     sseHub,
     shareService,
+    pushService,
     ticketVerifier,
     evmIndexer,
     solanaIndexer,
@@ -4244,6 +4299,11 @@ function usage() {
     "  --write-rate-limit <perMinute>      Per-IP write budget per minute (default: 60)",
     "  --max-tickets-per-market <n>        Per-market ticket cap (default: 128)",
     "  -h, --help                          Show this help",
+    "",
+    "Web Push (optional; disabled unless all three VAPID variables are set):",
+    "  OPENBET_VAPID_PUBLIC_KEY / OPENBET_VAPID_PRIVATE_KEY  VAPID key pair (npx web-push generate-vapid-keys)",
+    "  OPENBET_VAPID_SUBJECT               mailto: or https: contact for push services",
+    "  OPENBET_WEB_URL                     Public web app URL incl. basePath (notification links; --web-url default)",
   ].join("\n");
 }
 
@@ -4301,6 +4361,10 @@ export function parseCompanionCliArgs(argv) {
     solanaProgram: {},
     solanaWsUrl: Object.keys(envSolanaWsUrl).length > 0 ? envSolanaWsUrl : undefined,
     evmConfirmations: undefined,
+    webUrl: process.env.OPENBET_WEB_URL || undefined,
+    vapidPublicKey: process.env.OPENBET_VAPID_PUBLIC_KEY || undefined,
+    vapidPrivateKey: process.env.OPENBET_VAPID_PRIVATE_KEY || undefined,
+    vapidSubject: process.env.OPENBET_VAPID_SUBJECT || undefined,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -4415,6 +4479,7 @@ async function main() {
   for (const [cluster, url] of Object.entries(options.solanaRpc)) {
     console.log(`  Solana ${cluster}: ${redactRpcUrl(url)}`);
   }
+  console.log(`  Web Push: ${companion.pushService.enabled ? "enabled" : "disabled"}`);
   const shutdown = () => {
     companion.stop().finally(() => process.exit(0));
   };
