@@ -67,23 +67,31 @@ const THEME_OPTIONS: Array<{ mode: ThemeMode; icon: typeof Sun }> = [
   { mode: "system", icon: Monitor },
 ];
 
-type NavKey = "home" | "core" | "pool" | "order" | "portfolio";
+type NavKey = "home" | "create" | "portfolio";
 type OpenMenu = "network" | "wallet" | "actions" | null;
 
 const NAV_QUERIES: ReadonlyArray<{ key: NavKey; query: string }> = [
   { key: "home", query: "" },
-  { key: "core", query: "view=core" },
-  { key: "pool", query: "view=pool" },
-  { key: "order", query: "view=order" },
+  { key: "create", query: "view=create" },
   { key: "portfolio", query: "view=portfolio" },
 ];
 
-function activeNavKey(view: MarketRoute["view"]): NavKey | null {
+export function activeNavKey(view: MarketRoute["view"]): NavKey | null {
   if (view === "invalid") return null;
   if (view.endsWith("explorer")) return "home";
-  for (const key of ["core", "pool", "order", "portfolio"] as const) {
-    if (view.includes(key)) return key;
+  if (
+    view === "create-hub" ||
+    view === "solana-create-hub" ||
+    view === "core-desk" ||
+    view === "pool-desk" ||
+    view === "order-desk" ||
+    view === "solana-core-desk" ||
+    view === "solana-pool-desk" ||
+    view === "solana-order-desk"
+  ) {
+    return "create";
   }
+  if (view.includes("portfolio")) return "portfolio";
   return null;
 }
 
@@ -147,9 +155,7 @@ function NavTabs({ active }: { active: NavKey | null }) {
   const navigateQuery = useNavigateQuery();
   const labels: Record<NavKey, string> = {
     home: dict.nav.home,
-    core: dict.nav.core,
-    pool: dict.nav.pool,
-    order: dict.order.title,
+    create: dict.createHub.navLabel,
     portfolio: dict.portfolio.navLabel,
   };
   return (

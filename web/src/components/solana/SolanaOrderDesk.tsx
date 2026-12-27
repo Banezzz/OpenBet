@@ -48,6 +48,7 @@ import {
   timestampToDateTimeLocal,
   validateMarketTimeline,
 } from "../guards";
+import { DeskModeSwitcher } from "../CreateMarketHub";
 import { useI18n } from "../Providers";
 import {
   AdvancedSettingsDetails,
@@ -894,6 +895,7 @@ export function SolanaOrderDesk() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
+        <DeskModeSwitcher family="solana" active="order" />
         <h1 className="text-3xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
         <p className="max-w-2xl text-base leading-relaxed text-[var(--muted)]">
           {dict.order.createDescription}

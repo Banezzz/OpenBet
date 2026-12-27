@@ -63,6 +63,7 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
+import { DeskModeSwitcher } from "./CreateMarketHub";
 import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
@@ -896,11 +897,14 @@ export function CoreDesk() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-semibold tracking-tight">{dict.core.createTitle}</h1>
-        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-          {dict.core.createDescription}
-        </p>
+      <div className="space-y-3">
+        <DeskModeSwitcher family="evm" active="core" />
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.core.createTitle}</h1>
+          <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+            {dict.core.createDescription}
+          </p>
+        </div>
       </div>
 
       {isConnected && walletChainMismatch ? (

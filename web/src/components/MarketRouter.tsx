@@ -34,6 +34,10 @@ const MarketExplorer = dynamic(
   () => import("./MarketExplorer").then((module) => module.MarketExplorer),
   { loading: RouteLoadingCard },
 );
+const CreateMarketHub = dynamic(
+  () => import("./CreateMarketHub").then((module) => module.CreateMarketHub),
+  { loading: RouteLoadingCard },
+);
 const CoreDesk = dynamic(
   () => import("./CoreDesk").then((module) => module.CoreDesk),
   { loading: RouteLoadingCard },
@@ -125,6 +129,7 @@ export function MarketRouter() {
       <SolanaOrderDetail key={`${rawQuery}:${activeCluster}`} market={route.market} />
     );
   }
+  if (route.view === "solana-create-hub") return <CreateMarketHub family="solana" />;
   if (route.view === "solana-core-desk") return <SolanaCoreDesk />;
   if (route.view === "solana-pool-desk") return <SolanaPoolDesk />;
   if (route.view === "solana-order-desk") return <SolanaOrderDesk />;
@@ -141,6 +146,7 @@ export function MarketRouter() {
   if (route.view === "order-detail") {
     return <OrderDetail key={rawQuery} market={route.market} />;
   }
+  if (route.view === "create-hub") return <CreateMarketHub family="evm" />;
   if (route.view === "core-desk") return <CoreDesk />;
   if (route.view === "pool-desk") return <PoolDesk />;
   if (route.view === "order-desk") return <OrderDesk />;

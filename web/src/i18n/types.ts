@@ -1357,5 +1357,41 @@ export interface TranslationDictionary {
       };
     };
   };
+  createHub: {
+    navLabel: string;
+    title: string;
+    subtitle: string;
+    switcherLabel: string;
+    core: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    pool: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    order: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+  };
   errors: ErrorMessages;
 }
