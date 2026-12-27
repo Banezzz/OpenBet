@@ -1087,6 +1087,17 @@ export const zhTW: TranslationDictionary = {
     kpiClaimableCount: "可領取",
     kpiRentReclaimable: "可回收租金",
   },
+  txToast: {
+    regionLabel: "交易進度",
+    pending: "交易處理中",
+    bundlePending: "批次交易已送出，等待確認",
+    success: "交易已確認",
+    failed: "交易失敗",
+    unconfirmed: "無法確認交易結果，請至區塊瀏覽器查看。",
+    viewOnExplorer: "在瀏覽器中查看",
+    dismiss: "關閉",
+    userRejected: "你已在錢包中取消此請求。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

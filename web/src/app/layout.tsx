@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import { Header } from "../components/Header";
 import { Providers } from "../components/Providers";
+import { TxToaster } from "../components/TxToaster";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -23,6 +24,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <Providers>
           <Header />
           <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">{children}</main>
+          <TxToaster />
         </Providers>
       </body>
     </html>

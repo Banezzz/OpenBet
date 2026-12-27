@@ -1127,6 +1127,17 @@ export const ko: TranslationDictionary = {
     kpiClaimableCount: "수령 가능",
     kpiRentReclaimable: "회수 가능한 렌트",
   },
+  txToast: {
+    regionLabel: "트랜잭션 진행 상황",
+    pending: "트랜잭션 처리 중",
+    bundlePending: "배치를 제출했습니다. 확인을 기다리는 중",
+    success: "트랜잭션이 확인되었습니다",
+    failed: "트랜잭션이 실패했습니다",
+    unconfirmed: "트랜잭션 결과를 확인할 수 없습니다. 탐색기에서 확인하세요.",
+    viewOnExplorer: "탐색기에서 보기",
+    dismiss: "닫기",
+    userRejected: "지갑에서 요청을 취소했습니다.",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

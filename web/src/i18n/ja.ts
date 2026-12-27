@@ -1131,6 +1131,17 @@ export const ja: TranslationDictionary = {
     kpiClaimableCount: "受取可能",
     kpiRentReclaimable: "回収可能なレント",
   },
+  txToast: {
+    regionLabel: "トランザクションの進行状況",
+    pending: "トランザクション処理中",
+    bundlePending: "バッチを送信しました。確認を待っています",
+    success: "トランザクションが確定しました",
+    failed: "トランザクションが失敗しました",
+    unconfirmed: "トランザクションの結果を確認できませんでした。エクスプローラーで確認してください。",
+    viewOnExplorer: "エクスプローラーで表示",
+    dismiss: "閉じる",
+    userRejected: "ウォレットでリクエストをキャンセルしました。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

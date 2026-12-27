@@ -1245,5 +1245,16 @@ export interface TranslationDictionary {
     kpiClaimableCount: string;
     kpiRentReclaimable: string;
   };
+  txToast: {
+    regionLabel: string;
+    pending: string;
+    bundlePending: string;
+    success: string;
+    failed: string;
+    unconfirmed: string;
+    viewOnExplorer: string;
+    dismiss: string;
+    userRejected: string;
+  };
   errors: ErrorMessages;
 }

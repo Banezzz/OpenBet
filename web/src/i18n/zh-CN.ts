@@ -1088,6 +1088,17 @@ export const zhCN: TranslationDictionary = {
     kpiClaimableCount: "可领取",
     kpiRentReclaimable: "可回收租金",
   },
+  txToast: {
+    regionLabel: "交易进度",
+    pending: "交易处理中",
+    bundlePending: "批量交易已提交，等待确认",
+    success: "交易已确认",
+    failed: "交易失败",
+    unconfirmed: "无法确认交易结果，请在区块浏览器中查看。",
+    viewOnExplorer: "在浏览器中查看",
+    dismiss: "关闭",
+    userRejected: "你已在钱包中取消了此请求。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

@@ -1137,6 +1137,17 @@ export const en: TranslationDictionary = {
     kpiClaimableCount: "Claimable",
     kpiRentReclaimable: "Rent to reclaim",
   },
+  txToast: {
+    regionLabel: "Transaction updates",
+    pending: "Transaction pending",
+    bundlePending: "Batch submitted, waiting for confirmation",
+    success: "Transaction confirmed",
+    failed: "Transaction failed",
+    unconfirmed: "Couldn't confirm the transaction. Check the explorer.",
+    viewOnExplorer: "View on explorer",
+    dismiss: "Dismiss",
+    userRejected: "You cancelled the request in your wallet.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",
