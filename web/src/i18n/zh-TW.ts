@@ -1103,6 +1103,22 @@ export const zhTW: TranslationDictionary = {
     undeployedTitle: "智慧錢包尚未在此鏈上部署",
     undeployedBody: "此帳戶在目前的鏈上還沒有合約程式碼，OpenBet 合約暫時無法驗證它的鏈下簽章。請先用該錢包送出一筆鏈上交易（例如建立或接受一個市場），然後再簽署。",
   },
+  actionCenter: {
+    label: "待辦中心",
+    triggerLabel: "待辦中心：{count} 項待處理",
+    title: "需要你處理",
+    empty: "目前沒有需要你處理的事項。",
+    loading: "正在檢查你的市場…",
+    loadError: "無法載入你的市場。請開啟投資組合重試。",
+    openPortfolio: "開啟投資組合",
+    categories: {
+      claim: "領取",
+      invite: "邀請",
+      vote: "投票",
+      resolve: "結算",
+      timeoutVoid: "逾時",
+    },
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

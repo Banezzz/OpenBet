@@ -1143,6 +1143,22 @@ export const ko: TranslationDictionary = {
     undeployedTitle: "스마트 월렛이 아직 이 체인에 배포되지 않았습니다",
     undeployedBody: "이 계정은 현재 체인에 컨트랙트 코드가 없어 OpenBet 컨트랙트가 오프라인 서명을 아직 검증할 수 없습니다. 먼저 이 지갑으로 온체인 거래를 한 번 보내 주세요(예: 마켓 생성 또는 수락). 그런 다음 다시 서명하세요.",
   },
+  actionCenter: {
+    label: "액션 센터",
+    triggerLabel: "액션 센터: 처리할 항목 {count}개",
+    title: "처리가 필요합니다",
+    empty: "지금 처리할 항목이 없습니다.",
+    loading: "마켓을 확인하는 중…",
+    loadError: "마켓을 불러오지 못했습니다. 포트폴리오를 열어 다시 시도하세요.",
+    openPortfolio: "포트폴리오 열기",
+    categories: {
+      claim: "수령",
+      invite: "초대",
+      vote: "투표",
+      resolve: "확정",
+      timeoutVoid: "시간 초과",
+    },
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

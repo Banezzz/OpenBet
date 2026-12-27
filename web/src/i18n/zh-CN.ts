@@ -1104,6 +1104,22 @@ export const zhCN: TranslationDictionary = {
     undeployedTitle: "智能钱包尚未在此链上部署",
     undeployedBody: "此账户在当前链上还没有合约代码，OpenBet 合约暂时无法验证它的链下签名。请先用该钱包发送一笔链上交易（例如创建或接受一个市场），然后再签名。",
   },
+  actionCenter: {
+    label: "待办中心",
+    triggerLabel: "待办中心：{count} 项待处理",
+    title: "需要你处理",
+    empty: "目前没有需要你处理的事项。",
+    loading: "正在检查你的市场…",
+    loadError: "无法加载你的市场。请打开投资组合重试。",
+    openPortfolio: "打开投资组合",
+    categories: {
+      claim: "领取",
+      invite: "邀请",
+      vote: "投票",
+      resolve: "结算",
+      timeoutVoid: "超时",
+    },
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

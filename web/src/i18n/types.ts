@@ -1261,5 +1261,21 @@ export interface TranslationDictionary {
     undeployedTitle: string;
     undeployedBody: string;
   };
+  actionCenter: {
+    label: string;
+    triggerLabel: string;
+    title: string;
+    empty: string;
+    loading: string;
+    loadError: string;
+    openPortfolio: string;
+    categories: {
+      claim: string;
+      invite: string;
+      vote: string;
+      resolve: string;
+      timeoutVoid: string;
+    };
+  };
   errors: ErrorMessages;
 }

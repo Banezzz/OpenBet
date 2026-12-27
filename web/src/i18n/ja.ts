@@ -1147,6 +1147,22 @@ export const ja: TranslationDictionary = {
     undeployedTitle: "スマートウォレットはこのチェーンにまだデプロイされていません",
     undeployedBody: "このアカウントにはこのチェーン上のコントラクトコードがまだないため、OpenBet のコントラクトはオフライン署名を検証できません。先にこのウォレットからオンチェーン取引を 1 回送信してください（例：マーケットの作成や受諾）。その後もう一度署名してください。",
   },
+  actionCenter: {
+    label: "アクションセンター",
+    triggerLabel: "アクションセンター：対応待ち {count} 件",
+    title: "あなたの対応が必要です",
+    empty: "いま対応が必要なものはありません。",
+    loading: "マーケットを確認しています…",
+    loadError: "マーケットを読み込めませんでした。ポートフォリオを開いて再試行してください。",
+    openPortfolio: "ポートフォリオを開く",
+    categories: {
+      claim: "受取",
+      invite: "招待",
+      vote: "投票",
+      resolve: "確定",
+      timeoutVoid: "期限切れ",
+    },
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

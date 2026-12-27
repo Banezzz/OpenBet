@@ -1153,6 +1153,22 @@ export const en: TranslationDictionary = {
     undeployedTitle: "Smart wallet not deployed on this chain yet",
     undeployedBody: "This account has no contract code on this chain, so OpenBet contracts cannot verify its offline signatures yet. Send one on-chain transaction from this wallet first (for example, create or accept a market), then sign again.",
   },
+  actionCenter: {
+    label: "Action center",
+    triggerLabel: "Action center: {count} to do",
+    title: "Needs your action",
+    empty: "Nothing needs you right now.",
+    loading: "Checking your markets…",
+    loadError: "Could not load your markets. Open the portfolio to retry.",
+    openPortfolio: "Open portfolio",
+    categories: {
+      claim: "Claim",
+      invite: "Invite",
+      vote: "Vote",
+      resolve: "Resolve",
+      timeoutVoid: "Timeout",
+    },
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",
