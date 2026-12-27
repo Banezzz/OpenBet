@@ -1137,6 +1137,13 @@ export const en: TranslationDictionary = {
     kpiClaimableCount: "Claimable",
     kpiRentReclaimable: "Rent to reclaim",
   },
+  shareKit: {
+    share: "Share",
+    shareText: "Take the other side of my bet on OpenBet",
+    showQr: "Show QR code",
+    qrLabel: "QR code for this market link",
+    qrHint: "Let a friend scan this with their phone camera to open the market and accept face to face.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

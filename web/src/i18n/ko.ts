@@ -1127,6 +1127,13 @@ export const ko: TranslationDictionary = {
     kpiClaimableCount: "수령 가능",
     kpiRentReclaimable: "회수 가능한 렌트",
   },
+  shareKit: {
+    share: "공유",
+    shareText: "OpenBet에서 제 베팅의 상대가 되어 주세요",
+    showQr: "QR 코드 표시",
+    qrLabel: "이 마켓 링크의 QR 코드",
+    qrHint: "친구가 휴대폰 카메라로 스캔하면 마켓을 열어 직접 수락할 수 있습니다.",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

@@ -41,8 +41,8 @@ export type {
   PoolSlippageSimulatorCardProps,
   OrderSlippageSimulatorCardProps,
 } from "./SlippageSimulatorCard";
-export { ShareLinkCard, LiveSyncBadge } from "./ShareLinkCard";
-export type { ShareLinkCardProps, LiveSyncBadgeProps } from "./ShareLinkCard";
+export { ShareLinkCard, LiveSyncBadge, ShareQrCode } from "./ShareLinkCard";
+export type { ShareLinkCardProps, LiveSyncBadgeProps, ShareQrCodeProps } from "./ShareLinkCard";
 export { ChallengeCountdownBanner } from "./ChallengeCountdownBanner";
 export type { ChallengeCountdownBannerProps } from "./ChallengeCountdownBanner";
 export {

@@ -1245,5 +1245,12 @@ export interface TranslationDictionary {
     kpiClaimableCount: string;
     kpiRentReclaimable: string;
   };
+  shareKit: {
+    share: string;
+    shareText: string;
+    showQr: string;
+    qrLabel: string;
+    qrHint: string;
+  };
   errors: ErrorMessages;
 }

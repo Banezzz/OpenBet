@@ -1087,6 +1087,13 @@ export const zhTW: TranslationDictionary = {
     kpiClaimableCount: "可領取",
     kpiRentReclaimable: "可回收租金",
   },
+  shareKit: {
+    share: "分享",
+    shareText: "來 OpenBet 接下我的這個賭約",
+    showQr: "顯示 QR 碼",
+    qrLabel: "此市場連結的 QR 碼",
+    qrHint: "讓朋友用手機相機掃描，即可開啟該市場並當面接受。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

@@ -1131,6 +1131,13 @@ export const ja: TranslationDictionary = {
     kpiClaimableCount: "受取可能",
     kpiRentReclaimable: "回収可能なレント",
   },
+  shareKit: {
+    share: "共有",
+    shareText: "OpenBet で私のベットの相手になってください",
+    showQr: "QR コードを表示",
+    qrLabel: "このマーケットリンクの QR コード",
+    qrHint: "友だちにスマホのカメラで読み取ってもらうと、マーケットを開いて対面で受諾できます。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

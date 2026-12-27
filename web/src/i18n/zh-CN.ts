@@ -1088,6 +1088,13 @@ export const zhCN: TranslationDictionary = {
     kpiClaimableCount: "可领取",
     kpiRentReclaimable: "可回收租金",
   },
+  shareKit: {
+    share: "分享",
+    shareText: "来 OpenBet 接下我的这个赌约",
+    showQr: "显示二维码",
+    qrLabel: "此市场链接的二维码",
+    qrHint: "让朋友用手机相机扫描，即可打开该市场并当面接受。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",
