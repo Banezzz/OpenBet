@@ -1357,5 +1357,239 @@ export interface TranslationDictionary {
       };
     };
   };
+  uxMetrics: {
+    title: string;
+    privacyBadge: string;
+    privacyDescription: string;
+    creationLabel: string;
+    /** Placeholders: {completed}, {started} */
+    creationDetail: string;
+    /** Placeholder: {duration} */
+    medianDuration: string;
+    conversionLabel: string;
+    /** Placeholders: {actions}, {landings} */
+    conversionDetail: string;
+    errorsLabel: string;
+    /** Placeholders: {blocked}, {decoded} */
+    errorsDetail: string;
+    noErrorsYet: string;
+    claimLatencyLabel: string;
+    /** Placeholder: {samples} */
+    claimLatencyDetail: string;
+    /** Placeholders: {confirmed}, {failed} */
+    txSettlementSummary: string;
+    noData: string;
+    exportAction: string;
+    exportedNotice: string;
+    copiedNotice: string;
+    resetAction: string;
+    resetNotice: string;
+  };
+  emptyState: {
+    noMarketsTitle: string;
+    /** Placeholder: {network} */
+    noMarketsTitleWithNetwork: string;
+    noMarketsDescription: string;
+    createFirstAction: string;
+    networkSwitchHintEvm: string;
+    networkSwitchHintSolana: string;
+    filteredTitle: string;
+    /** Placeholder: {filter} */
+    filteredDescription: string;
+    clearFiltersAction: string;
+    rpcOfflineTitle: string;
+    rpcOfflineHint: string;
+    openSettingsAction: string;
+  };
+  roleBanner: {
+    resolutionToolsSummary: string;
+    badges: {
+      claimableWinner: string;
+      claimableRefund: string;
+      witnessDue: string;
+      invitedTaker: string;
+      openChallenger: string;
+      makerWaiting: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+    };
+    messages: {
+      claimableWinner: string;
+      /** Placeholder: {payout} */
+      claimableWinnerWithAmount: string;
+      claimableRefund: string;
+      /** Placeholder: {payout} */
+      claimableRefundWithAmount: string;
+      witnessDue: string;
+      invitedTaker: string;
+      /** Placeholders: {stake}, {payout} */
+      invitedTakerWithAmounts: string;
+      openChallenger: string;
+      /** Placeholders: {stake}, {payout} */
+      openChallengerCoreWithAmounts: string;
+      openChallengerPool: string;
+      openChallengerOrder: string;
+      makerWaitingCore: string;
+      makerWaitingOrder: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+      spectatorResolved: string;
+      spectatorCancelled: string;
+    };
+    jumps: {
+      slip: string;
+      claim: string;
+      resolve: string;
+      share: string;
+      timeout: string;
+    };
+  };
+  outcomeReceipt: {
+    heading: string;
+    ifYouWin: string;
+    ifVoidOrTimeout: string;
+    /** Placeholder: {profit} */
+    netProfitInline: string;
+    /** Placeholder: {total} */
+    totalInline: string;
+    /** Placeholder: {refund} */
+    fullRefundInline: string;
+    volatileSettlementDisclaimer: string;
+    poolIrreversibleNote: string;
+    coreLockNote: string;
+    orderLockNote: string;
+  };
+  txSteps: {
+    heading: string;
+    /** Placeholders: {step}, {total} */
+    stepCounter: string;
+    /** Placeholder: {token} */
+    approveTokenTitle: string;
+    approveTokenDetail: string;
+    /** Placeholder: {token} */
+    signPermitTitle: string;
+    signPermitDetail: string;
+    wrapEthTitle: string;
+    wrapEthDetail: string;
+    wrapSolTitle: string;
+    wrapSolDetail: string;
+    confirmStakeDetail: string;
+    confirmStakeAtomicDetail: string;
+    reasons: {
+      connectWallet: string;
+      /** Placeholder: {network} */
+      wrongNetwork: string;
+      securityAckRequired: string;
+      enterValidAmount: string;
+      /** Placeholder: {shortfall} */
+      insufficientBalanceShortfall: string;
+      deadlinePassed: string;
+      makerCannotTake: string;
+      designatedTakerOnly: string;
+      inviteRequired: string;
+      alreadyClaimed: string;
+      nothingToClaim: string;
+      invalidRecipient: string;
+      loadingMetadata: string;
+      orderFullyFilled: string;
+    };
+  };
+  nextSteps: {
+    liveBadge: string;
+    title: string;
+    description: string;
+    copyLinkAction: string;
+    showQrAction: string;
+    enableAlertsAction: string;
+    dismissAction: string;
+  };
+  createHub: {
+    navLabel: string;
+    title: string;
+    subtitle: string;
+    switcherLabel: string;
+    core: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    pool: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    order: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    resolverLabels: {
+      friendsVote: string;
+      frozenVoterGroup: string;
+      autoPriceFeed: string;
+      optimisticProposal: string;
+    };
+  };
+  deadlineBuilder: {
+    heading: string;
+    hint: string;
+    closeWindowLabel: string;
+    expiryWindowLabel: string;
+    disputeBufferLabel: string;
+    /** Placeholder: {span} */
+    closesIn: string;
+    /** Placeholder: {span} */
+    expiresIn: string;
+    /** Placeholder: {span} */
+    disputeBuffer: string;
+    unset: string;
+    orderWarning: string;
+  };
+  addressBook: {
+    title: string;
+    description: string;
+    nicknameLabel: string;
+    nicknamePlaceholder: string;
+    addressLabel: string;
+    evmAddressPlaceholder: string;
+    solanaAddressPlaceholder: string;
+    addAction: string;
+    updateAction: string;
+    editAction: string;
+    removeAction: string;
+    saveAction: string;
+    empty: string;
+    savedFriendsLabel: string;
+    resolveNameAction: string;
+    resolvingName: string;
+    nameNotFound: string;
+    invalidAddress: string;
+    invalidNickname: string;
+    exportAction: string;
+    importAction: string;
+    importPlaceholder: string;
+    /** Placeholder: {count} */
+    importedCount: string;
+    invalidImport: string;
+  };
   errors: ErrorMessages;
 }

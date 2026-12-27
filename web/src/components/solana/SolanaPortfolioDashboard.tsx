@@ -26,6 +26,7 @@ import { useI18n, useSolana } from "../Providers";
 import { shortenAddress } from "../guards";
 import { solanaAccountTypeLabel, solanaPortfolioActionLabel } from "../portfolio/action-labels";
 import { FilterPills } from "../shared/MarketSummaryCard";
+import { UxDiagnosticsCard } from "../UxDiagnosticsCard";
 import {
   Card,
   InlineAlert,
@@ -692,6 +693,8 @@ export function SolanaPortfolioDashboard() {
         {renderSection(dict.portfolio.claimablePayouts, snapshot.claimablePayouts)}
         {renderSection(dict.portfolio.reclaimableRent, snapshot.reclaimableRent, true)}
       </div>
+
+      <UxDiagnosticsCard />
     </div>
   );
 }

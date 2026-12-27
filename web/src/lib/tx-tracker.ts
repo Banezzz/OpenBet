@@ -5,6 +5,8 @@
  * states with explorer links, independent of which component sent it.
  */
 
+import { recordTrackedTxSettlement } from "./ux-metrics";
+
 export type TrackedTxFamily = "evm" | "solana";
 export type TrackedTxStatus = "pending" | "success" | "failed";
 /**
@@ -147,6 +149,7 @@ export function settleTrackedTx(
   const existing = entries.find((entry) => entry.tx.id === id);
   if (!existing) return;
   const { failure: _failure, ...rest } = existing.tx;
+  const failure = status === "failed" ? (patch.failure ?? "reverted") : undefined;
   const tx: TrackedTx = {
     ...rest,
     status,
@@ -154,9 +157,10 @@ export function settleTrackedTx(
     ...(patch.hash !== undefined ? { hash: patch.hash } : {}),
     ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
     ...(patch.explorerUrl !== undefined ? { explorerUrl: patch.explorerUrl } : {}),
-    ...(status === "failed" ? { failure: patch.failure ?? "reverted" } : {}),
+    ...(failure !== undefined ? { failure } : {}),
   };
   commit(entries.map((entry) => (entry === existing ? { key: entry.key, tx } : entry)));
+  safelyTrack(() => recordTrackedTxSettlement(status, failure));
 }
 
 /** Removes an entry (user dismissal or auto-dismiss). */

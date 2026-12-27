@@ -10,6 +10,7 @@ import {
   CREATION_TEMPLATE_IDS,
   type CreationTemplateId,
 } from "../lib/creation-templates";
+import { recordCreationTemplatePick } from "../lib/ux-metrics";
 import {
   MAX_MULTISIG_WITNESSES,
   MIN_TOUCH_CHALLENGE_WINDOW,
@@ -31,7 +32,12 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
-import { ShareLinkCard, type CreationStep, type MarketSummaryBadge } from "./shared";
+import {
+  FriendAddressQuickPick,
+  ShareLinkCard,
+  type CreationStep,
+  type MarketSummaryBadge,
+} from "./shared";
 import {
   CopyButton,
   DataRow,
@@ -160,7 +166,10 @@ export function CreationTemplateBar({
           <button
             key={id}
             type="button"
-            onClick={() => onSelect(id)}
+            onClick={() => {
+              recordCreationTemplatePick(id);
+              onSelect(id);
+            }}
             className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] active:scale-[0.98] ${FOCUS_CLASS}`}
           >
             <svg
@@ -645,6 +654,7 @@ export type ResolverIconKind = keyof typeof RESOLVER_ICON_PATHS;
 export function ResolverOptionCard({
   icon,
   title,
+  subtitle,
   description,
   active,
   disabled = false,
@@ -652,6 +662,7 @@ export function ResolverOptionCard({
 }: {
   icon: ResolverIconKind;
   title: string;
+  subtitle?: string;
   description: string;
   active: boolean;
   disabled?: boolean;
@@ -693,6 +704,11 @@ export function ResolverOptionCard({
       </span>
       <span className="min-w-0 flex-1">
         <span className="block break-words text-sm font-semibold">{title}</span>
+        {subtitle ? (
+          <span className="mt-0.5 block break-words font-mono-tabular text-[11px] font-medium text-[var(--muted)]">
+            {subtitle}
+          </span>
+        ) : null}
         <span className="mt-1 block text-xs leading-relaxed text-[var(--muted)]">
           {description}
         </span>
@@ -944,14 +960,16 @@ export function ResolverConfigForm({
       <div className="grid gap-2.5">
         <ResolverOptionCard
           icon="multisig"
-          title={dict.resolvers.socialMultisig.title}
+          title={dict.createHub.resolverLabels.friendsVote}
+          subtitle={dict.resolvers.socialMultisig.title}
           description={dict.resolvers.socialMultisig.description}
           active={state.kind === "socialMultisig"}
           onSelect={() => update({ kind: "socialMultisig" })}
         />
         <ResolverOptionCard
           icon="oracle"
-          title={dict.resolvers.chainlinkPrice.title}
+          title={dict.createHub.resolverLabels.autoPriceFeed}
+          subtitle={dict.resolvers.chainlinkPrice.title}
           description={
             chainlinkDisabled
               ? dict.errors.UnsupportedOutcomeCount
@@ -963,7 +981,8 @@ export function ResolverConfigForm({
         />
         <ResolverOptionCard
           icon="bond"
-          title={dict.resolvers.optimisticBond.title}
+          title={dict.createHub.resolverLabels.optimisticProposal}
+          subtitle={dict.resolvers.optimisticBond.title}
           description={dict.resolvers.optimisticBond.description}
           active={state.kind === "optimisticBond"}
           disabled={optimisticDisabled}
@@ -1014,27 +1033,34 @@ export function ResolverConfigForm({
             </p>
             <div className="space-y-2">
               {state.arbiters.map((arbiter, index) => (
-                <div key={index} className="flex items-center gap-2">
-                  <input
-                    type="text"
+                <div key={index} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={arbiter}
+                      onChange={(event) => updateArbiter(index, event.target.value)}
+                      placeholder={dict.resolvers.optimisticBond.arbiterPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeArbiter(index)}
+                      disabled={state.arbiters.length <= 1}
+                      aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                      title={dict.resolvers.optimisticBond.removeArbiter}
+                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      <span className="max-sm:sr-only">{dict.resolvers.optimisticBond.removeArbiter}</span>
+                    </button>
+                  </div>
+                  <FriendAddressQuickPick
+                    family="evm"
                     value={arbiter}
-                    onChange={(event) => updateArbiter(index, event.target.value)}
-                    placeholder={dict.resolvers.optimisticBond.arbiterPlaceholder}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    onSelect={(nextAddress) => updateArbiter(index, nextAddress)}
                   />
-                  <button
-                    type="button"
-                    onClick={() => removeArbiter(index)}
-                    disabled={state.arbiters.length <= 1}
-                    aria-label={dict.resolvers.optimisticBond.removeArbiter}
-                    title={dict.resolvers.optimisticBond.removeArbiter}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
-                  >
-                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                    <span className="max-sm:sr-only">{dict.resolvers.optimisticBond.removeArbiter}</span>
-                  </button>
                 </div>
               ))}
             </div>
@@ -1097,26 +1123,33 @@ export function ResolverConfigForm({
             </p>
             <div className="space-y-2">
               {state.witnesses.map((witness, index) => (
-                <div key={index} className="flex items-center gap-2">
-                  <input
-                    type="text"
+                <div key={index} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={witness}
+                      onChange={(event) => updateWitness(index, event.target.value)}
+                      placeholder={dict.resolvers.socialMultisig.witnessPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeWitness(index)}
+                      disabled={state.witnesses.length <= 1}
+                      aria-label={dict.resolvers.socialMultisig.removeWitness}
+                      title={dict.resolvers.socialMultisig.removeWitness}
+                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <FriendAddressQuickPick
+                    family="evm"
                     value={witness}
-                    onChange={(event) => updateWitness(index, event.target.value)}
-                    placeholder={dict.resolvers.socialMultisig.witnessPlaceholder}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    onSelect={(nextAddress) => updateWitness(index, nextAddress)}
                   />
-                  <button
-                    type="button"
-                    onClick={() => removeWitness(index)}
-                    disabled={state.witnesses.length <= 1}
-                    aria-label={dict.resolvers.socialMultisig.removeWitness}
-                    title={dict.resolvers.socialMultisig.removeWitness}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
-                  >
-                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                  </button>
                 </div>
               ))}
             </div>

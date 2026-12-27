@@ -40,6 +40,9 @@ import {
   derivePoolVaultPda,
   parseSolanaPubkey,
 } from "../../solana";
+import { buildPostCreationSolanaKey, markMarketJustCreated } from "../../lib/post-creation";
+import { recordCreationComplete } from "../../lib/ux-metrics";
+import { DeskModeSwitcher } from "../CreateMarketHub";
 import { useI18n } from "../Providers";
 import {
   AdvancedSettingsDetails,
@@ -60,6 +63,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
 } from "../shared";
 import {
@@ -628,6 +632,8 @@ export function SolanaPoolDesk() {
         payload: termsPayload.payload,
         cid: termsPayload.cid,
       });
+      markMarketJustCreated(buildPostCreationSolanaKey(activeCluster, "pool", programId, poolPda));
+      recordCreationComplete("pool");
       setCreated({
         ref,
         query,
@@ -768,6 +774,7 @@ export function SolanaPoolDesk() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
+        <DeskModeSwitcher family="solana" active="pool" />
         <h1 className="text-3xl font-semibold tracking-tight">
           {dict.solana.desks.pool.createTitle}
         </h1>
@@ -955,6 +962,21 @@ export function SolanaPoolDesk() {
           </Field>
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={solanaClockNow}
+              closeValue={bettingCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.solana.desks.pool.bettingCloseTimeLabel}
+              expiryLabel={dict.solana.desks.pool.expiryLabel}
+              resolveLabel={dict.solana.desks.pool.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setBettingCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={solanaClockNow}
               deadlines={[

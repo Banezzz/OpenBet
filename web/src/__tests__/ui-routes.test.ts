@@ -625,8 +625,13 @@ function resetSolanaMock() {
 describe("deep-link market routing", () => {
   it("routes explorer, desk views, and invalid miscellaneous queries", () => {
     expect(resolveMarketRoute("")).toEqual({ view: "explorer" });
+    expect(resolveMarketRoute("?view=create")).toEqual({ view: "create-hub" });
     expect(resolveMarketRoute("?view=core")).toEqual({ view: "core-desk" });
     expect(resolveMarketRoute("?view=pool")).toEqual({ view: "pool-desk" });
+    expect(resolveMarketRoute("?view=order")).toEqual({ view: "order-desk" });
+    expect(resolveMarketRoute("?family=solana&view=create")).toEqual({
+      view: "solana-create-hub",
+    });
     expect(resolveMarketRoute("?view=unknown")).toEqual({ view: "explorer" });
   });
 

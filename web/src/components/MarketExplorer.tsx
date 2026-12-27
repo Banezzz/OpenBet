@@ -9,6 +9,7 @@ import { AggregatorV3InterfaceABI } from "../abi/AggregatorV3Interface";
 import { OpenBetCoreABI } from "../abi/OpenBetCore";
 import { OpenBetOrderABI } from "../abi/OpenBetOrder";
 import { OpenBetPoolABI } from "../abi/OpenBetPool";
+import { getSupportedChain } from "../config/chains";
 import {
   classifyPriceFeed,
   classifyResolver,
@@ -35,7 +36,6 @@ import {
   LiveSyncBadge,
   MarketExplorerShell,
   MarketSummaryCard,
-  MarketSummaryEmptyState,
   MarketSummaryGrid,
   MarketSummaryGridSkeleton,
   forgetSummaryTermsMisses,
@@ -47,6 +47,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "./shared";
+import { ExplorerEmptyState } from "./shared/ExplorerEmptyState";
 import { formatCorePotLabel, formatOrderPotLabel, formatPotAmount } from "./shared/MarketSummaryCard";
 import { InlineAlert, SMALL_BUTTON_CLASS, useNavigateQuery, type StatusPillTone } from "./ui";
 
@@ -1090,6 +1091,18 @@ export function MarketExplorer() {
   const busy = isLoading || !countsLoaded;
   const countLabel = (count: bigint): string | undefined =>
     countsLoaded && !countsError ? count.toString() : undefined;
+  const activeChainName = getSupportedChain(activeChainId)?.name ?? `#${activeChainId}`;
+  const hasAnyMarkets =
+    counts.bets + counts.pools + ordersCount > 0n ||
+    companionItems.some((item) => item.chainId === activeChainId);
+  const activeFilterLabel =
+    filter === "core"
+      ? dict.nav.core
+      : filter === "pool"
+        ? dict.nav.pool
+        : filter === "order"
+          ? dict.order.title
+          : dict.uiV2.allMarketsTab;
 
   return (
     <MarketExplorerShell<JumpKind, FilterKind>
@@ -1139,7 +1152,7 @@ export function MarketExplorer() {
       isRefreshing={busy}
       pagination={{ page, pageCount, onPageChange: setPage }}
     >
-      {!busy && isError ? (
+      {!busy && isError && cards.length > 0 ? (
         <InlineAlert tone="strong">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span>{dict.common.rpcError}</span>
@@ -1163,8 +1176,29 @@ export function MarketExplorer() {
         </MarketSummaryGrid>
       ) : busy ? (
         <MarketSummaryGridSkeleton />
-      ) : isError ? null : (
-        <MarketSummaryEmptyState>{dict.common.notFound}</MarketSummaryEmptyState>
+      ) : isError ? (
+        <ExplorerEmptyState
+          mode="rpc-or-offline"
+          family="evm"
+          errorMessage={dict.common.rpcError}
+          onRetry={handleRefresh}
+        />
+      ) : filter !== "all" && hasAnyMarkets ? (
+        <ExplorerEmptyState
+          mode="filtered-empty"
+          family="evm"
+          badgeLabel={dict.common.notFound}
+          activeFilterSummary={activeFilterLabel}
+          onClearFilters={() => setFilter("all")}
+        />
+      ) : (
+        <ExplorerEmptyState
+          mode="no-markets"
+          family="evm"
+          networkName={activeChainName}
+          badgeLabel={dict.common.notFound}
+          onCreateMarket={() => navigateQuery("view=create")}
+        />
       )}
     </MarketExplorerShell>
   );

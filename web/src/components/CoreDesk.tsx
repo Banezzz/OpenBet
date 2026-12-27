@@ -41,6 +41,8 @@ import {
   buildCreationTemplateDraft,
   type CreationTemplateId,
 } from "../lib/creation-templates";
+import { buildPostCreationEvmKey, markMarketJustCreated } from "../lib/post-creation";
+import { recordCreationComplete } from "../lib/ux-metrics";
 import {
   readStoredEndpointOverrides,
   trackLocalEvmMarket,
@@ -63,10 +65,13 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
+import { DeskModeSwitcher } from "./CreateMarketHub";
 import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
+  FriendAddressQuickPick,
   formatPotLabel,
   MarketSummaryCard,
 } from "./shared";
@@ -767,6 +772,8 @@ export function CoreDesk() {
         payload: activeTerms.payload,
         cid,
       });
+      markMarketJustCreated(buildPostCreationEvmKey(activeChainId, "core", coreAddress, betId));
+      recordCreationComplete("core");
       setCreated({
         ref,
         query,
@@ -896,11 +903,14 @@ export function CoreDesk() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-semibold tracking-tight">{dict.core.createTitle}</h1>
-        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-          {dict.core.createDescription}
-        </p>
+      <div className="space-y-3">
+        <DeskModeSwitcher family="evm" active="core" />
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.core.createTitle}</h1>
+          <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+            {dict.core.createDescription}
+          </p>
+        </div>
       </div>
 
       {isConnected && walletChainMismatch ? (
@@ -1014,6 +1024,11 @@ export function CoreDesk() {
                   spellCheck={false}
                   autoComplete="off"
                   className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                <FriendAddressQuickPick
+                  family="evm"
+                  value={designatedTakerInput}
+                  onSelect={setDesignatedTakerInput}
                 />
               </Field>
             ) : null}
@@ -1132,6 +1147,21 @@ export function CoreDesk() {
           ) : null}
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={chainNow}
+              closeValue={acceptDeadline}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.core.acceptDeadlineLabel}
+              expiryLabel={dict.core.expiryLabel}
+              resolveLabel={dict.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setAcceptDeadline(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={chainNow}
               deadlines={[

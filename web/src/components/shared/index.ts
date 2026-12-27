@@ -45,6 +45,34 @@ export { ShareLinkCard, LiveSyncBadge, ShareQrCode } from "./ShareLinkCard";
 export type { ShareLinkCardProps, LiveSyncBadgeProps, ShareQrCodeProps } from "./ShareLinkCard";
 export { ChallengeCountdownBanner } from "./ChallengeCountdownBanner";
 export type { ChallengeCountdownBannerProps } from "./ChallengeCountdownBanner";
+export { DeadlineScheduleBuilder } from "./DeadlineScheduleBuilder";
+export type { DeadlineScheduleBuilderProps } from "./DeadlineScheduleBuilder";
+export { AddressBadge, FriendAddressQuickPick } from "./AddressBadge";
+export type {
+  AddressBadgeProps,
+  FriendAddressQuickPickProps,
+} from "./AddressBadge";
+export {
+  RoleContextBanner,
+  ResolutionRulesDisclosure,
+} from "./RoleContextBanner";
+export type { RoleContextBannerProps } from "./RoleContextBanner";
+export { OutcomeReceiptPreview } from "./OutcomeReceiptPreview";
+export type { OutcomeReceiptPreviewProps } from "./OutcomeReceiptPreview";
+export {
+  TxStepProgress,
+  ActionReasonHint,
+  buildFundingTxSteps,
+  formatShortfallReason,
+} from "./TxStepProgress";
+export type {
+  TxStepItem,
+  TxStepProgressProps,
+  ActionReasonHintProps,
+  FundingStepsInput,
+} from "./TxStepProgress";
+export { PostCreationCard } from "./PostCreationCard";
+export type { PostCreationCardProps } from "./PostCreationCard";
 export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,
