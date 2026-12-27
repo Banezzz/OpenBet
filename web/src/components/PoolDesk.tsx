@@ -50,6 +50,7 @@ import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
 } from "./shared";
 import {
@@ -777,6 +778,21 @@ export function PoolDesk() {
           </Field>
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={chainNow}
+              closeValue={bettingCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.pool.bettingCloseTimeLabel}
+              expiryLabel={dict.core.expiryLabel}
+              resolveLabel={dict.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setBettingCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={chainNow}
               deadlines={[

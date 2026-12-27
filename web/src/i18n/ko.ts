@@ -1280,6 +1280,18 @@ export const ko: TranslationDictionary = {
       optimisticProposal: "공개 제안 + 분쟁 본드",
     },
   },
+  deadlineBuilder: {
+    heading: "빠른 일정 설정",
+    hint: "상대 시간을 고르면 이후 마감 시간이 자동으로 올바른 순서에 맞춰집니다.",
+    closeWindowLabel: "참여 마감",
+    expiryWindowLabel: "마켓 만기",
+    disputeBufferLabel: "분쟁 버퍼",
+    closesIn: "{span} 후 마감",
+    expiresIn: "{span} 후 만기",
+    disputeBuffer: "분쟁 버퍼 {span}",
+    unset: "미설정",
+    orderWarning: "마감 < 만기 < 정산 마감 순서를 유지해야 합니다.",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

@@ -1399,5 +1399,20 @@ export interface TranslationDictionary {
       optimisticProposal: string;
     };
   };
+  deadlineBuilder: {
+    heading: string;
+    hint: string;
+    closeWindowLabel: string;
+    expiryWindowLabel: string;
+    disputeBufferLabel: string;
+    /** Placeholder: {span} */
+    closesIn: string;
+    /** Placeholder: {span} */
+    expiresIn: string;
+    /** Placeholder: {span} */
+    disputeBuffer: string;
+    unset: string;
+    orderWarning: string;
+  };
   errors: ErrorMessages;
 }

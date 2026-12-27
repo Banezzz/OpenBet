@@ -68,6 +68,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
 } from "../shared";
 import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
@@ -1176,6 +1177,21 @@ export function SolanaOrderDesk() {
           </div>
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={clockNow}
+              closeValue={fillCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.order.fillCloseTime}
+              expiryLabel={dict.order.expiryLabel}
+              resolveLabel={dict.order.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setFillCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={clockNow}
               deadlines={[

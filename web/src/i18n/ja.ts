@@ -1286,6 +1286,18 @@ export const ja: TranslationDictionary = {
       optimisticProposal: "公開提案 + 異議ボンド",
     },
   },
+  deadlineBuilder: {
+    heading: "クイックスケジュール",
+    hint: "相対時間を選ぶと、後続の締切が自動的に安全な順序へ調整されます。",
+    closeWindowLabel: "受付終了",
+    expiryWindowLabel: "満期時刻",
+    disputeBufferLabel: "異議バッファ",
+    closesIn: "{span} 後に終了",
+    expiresIn: "{span} 後に満期",
+    disputeBuffer: "異議バッファ {span}",
+    unset: "未設定",
+    orderWarning: "受付終了 < 満期 < 決済締切の順にしてください。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

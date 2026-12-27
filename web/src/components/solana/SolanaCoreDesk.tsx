@@ -67,6 +67,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   formatPotLabel,
   MarketSummaryCard,
 } from "../shared";
@@ -964,6 +965,21 @@ export function SolanaCoreDesk() {
           ) : null}
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={clockNow}
+              closeValue={acceptDeadline}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.solana.desks.core.acceptDeadlineLabel}
+              expiryLabel={dict.solana.desks.core.expiryLabel}
+              resolveLabel={dict.solana.desks.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setAcceptDeadline(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={clockNow}
               deadlines={[

@@ -45,6 +45,8 @@ export { ShareLinkCard, LiveSyncBadge, ShareQrCode } from "./ShareLinkCard";
 export type { ShareLinkCardProps, LiveSyncBadgeProps, ShareQrCodeProps } from "./ShareLinkCard";
 export { ChallengeCountdownBanner } from "./ChallengeCountdownBanner";
 export type { ChallengeCountdownBannerProps } from "./ChallengeCountdownBanner";
+export { DeadlineScheduleBuilder } from "./DeadlineScheduleBuilder";
+export type { DeadlineScheduleBuilderProps } from "./DeadlineScheduleBuilder";
 export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,

@@ -1239,6 +1239,18 @@ export const zhTW: TranslationDictionary = {
       optimisticProposal: "公開提議 + 保證金爭議",
     },
   },
+  deadlineBuilder: {
+    heading: "快捷時間排程",
+    hint: "選擇相對時長，後續截止時間會自動順延並保持嚴格遞增。",
+    closeWindowLabel: "停止參與",
+    expiryWindowLabel: "市場到期",
+    disputeBufferLabel: "爭議緩衝",
+    closesIn: "{span} 後截止",
+    expiresIn: "{span} 後到期",
+    disputeBuffer: "爭議緩衝 {span}",
+    unset: "未設定",
+    orderWarning: "須滿足 截止 < 到期 < 裁決截止。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

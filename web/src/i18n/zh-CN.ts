@@ -1240,6 +1240,18 @@ export const zhCN: TranslationDictionary = {
       optimisticProposal: "公开提议 + 保证金争议",
     },
   },
+  deadlineBuilder: {
+    heading: "快捷时间排期",
+    hint: "选择相对时长，后续截止时间会自动顺延并保持严格递增。",
+    closeWindowLabel: "停止参与",
+    expiryWindowLabel: "市场到期",
+    disputeBufferLabel: "争议缓冲",
+    closesIn: "{span} 后截止",
+    expiresIn: "{span} 后到期",
+    disputeBuffer: "争议缓冲 {span}",
+    unset: "未设置",
+    orderWarning: "需满足 截止 < 到期 < 裁决截止。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

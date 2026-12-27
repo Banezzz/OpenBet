@@ -1292,6 +1292,18 @@ export const en: TranslationDictionary = {
       optimisticProposal: "Open Proposal + Dispute Bond",
     },
   },
+  deadlineBuilder: {
+    heading: "Quick schedule",
+    hint: "Pick relative offsets — downstream deadlines automatically stay in strict order.",
+    closeWindowLabel: "Entry closes",
+    expiryWindowLabel: "Market expires",
+    disputeBufferLabel: "Dispute buffer",
+    closesIn: "Closes in {span}",
+    expiresIn: "Expires in {span}",
+    disputeBuffer: "Dispute buffer {span}",
+    unset: "Not set",
+    orderWarning: "Keep close < expiry < resolve deadline.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

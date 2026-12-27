@@ -68,6 +68,7 @@ import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   formatPotLabel,
   MarketSummaryCard,
 } from "./shared";
@@ -1136,6 +1137,21 @@ export function CoreDesk() {
           ) : null}
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={chainNow}
+              closeValue={acceptDeadline}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.core.acceptDeadlineLabel}
+              expiryLabel={dict.core.expiryLabel}
+              resolveLabel={dict.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setAcceptDeadline(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={chainNow}
               deadlines={[
