@@ -1134,6 +1134,10 @@ export const ko: TranslationDictionary = {
     qrLabel: "이 마켓 링크의 QR 코드",
     qrHint: "친구가 휴대폰 카메라로 스캔하면 마켓을 열어 직접 수락할 수 있습니다.",
   },
+  mobileBar: {
+    openSlip: "베팅 슬립으로 이동",
+    openActions: "정산 작업으로 이동",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

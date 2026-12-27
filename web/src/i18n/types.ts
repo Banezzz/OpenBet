@@ -1252,5 +1252,9 @@ export interface TranslationDictionary {
     qrLabel: string;
     qrHint: string;
   };
+  mobileBar: {
+    openSlip: string;
+    openActions: string;
+  };
   errors: ErrorMessages;
 }

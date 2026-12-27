@@ -1144,6 +1144,10 @@ export const en: TranslationDictionary = {
     qrLabel: "QR code for this market link",
     qrHint: "Let a friend scan this with their phone camera to open the market and accept face to face.",
   },
+  mobileBar: {
+    openSlip: "Go to bet slip",
+    openActions: "Go to settlement actions",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

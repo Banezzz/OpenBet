@@ -1095,6 +1095,10 @@ export const zhCN: TranslationDictionary = {
     qrLabel: "此市场链接的二维码",
     qrHint: "让朋友用手机相机扫描，即可打开该市场并当面接受。",
   },
+  mobileBar: {
+    openSlip: "前往下注单",
+    openActions: "前往结算操作",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

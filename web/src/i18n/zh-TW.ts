@@ -1094,6 +1094,10 @@ export const zhTW: TranslationDictionary = {
     qrLabel: "此市場連結的 QR 碼",
     qrHint: "讓朋友用手機相機掃描，即可開啟該市場並當面接受。",
   },
+  mobileBar: {
+    openSlip: "前往下注單",
+    openActions: "前往結算操作",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

@@ -1138,6 +1138,10 @@ export const ja: TranslationDictionary = {
     qrLabel: "このマーケットリンクの QR コード",
     qrHint: "友だちにスマホのカメラで読み取ってもらうと、マーケットを開いて対面で受諾できます。",
   },
+  mobileBar: {
+    openSlip: "ベットスリップへ",
+    openActions: "精算アクションへ",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",
