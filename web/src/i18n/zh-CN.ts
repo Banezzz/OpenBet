@@ -1233,6 +1233,12 @@ export const zhCN: TranslationDictionary = {
       bullet3: "未匹配部分零舍入损耗原路退回",
       cta: "发起固定赔率拆单",
     },
+    resolverLabels: {
+      friendsVote: "好友投票裁决",
+      frozenVoterGroup: "复用见证人分组",
+      autoPriceFeed: "自动喂价结算",
+      optimisticProposal: "公开提议 + 保证金争议",
+    },
   },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",

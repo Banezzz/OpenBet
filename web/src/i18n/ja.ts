@@ -1279,6 +1279,12 @@ export const ja: TranslationDictionary = {
       bullet3: "未約定分は端数ロスなしで全額返金",
       cta: "固定オッズ注文を作成",
     },
+    resolverLabels: {
+      friendsVote: "友人投票で判定",
+      frozenVoterGroup: "再利用できる証人グループ",
+      autoPriceFeed: "価格フィードで自動決済",
+      optimisticProposal: "公開提案 + 異議ボンド",
+    },
   },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",

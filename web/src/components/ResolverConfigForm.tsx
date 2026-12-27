@@ -645,6 +645,7 @@ export type ResolverIconKind = keyof typeof RESOLVER_ICON_PATHS;
 export function ResolverOptionCard({
   icon,
   title,
+  subtitle,
   description,
   active,
   disabled = false,
@@ -652,6 +653,7 @@ export function ResolverOptionCard({
 }: {
   icon: ResolverIconKind;
   title: string;
+  subtitle?: string;
   description: string;
   active: boolean;
   disabled?: boolean;
@@ -693,6 +695,11 @@ export function ResolverOptionCard({
       </span>
       <span className="min-w-0 flex-1">
         <span className="block break-words text-sm font-semibold">{title}</span>
+        {subtitle ? (
+          <span className="mt-0.5 block break-words font-mono-tabular text-[11px] font-medium text-[var(--muted)]">
+            {subtitle}
+          </span>
+        ) : null}
         <span className="mt-1 block text-xs leading-relaxed text-[var(--muted)]">
           {description}
         </span>
@@ -944,14 +951,16 @@ export function ResolverConfigForm({
       <div className="grid gap-2.5">
         <ResolverOptionCard
           icon="multisig"
-          title={dict.resolvers.socialMultisig.title}
+          title={dict.createHub.resolverLabels.friendsVote}
+          subtitle={dict.resolvers.socialMultisig.title}
           description={dict.resolvers.socialMultisig.description}
           active={state.kind === "socialMultisig"}
           onSelect={() => update({ kind: "socialMultisig" })}
         />
         <ResolverOptionCard
           icon="oracle"
-          title={dict.resolvers.chainlinkPrice.title}
+          title={dict.createHub.resolverLabels.autoPriceFeed}
+          subtitle={dict.resolvers.chainlinkPrice.title}
           description={
             chainlinkDisabled
               ? dict.errors.UnsupportedOutcomeCount
@@ -963,7 +972,8 @@ export function ResolverConfigForm({
         />
         <ResolverOptionCard
           icon="bond"
-          title={dict.resolvers.optimisticBond.title}
+          title={dict.createHub.resolverLabels.optimisticProposal}
+          subtitle={dict.resolvers.optimisticBond.title}
           description={dict.resolvers.optimisticBond.description}
           active={state.kind === "optimisticBond"}
           disabled={optimisticDisabled}

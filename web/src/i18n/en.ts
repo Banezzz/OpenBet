@@ -1285,6 +1285,12 @@ export const en: TranslationDictionary = {
       bullet3: "Unmatched stake is refunded with zero rounding dust",
       cta: "Post Fixed-Odds Order",
     },
+    resolverLabels: {
+      friendsVote: "Friends Vote",
+      frozenVoterGroup: "Reusable Voter Group",
+      autoPriceFeed: "Auto Price Feed",
+      optimisticProposal: "Open Proposal + Dispute Bond",
+    },
   },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",

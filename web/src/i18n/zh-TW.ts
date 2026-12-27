@@ -1232,6 +1232,12 @@ export const zhTW: TranslationDictionary = {
       bullet3: "未配對份額零捨入損耗退還",
       cta: "發起固定賠率拆單",
     },
+    resolverLabels: {
+      friendsVote: "好友投票裁決",
+      frozenVoterGroup: "重複使用見證人分組",
+      autoPriceFeed: "自動餵價結算",
+      optimisticProposal: "公開提議 + 保證金爭議",
+    },
   },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",

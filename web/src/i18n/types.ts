@@ -1392,6 +1392,12 @@ export interface TranslationDictionary {
       bullet3: string;
       cta: string;
     };
+    resolverLabels: {
+      friendsVote: string;
+      frozenVoterGroup: string;
+      autoPriceFeed: string;
+      optimisticProposal: string;
+    };
   };
   errors: ErrorMessages;
 }

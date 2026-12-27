@@ -6,6 +6,7 @@ import { getDictionary } from "../i18n";
 import { resolveMarketRoute } from "../components/market-routing";
 import { CreateMarketHub, DeskModeSwitcher } from "../components/CreateMarketHub";
 import { activeNavKey } from "../components/Header";
+import { ResolverOptionCard } from "../components/ResolverConfigForm";
 
 (globalThis as unknown as { React: typeof React }).React = React;
 
@@ -142,5 +143,31 @@ describe("CreateMarketHub and simplified header nav", () => {
     expect(html).toContain(dict.createHub.order.shortLabel);
     const activeMatch = html.match(/<button[^>]*aria-current="page"[^>]*>([^<]+)<\/button>/);
     expect(activeMatch?.[1]).toBe(dict.createHub.pool.shortLabel);
+  });
+
+  it("renders plain-language title with protocol subtitle inside ResolverOptionCard button", () => {
+    const optimisticHtml = renderToStaticMarkup(
+      React.createElement(ResolverOptionCard, {
+        icon: "bond",
+        title: dict.createHub.resolverLabels.optimisticProposal,
+        subtitle: dict.resolvers.optimisticBond.title,
+        description: dict.resolvers.optimisticBond.description,
+        active: false,
+        onSelect: () => {},
+      }),
+    );
+    expect(optimisticHtml).toMatch(/<button\b[^>]*>[\s\S]*Open Proposal \+ Dispute Bond[\s\S]*Optimistic Bond Resolver[\s\S]*<\/button>/i);
+
+    const pythHtml = renderToStaticMarkup(
+      React.createElement(ResolverOptionCard, {
+        icon: "oracle",
+        title: dict.createHub.resolverLabels.autoPriceFeed,
+        subtitle: dict.solana.pyth.title,
+        description: dict.solana.pyth.description,
+        active: true,
+        onSelect: () => {},
+      }),
+    );
+    expect(pythHtml).toMatch(/<button\b[^>]*>[\s\S]*Auto Price Feed[\s\S]*Pyth Price Resolver[\s\S]*<\/button>/i);
   });
 });

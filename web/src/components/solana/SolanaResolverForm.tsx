@@ -1534,21 +1534,24 @@ export function SolanaResolverForm({
       <div className="grid gap-2.5 sm:grid-cols-2">
         <ResolverOptionCard
           icon="multisig"
-          title={dict.solana.witness.inlineTitle}
+          title={dict.createHub.resolverLabels.friendsVote}
+          subtitle={dict.solana.witness.inlineTitle}
           description={dict.solana.witness.inlineDescription}
           active={resolverKind === "inline"}
           onSelect={() => update({ kind: "inline" })}
         />
         <ResolverOptionCard
           icon="frozenSet"
-          title={dict.solana.witness.setTitle}
+          title={dict.createHub.resolverLabels.frozenVoterGroup}
+          subtitle={dict.solana.witness.setTitle}
           description={dict.solana.witness.setDescription}
           active={resolverKind === "set"}
           onSelect={() => update({ kind: "set" })}
         />
         <ResolverOptionCard
           icon="oracle"
-          title={dict.solana.pyth.title}
+          title={dict.createHub.resolverLabels.autoPriceFeed}
+          subtitle={dict.solana.pyth.title}
           description={
             pythDisabled
               ? dict.errors.solana.UnsupportedOutcomeCount
@@ -1560,7 +1563,8 @@ export function SolanaResolverForm({
         />
         <ResolverOptionCard
           icon="bond"
-          title={dict.resolvers.optimisticBond.title}
+          title={dict.createHub.resolverLabels.optimisticProposal}
+          subtitle={dict.resolvers.optimisticBond.title}
           description={dict.resolvers.optimisticBond.description}
           active={resolverKind === "optimistic"}
           disabled={optimisticDisabled}

@@ -1273,6 +1273,12 @@ export const ko: TranslationDictionary = {
       bullet3: "미체결 잔액은 반올림 손실 없이 전액 환불",
       cta: "고정 배당 주문 등록",
     },
+    resolverLabels: {
+      friendsVote: "친구 투표로 판정",
+      frozenVoterGroup: "재사용 가능한 증인 그룹",
+      autoPriceFeed: "자동 가격 피드 정산",
+      optimisticProposal: "공개 제안 + 분쟁 본드",
+    },
   },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
