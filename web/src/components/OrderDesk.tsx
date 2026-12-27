@@ -36,6 +36,10 @@ import {
   publishTermsToCompanion,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../lib/creation-templates";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
@@ -63,9 +67,11 @@ import {
   signEip2612Permit,
 } from "./shared/native-router";
 import {
+  AdvancedSettingsDetails,
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   EvmCollateralField,
   ProvenanceDetails,
@@ -355,6 +361,27 @@ export function OrderDesk() {
       !insufficientBalance &&
       !pending,
   );
+
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "order",
+      family: "evm",
+      nowSec: chainNow,
+      dict,
+      chainId: activeChainId,
+      evmSamples: samples,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setOutcome1(draft.outcomes[0] ?? "");
+    setOutcome2(draft.outcomes[1] ?? "");
+    setFillCloseTime(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.evmResolverPatch }));
+  };
 
   const handleSwitchNetwork = async () => {
     setError(null);
@@ -824,6 +851,7 @@ export function OrderDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -878,29 +906,34 @@ export function OrderDesk() {
           </div>
 
           <StudioGroup>
-            <Field
-              label={dict.order.gateSignerLabel}
-              hint={dict.order.gateSignerHint}
-              error={gateSignerError}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedAccessHint}
+              autoOpen={gateSignerInput.trim() !== "" || gateSignerError !== null}
             >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-              {connected ? (
-                <button
-                  type="button"
-                  onClick={() => setGateSignerInput(connected)}
-                  className={`${SMALL_BUTTON_CLASS} mt-1`}
-                >
-                  {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
-                </button>
-              ) : null}
-            </Field>
+              <Field
+                label={dict.order.gateSignerLabel}
+                hint={dict.order.gateSignerHint}
+                error={gateSignerError}
+              >
+                <input
+                  type="text"
+                  value={gateSignerInput}
+                  onChange={(event) => setGateSignerInput(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                {connected ? (
+                  <button
+                    type="button"
+                    onClick={() => setGateSignerInput(connected)}
+                    className={`${SMALL_BUTTON_CLASS} mt-1`}
+                  >
+                    {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
+                  </button>
+                ) : null}
+              </Field>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           {termsPayload ? (

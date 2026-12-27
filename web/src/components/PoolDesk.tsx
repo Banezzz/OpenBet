@@ -29,6 +29,10 @@ import {
   publishTermsToCompanion,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../lib/creation-templates";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
@@ -48,8 +52,10 @@ import {
   MarketSummaryCard,
 } from "./shared";
 import {
+  AdvancedSettingsDetails,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   EvmCollateralField,
   OutcomeBadges,
@@ -298,6 +304,26 @@ export function PoolDesk() {
       resolverResolution.resolverData &&
       !pending,
   );
+
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "pool",
+      family: "evm",
+      nowSec: chainNow,
+      dict,
+      chainId: activeChainId,
+      evmSamples: samples,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setOutcomeLabels(draft.outcomes);
+    setBettingCloseTime(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.evmResolverPatch }));
+  };
 
   const handleSwitchNetwork = async () => {
     setError(null);
@@ -579,6 +605,7 @@ export function PoolDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -658,29 +685,34 @@ export function PoolDesk() {
           </StudioGroup>
 
           <StudioGroup>
-            <Field
-              label={dict.pool.gateSignerLabel}
-              hint={dict.pool.gateSignerHint}
-              error={gateSignerError}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedAccessHint}
+              autoOpen={gateSignerInput.trim() !== "" || gateSignerError !== null}
             >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-              {connected ? (
-                <button
-                  type="button"
-                  onClick={() => setGateSignerInput(connected)}
-                  className={`${SMALL_BUTTON_CLASS} mt-1`}
-                >
-                  {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
-                </button>
-              ) : null}
-            </Field>
+              <Field
+                label={dict.pool.gateSignerLabel}
+                hint={dict.pool.gateSignerHint}
+                error={gateSignerError}
+              >
+                <input
+                  type="text"
+                  value={gateSignerInput}
+                  onChange={(event) => setGateSignerInput(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                {connected ? (
+                  <button
+                    type="button"
+                    onClick={() => setGateSignerInput(connected)}
+                    className={`${SMALL_BUTTON_CLASS} mt-1`}
+                  >
+                    {`${dict.wallet.account}: ${connected.slice(0, 6)}…${connected.slice(-4)}`}
+                  </button>
+                ) : null}
+              </Field>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           {termsPayload ? (
