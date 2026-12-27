@@ -19,6 +19,9 @@ export default defineConfig({
     actionTimeout: 20_000,
     navigationTimeout: 30_000,
     viewport: { width: 1440, height: 900 },
+    // Keep the dual-stack suite deterministic: no service worker caching or
+    // registration side effects. e2e/pwa.spec.ts opts back in explicitly.
+    serviceWorkers: "block",
   },
   projects: [
     {
