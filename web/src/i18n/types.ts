@@ -1507,5 +1507,89 @@ export interface TranslationDictionary {
     enableAlertsAction: string;
     dismissAction: string;
   };
+  createHub: {
+    navLabel: string;
+    title: string;
+    subtitle: string;
+    switcherLabel: string;
+    core: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    pool: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    order: {
+      title: string;
+      shortLabel: string;
+      badge: string;
+      description: string;
+      bullet1: string;
+      bullet2: string;
+      bullet3: string;
+      cta: string;
+    };
+    resolverLabels: {
+      friendsVote: string;
+      frozenVoterGroup: string;
+      autoPriceFeed: string;
+      optimisticProposal: string;
+    };
+  };
+  deadlineBuilder: {
+    heading: string;
+    hint: string;
+    closeWindowLabel: string;
+    expiryWindowLabel: string;
+    disputeBufferLabel: string;
+    /** Placeholder: {span} */
+    closesIn: string;
+    /** Placeholder: {span} */
+    expiresIn: string;
+    /** Placeholder: {span} */
+    disputeBuffer: string;
+    unset: string;
+    orderWarning: string;
+  };
+  addressBook: {
+    title: string;
+    description: string;
+    nicknameLabel: string;
+    nicknamePlaceholder: string;
+    addressLabel: string;
+    evmAddressPlaceholder: string;
+    solanaAddressPlaceholder: string;
+    addAction: string;
+    updateAction: string;
+    editAction: string;
+    removeAction: string;
+    saveAction: string;
+    empty: string;
+    savedFriendsLabel: string;
+    resolveNameAction: string;
+    resolvingName: string;
+    nameNotFound: string;
+    invalidAddress: string;
+    invalidNickname: string;
+    exportAction: string;
+    importAction: string;
+    importPlaceholder: string;
+    /** Placeholder: {count} */
+    importedCount: string;
+    invalidImport: string;
+  };
   errors: ErrorMessages;
 }

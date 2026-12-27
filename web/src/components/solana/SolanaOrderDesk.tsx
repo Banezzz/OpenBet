@@ -48,6 +48,7 @@ import {
   timestampToDateTimeLocal,
   validateMarketTimeline,
 } from "../guards";
+import { DeskModeSwitcher } from "../CreateMarketHub";
 import { useI18n } from "../Providers";
 import {
   AdvancedSettingsDetails,
@@ -67,6 +68,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
 } from "../shared";
 import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
@@ -894,6 +896,7 @@ export function SolanaOrderDesk() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
+        <DeskModeSwitcher family="solana" active="order" />
         <h1 className="text-3xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
         <p className="max-w-2xl text-base leading-relaxed text-[var(--muted)]">
           {dict.order.createDescription}
@@ -1174,6 +1177,21 @@ export function SolanaOrderDesk() {
           </div>
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={clockNow}
+              closeValue={fillCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.order.fillCloseTime}
+              expiryLabel={dict.order.expiryLabel}
+              resolveLabel={dict.order.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setFillCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={clockNow}
               deadlines={[

@@ -45,10 +45,12 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
+import { DeskModeSwitcher } from "./CreateMarketHub";
 import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
 } from "./shared";
 import {
@@ -566,11 +568,14 @@ export function PoolDesk() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-semibold tracking-tight">{dict.pool.createTitle}</h1>
-        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-          {dict.pool.createDescription}
-        </p>
+      <div className="space-y-3">
+        <DeskModeSwitcher family="evm" active="pool" />
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.pool.createTitle}</h1>
+          <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+            {dict.pool.createDescription}
+          </p>
+        </div>
       </div>
 
       {isConnected && walletChainMismatch ? (
@@ -773,6 +778,21 @@ export function PoolDesk() {
           </Field>
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={chainNow}
+              closeValue={bettingCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.pool.bettingCloseTimeLabel}
+              expiryLabel={dict.core.expiryLabel}
+              resolveLabel={dict.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setBettingCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={chainNow}
               deadlines={[

@@ -7,11 +7,13 @@ import {
 
 export type MarketRoute =
   | { view: "explorer" }
+  | { view: "create-hub" }
   | { view: "core-desk" }
   | { view: "pool-desk" }
   | { view: "order-desk" }
   | { view: "portfolio" }
   | { view: "solana-explorer" }
+  | { view: "solana-create-hub" }
   | { view: "solana-core-desk" }
   | { view: "solana-pool-desk" }
   | { view: "solana-order-desk" }
@@ -97,6 +99,7 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
           : { view: "solana-pool-detail", market };
     }
 
+    if (view === "create") return { view: "solana-create-hub" };
     if (view === "portfolio") return { view: "solana-portfolio" };
     if (view === "core") return { view: "solana-core-desk" };
     if (view === "pool") return { view: "solana-pool-desk" };
@@ -115,6 +118,7 @@ export function resolveMarketRoute(input: URLSearchParams | string): MarketRoute
         : { view: "pool-detail", market };
   }
 
+  if (view === "create") return { view: "create-hub" };
   if (view === "core") return { view: "core-desk" };
   if (view === "pool") return { view: "pool-desk" };
   if (view === "order") return { view: "order-desk" };

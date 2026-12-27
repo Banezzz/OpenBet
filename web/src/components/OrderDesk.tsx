@@ -52,10 +52,12 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
+import { DeskModeSwitcher } from "./CreateMarketHub";
 import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
   MarketSummaryCard,
   SlippageSimulatorCard,
 } from "./shared";
@@ -812,11 +814,14 @@ export function OrderDesk() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
-        <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
-          {dict.order.createDescription}
-        </p>
+      <div className="space-y-3">
+        <DeskModeSwitcher family="evm" active="order" />
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">{dict.order.createTitle}</h1>
+          <p className="mt-2 max-w-2xl text-base leading-relaxed text-[var(--muted)]">
+            {dict.order.createDescription}
+          </p>
+        </div>
       </div>
 
       {isConnected && walletChainMismatch ? (
@@ -1056,6 +1061,21 @@ export function OrderDesk() {
           ) : null}
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={chainNow}
+              closeValue={fillCloseTime}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.order.fillCloseTime}
+              expiryLabel={dict.order.expiryLabel}
+              resolveLabel={dict.order.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setFillCloseTime(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={chainNow}
               deadlines={[

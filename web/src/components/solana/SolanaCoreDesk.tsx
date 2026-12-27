@@ -47,6 +47,7 @@ import {
   timestampToDateTimeLocal,
   validateMarketTimeline,
 } from "../guards";
+import { DeskModeSwitcher } from "../CreateMarketHub";
 import { useI18n } from "../Providers";
 import {
   AdvancedSettingsDetails,
@@ -66,6 +67,8 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   CreationStepRail,
   CreationStudioShell,
+  DeadlineScheduleBuilder,
+  FriendAddressQuickPick,
   formatPotLabel,
   MarketSummaryCard,
 } from "../shared";
@@ -755,6 +758,7 @@ export function SolanaCoreDesk() {
   return (
     <div className="space-y-6">
       <div className="space-y-3">
+        <DeskModeSwitcher family="solana" active="core" />
         <h1 className="text-3xl font-semibold tracking-tight">
           {dict.solana.desks.core.createTitle}
         </h1>
@@ -837,6 +841,11 @@ export function SolanaCoreDesk() {
                 spellCheck={false}
                 autoComplete="off"
                 className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+              <FriendAddressQuickPick
+                family="solana"
+                value={designatedTakerInput}
+                onSelect={setDesignatedTakerInput}
               />
             </Field>
           </StudioGroup>
@@ -962,6 +971,21 @@ export function SolanaCoreDesk() {
           ) : null}
 
           <StudioGroup title={dict.common.deadline}>
+            <DeadlineScheduleBuilder
+              now={clockNow}
+              closeValue={acceptDeadline}
+              expiryValue={expiry}
+              resolveValue={resolveDeadline}
+              closeLabel={dict.solana.desks.core.acceptDeadlineLabel}
+              expiryLabel={dict.solana.desks.core.expiryLabel}
+              resolveLabel={dict.solana.desks.core.resolveDeadlineLabel}
+              onApply={(next) => {
+                deadlinesInitialized.current = true;
+                setAcceptDeadline(next.close);
+                setExpiry(next.expiry);
+                setResolveDeadline(next.resolve);
+              }}
+            />
             <DeadlineTimeline
               now={clockNow}
               deadlines={[
