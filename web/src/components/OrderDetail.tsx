@@ -119,6 +119,7 @@ import {
   type MarketLifecycleStage,
 } from "./CoreBetDetail";
 import { OptimisticBondStudio, ToggleCard } from "./OptimisticBondStudio";
+import { NotifyBell } from "./NotifyBell";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
   buildShareUrl,
@@ -1947,6 +1948,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
             ? dict.wallet.unverifiedContractBadge
             : classificationLabel(classification, dict)}
         </StatusPill>
+        <NotifyBell market={market} />
       </MarketDetailTopBar>
 
       {mismatch ? networkAlert : null}

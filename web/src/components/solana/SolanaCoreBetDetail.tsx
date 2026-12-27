@@ -85,6 +85,7 @@ import {
   timestampToDateTimeLocal,
 } from "../guards";
 import { useI18n } from "../Providers";
+import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   ChallengeCountdownBanner,
@@ -2401,6 +2402,7 @@ function SolanaCoreBetDetailContent({
           {pythConfig && pythFeedVerified && !unverifiedProgram ? (
             <StatusPill tone="yes">{dict.solana.pyth.verifiedFeedBadge}</StatusPill>
           ) : null}
+          <NotifyBell market={market} />
         </>
       }
     >

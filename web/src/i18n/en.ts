@@ -1150,6 +1150,24 @@ export const en: TranslationDictionary = {
       "Saved pages still open, but on-chain actions, wallet signing, and live market data need a connection.",
     dismiss: "Dismiss",
   },
+  push: {
+    enable: "Notify me",
+    enabled: "Notifying",
+    enableAria: "Get notifications for this market",
+    disableAria: "Stop notifications for this market",
+    working: "Updating…",
+    enabledNotice: "You will get a notification when this market changes.",
+    disabledNotice: "Notifications for this market are off.",
+    unsupported: "This browser cannot receive push notifications.",
+    iosInstallFirst:
+      "On iPhone and iPad, add OpenBet to your Home Screen first, then turn on notifications from the installed app.",
+    permissionDenied:
+      "Notifications are blocked for this site. Allow them in your browser settings to get market updates.",
+    companionDisabled: "Push notifications are not enabled on this Companion server.",
+    noCompanion: "Set a Companion URL in settings to receive market notifications.",
+    noServiceWorker: "The app's background service is not ready yet. Reload the page and try again.",
+    failed: "Could not update notifications. Please try again.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",
