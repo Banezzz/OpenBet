@@ -31,6 +31,7 @@ import {
   writeRuntimeEndpoints,
   type RuntimeEndpointOverrides,
 } from "./runtime-settings";
+import { AddressBookSection } from "./AddressBookSection";
 import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CopyButton,
@@ -932,6 +933,8 @@ export function ContractSettingsModal({
               </section>
             </>
           )}
+
+          <AddressBookSection family={activeSettingsFamily} />
 
           <section className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
             <h3 className="text-sm font-semibold tracking-tight">v1.1 Service Endpoints</h3>

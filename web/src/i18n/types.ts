@@ -1414,5 +1414,32 @@ export interface TranslationDictionary {
     unset: string;
     orderWarning: string;
   };
+  addressBook: {
+    title: string;
+    description: string;
+    nicknameLabel: string;
+    nicknamePlaceholder: string;
+    addressLabel: string;
+    evmAddressPlaceholder: string;
+    solanaAddressPlaceholder: string;
+    addAction: string;
+    updateAction: string;
+    editAction: string;
+    removeAction: string;
+    saveAction: string;
+    empty: string;
+    savedFriendsLabel: string;
+    resolveNameAction: string;
+    resolvingName: string;
+    nameNotFound: string;
+    invalidAddress: string;
+    invalidNickname: string;
+    exportAction: string;
+    importAction: string;
+    importPlaceholder: string;
+    /** Placeholder: {count} */
+    importedCount: string;
+    invalidImport: string;
+  };
   errors: ErrorMessages;
 }

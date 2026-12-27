@@ -68,6 +68,7 @@ import {
   CreationStepRail,
   CreationStudioShell,
   DeadlineScheduleBuilder,
+  FriendAddressQuickPick,
   formatPotLabel,
   MarketSummaryCard,
 } from "../shared";
@@ -840,6 +841,11 @@ export function SolanaCoreDesk() {
                 spellCheck={false}
                 autoComplete="off"
                 className={`${INPUT_CLASS} font-mono-tabular`}
+              />
+              <FriendAddressQuickPick
+                family="solana"
+                value={designatedTakerInput}
+                onSelect={setDesignatedTakerInput}
               />
             </Field>
           </StudioGroup>

@@ -48,6 +48,7 @@ import {
   type ResolverPreview,
 } from "../ResolverConfigForm";
 import { useRuntimeEndpoints } from "../runtime-settings";
+import { FriendAddressQuickPick } from "../shared/AddressBadge";
 import {
   Field,
   InlineAlert,
@@ -1630,26 +1631,33 @@ export function SolanaResolverForm({
             </p>
             <div className="space-y-2">
               {witnesses.map((witness, index) => (
-                <div key={index} className="flex items-center gap-2">
-                  <input
-                    type="text"
+                <div key={index} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={witness}
+                      onChange={(event) => updateWitness(index, event.target.value)}
+                      placeholder={dict.solana.witness.witnessPlaceholder}
+                      spellCheck={false}
+                      autoComplete="off"
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeWitness(index)}
+                      disabled={witnesses.length <= 1}
+                      aria-label={dict.solana.witness.removeWitness}
+                      title={dict.solana.witness.removeWitness}
+                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                    >
+                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <FriendAddressQuickPick
+                    family="solana"
                     value={witness}
-                    onChange={(event) => updateWitness(index, event.target.value)}
-                    placeholder={dict.solana.witness.witnessPlaceholder}
-                    spellCheck={false}
-                    autoComplete="off"
-                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                    onSelect={(nextAddress) => updateWitness(index, nextAddress)}
                   />
-                  <button
-                    type="button"
-                    onClick={() => removeWitness(index)}
-                    disabled={witnesses.length <= 1}
-                    aria-label={dict.solana.witness.removeWitness}
-                    title={dict.solana.witness.removeWitness}
-                    className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
-                  >
-                    <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                  </button>
                 </div>
               ))}
             </div>
@@ -1897,28 +1905,35 @@ export function SolanaResolverForm({
                   {dict.resolvers.optimisticBond.arbiters}
                 </p>
                 {optimisticArbiters.map((arbiter, index) => (
-                  <div key={index} className="flex items-center gap-2">
-                    <input
-                      type="text"
+                  <div key={index} className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={arbiter}
+                        onChange={(event) =>
+                          updateOptimisticArbiter(index, event.target.value)
+                        }
+                        placeholder={dict.solana.witness.witnessPlaceholder}
+                        spellCheck={false}
+                        autoComplete="off"
+                        className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeOptimisticArbiter(index)}
+                        disabled={optimisticArbiters.length <= 1}
+                        aria-label={dict.resolvers.optimisticBond.removeArbiter}
+                        title={dict.resolvers.optimisticBond.removeArbiter}
+                        className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
+                      >
+                        <Trash2 aria-hidden className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <FriendAddressQuickPick
+                      family="solana"
                       value={arbiter}
-                      onChange={(event) =>
-                        updateOptimisticArbiter(index, event.target.value)
-                      }
-                      placeholder={dict.solana.witness.witnessPlaceholder}
-                      spellCheck={false}
-                      autoComplete="off"
-                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                      onSelect={(nextAddress) => updateOptimisticArbiter(index, nextAddress)}
                     />
-                    <button
-                      type="button"
-                      onClick={() => removeOptimisticArbiter(index)}
-                      disabled={optimisticArbiters.length <= 1}
-                      aria-label={dict.resolvers.optimisticBond.removeArbiter}
-                      title={dict.resolvers.optimisticBond.removeArbiter}
-                      className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
-                    >
-                      <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                    </button>
                   </div>
                 ))}
                 <button

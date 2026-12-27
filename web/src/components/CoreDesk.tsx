@@ -69,6 +69,7 @@ import {
   CreationStepRail,
   CreationStudioShell,
   DeadlineScheduleBuilder,
+  FriendAddressQuickPick,
   formatPotLabel,
   MarketSummaryCard,
 } from "./shared";
@@ -1019,6 +1020,11 @@ export function CoreDesk() {
                   spellCheck={false}
                   autoComplete="off"
                   className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                <FriendAddressQuickPick
+                  family="evm"
+                  value={designatedTakerInput}
+                  onSelect={setDesignatedTakerInput}
                 />
               </Field>
             ) : null}

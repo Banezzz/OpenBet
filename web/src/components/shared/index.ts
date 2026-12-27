@@ -47,6 +47,11 @@ export { ChallengeCountdownBanner } from "./ChallengeCountdownBanner";
 export type { ChallengeCountdownBannerProps } from "./ChallengeCountdownBanner";
 export { DeadlineScheduleBuilder } from "./DeadlineScheduleBuilder";
 export type { DeadlineScheduleBuilderProps } from "./DeadlineScheduleBuilder";
+export { AddressBadge, FriendAddressQuickPick } from "./AddressBadge";
+export type {
+  AddressBadgeProps,
+  FriendAddressQuickPickProps,
+} from "./AddressBadge";
 export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,
