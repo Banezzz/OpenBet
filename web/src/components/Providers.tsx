@@ -20,7 +20,7 @@ import {
   useChainId,
   usePublicClient,
 } from "wagmi";
-import { walletConnect } from "wagmi/connectors";
+import { coinbaseWallet, walletConnect } from "wagmi/connectors";
 
 import {
   SUPPORTED_CHAINS,
@@ -53,10 +53,16 @@ const transports = Object.fromEntries(
   SUPPORTED_CHAINS.map((chain) => [chain.id, http(getChainRpcUrl(chain.id))]),
 ) as Record<SupportedChainId, Transport>;
 
+/** wagmi connector id of the Coinbase Wallet / Smart Wallet connector. */
+export const COINBASE_WALLET_CONNECTOR_ID = "coinbaseWalletSDK";
+
 export function buildWagmiConnectors(env: EnvRecord = readPublicEnv()) {
   const projectId = (env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID ?? "").trim();
   return [
     injected({ shimDisconnect: true }),
+    // Smart Wallet signs with a passkey in a popup, so it needs no extension.
+    // The SDK is loaded lazily by the connector on first use.
+    coinbaseWallet({ appName: "OpenBet", preference: { options: "all" } }),
     ...(projectId ? [walletConnect({ projectId, showQrModal: true })] : []),
   ];
 }

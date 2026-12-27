@@ -1286,5 +1286,76 @@ export interface TranslationDictionary {
     noServiceWorker: string;
     failed: string;
   };
+  shareKit: {
+    share: string;
+    shareText: string;
+    showQr: string;
+    qrLabel: string;
+    qrHint: string;
+  };
+  mobileBar: {
+    openSlip: string;
+    openActions: string;
+  };
+  smartWallet: {
+    connectHint: string;
+    undeployedTitle: string;
+    undeployedBody: string;
+  };
+  actionCenter: {
+    label: string;
+    triggerLabel: string;
+    title: string;
+    empty: string;
+    loading: string;
+    loadError: string;
+    openPortfolio: string;
+    categories: {
+      claim: string;
+      invite: string;
+      vote: string;
+      resolve: string;
+      timeoutVoid: string;
+    };
+  };
+  creationTemplates: {
+    heading: string;
+    hint: string;
+    advancedTitle: string;
+    advancedAccessHint: string;
+    advancedSeedHint: string;
+    advancedOracleHint: string;
+    items: {
+      priceAbove: {
+        label: string;
+        title: string;
+        description: string;
+        outcome1: string;
+        outcome2: string;
+      };
+      priceBelow: {
+        label: string;
+        title: string;
+        description: string;
+        outcome1: string;
+        outcome2: string;
+      };
+      sportsMatch: {
+        label: string;
+        title: string;
+        description: string;
+        outcomeHome: string;
+        outcomeDraw: string;
+        outcomeAway: string;
+      };
+      customYesNo: {
+        label: string;
+        title: string;
+        description: string;
+        outcomeYes: string;
+        outcomeNo: string;
+      };
+    };
+  };
   errors: ErrorMessages;
 }

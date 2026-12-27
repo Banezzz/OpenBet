@@ -25,6 +25,7 @@ import {
 } from "../lib";
 import { decodeOpenBetError } from "../lib/errors";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import { useRuntimeEndpoints } from "./runtime-settings";
 import {
   parseAddressField,
@@ -721,6 +722,7 @@ export function WitnessVoteStudio({
             </p>
           ) : null}
           {signError ? <InlineAlert tone="strong">{signError}</InlineAlert> : null}
+          <UndeployedSmartWalletAlert chainId={chainId} />
           {erc6492Warning ? (
             <InlineAlert
               tone="strong"

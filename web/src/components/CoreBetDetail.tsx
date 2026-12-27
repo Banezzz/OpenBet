@@ -63,6 +63,7 @@ import {
   useDeploymentOverride,
   useI18n,
 } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import {
   useChainlinkFeed,
   useContractSupportedEvmTokens,
@@ -2425,6 +2426,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
               />
             </div>
 
+            <UndeployedSmartWalletAlert chainId={market.chainId} />
             {mutualErc6492 ? (
               <InlineAlert tone="strong" title={dict.resolvers.socialMultisig.erc6492WarningTitle}>
                 {dict.resolvers.socialMultisig.erc6492WarningDescription}

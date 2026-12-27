@@ -25,6 +25,7 @@ import {
 } from "../lib/mobile-wallets";
 import { formatTemplate, isLocale, LOCALES, type Locale } from "../i18n";
 import {
+  COINBASE_WALLET_CONNECTOR_ID,
   useChainTimestamp,
   useDeploymentOverride,
   useI18n,
@@ -36,6 +37,16 @@ import {
 import { formatUtcTimestamp, shortenAddress } from "./guards";
 import { resolveMarketRoute, type MarketRoute } from "./market-routing";
 import { InlineAlert, SMALL_BUTTON_CLASS, StatusPill, useNavigateQuery } from "./ui";
+
+// Loaded after hydration: the badge scans the portfolio, which no first paint needs.
+const EvmActionCenter = dynamic(
+  () => import("./ActionCenter").then((module) => module.EvmActionCenter),
+  { ssr: false, loading: () => null },
+);
+const SolanaActionCenter = dynamic(
+  () => import("./ActionCenter").then((module) => module.SolanaActionCenter),
+  { ssr: false, loading: () => null },
+);
 
 const ContractSettingsModal = dynamic(
   () => import("./ContractSettingsModal").then((module) => module.ContractSettingsModal),
@@ -57,7 +68,7 @@ const THEME_OPTIONS: Array<{ mode: ThemeMode; icon: typeof Sun }> = [
 ];
 
 type NavKey = "home" | "core" | "pool" | "order" | "portfolio";
-type OpenMenu = "network" | "wallet" | null;
+type OpenMenu = "network" | "wallet" | "actions" | null;
 
 const NAV_QUERIES: ReadonlyArray<{ key: NavKey; query: string }> = [
   { key: "home", query: "" },
@@ -90,6 +101,34 @@ function segmentClass(active: boolean): string {
       ? "bg-[var(--surface-elevated)] text-[var(--fg)] shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:bg-[var(--border)]"
       : "text-[var(--muted)] hover:text-[var(--fg)]"
   }`;
+}
+
+/** Phone-only theme control: one button that cycles light → dark → system. */
+function ThemeCycleButton({
+  theme,
+  onChange,
+}: {
+  theme: ThemeMode;
+  onChange: (mode: ThemeMode) => void;
+}) {
+  const { dict } = useI18n();
+  const index = Math.max(
+    0,
+    THEME_OPTIONS.findIndex((option) => option.mode === theme),
+  );
+  const Icon = THEME_OPTIONS[index].icon;
+  const next = THEME_OPTIONS[(index + 1) % THEME_OPTIONS.length].mode;
+  return (
+    <button
+      type="button"
+      onClick={() => onChange(next)}
+      aria-label={`${dict.theme.label}: ${dict.theme[theme]}`}
+      title={`${dict.theme.label}: ${dict.theme[theme]}`}
+      className={`shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-2 text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg)] max-sm:order-5 sm:hidden ${FOCUS_CLASS}`}
+    >
+      <Icon aria-hidden className="h-4 w-4" />
+    </button>
+  );
 }
 
 function BrandMark() {
@@ -451,7 +490,7 @@ export function Header() {
         ? "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--fg)] hover:border-[var(--border-strong)]"
         : "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90"
     }`;
-  const networkButtonClass = `inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-medium transition hover:bg-[var(--surface)] ${FOCUS_CLASS}`;
+  const networkButtonClass = `inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-medium transition hover:bg-[var(--surface)] max-sm:px-2 ${FOCUS_CLASS}`;
 
   return (
     <>
@@ -459,8 +498,8 @@ export function Header() {
         ref={headerRef}
         className="relative z-40 border-b sm:sticky sm:top-0 border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_88%,transparent)] backdrop-blur-md"
       >
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-4 px-4 sm:px-6 2xl:max-w-[96rem]">
-          <div className="flex h-12 items-center gap-3 2xl:h-14">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-1.5 px-4 max-sm:gap-y-1.5 max-sm:pb-1 sm:gap-x-4 sm:px-6 2xl:max-w-[96rem]">
+          <div className="flex h-12 items-center gap-2.5 max-sm:order-1 sm:gap-3 2xl:h-14">
             <span className="flex items-center gap-2">
               <BrandMark />
               <span className="hidden text-base font-bold tracking-tight sm:inline">
@@ -491,9 +530,10 @@ export function Header() {
             </Suspense>
           </nav>
 
-          <div className="ml-auto flex min-h-12 flex-wrap items-center justify-end gap-2 py-1 2xl:min-h-14">
-            <div className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5">
-              <div className="relative" data-header-menu>
+          {/* Phones: `contents` lets the wallet join the brand row through `order`. */}
+          <div className="ml-auto flex min-h-12 flex-wrap items-center justify-end gap-2 py-1 max-sm:contents 2xl:min-h-14">
+            <div className="flex min-w-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5 max-sm:order-3 sm:shrink-0">
+              <div className="relative min-w-0" data-header-menu>
                 {chainFamily === "evm" ? (
                   <button
                     type="button"
@@ -507,13 +547,15 @@ export function Header() {
                         className="h-3.5 w-3.5 shrink-0 text-[var(--warn-fg)]"
                       />
                     ) : null}
-                    <span>{chain ? chain.name : `#${activeChainId}`}</span>
+                    <span className="truncate max-sm:max-w-[7.5rem]">
+                      {chain ? chain.name : `#${activeChainId}`}
+                    </span>
                     {walletOnUnsupportedChain ? (
-                      <span className="font-mono-tabular text-[var(--muted)]">
+                      <span className="shrink-0 font-mono-tabular text-[var(--muted)]">
                         {`· #${walletChainId ?? "?"}`}
                       </span>
                     ) : null}
-                    <ChevronDown aria-hidden className="h-3 w-3 text-[var(--muted)]" />
+                    <ChevronDown aria-hidden className="h-3 w-3 shrink-0 text-[var(--muted)]" />
                   </button>
                 ) : (
                   <button
@@ -524,12 +566,14 @@ export function Header() {
                     onClick={() => toggleMenu("network")}
                     className={networkButtonClass}
                   >
-                    <span>{dict.solana.clusters[activeCluster]}</span>
-                    <ChevronDown aria-hidden className="h-3 w-3 text-[var(--muted)]" />
+                    <span className="truncate max-sm:max-w-[7.5rem]">
+                      {dict.solana.clusters[activeCluster]}
+                    </span>
+                    <ChevronDown aria-hidden className="h-3 w-3 shrink-0 text-[var(--muted)]" />
                   </button>
                 )}
                 {openMenu === "network" ? (
-                  <div className={`${POPOVER_CLASS} min-w-56 p-1.5`}>
+                  <div className={`${POPOVER_CLASS} min-w-56 p-1.5 max-sm:left-0 max-sm:right-auto`}>
                     {(chainFamily === "evm"
                       ? SUPPORTED_CHAINS.map((item) => ({
                           key: item.id.toString(),
@@ -579,7 +623,7 @@ export function Header() {
                 const next = event.target.value;
                 if (isLocale(next)) setLocale(next);
               }}
-              className={`shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] ${FOCUS_CLASS}`}
+              className={`shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] max-sm:order-4 max-sm:ml-auto max-sm:px-2 ${FOCUS_CLASS}`}
             >
               {LOCALES.map((item) => (
                 <option key={item.code} value={item.code} title={item.nativeLabel}>
@@ -588,7 +632,8 @@ export function Header() {
               ))}
             </select>
 
-            <div className={SEGMENT_GROUP_CLASS} role="group" aria-label={dict.theme.label}>
+            <ThemeCycleButton theme={theme} onChange={setTheme} />
+            <div className={`${SEGMENT_GROUP_CLASS} max-sm:hidden`} role="group" aria-label={dict.theme.label}>
               {THEME_OPTIONS.map(({ mode, icon: Icon }) => (
                 <button
                   key={mode}
@@ -604,12 +649,26 @@ export function Header() {
               ))}
             </div>
 
+            <div className="empty:hidden max-sm:order-6 sm:relative" data-header-menu>
+              {chainFamily === "evm" ? (
+                <EvmActionCenter
+                  open={openMenu === "actions"}
+                  onOpenChange={(next) => setOpenMenu(next ? "actions" : null)}
+                />
+              ) : (
+                <SolanaActionCenter
+                  open={openMenu === "actions"}
+                  onOpenChange={(next) => setOpenMenu(next ? "actions" : null)}
+                />
+              )}
+            </div>
+
             <button
               type="button"
               onClick={() => setSettingsOpen(true)}
               aria-label={dict.nav.settings}
               title={dict.nav.settings}
-              className={`relative shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-2 text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg)] ${FOCUS_CLASS}`}
+              className={`relative shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-2 text-[var(--muted)] transition hover:border-[var(--border-strong)] hover:text-[var(--fg)] max-sm:order-6 ${FOCUS_CLASS}`}
             >
               <Settings aria-hidden className="h-4 w-4" />
               {hasSecurityNotice ? (
@@ -621,7 +680,7 @@ export function Header() {
             </button>
 
             {chainFamily === "evm" ? (
-              <div className="relative" data-header-menu>
+              <div className="relative max-sm:order-2 max-sm:ml-auto" data-header-menu>
                 <button
                   type="button"
                   aria-expanded={openMenu === "wallet"}
@@ -666,8 +725,17 @@ export function Header() {
                               onClick={() => void handleConnect(connector)}
                               className={MENU_ROW_CLASS}
                             >
-                              <span>{connector.name}</span>
-                              <span className="font-normal text-[var(--muted)]">
+                              {connector.id === COINBASE_WALLET_CONNECTOR_ID ? (
+                                <span className="min-w-0 space-y-0.5">
+                                  <span className="block">{connector.name}</span>
+                                  <span className="block font-normal leading-relaxed text-[var(--muted)]">
+                                    {dict.smartWallet.connectHint}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span>{connector.name}</span>
+                              )}
+                              <span className="shrink-0 font-normal text-[var(--muted)]">
                                 {dict.wallet.connect}
                               </span>
                             </button>
@@ -697,7 +765,7 @@ export function Header() {
                 ) : null}
               </div>
             ) : (
-              <div className="relative" data-header-menu>
+              <div className="relative max-sm:order-2 max-sm:ml-auto" data-header-menu>
                 <button
                   type="button"
                   aria-expanded={openMenu === "wallet"}
@@ -715,7 +783,11 @@ export function Header() {
                   ) : solanaWallet.isConnecting ? (
                     <span>{dict.solana.wallet.connecting}</span>
                   ) : (
-                    <span>{dict.solana.wallet.connect}</span>
+                    <>
+                      <span className="max-sm:hidden">{dict.solana.wallet.connect}</span>
+                      {/* Phones share the brand row; the family toggle already says Solana. */}
+                      <span className="sm:hidden">{dict.wallet.connect}</span>
+                    </>
                   )}
                 </button>
                 {openMenu === "wallet" ? (

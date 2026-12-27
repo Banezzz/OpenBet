@@ -38,6 +38,10 @@ import {
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
 import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../lib/creation-templates";
+import {
   readStoredEndpointOverrides,
   trackLocalEvmMarket,
   useRuntimeEndpoints,
@@ -76,6 +80,7 @@ import {
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   EvmCollateralField,
   ProvenanceDetails,
@@ -381,6 +386,25 @@ export function CoreDesk() {
     preNextBetId: bigint;
     termsPayload: NonNullable<typeof termsPayload>;
   } | null>(null);
+
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "core",
+      family: "evm",
+      nowSec: chainNow,
+      dict,
+      chainId: activeChainId,
+      evmSamples: samples,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setAcceptDeadline(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.evmResolverPatch }));
+  };
 
   const handleSwitchNetwork = async () => {
     setError(null);
@@ -913,6 +937,7 @@ export function CoreDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}

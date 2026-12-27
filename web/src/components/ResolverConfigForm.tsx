@@ -7,6 +7,10 @@ import type { Address } from "viem";
 import { classifyPriceFeed, type ResolvedDeployment } from "../config/deployments";
 import { formatTemplate, type TranslationDictionary } from "../i18n";
 import {
+  CREATION_TEMPLATE_IDS,
+  type CreationTemplateId,
+} from "../lib/creation-templates";
+import {
   MAX_MULTISIG_WITNESSES,
   MIN_TOUCH_CHALLENGE_WINDOW,
   PRICE_MODE,
@@ -127,6 +131,102 @@ export function StudioGroup({ title, children }: { title?: ReactNode; children: 
       {title ? <h3 className="text-sm font-semibold tracking-tight">{title}</h3> : null}
       {children}
     </div>
+  );
+}
+
+/**
+ * One-click starter templates for all six creation desks.
+ * Stateless by design so SSR positional `useState` queues stay unaffected.
+ */
+export function CreationTemplateBar({
+  onSelect,
+}: {
+  onSelect: (id: CreationTemplateId) => void;
+}) {
+  const { dict } = useI18n();
+  const copy = dict.creationTemplates;
+  return (
+    <div
+      role="group"
+      aria-label={copy.heading}
+      className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] p-3.5"
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+        <span className="text-xs font-semibold tracking-tight">{copy.heading}</span>
+        <span className="text-xs text-[var(--muted)]">{copy.hint}</span>
+      </div>
+      <div className="flex flex-wrap gap-2">
+        {CREATION_TEMPLATE_IDS.map((id) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => onSelect(id)}
+            className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] active:scale-[0.98] ${FOCUS_CLASS}`}
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              className="h-3.5 w-3.5 shrink-0 text-[var(--muted)]"
+            >
+              <path d="M8 2.25 9.35 6.65 13.75 8 9.35 9.35 8 13.75 6.65 9.35 2.25 8 6.65 6.65Z" />
+            </svg>
+            <span className="truncate">{copy.items[id].label}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Closed-by-default disclosure for optional/technical settings (raw seeds,
+ * gate signers, oracle tolerance overrides). Auto-opens when a contained field
+ * has a non-default value or validation error. Stateless by design.
+ */
+export function AdvancedSettingsDetails({
+  title,
+  hint,
+  autoOpen = false,
+  children,
+}: {
+  title?: string;
+  hint?: string;
+  autoOpen?: boolean;
+  children: ReactNode;
+}) {
+  const { dict } = useI18n();
+  return (
+    <details
+      open={autoOpen ? true : undefined}
+      className="group rounded-xl border border-[var(--border)] bg-[var(--surface)]"
+    >
+      <summary
+        className={`flex cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs font-medium [&::-webkit-details-marker]:hidden ${FOCUS_CLASS}`}
+      >
+        <span className="min-w-0">
+          <span className="block">{title ?? dict.creationTemplates.advancedTitle}</span>
+          {hint ? (
+            <span className="mt-0.5 block font-normal text-[var(--muted)]">{hint}</span>
+          ) : null}
+        </span>
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          className="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform group-open:rotate-180"
+        >
+          <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </summary>
+      <div className="space-y-4 border-t border-[var(--border)] px-3.5 py-3.5">{children}</div>
+    </details>
   );
 }
 
@@ -922,7 +1022,7 @@ export function ResolverConfigForm({
                     placeholder={dict.resolvers.optimisticBond.arbiterPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"
@@ -933,7 +1033,7 @@ export function ResolverConfigForm({
                     className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
                   >
                     <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                    <span>{dict.resolvers.optimisticBond.removeArbiter}</span>
+                    <span className="max-sm:sr-only">{dict.resolvers.optimisticBond.removeArbiter}</span>
                   </button>
                 </div>
               ))}
@@ -1005,7 +1105,7 @@ export function ResolverConfigForm({
                     placeholder={dict.resolvers.socialMultisig.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"
@@ -1202,39 +1302,50 @@ export function ResolverConfigForm({
             }
           </p>
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field
-              label={dict.resolvers.chainlinkPrice.maxStalenessLabel}
-              hint={dict.resolvers.chainlinkPrice.maxStalenessHint}
-            >
-              <input
-                type="text"
-                inputMode="numeric"
-                value={state.maxStaleness}
-                onChange={(event) => update({ maxStaleness: event.target.value })}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field
-              label={dict.resolvers.chainlinkPrice.touchChallengeWindowLabel}
-              hint={dict.resolvers.chainlinkPrice.touchChallengeWindowHint}
-            >
-              <input
-                type="text"
-                inputMode="numeric"
-                value={isExpiryMode ? "0" : state.touchChallengeWindow}
-                disabled={isExpiryMode}
-                onChange={(event) => update({ touchChallengeWindow: event.target.value })}
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-          </div>
+          <AdvancedSettingsDetails
+            hint={dict.creationTemplates.advancedOracleHint}
+            autoOpen={
+              state.maxStaleness.trim() !== "3600" ||
+              isTouchMode ||
+              bufferStatus === "invalid" ||
+              resolution.errorCode === "InvalidMaxStaleness" ||
+              resolution.errorCode === "InvalidTouchChallengeWindow"
+            }
+          >
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={dict.resolvers.chainlinkPrice.maxStalenessLabel}
+                hint={dict.resolvers.chainlinkPrice.maxStalenessHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={state.maxStaleness}
+                  onChange={(event) => update({ maxStaleness: event.target.value })}
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.resolvers.chainlinkPrice.touchChallengeWindowLabel}
+                hint={dict.resolvers.chainlinkPrice.touchChallengeWindowHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={isExpiryMode ? "0" : state.touchChallengeWindow}
+                  disabled={isExpiryMode}
+                  onChange={(event) => update({ touchChallengeWindow: event.target.value })}
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
 
-          {isTouchMode ? (
-            <p className="text-xs text-[var(--muted)]">
-              {`${dict.resolvers.chainlinkPrice.touchChallengeWindowLabel}: >= ${MIN_TOUCH_CHALLENGE_WINDOW.toString()}`}
-            </p>
-          ) : null}
+            {isTouchMode ? (
+              <p className="text-xs text-[var(--muted)]">
+                {`${dict.resolvers.chainlinkPrice.touchChallengeWindowLabel}: >= ${MIN_TOUCH_CHALLENGE_WINDOW.toString()}`}
+              </p>
+            ) : null}
+          </AdvancedSettingsDetails>
 
           {bufferMessage ? (
             <InlineAlert tone={bufferStatus === "invalid" ? "strong" : "plain"}>

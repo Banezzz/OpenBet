@@ -63,6 +63,7 @@ import {
   useDeploymentOverride,
   useI18n,
 } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import {
   useChainlinkFeed,
   useContractSupportedEvmTokens,
@@ -2126,6 +2127,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
                   value={inviteDeadlineLocal}
                   onChange={setInviteDeadlineLocal}
                 />
+                <UndeployedSmartWalletAlert chainId={market.chainId} />
                 {inviteErc6492 ? (
                   <InlineAlert
                     tone="strong"
