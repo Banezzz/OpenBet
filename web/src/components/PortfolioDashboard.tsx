@@ -18,6 +18,7 @@ import {
 import { evmPortfolioActionLabel } from "./portfolio/action-labels";
 import { LiveSyncBadge } from "./shared";
 import { FilterPills } from "./shared/MarketSummaryCard";
+import { UxDiagnosticsCard } from "./UxDiagnosticsCard";
 import {
   Card,
   InlineAlert,
@@ -343,6 +344,8 @@ export function PortfolioDashboard() {
           </div>
         ))}
       </div>
+
+      <UxDiagnosticsCard />
     </div>
   );
 }

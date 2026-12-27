@@ -1357,5 +1357,33 @@ export interface TranslationDictionary {
       };
     };
   };
+  uxMetrics: {
+    title: string;
+    privacyBadge: string;
+    privacyDescription: string;
+    creationLabel: string;
+    /** Placeholders: {completed}, {started} */
+    creationDetail: string;
+    /** Placeholder: {duration} */
+    medianDuration: string;
+    conversionLabel: string;
+    /** Placeholders: {actions}, {landings} */
+    conversionDetail: string;
+    errorsLabel: string;
+    /** Placeholders: {blocked}, {decoded} */
+    errorsDetail: string;
+    noErrorsYet: string;
+    claimLatencyLabel: string;
+    /** Placeholder: {samples} */
+    claimLatencyDetail: string;
+    /** Placeholders: {confirmed}, {failed} */
+    txSettlementSummary: string;
+    noData: string;
+    exportAction: string;
+    exportedNotice: string;
+    copiedNotice: string;
+    resetAction: string;
+    resetNotice: string;
+  };
   errors: ErrorMessages;
 }
