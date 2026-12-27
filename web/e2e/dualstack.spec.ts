@@ -222,9 +222,13 @@ function formatDateTimeLocal(epochSeconds: number): string {
 function formatDateTimeLocalWithSeconds(epochSeconds: number): string {
   const date = new Date(epochSeconds * 1000);
   const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+  const base = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
     date.getHours(),
-  )}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  )}:${pad(date.getMinutes())}`;
+  const seconds = date.getSeconds();
+  // Chromium normalizes datetime-local values with zero seconds by stripping ":00",
+  // which makes Playwright's locator.fill() throw "Malformed value" when passed ":00".
+  return seconds === 0 ? base : `${base}:${pad(seconds)}`;
 }
 
 const SYSVAR_CLOCK_ID = "SysvarC1ock11111111111111111111111111111111";
