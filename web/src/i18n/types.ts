@@ -1357,5 +1357,52 @@ export interface TranslationDictionary {
       };
     };
   };
+  roleBanner: {
+    resolutionToolsSummary: string;
+    badges: {
+      claimableWinner: string;
+      claimableRefund: string;
+      witnessDue: string;
+      invitedTaker: string;
+      openChallenger: string;
+      makerWaiting: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+    };
+    messages: {
+      claimableWinner: string;
+      /** Placeholder: {payout} */
+      claimableWinnerWithAmount: string;
+      claimableRefund: string;
+      /** Placeholder: {payout} */
+      claimableRefundWithAmount: string;
+      witnessDue: string;
+      invitedTaker: string;
+      /** Placeholders: {stake}, {payout} */
+      invitedTakerWithAmounts: string;
+      openChallenger: string;
+      /** Placeholders: {stake}, {payout} */
+      openChallengerCoreWithAmounts: string;
+      openChallengerPool: string;
+      openChallengerOrder: string;
+      makerWaitingCore: string;
+      makerWaitingOrder: string;
+      lockedParticipant: string;
+      resolvableNow: string;
+      timeoutVoidable: string;
+      spectator: string;
+      spectatorResolved: string;
+      spectatorCancelled: string;
+    };
+    jumps: {
+      slip: string;
+      claim: string;
+      resolve: string;
+      share: string;
+      timeout: string;
+    };
+  };
   errors: ErrorMessages;
 }

@@ -23,6 +23,7 @@ import {
   formatTokenAmount,
   parseTokenAmount,
 } from "../../lib/math";
+import { isAddressInList } from "../../lib/market-role";
 import {
   getCachedTermsPayload,
   publishTermsToCompanion,
@@ -74,6 +75,8 @@ import {
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
@@ -1842,6 +1845,32 @@ export function SolanaPoolDetail({
         ? dict.solana.witness.setTitle
         : dict.resolvers.optimisticBond.title;
   const statusTone = SOLANA_STATUS_TONES[pool.status];
+  const preCloseOpen =
+    isOpen && solanaClockNow !== null && solanaClockNow < pool.bettingCloseTime;
+  const isWitnessOrArbiter =
+    inlineResolver
+      ? isAddressInList(connected, inlineResolver.config.witnesses, true)
+      : optimisticResolver && optimisticResolver.config.arbiters.kind === "Inline"
+        ? isAddressInList(connected, optimisticResolver.config.arbiters.arbiters, true)
+        : false;
+  const canResolveNowForBanner =
+    canResolveNow &&
+    pool.activeOutcomesCount >= 2 &&
+    (inlineResolver
+      ? inlineResolver.config.allowEarlyResolve ||
+        (solanaClockNow !== null && solanaClockNow >= pool.expiry)
+      : setResolver
+        ? setResolver.config.allowEarlyResolve ||
+          (solanaClockNow !== null && solanaClockNow >= pool.expiry)
+        : optimisticResolver
+          ? optimisticResolver.config.allowEarlyPropose ||
+            (solanaClockNow !== null && solanaClockNow >= pool.expiry)
+          : pythConfig
+            ? pythConfig.mode === "TouchGte" ||
+              pythConfig.mode === "TouchLte" ||
+              (solanaClockNow !== null && solanaClockNow >= pool.expiry)
+            : solanaClockNow !== null && solanaClockNow >= pool.expiry);
+  const roleStatus = isResolved ? "resolved" : bettingClosed ? "locked" : "open";
 
   const hero = (
     <SolanaDetailHero
@@ -1949,11 +1978,33 @@ export function SolanaPoolDetail({
           }}
         />
       ) : null}
+      <RoleContextBanner
+        input={{
+          kind: "pool",
+          status: roleStatus,
+          connected: connected !== null,
+          isMaker: connected !== null && connected === pool.creator,
+          isParticipant: userTotalStake > 0n,
+          isInvitedBettor:
+            gateRequired &&
+            (inviteCheck?.ok === true ||
+              (connected !== null && connected === market.inviteBettor)),
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && pool.finalOutcome === 0,
+          alreadyClaimed: position?.claimed === true,
+          claimablePayout: claimPayout,
+          entryOpen: isOpen && !bettingClosed,
+          canResolveNow: canResolveNowForBanner,
+          canTimeoutVoid,
+          payoutDisplay: isResolved ? formatAmountWithSymbol(claimPayout) : null,
+        }}
+        targetIds={{ resolve: SOLANA_RESOLUTION_ANCHOR }}
+      />
     </SolanaDetailHero>
   );
 
   const activeSlip = isOpen ? (
-    <>
+    <div id="market-slip" className="scroll-mt-24 space-y-6">
       <SolanaSlipCard
         title={dict.uiV2.betSlipTitle}
         badge={
@@ -2125,24 +2176,26 @@ export function SolanaPoolDetail({
         ) : null}
 
         {canTimeoutVoid ? (
-          <SolanaSlipSection
-            title={dict.solana.poolDetail.timeoutVoidTitle}
-            description={dict.solana.poolDetail.timeoutVoidDescription}
-          >
-            <button
-              type="button"
-              onClick={() => void handleTimeoutVoid()}
-              disabled={!writeAllowed || pendingAction !== null || !connected}
-              className={`${SECONDARY_BUTTON_CLASS} w-full`}
+          <div id="market-timeout" className="scroll-mt-24">
+            <SolanaSlipSection
+              title={dict.solana.poolDetail.timeoutVoidTitle}
+              description={dict.solana.poolDetail.timeoutVoidDescription}
             >
-              {pendingAction === "timeout-void" ? <Spinner /> : null}
-              {dict.solana.poolDetail.timeoutVoidAction}
-            </button>
-          </SolanaSlipSection>
+              <button
+                type="button"
+                onClick={() => void handleTimeoutVoid()}
+                disabled={!writeAllowed || pendingAction !== null || !connected}
+                className={`${SECONDARY_BUTTON_CLASS} w-full`}
+              >
+                {pendingAction === "timeout-void" ? <Spinner /> : null}
+                {dict.solana.poolDetail.timeoutVoidAction}
+              </button>
+            </SolanaSlipSection>
+          </div>
         ) : null}
       </SolanaSlipCard>
       {isGateSigner ? null : inviteStudioCard}
-    </>
+    </div>
   ) : null;
 
   const main = (
@@ -2305,25 +2358,27 @@ export function SolanaPoolDetail({
 
       <div id={SOLANA_RESOLUTION_ANCHOR} className="scroll-mt-28 space-y-6 empty:hidden">
         {optimisticResolver ? (
-          <SolanaOptimisticStudio
-            cluster={market.cluster}
-            programId={market.program}
-            marketKind="Pool"
-            marketPda={market.market}
-            marketVaultPda={pool.vault}
-            createdSlot={pool.createdSlot}
-            marketStatus={pool.status}
-            mint={pool.mint}
-            mintDecimals={decimals}
-            numOutcomes={pool.numOutcomes}
-            outcomeLabels={outcomeLabels}
-            observationStart={pool.bettingCloseTime}
-            expiry={pool.expiry}
-            resolveDeadline={pool.resolveDeadline}
-            config={optimisticResolver.config}
-            writeAllowed={writeAllowed && !legacyProgram}
-            onUpdated={refreshAfterTx}
-          />
+          <ResolutionRulesDisclosure collapsed={preCloseOpen}>
+            <SolanaOptimisticStudio
+              cluster={market.cluster}
+              programId={market.program}
+              marketKind="Pool"
+              marketPda={market.market}
+              marketVaultPda={pool.vault}
+              createdSlot={pool.createdSlot}
+              marketStatus={pool.status}
+              mint={pool.mint}
+              mintDecimals={decimals}
+              numOutcomes={pool.numOutcomes}
+              outcomeLabels={outcomeLabels}
+              observationStart={pool.bettingCloseTime}
+              expiry={pool.expiry}
+              resolveDeadline={pool.resolveDeadline}
+              config={optimisticResolver.config}
+              writeAllowed={writeAllowed && !legacyProgram}
+              onUpdated={refreshAfterTx}
+            />
+          </ResolutionRulesDisclosure>
         ) : null}
 
         {canResolveNow && optimisticResolver === null ? (
@@ -2364,94 +2419,98 @@ export function SolanaPoolDetail({
 
       {isOpen && !isGateSigner ? null : inviteStudioCard}
 
-      <Card
-        title={dict.common.resolver}
-        badge={
-          pythConfig && !programUnverified ? (
-            <StatusPill tone={pythFeedVerified ? "yes" : "warn"}>
-              {pythFeedVerified
-                ? dict.solana.pyth.verifiedFeedBadge
-                : dict.solana.warnings.unverifiedPythBadge}
-            </StatusPill>
-          ) : null
-        }
-      >
-        {pythConfig ? (
-          <dl>
-            <DataRow label={dict.solana.pyth.feedLabel}>
-              <span className="break-all font-mono-tabular">{pythConfig.feedId}</span>
-            </DataRow>
-            <DataRow label={dict.solana.pyth.modeLabel}>
-              {dict.solana.pyth.modes[pythConfig.mode]}
-            </DataRow>
-            <DataRow label={dict.solana.pyth.targetPriceLabel}>
-              {formatPythPrice(pythConfig.targetPrice, pythConfig.expectedExpo)}
-            </DataRow>
-            <DataRow label={dict.solana.pyth.expectedExpoLabel}>
-              {pythConfig.expectedExpo.toString()}
-            </DataRow>
-            <DataRow label={dict.solana.pyth.maxConfLabel}>
-              {pythConfig.maxConf.toString()}
-            </DataRow>
-            <DataRow label={dict.solana.pyth.maxStalenessLabel}>
-              {pythConfig.maxStaleness.toString()}
-            </DataRow>
-            <DataRow label={dict.solana.pyth.touchChallengeWindowLabel}>
-              {pythConfig.touchChallengeWindow.toString()}
-            </DataRow>
-          </dl>
-        ) : inlineResolver ? (
-          <dl>
-            <DataRow label={dict.solana.witness.inlineTitle}>{inlineResolver.kind}</DataRow>
-            <DataRow label={dict.solana.witness.thresholdLabel}>
-              {`${inlineResolver.config.threshold} / ${inlineResolver.config.witnesses.length}`}
-            </DataRow>
-            <DataRow label={dict.solana.witness.witnessListLabel}>
-              {formatTemplate(dict.solana.witness.witnessesCountLabel, {
-                count: inlineResolver.config.witnesses.length,
-              })}
-            </DataRow>
-          </dl>
-        ) : setResolver ? (
-          <dl>
-            <DataRow label={dict.solana.witness.setTitle}>{setResolver.kind}</DataRow>
-            <DataRow label={dict.solana.witness.thresholdLabel}>
-              {`${setResolver.config.threshold} / ${setResolver.config.witnessCount}`}
-            </DataRow>
-            <DataRow label={dict.solana.witness.witnessSetPdaLabel}>
-              <span className="break-all font-mono-tabular">
-                {setResolver.config.witnessSet}
-              </span>
-            </DataRow>
-          </dl>
-        ) : optimisticResolver ? (
-          <dl>
-            <DataRow label={dict.resolvers.optimisticBond.title}>
-              {optimisticResolver.kind}
-            </DataRow>
-            <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
-              <span title={optimisticResolver.config.bondAmount.toString()}>
-                {formatAmount(optimisticResolver.config.bondAmount)}
-              </span>
-            </DataRow>
-            <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
-              {optimisticResolver.config.arbiterThreshold.toString()}
-            </DataRow>
-            <DataRow label={dict.resolvers.optimisticBond.arbiters}>
-              {optimisticResolver.config.arbiters.kind === "Inline"
-                ? optimisticResolver.config.arbiters.arbiters.length.toString()
-                : optimisticResolver.config.arbiters.witnessCount.toString()}
-            </DataRow>
-          </dl>
-        ) : null}
-      </Card>
+      <ResolutionRulesDisclosure collapsed={preCloseOpen}>
+        <Card
+          title={dict.common.resolver}
+          badge={
+            pythConfig && !programUnverified ? (
+              <StatusPill tone={pythFeedVerified ? "yes" : "warn"}>
+                {pythFeedVerified
+                  ? dict.solana.pyth.verifiedFeedBadge
+                  : dict.solana.warnings.unverifiedPythBadge}
+              </StatusPill>
+            ) : null
+          }
+        >
+          {pythConfig ? (
+            <dl>
+              <DataRow label={dict.solana.pyth.feedLabel}>
+                <span className="break-all font-mono-tabular">{pythConfig.feedId}</span>
+              </DataRow>
+              <DataRow label={dict.solana.pyth.modeLabel}>
+                {dict.solana.pyth.modes[pythConfig.mode]}
+              </DataRow>
+              <DataRow label={dict.solana.pyth.targetPriceLabel}>
+                {formatPythPrice(pythConfig.targetPrice, pythConfig.expectedExpo)}
+              </DataRow>
+              <DataRow label={dict.solana.pyth.expectedExpoLabel}>
+                {pythConfig.expectedExpo.toString()}
+              </DataRow>
+              <DataRow label={dict.solana.pyth.maxConfLabel}>
+                {pythConfig.maxConf.toString()}
+              </DataRow>
+              <DataRow label={dict.solana.pyth.maxStalenessLabel}>
+                {pythConfig.maxStaleness.toString()}
+              </DataRow>
+              <DataRow label={dict.solana.pyth.touchChallengeWindowLabel}>
+                {pythConfig.touchChallengeWindow.toString()}
+              </DataRow>
+            </dl>
+          ) : inlineResolver ? (
+            <dl>
+              <DataRow label={dict.solana.witness.inlineTitle}>{inlineResolver.kind}</DataRow>
+              <DataRow label={dict.solana.witness.thresholdLabel}>
+                {`${inlineResolver.config.threshold} / ${inlineResolver.config.witnesses.length}`}
+              </DataRow>
+              <DataRow label={dict.solana.witness.witnessListLabel}>
+                {formatTemplate(dict.solana.witness.witnessesCountLabel, {
+                  count: inlineResolver.config.witnesses.length,
+                })}
+              </DataRow>
+            </dl>
+          ) : setResolver ? (
+            <dl>
+              <DataRow label={dict.solana.witness.setTitle}>{setResolver.kind}</DataRow>
+              <DataRow label={dict.solana.witness.thresholdLabel}>
+                {`${setResolver.config.threshold} / ${setResolver.config.witnessCount}`}
+              </DataRow>
+              <DataRow label={dict.solana.witness.witnessSetPdaLabel}>
+                <span className="break-all font-mono-tabular">
+                  {setResolver.config.witnessSet}
+                </span>
+              </DataRow>
+            </dl>
+          ) : optimisticResolver ? (
+            <dl>
+              <DataRow label={dict.resolvers.optimisticBond.title}>
+                {optimisticResolver.kind}
+              </DataRow>
+              <DataRow label={dict.resolvers.optimisticBond.bondAmount}>
+                <span title={optimisticResolver.config.bondAmount.toString()}>
+                  {formatAmount(optimisticResolver.config.bondAmount)}
+                </span>
+              </DataRow>
+              <DataRow label={dict.resolvers.optimisticBond.arbiterThreshold}>
+                {optimisticResolver.config.arbiterThreshold.toString()}
+              </DataRow>
+              <DataRow label={dict.resolvers.optimisticBond.arbiters}>
+                {optimisticResolver.config.arbiters.kind === "Inline"
+                  ? optimisticResolver.config.arbiters.arbiters.length.toString()
+                  : optimisticResolver.config.arbiters.witnessCount.toString()}
+              </DataRow>
+            </dl>
+          ) : null}
+        </Card>
+      </ResolutionRulesDisclosure>
 
-      <SolanaShareCard
-        market={market}
-        payload={shareablePayload}
-        companionUrl={companionUrl}
-        liveStatus={liveSync.status}
-      />
+      <div id="market-share" className="scroll-mt-24">
+        <SolanaShareCard
+          market={market}
+          payload={shareablePayload}
+          companionUrl={companionUrl}
+          liveStatus={liveSync.status}
+        />
+      </div>
 
       <SolanaProvenanceCard
         market={market}
@@ -2472,10 +2531,11 @@ export function SolanaPoolDetail({
   );
 
   const postResolutionSlip = isResolved ? (
-    <SolanaSlipCard
-      title={dict.uiV2.settlementSlipTitle}
-      badge={<StatusPill>{finalOutcomeLabel}</StatusPill>}
-    >
+    <div id="market-claim" className="scroll-mt-24 space-y-6">
+      <SolanaSlipCard
+        title={dict.uiV2.settlementSlipTitle}
+        badge={<StatusPill>{finalOutcomeLabel}</StatusPill>}
+      >
       <SolanaSlipSection
         title={dict.solana.poolDetail.claimTitle}
         description={dict.solana.poolDetail.claimDescription}
@@ -2554,6 +2614,7 @@ export function SolanaPoolDetail({
         />
       ) : null}
     </SolanaSlipCard>
+    </div>
   ) : null;
 
   return (

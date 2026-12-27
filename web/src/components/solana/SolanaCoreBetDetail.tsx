@@ -26,6 +26,7 @@ import {
   type ParsedSolanaMarketQuery,
 } from "../../lib/links";
 import { formatTokenAmount } from "../../lib/math";
+import { isAddressInList } from "../../lib/market-role";
 import {
   getCachedTermsPayload,
   publishTermsToCompanion,
@@ -91,6 +92,8 @@ import {
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   ShareLinkCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
@@ -2381,6 +2384,35 @@ function SolanaCoreBetDetailContent({
   );
   const potTitle = formatCorePotLabel(bet, potState, (amount) => amount.toString(), "");
   const connectedSide = claimRole === "maker" ? 1 : claimRole === "taker" ? 2 : null;
+  const isWitnessOrArbiter =
+    bet.resolver.kind === "SocialMultisigInline"
+      ? isAddressInList(connected, bet.resolver.config.witnesses, true)
+      : bet.resolver.kind === "OptimisticBond" &&
+          bet.resolver.config.arbiters.kind === "Inline"
+        ? isAddressInList(connected, bet.resolver.config.arbiters.arbiters, true)
+        : false;
+  const canTimeoutVoid = isLocked && resolveDeadlinePassed;
+  const canResolveNow =
+    isLocked &&
+    clockNow !== null &&
+    !resolveDeadlinePassed &&
+    (bet.resolver.kind === "SocialMultisigInline" ||
+    bet.resolver.kind === "SocialMultisigSet"
+      ? bet.resolver.config.allowEarlyResolve || clockNow >= bet.expiry
+      : bet.resolver.kind === "OptimisticBond"
+        ? bet.resolver.config.allowEarlyPropose || clockNow >= bet.expiry
+        : bet.resolver.kind === "PythPrice"
+          ? bet.resolver.config.mode === "TouchGte" ||
+            bet.resolver.config.mode === "TouchLte" ||
+            clockNow >= bet.expiry
+          : clockNow >= bet.expiry);
+  const roleStatus = isOpen
+    ? "open"
+    : isLocked
+      ? "locked"
+      : isResolved
+        ? "resolved"
+        : "cancelled";
 
   const hero = (
     <SolanaDetailHero
@@ -2473,12 +2505,40 @@ function SolanaCoreBetDetailContent({
           }}
         />
       ) : null}
+      <RoleContextBanner
+        input={{
+          kind: "core",
+          status: roleStatus,
+          connected: connected !== null,
+          isMaker,
+          isParticipant: claimRole === "taker",
+          isDesignatedTaker:
+            bet.taker !== SYS_PROGRAM_ID && connected !== null && connected === bet.taker,
+          isDesignatedToOther:
+            bet.taker !== SYS_PROGRAM_ID && (connected === null || connected !== bet.taker),
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && bet.finalOutcome === "Void",
+          alreadyClaimed: connectedAlreadyClaimed,
+          claimablePayout: claimPayout,
+          entryOpen: isOpen && !acceptDeadlinePassed,
+          canResolveNow,
+          canTimeoutVoid,
+          stakeDisplay: formatStakeWithSymbol(bet.takerStake),
+          payoutDisplay: isResolved
+            ? claimPayout !== null
+              ? formatStakeWithSymbol(claimPayout)
+              : null
+            : formatStakeWithSymbol(bet.makerStake + bet.takerStake),
+        }}
+        targetIds={{ resolve: SOLANA_RESOLUTION_ANCHOR }}
+      />
     </SolanaDetailHero>
   );
 
   const activeSlip =
     isOpen || isLocked ? (
-      <SolanaSlipCard
+      <div id="market-slip" className="scroll-mt-24 space-y-6">
+        <SolanaSlipCard
         title={dict.uiV2.betSlipTitle}
         badge={
           <StatusPill tone={SOLANA_STATUS_TONES[bet.status]}>{statusLabel}</StatusPill>
@@ -2587,25 +2647,28 @@ function SolanaCoreBetDetailContent({
         ) : null}
 
         {isLocked && resolveDeadlinePassed ? (
-          <SolanaSlipSection
-            title={dict.solana.coreDetail.timeoutVoidTitle}
-            description={dict.solana.coreDetail.timeoutVoidDescription}
-          >
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleTimeoutVoid()}
-              disabled={timeoutDisabled}
-              className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+          <div id="market-timeout" className="scroll-mt-24">
+            <SolanaSlipSection
+              title={dict.solana.coreDetail.timeoutVoidTitle}
+              description={dict.solana.coreDetail.timeoutVoidDescription}
             >
-              {pendingAction === "timeout" ? <Spinner /> : null}
-              {dict.solana.coreDetail.timeoutVoidAction}
-            </button>
-          </SolanaSlipSection>
+              {!connected ? (
+                <p className="text-sm text-[var(--muted)]">{dict.solana.tx.notConnected}</p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleTimeoutVoid()}
+                disabled={timeoutDisabled}
+                className={`${PRIMARY_BUTTON_CLASS} w-full py-3`}
+              >
+                {pendingAction === "timeout" ? <Spinner /> : null}
+                {dict.solana.coreDetail.timeoutVoidAction}
+              </button>
+            </SolanaSlipSection>
+          </div>
         ) : null}
       </SolanaSlipCard>
+      </div>
     ) : null;
 
   const main = (
@@ -2696,27 +2759,29 @@ function SolanaCoreBetDetailContent({
 
       <div id={SOLANA_RESOLUTION_ANCHOR} className="scroll-mt-28 space-y-6 empty:hidden">
         {optimisticResolver ? (
-          <SolanaOptimisticStudio
-            cluster={market.cluster}
-            programId={market.program}
-            marketKind="Core"
-            marketPda={market.market}
-            marketVaultPda={bet.vault}
-            maker={bet.maker}
-            taker={bet.taker}
-            createdSlot={bet.createdSlot}
-            marketStatus={bet.status}
-            mint={bet.mint}
-            mintDecimals={liveDecimals}
-            numOutcomes={2}
-            outcomeLabels={outcomeLabels}
-            observationStart={bet.lockedAt}
-            expiry={bet.expiry}
-            resolveDeadline={bet.resolveDeadline}
-            config={optimisticResolver.config}
-            writeAllowed={writeAllowed && !legacyProgram}
-            onUpdated={refreshBet}
-          />
+          <ResolutionRulesDisclosure collapsed={isOpen}>
+            <SolanaOptimisticStudio
+              cluster={market.cluster}
+              programId={market.program}
+              marketKind="Core"
+              marketPda={market.market}
+              marketVaultPda={bet.vault}
+              maker={bet.maker}
+              taker={bet.taker}
+              createdSlot={bet.createdSlot}
+              marketStatus={bet.status}
+              mint={bet.mint}
+              mintDecimals={liveDecimals}
+              numOutcomes={2}
+              outcomeLabels={outcomeLabels}
+              observationStart={bet.lockedAt}
+              expiry={bet.expiry}
+              resolveDeadline={bet.resolveDeadline}
+              config={optimisticResolver.config}
+              writeAllowed={writeAllowed && !legacyProgram}
+              onUpdated={refreshBet}
+            />
+          </ResolutionRulesDisclosure>
         ) : null}
 
         {isLocked &&
@@ -2967,12 +3032,14 @@ function SolanaCoreBetDetailContent({
         ) : null}
       </div>
 
-      <SolanaShareCard
-        market={market}
-        payload={shareablePayload}
-        companionUrl={companionUrl}
-        liveStatus={liveSync.status}
-      />
+      <div id="market-share" className="scroll-mt-24">
+        <SolanaShareCard
+          market={market}
+          payload={shareablePayload}
+          companionUrl={companionUrl}
+          liveStatus={liveSync.status}
+        />
+      </div>
 
       <SolanaProvenanceCard
         market={market}
@@ -2996,12 +3063,13 @@ function SolanaCoreBetDetailContent({
 
   const postResolutionSlip =
     isResolved || showCloseBet ? (
-      <SolanaSlipCard
-        title={dict.uiV2.settlementSlipTitle}
-        badge={
-          isResolved ? <StatusPill>{finalOutcomeLabel}</StatusPill> : null
-        }
-      >
+      <div id="market-claim" className="scroll-mt-24 space-y-6">
+        <SolanaSlipCard
+          title={dict.uiV2.settlementSlipTitle}
+          badge={
+            isResolved ? <StatusPill>{finalOutcomeLabel}</StatusPill> : null
+          }
+        >
         {isResolved ? (
           <SolanaSlipSection
             title={dict.solana.coreDetail.claimTitle}
@@ -3066,6 +3134,7 @@ function SolanaCoreBetDetailContent({
           />
         ) : null}
       </SolanaSlipCard>
+      </div>
     ) : null;
 
   return (

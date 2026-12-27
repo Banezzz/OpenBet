@@ -52,6 +52,7 @@ import {
   resolveTermsForMarket,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { isAddressInList } from "../lib/market-role";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -84,6 +85,8 @@ import {
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   ShareLinkCard,
   SlippageSimulatorCard,
   StickyBetSlipLayout,
@@ -1694,8 +1697,33 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     </SlipCard>
   );
 
-  const activeSlip = isOpen ? betSlip : null;
-  const postResolutionSlip = isResolved ? claimSlip : null;
+  const activeSlip = isOpen ? (
+    <div id="market-slip" className="scroll-mt-24 space-y-6">
+      {betSlip}
+    </div>
+  ) : null;
+  const postResolutionSlip = isResolved ? (
+    <div id="market-claim" className="scroll-mt-24 space-y-6">
+      {claimSlip}
+    </div>
+  ) : null;
+
+  const preCloseOpen = isOpen && chainNow !== null && chainNow < pool.bettingCloseTime;
+  const isWitnessOrArbiter =
+    isAddressInList(connected, multisigConfig?.witnesses) ||
+    isAddressInList(connected, optimisticConfig?.arbiters);
+  const canResolveNowForBanner =
+    canResolveNow &&
+    pool.activeOutcomesCount >= 2 &&
+    (multisigConfig
+      ? multisigConfig.allowEarlyResolve || (chainNow !== null && chainNow >= pool.expiry)
+      : optimisticConfig
+        ? optimisticConfig.allowEarlyPropose || (chainNow !== null && chainNow >= pool.expiry)
+        : chainlinkConfig
+          ? chainlinkConfig.mode === PRICE_MODE.TOUCH_GTE ||
+            chainlinkConfig.mode === PRICE_MODE.TOUCH_LTE ||
+            (chainNow !== null && chainNow >= pool.expiry)
+          : chainNow !== null && chainNow >= pool.expiry);
 
   const proofStudio =
     canResolveNow && classification !== "optimistic-bond" ? (
@@ -1841,6 +1869,27 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <RoleContextBanner
+        input={{
+          kind: "pool",
+          status: stage,
+          connected: connected !== null,
+          isMaker: sameAddress(connected, pool.creator),
+          isParticipant: userTotalStake > 0n,
+          isInvitedBettor:
+            gateRequired &&
+            (invitePrecheck?.ok === true || sameAddress(connected, market.inviteBettor)),
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && pool.finalOutcome === 0,
+          alreadyClaimed: claimed,
+          claimablePayout: claimPayout,
+          entryOpen: isOpen && !bettingClosed,
+          canResolveNow: canResolveNowForBanner,
+          canTimeoutVoid,
+          payoutDisplay: isResolved ? formatAmount(claimPayout) : null,
+        }}
+      />
     </>
   );
 
@@ -1901,8 +1950,10 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
 
       {proofStudio || bondStudio ? (
         <div id="resolve" className="scroll-mt-28">
-          {proofStudio}
-          {bondStudio}
+          <ResolutionRulesDisclosure collapsed={preCloseOpen}>
+            {proofStudio}
+            {bondStudio}
+          </ResolutionRulesDisclosure>
         </div>
       ) : null}
 
@@ -1924,22 +1975,24 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       ) : null}
 
       {canTimeoutVoid ? (
-        <Card title={dict.pool.timeoutVoid.title} description={dict.pool.timeoutVoid.description}>
-          <div className="space-y-3">
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleTimeoutVoid()}
-              disabled={writeBlocked || pendingAction !== null || !connected}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "timeout-void" ? <Spinner /> : null}
-              {dict.pool.timeoutVoid.action}
-            </button>
-          </div>
-        </Card>
+        <div id="market-timeout" className="scroll-mt-24">
+          <Card title={dict.pool.timeoutVoid.title} description={dict.pool.timeoutVoid.description}>
+            <div className="space-y-3">
+              {!connected ? (
+                <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleTimeoutVoid()}
+                disabled={writeBlocked || pendingAction !== null || !connected}
+                className={PRIMARY_BUTTON_CLASS}
+              >
+                {pendingAction === "timeout-void" ? <Spinner /> : null}
+                {dict.pool.timeoutVoid.action}
+              </button>
+            </div>
+          </Card>
+        </div>
       ) : null}
 
       {isOpen && gateRequired ? (
@@ -2151,51 +2204,55 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       </Card>
 
       {chainlinkConfig ? (
-        <Card
-          title={dict.resolvers.chainlinkPrice.title}
-          badge={
-            feedClassification ? (
-              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
-                {feedClassification.verified
-                  ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
-                  : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
-              </StatusPill>
-            ) : null
-          }
-          description={
-            dict.resolvers.chainlinkPrice.modeDescriptions[
-              CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
-            ]
-          }
-        >
-          <dl>
-            <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
-              {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
-            </DataRow>
-            <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              {chainlinkConfig.priceFeed}
-            </DataRow>
-            {feedDecimals !== null ? (
-              <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
-                {`${feedSymbol} · ${feedDecimals}`}
+        <ResolutionRulesDisclosure collapsed={preCloseOpen}>
+          <Card
+            title={dict.resolvers.chainlinkPrice.title}
+            badge={
+              feedClassification ? (
+                <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
+                  {feedClassification.verified
+                    ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                    : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+                </StatusPill>
+              ) : null
+            }
+            description={
+              dict.resolvers.chainlinkPrice.modeDescriptions[
+                CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
+              ]
+            }
+          >
+            <dl>
+              <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
+                {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
               </DataRow>
-            ) : null}
-            <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-              {feedDecimals !== null
-                ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
-                : chainlinkConfig.targetPrice.toString()}
-            </DataRow>
-            <DataRow label={formatTemplate(dict.pool.outcomeLabel, { index: 1 })}>
-              {outcomeLabelAt(1)}
-            </DataRow>
-            <DataRow label={formatTemplate(dict.pool.outcomeLabel, { index: 2 })}>
-              {outcomeLabelAt(2)}
-            </DataRow>
-          </dl>
-        </Card>
+              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                {chainlinkConfig.priceFeed}
+              </DataRow>
+              {feedDecimals !== null ? (
+                <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
+                  {`${feedSymbol} · ${feedDecimals}`}
+                </DataRow>
+              ) : null}
+              <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
+                {feedDecimals !== null
+                  ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
+                  : chainlinkConfig.targetPrice.toString()}
+              </DataRow>
+              <DataRow label={formatTemplate(dict.pool.outcomeLabel, { index: 1 })}>
+                {outcomeLabelAt(1)}
+              </DataRow>
+              <DataRow label={formatTemplate(dict.pool.outcomeLabel, { index: 2 })}>
+                {outcomeLabelAt(2)}
+              </DataRow>
+            </dl>
+          </Card>
+        </ResolutionRulesDisclosure>
       ) : null}
 
-      <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      <div id="market-share" className="scroll-mt-24">
+        <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      </div>
 
       <Card title={dict.uiV2.technicalProvenanceTitle}>
         <dl>

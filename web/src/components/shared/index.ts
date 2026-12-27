@@ -46,6 +46,11 @@ export type { ShareLinkCardProps, LiveSyncBadgeProps, ShareQrCodeProps } from ".
 export { ChallengeCountdownBanner } from "./ChallengeCountdownBanner";
 export type { ChallengeCountdownBannerProps } from "./ChallengeCountdownBanner";
 export {
+  RoleContextBanner,
+  ResolutionRulesDisclosure,
+} from "./RoleContextBanner";
+export type { RoleContextBannerProps } from "./RoleContextBanner";
+export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,
 } from "./companion-live-sync";

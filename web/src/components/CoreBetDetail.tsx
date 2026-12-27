@@ -57,6 +57,7 @@ import {
   resolveTermsForMarket,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { isAddressInList } from "../lib/market-role";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -91,6 +92,8 @@ import {
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
+  ResolutionRulesDisclosure,
+  RoleContextBanner,
   ShareLinkCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
@@ -2176,8 +2179,36 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     </SlipCard>
   );
 
-  const activeSlip = isOpen ? (isMaker ? cancelSlip : acceptSlip) : isLocked ? lockedSlip : null;
-  const postResolutionSlip = isResolved ? claimSlip : null;
+  const activeSlipContent = isOpen ? (isMaker ? cancelSlip : acceptSlip) : isLocked ? lockedSlip : null;
+  const activeSlip = activeSlipContent ? (
+    <div id="market-slip" className="scroll-mt-24 space-y-6">
+      {activeSlipContent}
+    </div>
+  ) : null;
+  const postResolutionSlip = isResolved ? (
+    <div id="market-claim" className="scroll-mt-24 space-y-6">
+      {claimSlip}
+    </div>
+  ) : null;
+
+  const isWitnessOrArbiter =
+    isAddressInList(connected, multisigConfig?.witnesses) ||
+    isAddressInList(connected, optimisticConfig?.arbiters);
+  const canTimeoutVoid = isLocked && chainNow !== null && chainNow > bet.resolveDeadline;
+  const canResolveNow =
+    isLocked &&
+    !canTimeoutVoid &&
+    chainNow !== null &&
+    chainNow <= bet.resolveDeadline &&
+    (multisigConfig
+      ? multisigConfig.allowEarlyResolve || chainNow >= bet.expiry
+      : optimisticConfig
+        ? optimisticConfig.allowEarlyPropose || chainNow >= bet.expiry
+        : chainlinkConfig
+          ? chainlinkConfig.mode === PRICE_MODE.TOUCH_GTE ||
+            chainlinkConfig.mode === PRICE_MODE.TOUCH_LTE ||
+            chainNow >= bet.expiry
+          : chainNow >= bet.expiry);
 
   const proofStudio =
     isLocked &&
@@ -2325,6 +2356,31 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <RoleContextBanner
+        input={{
+          kind: "core",
+          status: stage,
+          connected: connected !== null,
+          isMaker,
+          isParticipant: isTaker,
+          isDesignatedTaker: bet.taker !== zeroAddress && isTaker,
+          isDesignatedToOther: bet.taker !== zeroAddress && !isTaker,
+          isWitnessOrArbiter,
+          isVoidOutcome: isResolved && bet.finalOutcome === 0,
+          alreadyClaimed: claimed,
+          claimablePayout: claimPayout,
+          entryOpen: isOpen && !acceptDeadlinePassed,
+          canResolveNow,
+          canTimeoutVoid,
+          stakeDisplay: formatStake(bet.takerStake),
+          payoutDisplay: isResolved
+            ? claimPayout !== null
+              ? formatStake(claimPayout)
+              : null
+            : formatStake(totalPot),
+        }}
+      />
     </>
   );
 
@@ -2385,22 +2441,24 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       ) : null}
 
       {isLocked && chainNow !== null && chainNow > bet.resolveDeadline ? (
-        <Card title={dict.core.timeoutVoid.title} description={dict.core.timeoutVoid.description}>
-          <div className="space-y-3">
-            {!connected ? (
-              <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => void handleTimeoutVoid()}
-              disabled={writeBlocked || pendingAction !== null || !connected}
-              className={PRIMARY_BUTTON_CLASS}
-            >
-              {pendingAction === "timeout" ? <Spinner /> : null}
-              {dict.core.timeoutVoid.action}
-            </button>
-          </div>
-        </Card>
+        <div id="market-timeout" className="scroll-mt-24">
+          <Card title={dict.core.timeoutVoid.title} description={dict.core.timeoutVoid.description}>
+            <div className="space-y-3">
+              {!connected ? (
+                <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => void handleTimeoutVoid()}
+                disabled={writeBlocked || pendingAction !== null || !connected}
+                className={PRIMARY_BUTTON_CLASS}
+              >
+                {pendingAction === "timeout" ? <Spinner /> : null}
+                {dict.core.timeoutVoid.action}
+              </button>
+            </div>
+          </Card>
+        </div>
       ) : null}
 
       {isLocked ? (
@@ -2553,55 +2611,59 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       ) : null}
 
       {chainlinkConfig ? (
-        <Card
-          title={dict.resolvers.chainlinkPrice.title}
-          badge={
-            feedClassification ? (
-              <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
-                {feedClassification.verified
-                  ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
-                  : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
-              </StatusPill>
-            ) : null
-          }
-          description={
-            dict.resolvers.chainlinkPrice.modeDescriptions[
-              CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
-            ]
-          }
-        >
-          <dl>
-            <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
-              {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
-            </DataRow>
-            <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
-              {chainlinkConfig.priceFeed}
-            </DataRow>
-            {feedDecimals !== null ? (
-              <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
-                {`${feedSymbol} · ${feedDecimals}`}
+        <ResolutionRulesDisclosure collapsed={isOpen}>
+          <Card
+            title={dict.resolvers.chainlinkPrice.title}
+            badge={
+              feedClassification ? (
+                <StatusPill tone={feedClassification.verified ? "yes" : "warn"}>
+                  {feedClassification.verified
+                    ? dict.resolvers.chainlinkPrice.verifiedFeedBadge
+                    : dict.resolvers.chainlinkPrice.unverifiedFeedBadge}
+                </StatusPill>
+              ) : null
+            }
+            description={
+              dict.resolvers.chainlinkPrice.modeDescriptions[
+                CHAINLINK_MODE_KEYS[chainlinkConfig.mode]
+              ]
+            }
+          >
+            <dl>
+              <DataRow label={dict.resolvers.chainlinkPrice.modeLabel}>
+                {dict.resolvers.chainlinkPrice.modes[CHAINLINK_MODE_KEYS[chainlinkConfig.mode]]}
               </DataRow>
-            ) : null}
-            <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
-              {feedDecimals !== null
-                ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
-                : chainlinkConfig.targetPrice.toString()}
-            </DataRow>
-            {chainlinkDerivedLabels ? (
-              <>
-                <DataRow label={dict.core.outcomeLabels.MAKER_WINS}>
-                  {chainlinkDerivedLabels.outcome1}
+              <DataRow label={dict.resolvers.chainlinkPrice.feedAddressLabel}>
+                {chainlinkConfig.priceFeed}
+              </DataRow>
+              {feedDecimals !== null ? (
+                <DataRow label={dict.resolvers.chainlinkPrice.decimalsLabel}>
+                  {`${feedSymbol} · ${feedDecimals}`}
                 </DataRow>
-                <DataRow label={dict.core.outcomeLabels.TAKER_WINS}>
-                  {chainlinkDerivedLabels.outcome2}
-                </DataRow>
-              </>
-            ) : null}
-          </dl>
-        </Card>
+              ) : null}
+              <DataRow label={dict.resolvers.chainlinkPrice.targetPriceLabel}>
+                {feedDecimals !== null
+                  ? formatTokenAmount(chainlinkConfig.targetPrice, feedDecimals)
+                  : chainlinkConfig.targetPrice.toString()}
+              </DataRow>
+              {chainlinkDerivedLabels ? (
+                <>
+                  <DataRow label={dict.core.outcomeLabels.MAKER_WINS}>
+                    {chainlinkDerivedLabels.outcome1}
+                  </DataRow>
+                  <DataRow label={dict.core.outcomeLabels.TAKER_WINS}>
+                    {chainlinkDerivedLabels.outcome2}
+                  </DataRow>
+                </>
+              ) : null}
+            </dl>
+          </Card>
+        </ResolutionRulesDisclosure>
       ) : null}
 
-      <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      <div id="market-share" className="scroll-mt-24">
+        <ShareLinkCard query={canonicalQuery} companionUrl={companionUrl} syncStatus={syncStatus} />
+      </div>
 
       <Card title={dict.uiV2.technicalProvenanceTitle}>
         <dl>
