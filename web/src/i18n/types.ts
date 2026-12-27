@@ -1256,5 +1256,10 @@ export interface TranslationDictionary {
     openSlip: string;
     openActions: string;
   };
+  smartWallet: {
+    connectHint: string;
+    undeployedTitle: string;
+    undeployedBody: string;
+  };
   errors: ErrorMessages;
 }

@@ -37,6 +37,7 @@ import {
   type PlannedEvmCall,
 } from "../lib";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
 import { useRuntimeEndpoints } from "./runtime-settings";
 import {
@@ -1744,6 +1745,7 @@ export function OptimisticBondStudio({
                 ) : null}
               </div>
 
+              <UndeployedSmartWalletAlert chainId={chainId} />
               {erc6492Warning ? (
                 <InlineAlert
                   tone="strong"

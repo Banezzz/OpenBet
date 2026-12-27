@@ -1138,6 +1138,11 @@ export const ko: TranslationDictionary = {
     openSlip: "베팅 슬립으로 이동",
     openActions: "정산 작업으로 이동",
   },
+  smartWallet: {
+    connectHint: "Smart Wallet: 패스키로 로그인하며 브라우저 확장 프로그램이 필요 없습니다.",
+    undeployedTitle: "스마트 월렛이 아직 이 체인에 배포되지 않았습니다",
+    undeployedBody: "이 계정은 현재 체인에 컨트랙트 코드가 없어 OpenBet 컨트랙트가 오프라인 서명을 아직 검증할 수 없습니다. 먼저 이 지갑으로 온체인 거래를 한 번 보내 주세요(예: 마켓 생성 또는 수락). 그런 다음 다시 서명하세요.",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

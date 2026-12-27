@@ -1148,6 +1148,11 @@ export const en: TranslationDictionary = {
     openSlip: "Go to bet slip",
     openActions: "Go to settlement actions",
   },
+  smartWallet: {
+    connectHint: "Smart Wallet: sign in with a passkey, no browser extension needed.",
+    undeployedTitle: "Smart wallet not deployed on this chain yet",
+    undeployedBody: "This account has no contract code on this chain, so OpenBet contracts cannot verify its offline signatures yet. Send one on-chain transaction from this wallet first (for example, create or accept a market), then sign again.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

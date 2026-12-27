@@ -1098,6 +1098,11 @@ export const zhTW: TranslationDictionary = {
     openSlip: "前往下注單",
     openActions: "前往結算操作",
   },
+  smartWallet: {
+    connectHint: "Smart Wallet：使用通行金鑰（passkey）登入，無需瀏覽器擴充功能。",
+    undeployedTitle: "智慧錢包尚未在此鏈上部署",
+    undeployedBody: "此帳戶在目前的鏈上還沒有合約程式碼，OpenBet 合約暫時無法驗證它的鏈下簽章。請先用該錢包送出一筆鏈上交易（例如建立或接受一個市場），然後再簽署。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

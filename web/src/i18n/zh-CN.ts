@@ -1099,6 +1099,11 @@ export const zhCN: TranslationDictionary = {
     openSlip: "前往下注单",
     openActions: "前往结算操作",
   },
+  smartWallet: {
+    connectHint: "Smart Wallet：使用通行密钥（passkey）登录，无需浏览器扩展。",
+    undeployedTitle: "智能钱包尚未在此链上部署",
+    undeployedBody: "此账户在当前链上还没有合约代码，OpenBet 合约暂时无法验证它的链下签名。请先用该钱包发送一笔链上交易（例如创建或接受一个市场），然后再签名。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

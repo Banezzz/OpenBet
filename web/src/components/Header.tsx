@@ -25,6 +25,7 @@ import {
 } from "../lib/mobile-wallets";
 import { formatTemplate, isLocale, LOCALES, type Locale } from "../i18n";
 import {
+  COINBASE_WALLET_CONNECTOR_ID,
   useChainTimestamp,
   useDeploymentOverride,
   useI18n,
@@ -666,8 +667,17 @@ export function Header() {
                               onClick={() => void handleConnect(connector)}
                               className={MENU_ROW_CLASS}
                             >
-                              <span>{connector.name}</span>
-                              <span className="font-normal text-[var(--muted)]">
+                              {connector.id === COINBASE_WALLET_CONNECTOR_ID ? (
+                                <span className="min-w-0 space-y-0.5">
+                                  <span className="block">{connector.name}</span>
+                                  <span className="block font-normal leading-relaxed text-[var(--muted)]">
+                                    {dict.smartWallet.connectHint}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span>{connector.name}</span>
+                              )}
+                              <span className="shrink-0 font-normal text-[var(--muted)]">
                                 {dict.wallet.connect}
                               </span>
                             </button>

@@ -1142,6 +1142,11 @@ export const ja: TranslationDictionary = {
     openSlip: "ベットスリップへ",
     openActions: "精算アクションへ",
   },
+  smartWallet: {
+    connectHint: "Smart Wallet：パスキーでサインイン。ブラウザ拡張機能は不要です。",
+    undeployedTitle: "スマートウォレットはこのチェーンにまだデプロイされていません",
+    undeployedBody: "このアカウントにはこのチェーン上のコントラクトコードがまだないため、OpenBet のコントラクトはオフライン署名を検証できません。先にこのウォレットからオンチェーン取引を 1 回送信してください（例：マーケットの作成や受諾）。その後もう一度署名してください。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

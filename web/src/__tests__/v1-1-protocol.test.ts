@@ -2259,27 +2259,23 @@ describe("pre-hydration locale initialization", () => {
 describe("optional WalletConnect connector configuration", () => {
   type ConnectorFactory = (config: never) => { id?: string; type?: string };
 
-  it("registers only injected by default and adds walletConnect when a project id is configured", () => {
-    const defaultConnectors = buildWagmiConnectors({});
-    expect(defaultConnectors).toHaveLength(1);
-    const injectedConnector = (defaultConnectors[0] as unknown as ConnectorFactory)(
-      {} as never,
-    );
-    expect(injectedConnector.id).toBe("injected");
-    expect(injectedConnector.type).toBe("injected");
-
-    const withWalletConnect = buildWagmiConnectors({
-      NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: "demo-project-id",
-    });
-    expect(withWalletConnect).toHaveLength(2);
-    const firstConnector = (withWalletConnect[0] as unknown as ConnectorFactory)({} as never);
-    expect(firstConnector.id).toBe("injected");
-    expect(firstConnector.type).toBe("injected");
-    const walletConnectConnector = (
-      withWalletConnect[1] as unknown as ConnectorFactory
-    )({} as never);
-    expect(walletConnectConnector.id).toBe("walletConnect");
-    expect(walletConnectConnector.type).toBe("walletConnect");
+  it("registers injected and Coinbase Smart Wallet by default and adds walletConnect when a project id is configured", () => {
+    const ids = (connectors: readonly unknown[]) =>
+      connectors.map((factory) => {
+        const connector = (factory as ConnectorFactory)({} as never);
+        return `${connector.id}/${connector.type}`;
+      });
+    expect(ids(buildWagmiConnectors({}))).toEqual([
+      "injected/injected",
+      "coinbaseWalletSDK/coinbaseWallet",
+    ]);
+    expect(
+      ids(buildWagmiConnectors({ NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID: "demo-project-id" })),
+    ).toEqual([
+      "injected/injected",
+      "coinbaseWalletSDK/coinbaseWallet",
+      "walletConnect/walletConnect",
+    ]);
   });
 });
 
