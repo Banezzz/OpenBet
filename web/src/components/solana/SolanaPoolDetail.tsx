@@ -79,6 +79,7 @@ import {
   TermsVerificationCard,
 } from "../shared";
 import { computePoolStakeBudget } from "../shared/MarketSummaryCard";
+import { NotifyBell } from "../NotifyBell";
 import {
   formatBpsDecimal,
   formatBpsPercent,
@@ -1862,6 +1863,7 @@ export function SolanaPoolDetail({
           {showUpgradeableProgramWarning ? (
             <StatusPill tone="warn">{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
           ) : null}
+          <NotifyBell market={market} />
         </>
       }
     >

@@ -1256,5 +1256,35 @@ export interface TranslationDictionary {
     dismiss: string;
     userRejected: string;
   };
+  /** Installable PWA shell: update, install, iOS hint, and offline banners. */
+  pwa: {
+    updateAvailable: string;
+    updateAction: string;
+    installTitle: string;
+    installDescription: string;
+    installAction: string;
+    iosHintTitle: string;
+    iosHintBody: string;
+    offlineTitle: string;
+    offlineDescription: string;
+    dismiss: string;
+  };
+  /** Per-market Web Push toggle (NotifyBell) backed by the Companion. */
+  push: {
+    enable: string;
+    enabled: string;
+    enableAria: string;
+    disableAria: string;
+    working: string;
+    enabledNotice: string;
+    disabledNotice: string;
+    unsupported: string;
+    iosInstallFirst: string;
+    permissionDenied: string;
+    companionDisabled: string;
+    noCompanion: string;
+    noServiceWorker: string;
+    failed: string;
+  };
   errors: ErrorMessages;
 }

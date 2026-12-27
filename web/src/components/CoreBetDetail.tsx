@@ -108,6 +108,7 @@ import {
   useNativeRouterBinding,
 } from "./shared/native-router";
 import { ChainlinkProofStudio } from "./ChainlinkProofStudio";
+import { NotifyBell } from "./NotifyBell";
 import { OptimisticBondStudio, ToggleCard } from "./OptimisticBondStudio";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
@@ -2264,6 +2265,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
             ? dict.wallet.unverifiedContractBadge
             : classificationLabel(classification, dict)}
         </StatusPill>
+        <NotifyBell market={market} />
       </MarketDetailTopBar>
 
       {mismatch ? networkAlert : null}

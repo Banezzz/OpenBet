@@ -93,6 +93,7 @@ import {
   timestampToDateTimeLocal,
 } from "../guards";
 import { useI18n } from "../Providers";
+import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   SlippageSimulatorCard,
@@ -2676,6 +2677,7 @@ function SolanaOrderDetailContent({
           {showUpgradeableProgramGate ? (
             <StatusPill tone="warn">{dict.solana.warnings.upgradeableProgramBadge}</StatusPill>
           ) : null}
+          <NotifyBell market={market} />
         </>
       }
     >

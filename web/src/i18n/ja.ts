@@ -1142,6 +1142,37 @@ export const ja: TranslationDictionary = {
     dismiss: "閉じる",
     userRejected: "ウォレットでリクエストをキャンセルしました。",
   },
+  pwa: {
+    updateAvailable: "OpenBet の新しいバージョンを利用できます。",
+    updateAction: "再読み込み",
+    installTitle: "OpenBet をインストール",
+    installDescription: "OpenBet をデバイスに追加すると、オフラインでも開けるフルスクリーンアプリとして使えます。",
+    installAction: "インストール",
+    iosHintTitle: "OpenBet をホーム画面に追加",
+    iosHintBody: "共有ボタンをタップし、「ホーム画面に追加」を選択してください。",
+    offlineTitle: "オフラインです",
+    offlineDescription:
+      "保存済みのページは開けますが、オンチェーン操作、ウォレット署名、リアルタイムの市場データには接続が必要です。",
+    dismiss: "閉じる",
+  },
+  push: {
+    enable: "通知を受け取る",
+    enabled: "通知オン",
+    enableAria: "このマーケットの通知を受け取る",
+    disableAria: "このマーケットの通知を停止する",
+    working: "更新中…",
+    enabledNotice: "このマーケットに変化があると通知が届きます。",
+    disabledNotice: "このマーケットの通知をオフにしました。",
+    unsupported: "このブラウザはプッシュ通知を受信できません。",
+    iosInstallFirst:
+      "iPhone と iPad では、まず OpenBet をホーム画面に追加し、インストールしたアプリから通知をオンにしてください。",
+    permissionDenied:
+      "このサイトの通知はブロックされています。マーケットの更新を受け取るには、ブラウザの設定で通知を許可してください。",
+    companionDisabled: "この Companion サーバーではプッシュ通知が有効になっていません。",
+    noCompanion: "マーケット通知を受け取るには、設定で Companion URL を指定してください。",
+    noServiceWorker: "アプリのバックグラウンドサービスの準備ができていません。ページを再読み込みしてもう一度お試しください。",
+    failed: "通知設定を更新できませんでした。もう一度お試しください。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",
