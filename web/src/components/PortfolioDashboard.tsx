@@ -241,11 +241,11 @@ export function PortfolioDashboard() {
           <a
             key={tile.label}
             href={`#${tile.id}`}
-            className="flex min-w-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] outline-none transition hover:border-[var(--border-strong)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)]"
+            className="flex min-w-0 flex-col rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)] outline-none transition hover:border-[var(--border-strong)] focus-visible:ring-2 focus-visible:ring-[var(--border-strong)] sm:p-5"
           >
-            <span className="flex items-center gap-2 text-sm font-medium text-[var(--muted)]">
+            <span className="flex items-center gap-2 text-xs font-medium text-[var(--muted)] sm:text-sm">
               <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${tile.accent}`} />
-              {tile.label}
+              <span className="min-w-0 break-words">{tile.label}</span>
             </span>
             <span className="mt-3 font-mono-tabular text-4xl font-semibold tracking-tight">
               {tile.count.toString()}

@@ -1022,7 +1022,7 @@ export function ResolverConfigForm({
                     placeholder={dict.resolvers.optimisticBond.arbiterPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"
@@ -1033,7 +1033,7 @@ export function ResolverConfigForm({
                     className={`${SMALL_BUTTON_CLASS} shrink-0 px-2 py-2`}
                   >
                     <Trash2 aria-hidden className="h-3.5 w-3.5" />
-                    <span>{dict.resolvers.optimisticBond.removeArbiter}</span>
+                    <span className="max-sm:sr-only">{dict.resolvers.optimisticBond.removeArbiter}</span>
                   </button>
                 </div>
               ))}
@@ -1105,7 +1105,7 @@ export function ResolverConfigForm({
                     placeholder={dict.resolvers.socialMultisig.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"

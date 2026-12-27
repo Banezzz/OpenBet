@@ -138,7 +138,7 @@ function PortfolioKpiCard({
 }) {
   return (
     <div
-      className={`flex min-w-0 flex-col justify-between gap-4 rounded-2xl border p-5 shadow-[0_1px_3px_rgba(0,0,0,0.04)] ${
+      className={`flex min-w-0 flex-col justify-between gap-4 rounded-2xl border p-4 shadow-[0_1px_3px_rgba(0,0,0,0.04)] sm:p-5 ${
         tone === "yes"
           ? "border-[var(--yes-border)] bg-[var(--yes-soft)]"
           : tone === "warn"

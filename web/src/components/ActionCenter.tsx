@@ -140,7 +140,7 @@ function ActionCenterMenu({
         ) : null}
       </button>
       {open ? (
-        <div className="absolute right-0 top-full z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-3 shadow-[0_12px_32px_rgba(0,0,0,0.16)]">
+        <div className="absolute top-full z-50 mt-2 rounded-2xl border border-[var(--border)] bg-[var(--surface-elevated)] p-3 shadow-[0_12px_32px_rgba(0,0,0,0.16)] max-sm:inset-x-4 max-sm:w-auto sm:right-0 sm:w-80 sm:max-w-[calc(100vw-2rem)]">
           <div className="flex items-center justify-between gap-2 px-1 pb-2">
             <span className="text-sm font-semibold">{dict.actionCenter.title}</span>
             {isLoading ? <Spinner className="text-[var(--muted)]" /> : null}

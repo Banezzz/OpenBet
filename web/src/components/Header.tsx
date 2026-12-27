@@ -490,7 +490,7 @@ export function Header() {
         ? "border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--fg)] hover:border-[var(--border-strong)]"
         : "border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-fg)] hover:opacity-90"
     }`;
-  const networkButtonClass = `inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-medium transition hover:bg-[var(--surface)] ${FOCUS_CLASS}`;
+  const networkButtonClass = `inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1.5 text-xs font-medium transition hover:bg-[var(--surface)] max-sm:px-2 ${FOCUS_CLASS}`;
 
   return (
     <>
@@ -498,7 +498,7 @@ export function Header() {
         ref={headerRef}
         className="relative z-40 border-b sm:sticky sm:top-0 border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_88%,transparent)] backdrop-blur-md"
       >
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-2 px-4 max-sm:gap-y-1.5 max-sm:pb-1 sm:gap-x-4 sm:px-6 2xl:max-w-[96rem]">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-x-1.5 px-4 max-sm:gap-y-1.5 max-sm:pb-1 sm:gap-x-4 sm:px-6 2xl:max-w-[96rem]">
           <div className="flex h-12 items-center gap-2.5 max-sm:order-1 sm:gap-3 2xl:h-14">
             <span className="flex items-center gap-2">
               <BrandMark />
@@ -532,8 +532,8 @@ export function Header() {
 
           {/* Phones: `contents` lets the wallet join the brand row through `order`. */}
           <div className="ml-auto flex min-h-12 flex-wrap items-center justify-end gap-2 py-1 max-sm:contents 2xl:min-h-14">
-            <div className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5 max-sm:order-3">
-              <div className="relative" data-header-menu>
+            <div className="flex min-w-0 items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] p-0.5 max-sm:order-3 sm:shrink-0">
+              <div className="relative min-w-0" data-header-menu>
                 {chainFamily === "evm" ? (
                   <button
                     type="button"
@@ -547,13 +547,15 @@ export function Header() {
                         className="h-3.5 w-3.5 shrink-0 text-[var(--warn-fg)]"
                       />
                     ) : null}
-                    <span>{chain ? chain.name : `#${activeChainId}`}</span>
+                    <span className="truncate max-sm:max-w-[7.5rem]">
+                      {chain ? chain.name : `#${activeChainId}`}
+                    </span>
                     {walletOnUnsupportedChain ? (
-                      <span className="font-mono-tabular text-[var(--muted)]">
+                      <span className="shrink-0 font-mono-tabular text-[var(--muted)]">
                         {`· #${walletChainId ?? "?"}`}
                       </span>
                     ) : null}
-                    <ChevronDown aria-hidden className="h-3 w-3 text-[var(--muted)]" />
+                    <ChevronDown aria-hidden className="h-3 w-3 shrink-0 text-[var(--muted)]" />
                   </button>
                 ) : (
                   <button
@@ -564,8 +566,10 @@ export function Header() {
                     onClick={() => toggleMenu("network")}
                     className={networkButtonClass}
                   >
-                    <span>{dict.solana.clusters[activeCluster]}</span>
-                    <ChevronDown aria-hidden className="h-3 w-3 text-[var(--muted)]" />
+                    <span className="truncate max-sm:max-w-[7.5rem]">
+                      {dict.solana.clusters[activeCluster]}
+                    </span>
+                    <ChevronDown aria-hidden className="h-3 w-3 shrink-0 text-[var(--muted)]" />
                   </button>
                 )}
                 {openMenu === "network" ? (
@@ -619,7 +623,7 @@ export function Header() {
                 const next = event.target.value;
                 if (isLocale(next)) setLocale(next);
               }}
-              className={`shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] max-sm:order-4 ${FOCUS_CLASS}`}
+              className={`shrink-0 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-2 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] max-sm:order-4 max-sm:ml-auto max-sm:px-2 ${FOCUS_CLASS}`}
             >
               {LOCALES.map((item) => (
                 <option key={item.code} value={item.code} title={item.nativeLabel}>
@@ -645,7 +649,7 @@ export function Header() {
               ))}
             </div>
 
-            <div className="relative empty:hidden max-sm:order-6" data-header-menu>
+            <div className="empty:hidden max-sm:order-6 sm:relative" data-header-menu>
               {chainFamily === "evm" ? (
                 <EvmActionCenter
                   open={openMenu === "actions"}

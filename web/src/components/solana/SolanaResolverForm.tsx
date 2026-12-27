@@ -1634,7 +1634,7 @@ export function SolanaResolverForm({
                     placeholder={dict.solana.witness.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"
@@ -1870,7 +1870,7 @@ export function SolanaResolverForm({
                     placeholder={dict.solana.witness.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                 </Field>
                 <Field label={dict.solana.witness.witnessCountLabel}>
@@ -1903,7 +1903,7 @@ export function SolanaResolverForm({
                       placeholder={dict.solana.witness.witnessPlaceholder}
                       spellCheck={false}
                       autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                     />
                     <button
                       type="button"
