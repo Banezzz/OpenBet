@@ -1261,6 +1261,22 @@ export const ko: TranslationDictionary = {
     resetAction: "지표 초기화",
     resetNotice: "지표가 초기화되었습니다",
   },
+  emptyState: {
+    noMarketsTitle: "이 네트워크에 아직 마켓이 없습니다",
+    noMarketsTitleWithNetwork: "{network}에 아직 마켓이 없습니다",
+    noMarketsDescription:
+      "모든 OpenBet 마켓은 중앙 목록 없이 온체인에 직접 존재합니다. 여기서 첫 마켓을 만들거나 상단에서 다른 네트워크로 전환해 보세요.",
+    createFirstAction: "첫 마켓 만들기",
+    networkSwitchHintEvm: "팁: 상단 네트워크 선택기에서 Base, Arbitrum 또는 테스트넷으로 전환할 수 있습니다.",
+    networkSwitchHintSolana: "팁: 상단 클러스터 선택기에서 Mainnet, Devnet 또는 Localnet으로 전환할 수 있습니다.",
+    filteredTitle: "필터와 일치하는 마켓이 없습니다",
+    filteredDescription: "이 네트워크에 마켓이 있지만 현재 필터({filter})와 일치하는 항목이 없습니다.",
+    clearFiltersAction: "필터 초기화",
+    rpcOfflineTitle: "네트워크에 연결할 수 없습니다",
+    rpcOfflineHint:
+      "인터넷 연결과 활성 RPC 엔드포인트를 확인하거나 설정에서 사용자 지정 엔드포인트를 구성해 보세요.",
+    openSettingsAction: "설정 열기",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

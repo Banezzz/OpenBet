@@ -27,7 +27,6 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   MarketExplorerShell,
   MarketSummaryCard,
-  MarketSummaryEmptyState,
   MarketSummaryGrid,
   MarketSummaryGridSkeleton,
   forgetSummaryTermsMisses,
@@ -38,6 +37,7 @@ import {
   type MarketSummaryCardProps,
   type OddsSplitBarProps,
 } from "../shared";
+import { ExplorerEmptyState } from "../shared/ExplorerEmptyState";
 import { formatCorePotLabel, formatOrderPotLabel, formatPotAmount } from "../shared/MarketSummaryCard";
 import {
   InlineAlert,
@@ -545,6 +545,15 @@ export function SolanaMarketExplorer() {
     ).toString();
   };
 
+  const activeFilterLabel =
+    filter === "core"
+      ? dict.nav.core
+      : filter === "pool"
+        ? dict.nav.pool
+        : filter === "order"
+          ? dict.order.title
+          : dict.uiV2.allMarketsTab;
+
   return (
     <MarketExplorerShell<MarketKind, FilterKind>
       title={dict.solana.explorer.title}
@@ -593,7 +602,7 @@ export function SolanaMarketExplorer() {
       isRefreshing={isLoading}
       pagination={{ page: currentPage, pageCount, onPageChange: setPage }}
     >
-      {isError ? (
+      {isError && cards.length > 0 ? (
         <InlineAlert tone="strong">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <span>{dict.solana.explorer.loadError}</span>
@@ -617,10 +626,37 @@ export function SolanaMarketExplorer() {
         </MarketSummaryGrid>
       ) : isLoading ? (
         <MarketSummaryGridSkeleton />
-      ) : isError ? null : (
-        <MarketSummaryEmptyState>
-          {programId === null ? dict.solana.explorer.noProgram : dict.solana.explorer.empty}
-        </MarketSummaryEmptyState>
+      ) : isError ? (
+        <ExplorerEmptyState
+          mode="rpc-or-offline"
+          family="solana"
+          errorMessage={dict.solana.explorer.loadError}
+          onRetry={handleRefresh}
+        />
+      ) : programId === null ? (
+        <ExplorerEmptyState
+          mode="rpc-or-offline"
+          family="solana"
+          errorMessage={dict.solana.explorer.noProgram}
+          onRetry={handleRefresh}
+        />
+      ) : filter !== "all" && items.length > 0 ? (
+        <ExplorerEmptyState
+          mode="filtered-empty"
+          family="solana"
+          activeFilterSummary={activeFilterLabel}
+          onClearFilters={() => {
+            setFilter("all");
+            setPage(0);
+          }}
+        />
+      ) : (
+        <ExplorerEmptyState
+          mode="no-markets"
+          family="solana"
+          networkName={dict.solana.clusters[activeCluster]}
+          onCreateMarket={() => navigateQuery("family=solana&view=create")}
+        />
       )}
     </MarketExplorerShell>
   );

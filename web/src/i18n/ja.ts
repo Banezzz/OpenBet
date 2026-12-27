@@ -1267,6 +1267,22 @@ export const ja: TranslationDictionary = {
     resetAction: "指標をリセット",
     resetNotice: "指標をクリアしました",
   },
+  emptyState: {
+    noMarketsTitle: "このネットワークにはまだ市場がありません",
+    noMarketsTitleWithNetwork: "{network} にはまだ市場がありません",
+    noMarketsDescription:
+      "OpenBet の市場はすべてオンチェーンに直接存在し、中央管理のリストを持ちません。最初の市場を作成するか、ヘッダーから別のネットワークへ切り替えてください。",
+    createFirstAction: "最初の市場を作成",
+    networkSwitchHintEvm: "ヒント: 上部のネットワーク切替から Base、Arbitrum、テストネットを確認できます。",
+    networkSwitchHintSolana: "ヒント: 上部のクラスタ切替から Mainnet、Devnet、Localnet を確認できます。",
+    filteredTitle: "条件に一致する市場がありません",
+    filteredDescription: "このネットワークに市場はありますが、現在のフィルター（{filter}）に一致するものがありません。",
+    clearFiltersAction: "フィルターをクリア",
+    rpcOfflineTitle: "ネットワークに接続できません",
+    rpcOfflineHint:
+      "通信環境や選択中の RPC エンドポイントを確認するか、設定からカスタムエンドポイントを指定してください。",
+    openSettingsAction: "設定を開く",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

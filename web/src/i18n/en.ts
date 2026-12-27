@@ -1273,6 +1273,22 @@ export const en: TranslationDictionary = {
     resetAction: "Reset metrics",
     resetNotice: "Metrics cleared",
   },
+  emptyState: {
+    noMarketsTitle: "No markets on this network yet",
+    noMarketsTitleWithNetwork: "No markets on {network} yet",
+    noMarketsDescription:
+      "Every OpenBet market lives directly on-chain with no central registry. Create the first market here or switch to another network from the header.",
+    createFirstAction: "Create the first market",
+    networkSwitchHintEvm: "Tip: switch chains in the top network selector to explore Base, Arbitrum, or testnets.",
+    networkSwitchHintSolana: "Tip: switch clusters in the top selector to browse Mainnet, Devnet, or Localnet.",
+    filteredTitle: "No markets match this filter",
+    filteredDescription: "Markets exist on this network, but none match the active filter ({filter}).",
+    clearFiltersAction: "Clear filters",
+    rpcOfflineTitle: "Unable to reach the network",
+    rpcOfflineHint:
+      "Check your internet connection, verify the active chain or RPC endpoint, or configure custom endpoints in Settings.",
+    openSettingsAction: "Open Settings",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

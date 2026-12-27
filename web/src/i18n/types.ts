@@ -1385,5 +1385,21 @@ export interface TranslationDictionary {
     resetAction: string;
     resetNotice: string;
   };
+  emptyState: {
+    noMarketsTitle: string;
+    /** Placeholder: {network} */
+    noMarketsTitleWithNetwork: string;
+    noMarketsDescription: string;
+    createFirstAction: string;
+    networkSwitchHintEvm: string;
+    networkSwitchHintSolana: string;
+    filteredTitle: string;
+    /** Placeholder: {filter} */
+    filteredDescription: string;
+    clearFiltersAction: string;
+    rpcOfflineTitle: string;
+    rpcOfflineHint: string;
+    openSettingsAction: string;
+  };
   errors: ErrorMessages;
 }

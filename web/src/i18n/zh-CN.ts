@@ -1221,6 +1221,21 @@ export const zhCN: TranslationDictionary = {
     resetAction: "重置指标",
     resetNotice: "指标已清空",
   },
+  emptyState: {
+    noMarketsTitle: "当前网络尚无市场",
+    noMarketsTitleWithNetwork: "{network} 上尚无市场",
+    noMarketsDescription:
+      "OpenBet 的所有市场均直接存在于链上，不依赖中心化列表。你可以立即发起第一个市场，或在顶部切换其他网络。",
+    createFirstAction: "创建第一个市场",
+    networkSwitchHintEvm: "提示：可在顶部网络选择器切换到 Base、Arbitrum 或测试网查看已有市场。",
+    networkSwitchHintSolana: "提示：可在顶部集群选择器切换到主网、Devnet 或 Localnet 查看已有市场。",
+    filteredTitle: "没有符合筛选条件的市场",
+    filteredDescription: "当前网络存在市场，但没有任何市场匹配所选筛选条件（{filter}）。",
+    clearFiltersAction: "清除筛选",
+    rpcOfflineTitle: "暂时无法连接网络",
+    rpcOfflineHint: "请检查网络连接、确认当前链或 RPC 端点状态，或前往「设置」调整自定义端点。",
+    openSettingsAction: "打开设置",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",
