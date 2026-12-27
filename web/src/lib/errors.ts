@@ -10,6 +10,7 @@ import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
+import { isUserRejectedError } from "./wallet-rejection";
 
 export type TargetKind = "core" | "pool" | "order";
 
@@ -245,6 +246,8 @@ export function decodeOpenBetError(
         ? ORDER_ERROR_ABI
         : POOL_ERROR_ABI;
   try {
+    if (isUserRejectedError(err)) return dict.txToast.userRejected;
+
     const decoded = extractRevertError(err, abi);
     if (decoded && decoded.errorName !== "Error" && decoded.errorName !== "Panic") {
       const formatted = formatDecodedError(decoded, targetKind, dict);
