@@ -41,7 +41,7 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
-import { waitForSuccessfulReceipt } from "./tx";
+import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
@@ -369,7 +369,7 @@ export function PoolDesk() {
 
     setPending(true);
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: poolAddress,
         abi: OpenBetPoolABI,

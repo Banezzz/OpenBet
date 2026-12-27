@@ -46,7 +46,7 @@ import {
   parseSignatureHex,
   reduceRecipientState,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import { ChallengeCountdownBanner } from "./shared/ChallengeCountdownBanner";
 import {
   checkNativeRouterBinding,
@@ -1244,7 +1244,7 @@ export function OptimisticBondStudio({
     }
     setPendingAction("arbitrate");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: resolverAddress,
         abi: OptimisticBondResolverABI,
@@ -1285,7 +1285,7 @@ export function OptimisticBondStudio({
     try {
       const hash =
         kind === "core"
-          ? await walletClient.writeContract({
+          ? await simulateAndWriteContract(publicClient, walletClient, {
               account: connected,
               address: coreAddress,
               abi: OpenBetCoreABI,
@@ -1293,14 +1293,14 @@ export function OptimisticBondStudio({
               args: [marketId, "0x"],
             })
           : kind === "pool"
-            ? await walletClient.writeContract({
+            ? await simulateAndWriteContract(publicClient, walletClient, {
                 account: connected,
                 address: coreAddress,
                 abi: OpenBetPoolABI,
                 functionName: "resolve",
                 args: [marketId, "0x"],
               })
-            : await walletClient.writeContract({
+            : await simulateAndWriteContract(publicClient, walletClient, {
                 account: connected,
                 address: coreAddress,
                 abi: OpenBetOrderABI,
@@ -1366,7 +1366,7 @@ export function OptimisticBondStudio({
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: resolverAddress,
           abi: OptimisticBondResolverABI,
@@ -1391,7 +1391,7 @@ export function OptimisticBondStudio({
     if (!canUnwrapBond || pendingAction !== null) return;
     setPendingAction("unwrap-bond");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: bondTokenAddress,
         abi: WETH9_WITHDRAW_ABI,

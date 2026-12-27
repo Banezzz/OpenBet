@@ -83,7 +83,7 @@ import {
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
   ShareLinkCard,
@@ -1225,7 +1225,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
               call.to.toLowerCase() === market.contract.toLowerCase() &&
               call.data === fillOrderData
             ) {
-              const hash = await walletClient.writeContract({
+              const hash = await simulateAndWriteContract(publicClient, walletClient, {
                 account: connected,
                 address: market.contract,
                 abi: OpenBetOrderABI,
@@ -1297,7 +1297,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,
@@ -1321,7 +1321,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("void-unmatched");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetOrderABI,
@@ -1379,7 +1379,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,
@@ -1403,7 +1403,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("timeout-void");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetOrderABI,
@@ -1453,7 +1453,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,

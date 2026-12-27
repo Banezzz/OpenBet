@@ -31,7 +31,7 @@ import {
   formatUtcTimestamp,
   parseUint80Input,
 } from "./guards";
-import { waitForSuccessfulReceipt } from "./tx";
+import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   Card,
   DataRow,
@@ -398,7 +398,7 @@ export function ChainlinkProofStudio({
       });
       const hash =
         kind === "core"
-          ? await walletClient.writeContract({
+          ? await simulateAndWriteContract(publicClient, walletClient, {
               account: address,
               address: coreAddress,
               abi: OpenBetCoreABI,
@@ -406,14 +406,14 @@ export function ChainlinkProofStudio({
               args: [marketId, encodedProof],
             })
           : kind === "pool"
-            ? await walletClient.writeContract({
+            ? await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetPoolABI,
                 functionName: "resolve",
                 args: [marketId, encodedProof],
               })
-            : await walletClient.writeContract({
+            : await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetOrderABI,

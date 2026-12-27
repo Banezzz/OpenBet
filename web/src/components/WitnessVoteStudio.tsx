@@ -30,7 +30,7 @@ import {
   parseAddressField,
   parseSignatureHex,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   Card,
   CopyButton,
@@ -583,7 +583,7 @@ export function WitnessVoteStudio({
       const encodedProof = encodeMultisigProof(proof);
       const hash =
         kind === "core"
-          ? await walletClient.writeContract({
+          ? await simulateAndWriteContract(publicClient, walletClient, {
               account: address,
               address: coreAddress,
               abi: OpenBetCoreABI,
@@ -591,14 +591,14 @@ export function WitnessVoteStudio({
               args: [marketId, encodedProof],
             })
           : kind === "pool"
-            ? await walletClient.writeContract({
+            ? await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetPoolABI,
                 functionName: "resolve",
                 args: [marketId, encodedProof],
               })
-            : await walletClient.writeContract({
+            : await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetOrderABI,

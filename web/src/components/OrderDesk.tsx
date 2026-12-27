@@ -48,7 +48,7 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
-import { waitForSuccessfulReceipt } from "./tx";
+import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
@@ -576,7 +576,7 @@ export function OrderDesk() {
               call.to.toLowerCase() === orderAddress.toLowerCase() &&
               call.data === createOrderData
             ) {
-              const hash = await walletClient.writeContract({
+              const hash = await simulateAndWriteContract(publicClient, walletClient, {
                 account: connected,
                 address: orderAddress,
                 abi: OpenBetOrderABI,

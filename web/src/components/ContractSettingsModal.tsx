@@ -31,7 +31,7 @@ import {
   writeRuntimeEndpoints,
   type RuntimeEndpointOverrides,
 } from "./runtime-settings";
-import { waitForSuccessfulReceipt } from "./tx";
+import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CopyButton,
   DataRow,
@@ -399,7 +399,7 @@ export function ContractSettingsModal({
     }
     setPendingAction(`mint-${kind}`);
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: address,
         address: tokenAddress,
         abi: LOCAL_DEV_ERC20_ABI,
@@ -442,7 +442,7 @@ export function ContractSettingsModal({
     }
     setPendingAction("push-round");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: address,
         address: feedAddress,
         abi: LOCAL_DEV_AGGREGATOR_ABI,

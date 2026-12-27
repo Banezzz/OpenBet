@@ -80,7 +80,7 @@ import {
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
   ShareLinkCard,
@@ -1105,7 +1105,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
                 call.to.toLowerCase() === market.contract.toLowerCase() &&
                 call.data === placeBetData
               ) {
-                const hash = await walletClient.writeContract({
+                const hash = await simulateAndWriteContract(publicClient, walletClient, {
                   account: connected,
                   address: market.contract,
                   abi: OpenBetPoolABI,
@@ -1163,7 +1163,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("void-unmatched");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetPoolABI,
@@ -1186,7 +1186,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("timeout-void");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetPoolABI,
@@ -1253,7 +1253,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetPoolABI,
@@ -1399,7 +1399,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
     if (!showUnwrapClaim || writeBlocked || pendingAction !== null) return;
     setPendingAction("unwrap");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: weth9Address,
         abi: WETH9_WITHDRAW_ABI,

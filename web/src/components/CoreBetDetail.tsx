@@ -85,7 +85,7 @@ import {
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
   LiveSyncBadge,
@@ -1341,7 +1341,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetCoreABI,
@@ -1477,7 +1477,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
                 call.to.toLowerCase() === market.contract.toLowerCase() &&
                 call.data === acceptData
               ) {
-                const hash = await walletClient.writeContract({
+                const hash = await simulateAndWriteContract(publicClient, walletClient, {
                   account: connected,
                   address: market.contract,
                   abi: OpenBetCoreABI,
@@ -1608,7 +1608,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!makerSignature || !takerSignature || mutualDeadlineTs === null) return;
     setPendingAction("mutual");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetCoreABI,
@@ -1784,7 +1784,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("timeout");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetCoreABI,
@@ -1834,7 +1834,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetCoreABI,
@@ -1859,7 +1859,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     if (!showUnwrapClaim || writeBlocked || pendingAction !== null) return;
     setPendingAction("unwrap");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: weth9Address,
         abi: WETH9_WITHDRAW_ABI,
