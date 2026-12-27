@@ -89,6 +89,7 @@ import {
 } from "./guards";
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
+  ActionReasonHint,
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
@@ -98,9 +99,12 @@ import {
   ShareLinkCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
   buildEvmLiveMarketKey,
+  buildFundingTxSteps,
   computeBinaryOdds,
   formatCompactDuration,
+  formatShortfallReason,
   useCompanionLiveSync,
   type OddsSplitBarProps,
 } from "./shared";
@@ -2030,6 +2034,78 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
     </SlipCard>
   );
 
+  const acceptTxSteps = buildFundingTxSteps({
+    family: "evm",
+    confirmActionLabel: dict.core.accept.action,
+    tokenSymbol,
+    requiredAmount: bet.takerStake,
+    currentAllowance: tokenInfo.allowance,
+    currentWrappedBalance: tokenInfo.balance,
+    useNativeWrap,
+    nativeRouterVerified,
+    dict,
+  });
+
+  const acceptDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !acceptDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed || !customResolverConfirmed || !unverifiedFeedConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : acceptDeadlinePassed
+            ? { reason: dict.txSteps.reasons.deadlinePassed }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : designatedMismatch
+                ? { reason: dict.txSteps.reasons.designatedTakerOnly }
+                : !useNativeWrap &&
+                    tokenInfo.balance !== null &&
+                    tokenInfo.balance < bet.takerStake
+                  ? {
+                      reason: formatShortfallReason({
+                        balance: tokenInfo.balance,
+                        needed: bet.takerStake,
+                        decimals,
+                        symbol: tokenSymbol,
+                        dict,
+                      }),
+                    }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
+
+  const claimDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !claimDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : claimed
+            ? { reason: dict.txSteps.reasons.alreadyClaimed }
+            : claimPayout === null || claimPayout <= 0n
+              ? { reason: dict.txSteps.reasons.nothingToClaim }
+              : !claimRecipientAddress
+                ? { reason: dict.txSteps.reasons.invalidRecipient }
+                : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const acceptSlip = (
     <SlipCard title={dict.uiV2.betSlipTitle} description={dict.core.accept.description}>
       {feedback}
@@ -2095,6 +2171,10 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         symbol={tokenSymbol}
         irreversibleNote={dict.outcomeReceipt.coreLockNote}
       />
+      <TxStepProgress
+        steps={acceptTxSteps}
+        activeIndex={pendingAction === "accept" ? 0 : null}
+      />
       <button
         type="button"
         onClick={() => void handleAccept()}
@@ -2104,6 +2184,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "accept" ? <Spinner /> : null}
         {pendingAction === "accept" ? dict.core.accept.accepting : dict.core.accept.action}
       </button>
+      <ActionReasonHint
+        reason={acceptDisabledReason?.reason}
+        actionLabel={
+          acceptDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          acceptDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
     </SlipCard>
   );
 
@@ -2174,6 +2268,20 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "claim" ? <Spinner /> : null}
         {dict.core.claim.action}
       </button>
+      <ActionReasonHint
+        reason={claimDisabledReason?.reason}
+        actionLabel={
+          claimDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          claimDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
       {showUnwrapClaim ? (
         <button
           type="button"

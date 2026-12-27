@@ -1419,5 +1419,40 @@ export interface TranslationDictionary {
     coreLockNote: string;
     orderLockNote: string;
   };
+  txSteps: {
+    heading: string;
+    /** Placeholders: {step}, {total} */
+    stepCounter: string;
+    /** Placeholder: {token} */
+    approveTokenTitle: string;
+    approveTokenDetail: string;
+    /** Placeholder: {token} */
+    signPermitTitle: string;
+    signPermitDetail: string;
+    wrapEthTitle: string;
+    wrapEthDetail: string;
+    wrapSolTitle: string;
+    wrapSolDetail: string;
+    confirmStakeDetail: string;
+    confirmStakeAtomicDetail: string;
+    reasons: {
+      connectWallet: string;
+      /** Placeholder: {network} */
+      wrongNetwork: string;
+      securityAckRequired: string;
+      enterValidAmount: string;
+      /** Placeholder: {shortfall} */
+      insufficientBalanceShortfall: string;
+      deadlinePassed: string;
+      makerCannotTake: string;
+      designatedTakerOnly: string;
+      inviteRequired: string;
+      alreadyClaimed: string;
+      nothingToClaim: string;
+      invalidRecipient: string;
+      loadingMetadata: string;
+      orderFullyFilled: string;
+    };
+  };
   errors: ErrorMessages;
 }

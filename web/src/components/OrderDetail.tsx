@@ -88,6 +88,7 @@ import {
 } from "./guards";
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
+  ActionReasonHint,
   ChallengeCountdownBanner,
   OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
@@ -96,7 +97,10 @@ import {
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
   buildEvmLiveMarketKey,
+  buildFundingTxSteps,
+  formatShortfallReason,
   useCompanionLiveSync,
 } from "./shared";
 import { formatOrderPotLabel } from "./shared/MarketSummaryCard";
@@ -1584,6 +1588,87 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     }),
   }));
 
+  const fillTxSteps =
+    parsedFillAmount !== null && parsedFillAmount > 0n
+      ? buildFundingTxSteps({
+          family: "evm",
+          confirmActionLabel: dict.order.fillAction,
+          tokenSymbol,
+          requiredAmount: parsedFillAmount,
+          currentAllowance: tokenInfo.allowance,
+          currentWrappedBalance: tokenInfo.balance,
+          useNativeWrap,
+          nativeRouterVerified,
+          dict,
+        })
+      : [];
+
+  const fillDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !fillDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed || !customResolverConfirmed || !unverifiedFeedConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : fillClosePassed
+            ? { reason: dict.txSteps.reasons.deadlinePassed }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : remainingTakerStake <= 0n
+                ? { reason: dict.txSteps.reasons.orderFullyFilled }
+                : gateRequired && invitePrecheckError
+                  ? { reason: invitePrecheckError }
+                  : fillAmountError
+                    ? { reason: fillAmountError }
+                    : parsedFillAmount === null || parsedFillAmount <= 0n
+                      ? { reason: dict.txSteps.reasons.enterValidAmount }
+                      : !useNativeWrap &&
+                          tokenInfo.balance !== null &&
+                          tokenInfo.balance < parsedFillAmount
+                        ? {
+                            reason: formatShortfallReason({
+                              balance: tokenInfo.balance,
+                              needed: parsedFillAmount,
+                              decimals,
+                              symbol: tokenSymbol,
+                              dict,
+                            }),
+                          }
+                        : { reason: dict.txSteps.reasons.loadingMetadata };
+
+  const claimDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !claimDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : claimed
+            ? { reason: dict.txSteps.reasons.alreadyClaimed }
+            : claimPayout <= 0n
+              ? { reason: dict.txSteps.reasons.nothingToClaim }
+              : !claimRecipientAddress
+                ? { reason: dict.txSteps.reasons.invalidRecipient }
+                : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const feedback = <ActionFeedback error={actionError} success={actionSuccess} />;
 
   const unwrapToggle =
@@ -1745,6 +1830,10 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
           />
         ) : null;
       })()}
+      <TxStepProgress
+        steps={fillTxSteps}
+        activeIndex={pendingAction === "fill" ? 0 : null}
+      />
       <button
         type="button"
         onClick={() => void handleFill()}
@@ -1754,6 +1843,20 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "fill" ? <Spinner /> : null}
         {pendingAction === "fill" ? dict.common.loading : dict.order.fillAction}
       </button>
+      <ActionReasonHint
+        reason={fillDisabledReason?.reason}
+        actionLabel={
+          fillDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          fillDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
       {parsedFillAmount !== null &&
       parsedFillAmount > 0n &&
       parsedFillAmount <= order.totalTakerStake ? (
@@ -1890,6 +1993,20 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
           {pendingAction === "claim" ? <Spinner /> : null}
           {dict.order.claimAction}
         </button>
+        <ActionReasonHint
+          reason={claimDisabledReason?.reason}
+          actionLabel={
+            claimDisabledReason?.showSwitch && marketChain
+              ? dict.wallet.networkMismatchAction
+              : undefined
+          }
+          onAction={
+            claimDisabledReason?.showSwitch && marketChain
+              ? () => void handleSwitchNetwork()
+              : undefined
+          }
+          actionDisabled={switchingChain}
+        />
       </SlipCard>
     </div>
   ) : null;

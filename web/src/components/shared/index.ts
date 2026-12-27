@@ -53,6 +53,18 @@ export type { RoleContextBannerProps } from "./RoleContextBanner";
 export { OutcomeReceiptPreview } from "./OutcomeReceiptPreview";
 export type { OutcomeReceiptPreviewProps } from "./OutcomeReceiptPreview";
 export {
+  TxStepProgress,
+  ActionReasonHint,
+  buildFundingTxSteps,
+  formatShortfallReason,
+} from "./TxStepProgress";
+export type {
+  TxStepItem,
+  TxStepProgressProps,
+  ActionReasonHintProps,
+  FundingStepsInput,
+} from "./TxStepProgress";
+export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,
 } from "./companion-live-sync";

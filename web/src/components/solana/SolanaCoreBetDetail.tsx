@@ -89,6 +89,7 @@ import { useI18n } from "../Providers";
 import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  ActionReasonHint,
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
@@ -98,8 +99,11 @@ import {
   ShareLinkCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
+  buildFundingTxSteps,
   computeBinaryOdds,
   formatCompactDuration,
+  formatShortfallReason,
   type OddsSplitBarProps,
 } from "../shared";
 import { formatCorePotLabel } from "../shared/MarketSummaryCard";
@@ -2415,6 +2419,68 @@ function SolanaCoreBetDetailContent({
         ? "resolved"
         : "cancelled";
 
+  const acceptTxSteps = buildFundingTxSteps({
+    family: "solana",
+    confirmActionLabel: dict.solana.coreDetail.acceptAction,
+    tokenSymbol: collateralSymbol ?? "",
+    requiredAmount: bet.takerStake,
+    useNativeWrap: useNativeSolForAccept,
+    dict,
+  });
+  const clusterMismatch = activeCluster !== market.cluster;
+  const acceptDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !acceptDisabled || pendingAction !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : acceptDeadlinePassed
+                ? { reason: dict.txSteps.reasons.deadlinePassed }
+                : designatedMismatch
+                  ? { reason: dict.txSteps.reasons.designatedTakerOnly }
+                  : takerFundingInsufficient && mintState.totalAmount !== null
+                    ? {
+                        reason: formatShortfallReason({
+                          balance: mintState.totalAmount,
+                          needed: bet.takerStake,
+                          decimals: liveDecimals,
+                          symbol: collateralSymbol ?? "",
+                          dict,
+                        }),
+                      }
+                    : { reason: dict.txSteps.reasons.loadingMetadata };
+  const claimDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !claimDisabled || pendingAction !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : connectedAlreadyClaimed
+              ? { reason: dict.txSteps.reasons.alreadyClaimed }
+              : claimRole === null || claimPayout === null || claimPayout <= 0n
+                ? { reason: dict.txSteps.reasons.nothingToClaim }
+                : claimRecipientCheck.parsed === null || claimRecipientCheck.isVault
+                  ? { reason: dict.txSteps.reasons.invalidRecipient }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const hero = (
     <SolanaDetailHero
       title={dict.solana.coreDetail.title}
@@ -2609,6 +2675,10 @@ function SolanaCoreBetDetailContent({
               symbol={collateralSymbol ?? ""}
               irreversibleNote={dict.outcomeReceipt.coreLockNote}
             />
+            <TxStepProgress
+              steps={acceptTxSteps}
+              activeIndex={pendingAction === "accept" ? 0 : null}
+            />
             <button
               type="button"
               onClick={() => void handleAccept()}
@@ -2618,6 +2688,17 @@ function SolanaCoreBetDetailContent({
               {pendingAction === "accept" ? <Spinner /> : null}
               {dict.solana.coreDetail.acceptAction}
             </button>
+            <ActionReasonHint
+              reason={acceptDisabledReason?.reason}
+              actionLabel={
+                acceptDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+              }
+              onAction={
+                acceptDisabledReason?.showSwitch
+                  ? () => setActiveCluster(market.cluster)
+                  : undefined
+              }
+            />
           </SolanaSlipSection>
         ) : null}
 
@@ -3131,6 +3212,17 @@ function SolanaCoreBetDetailContent({
               {pendingAction === "claim" ? <Spinner /> : null}
               {dict.solana.coreDetail.claimAction}
             </button>
+            <ActionReasonHint
+              reason={claimDisabledReason?.reason}
+              actionLabel={
+                claimDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+              }
+              onAction={
+                claimDisabledReason?.showSwitch
+                  ? () => setActiveCluster(market.cluster)
+                  : undefined
+              }
+            />
           </SolanaSlipSection>
         ) : null}
 

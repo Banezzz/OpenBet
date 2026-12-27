@@ -76,12 +76,16 @@ import {
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  ActionReasonHint,
   OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
+  buildFundingTxSteps,
+  formatShortfallReason,
 } from "../shared";
 import { computePoolStakeBudget } from "../shared/MarketSummaryCard";
 import { NotifyBell } from "../NotifyBell";
@@ -1873,6 +1877,74 @@ export function SolanaPoolDetail({
               (solanaClockNow !== null && solanaClockNow >= pool.expiry)
             : solanaClockNow !== null && solanaClockNow >= pool.expiry);
   const roleStatus = isResolved ? "resolved" : bettingClosed ? "locked" : "open";
+  const clusterMismatch = activeCluster !== market.cluster;
+  const betTxSteps =
+    parsedBetAmount !== null && parsedBetAmount > 0n
+      ? buildFundingTxSteps({
+          family: "solana",
+          confirmActionLabel: dict.solana.poolDetail.placeBetAction,
+          tokenSymbol: collateralSymbol ?? "",
+          requiredAmount: parsedBetAmount,
+          useNativeWrap: placeUseNativeSol,
+          dict,
+        })
+      : [];
+  const placeBetDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !placeBetDisabled || pendingAction !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : bettingClosed
+              ? { reason: dict.txSteps.reasons.deadlinePassed }
+              : gateRequired && inviteCheck?.ok !== true
+                ? { reason: inviteCheckText ?? dict.txSteps.reasons.inviteRequired }
+                : betAmountError
+                  ? { reason: betAmountError }
+                  : parsedBetAmount === null || parsedBetAmount <= 0n
+                    ? { reason: dict.txSteps.reasons.enterValidAmount }
+                    : !placeUseNativeSol &&
+                        mintState.totalAmount !== null &&
+                        selectedBettorFundingAccount === null
+                      ? {
+                          reason: formatShortfallReason({
+                            balance: mintState.totalAmount,
+                            needed: parsedBetAmount,
+                            decimals,
+                            symbol: collateralSymbol ?? "",
+                            dict,
+                          }),
+                        }
+                      : { reason: dict.txSteps.reasons.loadingMetadata };
+  const claimDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !claimDisabled || pendingAction !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : position?.claimed === true
+              ? { reason: dict.txSteps.reasons.alreadyClaimed }
+              : claimPayout <= 0n
+                ? { reason: dict.txSteps.reasons.nothingToClaim }
+                : parsedRecipient === null || parsedRecipient === pool.vault
+                  ? { reason: dict.txSteps.reasons.invalidRecipient }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
 
   const hero = (
     <SolanaDetailHero
@@ -2171,6 +2243,10 @@ export function SolanaPoolDetail({
               />
             ) : null;
           })()}
+          <TxStepProgress
+            steps={betTxSteps}
+            activeIndex={pendingAction === "place-bet" ? 0 : null}
+          />
           <button
             type="button"
             onClick={() => void handlePlaceBet()}
@@ -2180,6 +2256,17 @@ export function SolanaPoolDetail({
             {pendingAction === "place-bet" ? <Spinner /> : null}
             {dict.solana.poolDetail.placeBetAction}
           </button>
+          <ActionReasonHint
+            reason={placeBetDisabledReason?.reason}
+            actionLabel={
+              placeBetDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+            }
+            onAction={
+              placeBetDisabledReason?.showSwitch
+                ? () => setActiveCluster(market.cluster)
+                : undefined
+            }
+          />
         </SolanaSlipSection>
 
         {canVoidUnmatched ? (
@@ -2604,6 +2691,17 @@ export function SolanaPoolDetail({
           {pendingAction === "claim" ? <Spinner /> : null}
           {dict.solana.poolDetail.claimAction}
         </button>
+        <ActionReasonHint
+          reason={claimDisabledReason?.reason}
+          actionLabel={
+            claimDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+          }
+          onAction={
+            claimDisabledReason?.showSwitch
+              ? () => setActiveCluster(market.cluster)
+              : undefined
+          }
+        />
       </SolanaSlipSection>
 
       <SolanaSlipSection

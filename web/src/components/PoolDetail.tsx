@@ -85,6 +85,7 @@ import {
 } from "./guards";
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
+  ActionReasonHint,
   ChallengeCountdownBanner,
   OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
@@ -93,7 +94,10 @@ import {
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
   buildEvmLiveMarketKey,
+  buildFundingTxSteps,
+  formatShortfallReason,
   useCompanionLiveSync,
 } from "./shared";
 import { computePoolStakeBudget } from "./shared/MarketSummaryCard";
@@ -1486,6 +1490,83 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           ? dict.errors.ZeroAmount
           : null;
 
+  const betTxSteps =
+    parsedBetAmount !== null && parsedBetAmount > 0n
+      ? buildFundingTxSteps({
+          family: "evm",
+          confirmActionLabel: dict.pool.placeBetAction,
+          tokenSymbol,
+          requiredAmount: parsedBetAmount,
+          currentAllowance: tokenInfo.allowance,
+          currentWrappedBalance: tokenInfo.balance,
+          useNativeWrap,
+          nativeRouterVerified,
+          dict,
+        })
+      : [];
+
+  const placeBetDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !placeBetDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed || !customResolverConfirmed || !unverifiedFeedConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : bettingClosed
+            ? { reason: dict.txSteps.reasons.deadlinePassed }
+            : gateRequired && invitePrecheck?.ok !== true
+              ? { reason: invitePrecheckText ?? dict.txSteps.reasons.inviteRequired }
+              : betAmountError
+                ? { reason: betAmountError }
+                : parsedBetAmount === null || parsedBetAmount <= 0n
+                  ? { reason: dict.txSteps.reasons.enterValidAmount }
+                  : !useNativeWrap &&
+                      tokenInfo.balance !== null &&
+                      tokenInfo.balance < parsedBetAmount
+                    ? {
+                        reason: formatShortfallReason({
+                          balance: tokenInfo.balance,
+                          needed: parsedBetAmount,
+                          decimals,
+                          symbol: tokenSymbol,
+                          dict,
+                        }),
+                      }
+                    : { reason: dict.txSteps.reasons.loadingMetadata };
+
+  const claimDisabledReason: {
+    reason: string;
+    showSwitch?: boolean;
+  } | null = !claimDisabled || pendingAction !== null
+    ? null
+    : !connected
+      ? { reason: dict.txSteps.reasons.connectWallet }
+      : mismatch
+        ? {
+            reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+              network: marketChainName,
+            }),
+            showSwitch: true,
+          }
+        : !unverifiedContractConfirmed
+          ? { reason: dict.txSteps.reasons.securityAckRequired }
+          : claimed
+            ? { reason: dict.txSteps.reasons.alreadyClaimed }
+            : claimPayout <= 0n
+              ? { reason: dict.txSteps.reasons.nothingToClaim }
+              : !claimRecipientAddress
+                ? { reason: dict.txSteps.reasons.invalidRecipient }
+                : { reason: dict.txSteps.reasons.loadingMetadata };
+
   const feedback = <ActionFeedback error={actionError} success={actionSuccess} />;
 
   // The CTA precedes the simulator so it stays in view while the slip is sticky.
@@ -1629,6 +1710,10 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           />
         ) : null;
       })()}
+      <TxStepProgress
+        steps={betTxSteps}
+        activeIndex={pendingAction === "place-bet" ? 0 : null}
+      />
       <button
         type="button"
         onClick={() => void handlePlaceBet()}
@@ -1638,6 +1723,20 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "place-bet" ? <Spinner /> : null}
         {dict.pool.placeBetAction}
       </button>
+      <ActionReasonHint
+        reason={placeBetDisabledReason?.reason}
+        actionLabel={
+          placeBetDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          placeBetDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
       {parsedBetAmount !== null && parsedBetAmount > 0n ? (
         <SlippageSimulatorCard
           decimals={decimals}
@@ -1707,6 +1806,20 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         {pendingAction === "claim" ? <Spinner /> : null}
         {dict.pool.claim.action}
       </button>
+      <ActionReasonHint
+        reason={claimDisabledReason?.reason}
+        actionLabel={
+          claimDisabledReason?.showSwitch && marketChain
+            ? dict.wallet.networkMismatchAction
+            : undefined
+        }
+        onAction={
+          claimDisabledReason?.showSwitch && marketChain
+            ? () => void handleSwitchNetwork()
+            : undefined
+        }
+        actionDisabled={switchingChain}
+      />
       {showUnwrapClaim ? (
         <button
           type="button"

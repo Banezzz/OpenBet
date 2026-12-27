@@ -98,12 +98,16 @@ import { useI18n } from "../Providers";
 import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  ActionReasonHint,
   OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
   StickyBetSlipLayout,
   TermsVerificationCard,
+  TxStepProgress,
+  buildFundingTxSteps,
+  formatShortfallReason,
 } from "../shared";
 import { formatOrderPotLabel } from "../shared/MarketSummaryCard";
 import {
@@ -2690,6 +2694,76 @@ function SolanaOrderDetailContent({
       : fillCloseTimePassed || remainingTakerStake === 0n
         ? "locked"
         : "open";
+  const clusterMismatch = activeCluster !== market.cluster;
+  const fillTxSteps =
+    parsedFillAmount !== null && parsedFillAmount > 0n
+      ? buildFundingTxSteps({
+          family: "solana",
+          confirmActionLabel: dict.order.fillAction,
+          tokenSymbol: collateralSymbol ?? "",
+          requiredAmount: parsedFillAmount,
+          useNativeWrap: effectiveFillNativeSol,
+          dict,
+        })
+      : [];
+  const fillDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !fillDisabled || actionPending !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : isMaker
+              ? { reason: dict.txSteps.reasons.makerCannotTake }
+              : fillCloseTimePassed
+                ? { reason: dict.txSteps.reasons.deadlinePassed }
+                : remainingTakerStake <= 0n
+                  ? { reason: dict.txSteps.reasons.orderFullyFilled }
+                  : gateRequired && inviteCheck.ok !== true
+                    ? { reason: inviteCheckMessage ?? dict.txSteps.reasons.inviteRequired }
+                    : fillAmountError
+                      ? { reason: fillAmountError }
+                      : parsedFillAmount === null || parsedFillAmount <= 0n
+                        ? { reason: dict.txSteps.reasons.enterValidAmount }
+                        : fillInsufficientBalance && mintState.totalAmount !== null
+                          ? {
+                              reason: formatShortfallReason({
+                                balance: mintState.totalAmount,
+                                needed: parsedFillAmount,
+                                decimals: liveDecimals,
+                                symbol: collateralSymbol ?? "",
+                                dict,
+                              }),
+                            }
+                          : { reason: dict.txSteps.reasons.loadingMetadata };
+  const claimDisabledReason: { reason: string; showSwitch?: boolean } | null =
+    !claimDisabled || actionPending !== null
+      ? null
+      : !connected
+        ? { reason: dict.txSteps.reasons.connectWallet }
+        : clusterMismatch
+          ? {
+              reason: formatTemplate(dict.txSteps.reasons.wrongNetwork, {
+                network: dict.solana.clusters[market.cluster],
+              }),
+              showSwitch: true,
+            }
+          : !writeAllowed
+            ? { reason: dict.txSteps.reasons.securityAckRequired }
+            : connectedAlreadyClaimed
+              ? { reason: dict.txSteps.reasons.alreadyClaimed }
+              : claimRole === null || connectedClaimPayout <= 0n
+                ? { reason: dict.txSteps.reasons.nothingToClaim }
+                : parsedRecipient === null || recipientIsVault
+                  ? { reason: dict.txSteps.reasons.invalidRecipient }
+                  : { reason: dict.txSteps.reasons.loadingMetadata };
 
   const hero = (
     <SolanaDetailHero
@@ -2942,6 +3016,10 @@ function SolanaOrderDetailContent({
               />
             ) : null;
           })()}
+          <TxStepProgress
+            steps={fillTxSteps}
+            activeIndex={actionPending === "fill" ? 0 : null}
+          />
           <button
             type="button"
             onClick={() => void handleFillOrder()}
@@ -2951,6 +3029,17 @@ function SolanaOrderDetailContent({
             {actionPending === "fill" ? <Spinner /> : null}
             {dict.order.fillAction}
           </button>
+          <ActionReasonHint
+            reason={fillDisabledReason?.reason}
+            actionLabel={
+              fillDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+            }
+            onAction={
+              fillDisabledReason?.showSwitch
+                ? () => solana.setActiveCluster(market.cluster)
+                : undefined
+            }
+          />
         </div>
 
         {canCancelOpenOrder || canVoidUnmatched || canWithdrawUnmatched ? (
@@ -3248,6 +3337,17 @@ function SolanaOrderDetailContent({
               {actionPending === "claim" ? <Spinner /> : null}
               {dict.order.claimAction}
             </button>
+            <ActionReasonHint
+              reason={claimDisabledReason?.reason}
+              actionLabel={
+                claimDisabledReason?.showSwitch ? dict.wallet.switchNetwork : undefined
+              }
+              onAction={
+                claimDisabledReason?.showSwitch
+                  ? () => solana.setActiveCluster(market.cluster)
+                  : undefined
+              }
+            />
             {withdrawUnmatchedAction}
           </SolanaSlipSection>
         ) : null}
