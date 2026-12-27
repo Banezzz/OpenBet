@@ -4,6 +4,7 @@ import {
   isAddress,
   zeroAddress,
   type Address,
+  type Chain,
   type Hex,
   type PublicClient,
 } from "viem";
@@ -12,6 +13,12 @@ import { IERC20MetadataABI } from "../abi/IERC20Metadata";
 import { OpenBetNativeRouterABI } from "../abi/OpenBetNativeRouter";
 import type { ResolvedDeployment } from "../config/deployments";
 import { readPublicEnv } from "../config/env";
+import {
+  beginTrackedTx,
+  buildEvmTxExplorerUrl,
+  safelyTrack,
+  settleTrackedTx,
+} from "./tx-tracker";
 
 const WETH9_DEPOSIT_ABI = [
   {
@@ -1022,8 +1029,53 @@ function isTerminalCallsStatusError(error: unknown): boolean {
  * confirmed state (`200` / `"CONFIRMED"`) or fails closed on sub-receipt revert,
  * terminal failure status (`>= 400` / `"FAILED"`), terminal RPC error (`5730`/`4001`),
  * or wall-clock timeout (`totalTimeoutMs`, default `120_000` ms).
+ *
+ * The bundle is reported to the global transaction tracker while it is
+ * pending; on confirmation the entry switches to the first sub-receipt's
+ * transaction hash so the toaster can link to the block explorer.
  */
 export async function waitForEvmBatchConfirmation(
+  params: WaitForEvmBatchConfirmationParams,
+): Promise<EvmBatchConfirmationResult> {
+  const batchId = typeof params?.batchId === "string" ? params.batchId.trim() : "";
+  if (!batchId || !resolveRequestCaller(params)) {
+    return pollEvmBatchConfirmation(params);
+  }
+  const chain = (params.publicClient as { chain?: Chain } | null | undefined)?.chain;
+  const trackId = safelyTrack(() =>
+    beginTrackedTx({
+      family: "evm",
+      hash: batchId,
+      kind: "bundle",
+      ...(chain ? { chainId: chain.id, networkName: chain.name } : {}),
+    }),
+  );
+  try {
+    const result = await pollEvmBatchConfirmation(params);
+    if (trackId) {
+      const txHash = result.receipts.find((receipt) => receipt.transactionHash)?.transactionHash;
+      safelyTrack(() =>
+        settleTrackedTx(
+          trackId,
+          "success",
+          txHash ? { hash: txHash, kind: "tx", explorerUrl: buildEvmTxExplorerUrl(chain, txHash) } : {},
+        ),
+      );
+    }
+    return result;
+  } catch (error) {
+    if (trackId) {
+      safelyTrack(() =>
+        settleTrackedTx(trackId, "failed", {
+          failure: error instanceof EvmBatchPendingTimeoutError ? "unconfirmed" : "reverted",
+        }),
+      );
+    }
+    throw error;
+  }
+}
+
+async function pollEvmBatchConfirmation(
   params: WaitForEvmBatchConfirmationParams,
 ): Promise<EvmBatchConfirmationResult> {
   const request = resolveRequestCaller(params);
