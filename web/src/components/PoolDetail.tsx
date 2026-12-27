@@ -55,6 +55,7 @@ import { decodeOpenBetError } from "../lib/errors";
 import { computePoolOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
 import { buildPostCreationEvmKey } from "../lib/post-creation";
+import { recordMarketAction } from "../lib/ux-metrics";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -1152,6 +1153,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       placeBetPendingBatchRef.current = null;
       await refreshAfterTx();
       setBetAmountInput((prev) => (prev === submittedInputSnapshot ? "" : prev));
+      recordMarketAction("bet");
       setActionSuccess(dict.pool.betPlacedSuccess);
     } catch (error) {
       if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
@@ -1276,6 +1278,7 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
         await waitForSuccessfulReceipt(publicClient, hash);
       }
       await refreshAfterTx();
+      recordMarketAction("claim");
       setActionSuccess(dict.pool.claim.success);
     } catch (error) {
       setActionError(decodeOpenBetError(error, "pool", dict));

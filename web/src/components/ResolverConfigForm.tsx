@@ -10,6 +10,7 @@ import {
   CREATION_TEMPLATE_IDS,
   type CreationTemplateId,
 } from "../lib/creation-templates";
+import { recordCreationTemplatePick } from "../lib/ux-metrics";
 import {
   MAX_MULTISIG_WITNESSES,
   MIN_TOUCH_CHALLENGE_WINDOW,
@@ -165,7 +166,10 @@ export function CreationTemplateBar({
           <button
             key={id}
             type="button"
-            onClick={() => onSelect(id)}
+            onClick={() => {
+              recordCreationTemplatePick(id);
+              onSelect(id);
+            }}
             className={`inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--fg)] transition hover:border-[var(--border-strong)] active:scale-[0.98] ${FOCUS_CLASS}`}
           >
             <svg

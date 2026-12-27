@@ -1,8 +1,9 @@
 "use client";
 
-import React from "react";
+import React, { useEffect } from "react";
 
 import { getSupportedChain } from "../config/chains";
+import { recordCreationStart } from "../lib/ux-metrics";
 import { useDeploymentOverride, useI18n, useSolana, type ChainFamily } from "./Providers";
 import { StatusPill, useNavigateQuery } from "./ui";
 
@@ -53,6 +54,9 @@ export function DeskModeSwitcher({
 }) {
   const { dict } = useI18n();
   const navigateQuery = useNavigateQuery();
+  useEffect(() => {
+    recordCreationStart(active);
+  }, [active]);
   const items: ReadonlyArray<{ kind: CreationDeskKind; label: string }> = [
     { kind: "core", label: dict.createHub.core.shortLabel },
     { kind: "pool", label: dict.createHub.pool.shortLabel },

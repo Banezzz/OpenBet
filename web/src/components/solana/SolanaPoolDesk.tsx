@@ -40,6 +40,8 @@ import {
   derivePoolVaultPda,
   parseSolanaPubkey,
 } from "../../solana";
+import { buildPostCreationSolanaKey, markMarketJustCreated } from "../../lib/post-creation";
+import { recordCreationComplete } from "../../lib/ux-metrics";
 import { DeskModeSwitcher } from "../CreateMarketHub";
 import { useI18n } from "../Providers";
 import {
@@ -630,6 +632,8 @@ export function SolanaPoolDesk() {
         payload: termsPayload.payload,
         cid: termsPayload.cid,
       });
+      markMarketJustCreated(buildPostCreationSolanaKey(activeCluster, "pool", programId, poolPda));
+      recordCreationComplete("pool");
       setCreated({
         ref,
         query,

@@ -59,6 +59,7 @@ import {
 import { decodeOpenBetError } from "../lib/errors";
 import { isAddressInList } from "../lib/market-role";
 import { buildPostCreationEvmKey } from "../lib/post-creation";
+import { recordMarketAction } from "../lib/ux-metrics";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -1522,6 +1523,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       }
       acceptPendingBatchRef.current = null;
       await refreshAfterTx();
+      recordMarketAction("accept");
       setActionSuccess(dict.core.accept.success);
     } catch (error) {
       if (error instanceof EvmBatchPendingTimeoutError && activeBatchId) {
@@ -1629,6 +1631,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       });
       await waitForSuccessfulReceipt(publicClient, hash);
       await refreshAfterTx();
+      recordMarketAction("resolve");
       setActionSuccess(dict.core.mutualResolve.success);
     } catch (error) {
       setActionError(decodeOpenBetError(error, "core", dict));
@@ -1856,6 +1859,7 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
         await waitForSuccessfulReceipt(publicClient, hash);
       }
       await refreshAfterTx();
+      recordMarketAction("claim");
       setActionSuccess(dict.core.claim.success);
     } catch (error) {
       setActionError(decodeOpenBetError(error, "core", dict));

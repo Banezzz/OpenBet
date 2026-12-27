@@ -42,6 +42,8 @@ import {
   planWsolFundingInstructions,
   type SolanaInstruction,
 } from "../../solana/index";
+import { buildPostCreationSolanaKey, markMarketJustCreated } from "../../lib/post-creation";
+import { recordCreationComplete } from "../../lib/ux-metrics";
 import {
   formatBpsDecimal,
   parseDateTimeLocalToTimestamp,
@@ -736,6 +738,10 @@ export function SolanaOrderDesk() {
         payload: termsPayload.payload,
         cid: termsPayload.cid,
       });
+      markMarketJustCreated(
+        buildPostCreationSolanaKey(activeCluster, "order", programId, orderPda.address),
+      );
+      recordCreationComplete("order");
       setCreated({
         orderPda: orderPda.address,
         orderAuthPda: orderAuthPda.address,

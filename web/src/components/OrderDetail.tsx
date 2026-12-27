@@ -60,6 +60,7 @@ import { decodeOpenBetError } from "../lib/errors";
 import { computeOrderOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
 import { buildPostCreationEvmKey } from "../lib/post-creation";
+import { recordMarketAction } from "../lib/ux-metrics";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -1269,6 +1270,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
       }
       await refreshAfterTx();
       setFillAmountInput("");
+      recordMarketAction("fill");
       setActionSuccess(dict.order.fillSuccess);
     } catch (error) {
       setActionError(decodeOpenBetError(error, "order", dict));
@@ -1476,6 +1478,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         await waitForSuccessfulReceipt(publicClient, hash);
       }
       await refreshAfterTx();
+      recordMarketAction("claim");
       setActionSuccess(dict.order.claimSuccess);
     } catch (error) {
       setActionError(decodeOpenBetError(error, "order", dict));

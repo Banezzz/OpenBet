@@ -1,9 +1,10 @@
 "use client";
 
-import React, { type ReactNode } from "react";
+import React, { useEffect, type ReactNode } from "react";
 import { ArrowRight } from "lucide-react";
 
 import { formatTemplate, type TranslationDictionary } from "../../i18n";
+import { recordMarketLanding } from "../../lib/ux-metrics";
 import {
   deriveMarketRole,
   type MarketRoleInput,
@@ -153,6 +154,13 @@ export function RoleContextBanner({
   className = "",
 }: RoleContextBannerProps) {
   const { dict } = useI18n();
+  useEffect(() => {
+    const viaDeepLink =
+      typeof window !== "undefined" &&
+      typeof document !== "undefined" &&
+      (!document.referrer || !document.referrer.startsWith(window.location.origin));
+    recordMarketLanding(input.kind, viaDeepLink);
+  }, [input.kind]);
   const result = deriveMarketRole(input);
   const { badge, message, jumpLabel } = buildRoleSentence(result, input, dict);
 

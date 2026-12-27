@@ -33,6 +33,8 @@ import {
   buildCreationTemplateDraft,
   type CreationTemplateId,
 } from "../lib/creation-templates";
+import { buildPostCreationEvmKey, markMarketJustCreated } from "../lib/post-creation";
+import { recordCreationComplete } from "../lib/ux-metrics";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
 import { useContractSupportedEvmTokens, useTokenInfo } from "./hooks";
@@ -461,6 +463,8 @@ export function PoolDesk() {
         payload: termsPayload.payload,
         cid,
       });
+      markMarketJustCreated(buildPostCreationEvmKey(activeChainId, "pool", poolAddress, poolId));
+      recordCreationComplete("pool");
       setCreated({
         ref,
         query,

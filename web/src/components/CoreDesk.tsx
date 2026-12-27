@@ -41,6 +41,8 @@ import {
   buildCreationTemplateDraft,
   type CreationTemplateId,
 } from "../lib/creation-templates";
+import { buildPostCreationEvmKey, markMarketJustCreated } from "../lib/post-creation";
+import { recordCreationComplete } from "../lib/ux-metrics";
 import {
   readStoredEndpointOverrides,
   trackLocalEvmMarket,
@@ -770,6 +772,8 @@ export function CoreDesk() {
         payload: activeTerms.payload,
         cid,
       });
+      markMarketJustCreated(buildPostCreationEvmKey(activeChainId, "core", coreAddress, betId));
+      recordCreationComplete("core");
       setCreated({
         ref,
         query,

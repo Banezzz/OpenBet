@@ -42,6 +42,8 @@ import {
   planWsolFundingInstructions,
   type SolanaInstruction,
 } from "../../solana/index";
+import { buildPostCreationSolanaKey, markMarketJustCreated } from "../../lib/post-creation";
+import { recordCreationComplete } from "../../lib/ux-metrics";
 import {
   parseDateTimeLocalToTimestamp,
   timestampToDateTimeLocal,
@@ -614,6 +616,8 @@ export function SolanaCoreDesk() {
         payload: termsPayload.payload,
         cid: termsPayload.cid,
       });
+      markMarketJustCreated(buildPostCreationSolanaKey(activeCluster, "core", programId, betPda));
+      recordCreationComplete("core");
       setCreated({
         betPda,
         vaultPda,
