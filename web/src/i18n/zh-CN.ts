@@ -1283,6 +1283,15 @@ export const zhCN: TranslationDictionary = {
       orderFullyFilled: "此拆单已全部成交。",
     },
   },
+  nextSteps: {
+    liveBadge: "已上线",
+    title: "市场已上线 — 下一步",
+    description: "将直达链接分享给对手方，或开启裁决提醒以免错过结算与领取时机。",
+    copyLinkAction: "复制分享链接",
+    showQrAction: "显示二维码",
+    enableAlertsAction: "开启裁决提醒",
+    dismissAction: "关闭",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

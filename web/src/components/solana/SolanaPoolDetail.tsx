@@ -25,6 +25,7 @@ import {
 } from "../../lib/math";
 import { computePoolOutcomeReceiptMath } from "../../lib/fiat-reference";
 import { isAddressInList } from "../../lib/market-role";
+import { buildPostCreationSolanaKey } from "../../lib/post-creation";
 import {
   getCachedTermsPayload,
   publishTermsToCompanion,
@@ -78,6 +79,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   ActionReasonHint,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
@@ -2052,6 +2054,28 @@ export function SolanaPoolDetail({
           }}
         />
       ) : null}
+      <PostCreationCard
+        marketKey={buildPostCreationSolanaKey(
+          market.cluster,
+          "pool",
+          market.program,
+          market.market,
+        )}
+        shareQuery={(() => {
+          try {
+            return buildSolanaMarketQuery({
+              cluster: market.cluster,
+              kind: market.kind,
+              program: market.program,
+              market: market.market,
+              ...(shareablePayload ? { payload: shareablePayload } : {}),
+              ...(market.cid ? { cid: market.cid } : {}),
+            });
+          } catch {
+            return "";
+          }
+        })()}
+      />
       <RoleContextBanner
         input={{
           kind: "pool",

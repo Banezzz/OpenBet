@@ -64,6 +64,8 @@ export type {
   ActionReasonHintProps,
   FundingStepsInput,
 } from "./TxStepProgress";
+export { PostCreationCard } from "./PostCreationCard";
+export type { PostCreationCardProps } from "./PostCreationCard";
 export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,

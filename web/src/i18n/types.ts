@@ -1454,5 +1454,14 @@ export interface TranslationDictionary {
       orderFullyFilled: string;
     };
   };
+  nextSteps: {
+    liveBadge: string;
+    title: string;
+    description: string;
+    copyLinkAction: string;
+    showQrAction: string;
+    enableAlertsAction: string;
+    dismissAction: string;
+  };
   errors: ErrorMessages;
 }

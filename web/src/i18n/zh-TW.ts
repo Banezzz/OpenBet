@@ -1282,6 +1282,15 @@ export const zhTW: TranslationDictionary = {
       orderFullyFilled: "此拆單已全部成交。",
     },
   },
+  nextSteps: {
+    liveBadge: "已上線",
+    title: "市場已上線 — 下一步",
+    description: "將直達連結分享給對手方，或開啟裁決提醒以免錯過結算與領取時機。",
+    copyLinkAction: "複製分享連結",
+    showQrAction: "顯示 QR 碼",
+    enableAlertsAction: "開啟裁決提醒",
+    dismissAction: "關閉",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

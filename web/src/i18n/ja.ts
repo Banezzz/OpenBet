@@ -1329,6 +1329,15 @@ export const ja: TranslationDictionary = {
       orderFullyFilled: "このオーダーはすでに全量約定しています。",
     },
   },
+  nextSteps: {
+    liveBadge: "公開済み",
+    title: "マーケットが公開されました — 次のステップ",
+    description: "対戦相手に直リンクを共有するか、決済アラートを有効にして精算タイミングを逃さないようにしましょう。",
+    copyLinkAction: "共有リンクをコピー",
+    showQrAction: "QR コードを表示",
+    enableAlertsAction: "決済アラートを有効化",
+    dismissAction: "閉じる",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

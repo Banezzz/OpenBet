@@ -27,6 +27,7 @@ import {
 } from "../../lib/links";
 import { formatTokenAmount } from "../../lib/math";
 import { isAddressInList } from "../../lib/market-role";
+import { buildPostCreationSolanaKey } from "../../lib/post-creation";
 import {
   getCachedTermsPayload,
   publishTermsToCompanion,
@@ -94,6 +95,7 @@ import {
   LiveSyncBadge,
   OddsSplitBar,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2572,6 +2574,20 @@ function SolanaCoreBetDetailContent({
           }}
         />
       ) : null}
+      <PostCreationCard
+        marketKey={buildPostCreationSolanaKey(
+          market.cluster,
+          "core",
+          market.program,
+          market.market,
+        )}
+        shareQuery={
+          buildSolanaDeepLinkQuery(market, {
+            payload: shareablePayload,
+            cid: market.cid ?? null,
+          }) ?? ""
+        }
+      />
       <RoleContextBanner
         input={{
           kind: "core",

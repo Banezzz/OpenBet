@@ -59,6 +59,7 @@ import {
 import { decodeOpenBetError } from "../lib/errors";
 import { computeOrderOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
+import { buildPostCreationEvmKey } from "../lib/post-creation";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -91,6 +92,7 @@ import {
   ActionReasonHint,
   ChallengeCountdownBanner,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2170,6 +2172,11 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <PostCreationCard
+        marketKey={buildPostCreationEvmKey(market.chainId, "order", market.contract, market.id)}
+        shareQuery={canonicalQuery}
+      />
 
       <RoleContextBanner
         input={{

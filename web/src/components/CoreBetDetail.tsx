@@ -58,6 +58,7 @@ import {
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
 import { isAddressInList } from "../lib/market-role";
+import { buildPostCreationEvmKey } from "../lib/post-creation";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -94,6 +95,7 @@ import {
   LiveSyncBadge,
   OddsSplitBar,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2473,6 +2475,11 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <PostCreationCard
+        marketKey={buildPostCreationEvmKey(market.chainId, "core", market.contract, market.id)}
+        shareQuery={canonicalQuery}
+      />
 
       <RoleContextBanner
         input={{

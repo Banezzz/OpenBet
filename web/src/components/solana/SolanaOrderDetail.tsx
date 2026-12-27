@@ -21,6 +21,7 @@ import {
 import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
 import { computeOrderOutcomeReceiptMath } from "../../lib/fiat-reference";
 import { isAddressInList } from "../../lib/market-role";
+import { buildPostCreationSolanaKey } from "../../lib/post-creation";
 import {
   cacheVerifiedTermsPayload,
   getCachedTermsPayload,
@@ -100,6 +101,7 @@ import { useRuntimeEndpoints } from "../runtime-settings";
 import {
   ActionReasonHint,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
@@ -2856,6 +2858,28 @@ function SolanaOrderDetailContent({
           }}
         />
       ) : null}
+      <PostCreationCard
+        marketKey={buildPostCreationSolanaKey(
+          market.cluster,
+          "order",
+          market.program,
+          market.market,
+        )}
+        shareQuery={(() => {
+          try {
+            return buildSolanaMarketQuery({
+              cluster: market.cluster,
+              kind: market.kind,
+              program: market.program,
+              market: market.market,
+              ...(shareablePayload ? { payload: shareablePayload } : {}),
+              ...(market.cid ? { cid: market.cid } : {}),
+            });
+          } catch {
+            return "";
+          }
+        })()}
+      />
       <RoleContextBanner
         input={{
           kind: "order",

@@ -1323,6 +1323,15 @@ export const ko: TranslationDictionary = {
       orderFullyFilled: "이 오더는 이미 전액 체결되었습니다.",
     },
   },
+  nextSteps: {
+    liveBadge: "라이브",
+    title: "마켓이 개설되었습니다 — 다음 단계",
+    description: "상대방에게 바로가기 링크를 공유하거나 정산 알림을 켜서 정산 시점을 놓치지 마세요.",
+    copyLinkAction: "공유 링크 복사",
+    showQrAction: "QR 코드 보기",
+    enableAlertsAction: "정산 알림 켜기",
+    dismissAction: "닫기",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

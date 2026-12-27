@@ -1335,6 +1335,15 @@ export const en: TranslationDictionary = {
       orderFullyFilled: "This order has already been completely filled.",
     },
   },
+  nextSteps: {
+    liveBadge: "Live",
+    title: "Market live — next steps",
+    description: "Share the direct link with your counterparty or turn on resolution alerts so you do not miss settlement.",
+    copyLinkAction: "Copy share link",
+    showQrAction: "Show QR code",
+    enableAlertsAction: "Enable resolution alerts",
+    dismissAction: "Dismiss",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

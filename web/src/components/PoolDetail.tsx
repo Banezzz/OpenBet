@@ -54,6 +54,7 @@ import {
 import { decodeOpenBetError } from "../lib/errors";
 import { computePoolOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
+import { buildPostCreationEvmKey } from "../lib/post-creation";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
   useChainTimestamp,
@@ -88,6 +89,7 @@ import {
   ActionReasonHint,
   ChallengeCountdownBanner,
   OutcomeReceiptPreview,
+  PostCreationCard,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2006,6 +2008,11 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
           actionHref="#resolve"
         />
       ) : null}
+
+      <PostCreationCard
+        marketKey={buildPostCreationEvmKey(market.chainId, "pool", market.contract, market.id)}
+        shareQuery={canonicalQuery}
+      />
 
       <RoleContextBanner
         input={{
