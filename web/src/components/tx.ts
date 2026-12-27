@@ -18,6 +18,7 @@ import {
   safelyTrack,
   settleTrackedTx,
 } from "../lib/tx-tracker";
+import { recordSimulationBlock } from "../lib/ux-metrics";
 import type { Address, Hex, TransactionReceipt } from "viem";
 
 /**
@@ -91,7 +92,11 @@ export async function simulateAndWriteContract<
       ...(account ? { account } : {}),
     } as unknown as Parameters<PublicClient["simulateContract"]>[0]);
   } catch (error) {
-    if (classifySimulationFailure(error).action === "block") throw error;
+    const verdict = classifySimulationFailure(error);
+    if (verdict.action === "block") {
+      safelyTrack(() => recordSimulationBlock(verdict.errorName));
+      throw error;
+    }
   }
   return walletClient.writeContract(params);
 }
@@ -113,7 +118,11 @@ export async function preflightEvmCall(
       ...(call.value !== undefined ? { value: call.value } : {}),
     });
   } catch (error) {
-    if (classifySimulationFailure(error).action === "block") throw error;
+    const verdict = classifySimulationFailure(error);
+    if (verdict.action === "block") {
+      safelyTrack(() => recordSimulationBlock(verdict.errorName));
+      throw error;
+    }
   }
 }
 
