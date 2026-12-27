@@ -23,10 +23,7 @@ import {
 } from "../../config/solana";
 import { parseSolanaPubkey } from "../../solana/base58";
 import {
-  SolanaBlockhashExpiredError,
   SolanaRpcClient,
-  SolanaRpcError,
-  SolanaTransactionError,
   type ProgramImmutabilityReport,
   type SendAndConfirmResult,
 } from "../../solana/rpc";
@@ -620,6 +617,7 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         const confirmed = await targetRpc.sendAndConfirmWithBlockhashExpiry({
           transaction: signedPacket,
           lastValidBlockHeight,
+          track: { cluster: options?.cluster ?? activeCluster },
         });
         void refreshSolanaClock();
         return confirmed;
@@ -630,41 +628,14 @@ export function SolanaProvider({ children }: { children: ReactNode }) {
         createLegacyWalletTransactionAdapter(unsignedPacket, 1),
         { cluster: options?.cluster ?? activeCluster },
       );
-      const startedAt = Date.now();
-      for (;;) {
-        const [status] = await targetRpc.getSignatureStatuses([signature], false);
-        if (status) {
-          if (status.err !== null && status.err !== undefined) {
-            throw new SolanaTransactionError(signature, JSON.stringify(status.err));
-          }
-          if (
-            status.confirmationStatus === "confirmed" ||
-            status.confirmationStatus === "finalized"
-          ) {
-            void refreshSolanaClock();
-            return {
-              signature,
-              confirmationStatus: status.confirmationStatus,
-              slot: status.slot || null,
-            };
-          }
-        }
-        const landed =
-          status !== null &&
-          status !== undefined &&
-          status.err === null &&
-          status.confirmationStatus !== null;
-        const blockHeight = await targetRpc.getBlockHeight();
-        if (!landed && blockHeight > lastValidBlockHeight) {
-          throw new SolanaBlockhashExpiredError(signature, lastValidBlockHeight, blockHeight);
-        }
-        if (Date.now() - startedAt > 90_000) {
-          throw new SolanaRpcError(
-            `Timed out after 90000ms waiting for transaction ${signature} to be confirmed`,
-          );
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 500));
-      }
+      const confirmed = await targetRpc.confirmSignatureWithBlockhashExpiry({
+        signature,
+        lastValidBlockHeight,
+        commitment: "confirmed",
+        track: { cluster: options?.cluster ?? activeCluster },
+      });
+      void refreshSolanaClock();
+      return confirmed;
     },
     [activeCluster, getRpcForCluster, publicKey, selectedWallet, rpc, refreshSolanaClock],
   );

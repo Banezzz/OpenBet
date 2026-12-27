@@ -82,6 +82,12 @@ import {
   deriveTallyPda,
   deriveWitnessSetPda,
 } from "./pda";
+import {
+  beginTrackedTx,
+  buildSolanaTxExplorerUrl,
+  safelyTrack,
+  settleTrackedTx,
+} from "../lib/tx-tracker";
 
 /** Base64-encoded account payload as returned by `getAccountInfo`. */
 export interface SolanaRpcAccountInfo {
@@ -307,6 +313,22 @@ export interface SendAndConfirmParams {
   readonly commitment?: SolanaCommitment;
   readonly pollIntervalMs?: number;
   readonly timeoutMs?: number;
+  /** Opt-in reporting to the global transaction tracker (toaster + explorer link). */
+  readonly track?: SolanaTxTrackOptions;
+}
+
+export interface SolanaTxTrackOptions {
+  /** Cluster key used to build the Solana Explorer link (e.g. `devnet`, `localnet`). */
+  readonly cluster: string;
+}
+
+export interface ConfirmSignatureParams {
+  readonly signature: string;
+  readonly lastValidBlockHeight: number;
+  readonly commitment?: SolanaCommitment;
+  readonly pollIntervalMs?: number;
+  readonly timeoutMs?: number;
+  readonly track?: SolanaTxTrackOptions;
 }
 
 export interface SendAndConfirmResult {
@@ -378,6 +400,14 @@ function isUninitializedPdaAccount(info: SolanaRpcAccountInfo | null): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function assertLastValidBlockHeight(lastValidBlockHeight: number): void {
+  if (!Number.isInteger(lastValidBlockHeight) || lastValidBlockHeight <= 0) {
+    throw new SolanaRpcError(
+      `lastValidBlockHeight must be a positive integer, got ${String(lastValidBlockHeight)}`,
+    );
+  }
 }
 
 function requireFetch(): typeof fetch {
@@ -1572,17 +1602,75 @@ export class SolanaRpcClient {
     params: SendAndConfirmParams,
   ): Promise<SendAndConfirmResult> {
     const commitment = params.commitment ?? this.defaultCommitment;
-    const pollIntervalMs = params.pollIntervalMs ?? 500;
-    const timeoutMs = params.timeoutMs ?? 90_000;
-    if (!Number.isInteger(params.lastValidBlockHeight) || params.lastValidBlockHeight <= 0) {
-      throw new SolanaRpcError(
-        `lastValidBlockHeight must be a positive integer, got ${String(params.lastValidBlockHeight)}`,
-      );
-    }
+    assertLastValidBlockHeight(params.lastValidBlockHeight);
 
     const signature = await this.sendRawTransaction(params.transaction, {
       preflightCommitment: commitment,
     });
+    return this.confirmSignatureWithBlockhashExpiry({
+      signature,
+      lastValidBlockHeight: params.lastValidBlockHeight,
+      commitment,
+      ...(params.pollIntervalMs !== undefined ? { pollIntervalMs: params.pollIntervalMs } : {}),
+      ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+      ...(params.track ? { track: params.track } : {}),
+    });
+  }
+
+  /**
+   * Polls `getSignatureStatuses` for an already-broadcast signature until it
+   * reaches `commitment` or its blockhash expires at `lastValidBlockHeight`.
+   * With `track`, the signature is reported to the global transaction tracker.
+   */
+  async confirmSignatureWithBlockhashExpiry(
+    params: ConfirmSignatureParams,
+  ): Promise<SendAndConfirmResult> {
+    const { signature } = params;
+    const commitment = params.commitment ?? this.defaultCommitment;
+    const pollIntervalMs = params.pollIntervalMs ?? 500;
+    const timeoutMs = params.timeoutMs ?? 90_000;
+    assertLastValidBlockHeight(params.lastValidBlockHeight);
+
+    const track = params.track;
+    const trackId = track
+      ? safelyTrack(() =>
+          beginTrackedTx({
+            family: "solana",
+            hash: signature,
+            cluster: track.cluster,
+            explorerUrl: buildSolanaTxExplorerUrl(signature, track.cluster, this.url),
+          }),
+        )
+      : undefined;
+    try {
+      const result = await this.pollSignatureConfirmation(
+        signature,
+        params.lastValidBlockHeight,
+        commitment,
+        pollIntervalMs,
+        timeoutMs,
+      );
+      if (trackId) safelyTrack(() => settleTrackedTx(trackId, "success"));
+      return result;
+    } catch (error) {
+      if (trackId) {
+        safelyTrack(() =>
+          settleTrackedTx(trackId, "failed", {
+            failure: error instanceof SolanaTransactionError ? "reverted" : "unconfirmed",
+          }),
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async pollSignatureConfirmation(
+    signature: string,
+    lastValidBlockHeight: number,
+    commitment: SolanaCommitment,
+    pollIntervalMs: number,
+    timeoutMs: number,
+  ): Promise<SendAndConfirmResult> {
     const startedAt = Date.now();
 
     for (;;) {
@@ -1608,8 +1696,8 @@ export class SolanaRpcClient {
       // matters while the transaction is still unknown to the cluster.
       const landed = status !== null && status.err === null && status.confirmationStatus !== null;
       const blockHeight = await this.getBlockHeight();
-      if (!landed && blockHeight > params.lastValidBlockHeight) {
-        throw new SolanaBlockhashExpiredError(signature, params.lastValidBlockHeight, blockHeight);
+      if (!landed && blockHeight > lastValidBlockHeight) {
+        throw new SolanaBlockhashExpiredError(signature, lastValidBlockHeight, blockHeight);
       }
       if (Date.now() - startedAt > timeoutMs) {
         throw new SolanaRpcError(
