@@ -25,6 +25,10 @@ import {
   publishTermsToCompanion,
 } from "../../lib/terms-store";
 import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../../lib/creation-templates";
+import {
   MAX_OUTCOMES,
   SYS_PROGRAM_ID,
   WSOL_MINT,
@@ -38,9 +42,11 @@ import {
 } from "../../solana";
 import { useI18n } from "../Providers";
 import {
+  AdvancedSettingsDetails,
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   OutcomeBadges,
   ProvenanceDetails,
@@ -503,6 +509,25 @@ export function SolanaPoolDesk() {
       !pending,
   );
 
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "pool",
+      family: "solana",
+      nowSec: solanaClockNow,
+      dict,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setNumOutcomesInput(String(draft.outcomes.length));
+    setOutcomeLabels(draft.outcomes);
+    setBettingCloseTime(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.solanaResolverPatch }));
+  };
+
   const updateOutcome = (index: number, value: string) => {
     setOutcomeLabels((previous) => {
       const next = previous.slice();
@@ -760,6 +785,7 @@ export function SolanaPoolDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.solana.desks.common.termsTitleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -826,31 +852,36 @@ export function SolanaPoolDesk() {
           </StudioGroup>
 
           <StudioGroup>
-            <Field
-              label={dict.solana.desks.pool.gateSignerLabel}
-              hint={dict.solana.desks.pool.gateSignerHint}
-              error={gateSignerError}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedAccessHint}
+              autoOpen={gateSignerInput.trim() !== "" || gateSignerError !== null}
             >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-              {connected ? (
-                <button
-                  type="button"
-                  onClick={() => setGateSignerInput(connected)}
-                  className={`${SMALL_BUTTON_CLASS} mt-1 max-w-full`}
-                >
-                  <span className="truncate">
-                    {`${dict.solana.wallet.account}: ${connected}`}
-                  </span>
-                </button>
-              ) : null}
-            </Field>
+              <Field
+                label={dict.solana.desks.pool.gateSignerLabel}
+                hint={dict.solana.desks.pool.gateSignerHint}
+                error={gateSignerError}
+              >
+                <input
+                  type="text"
+                  value={gateSignerInput}
+                  onChange={(event) => setGateSignerInput(event.target.value)}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+                {connected ? (
+                  <button
+                    type="button"
+                    onClick={() => setGateSignerInput(connected)}
+                    className={`${SMALL_BUTTON_CLASS} mt-1 max-w-full`}
+                  >
+                    <span className="truncate">
+                      {`${dict.solana.wallet.account}: ${connected}`}
+                    </span>
+                  </button>
+                ) : null}
+              </Field>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           {termsPayload ? (
@@ -1089,38 +1120,43 @@ export function SolanaPoolDesk() {
             </Card>
           ) : null}
           <StudioGroup>
-            <Field
-              label={dict.solana.desks.common.seedLabel}
-              hint={dict.solana.desks.common.seedHint}
-              error={seedError}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedSeedHint}
+              autoOpen={seedError !== null || poolSeed === null}
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={poolSeedInput}
-                  onChange={(event) => setPoolSeedInput(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button type="button" onClick={() => setPoolSeedInput(randomUint64().toString())} className={SECONDARY_BUTTON_CLASS}>
-                  {dict.solana.desks.common.randomSeed}
-                </button>
-              </div>
-            </Field>
-            <ProvenanceDetails
-              entries={[
-                {
-                  label: dict.solana.desks.pool.derivedPoolPdaLabel,
-                  value: poolPda ?? dict.common.none,
-                },
-                {
-                  label: dict.solana.desks.pool.derivedVaultPdaLabel,
-                  value: vaultPda ?? dict.common.none,
-                },
-              ]}
-            />
+              <Field
+                label={dict.solana.desks.common.seedLabel}
+                hint={dict.solana.desks.common.seedHint}
+                error={seedError}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={poolSeedInput}
+                    onChange={(event) => setPoolSeedInput(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                  />
+                  <button type="button" onClick={() => setPoolSeedInput(randomUint64().toString())} className={SECONDARY_BUTTON_CLASS}>
+                    {dict.solana.desks.common.randomSeed}
+                  </button>
+                </div>
+              </Field>
+              <dl className="divide-y divide-[var(--border)] border-t border-[var(--border)] text-xs">
+                <DataRow label={dict.solana.desks.pool.derivedPoolPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {poolPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+                <DataRow label={dict.solana.desks.pool.derivedVaultPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {vaultPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+              </dl>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           <StudioGroup>

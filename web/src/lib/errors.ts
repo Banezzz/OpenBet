@@ -10,6 +10,7 @@ import { OptimisticBondResolverABI } from "../abi/OptimisticBondResolver";
 import { SocialMultisigResolverABI } from "../abi/SocialMultisigResolver";
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
+import { isUserRejectedError } from "./wallet-rejection";
 
 export type TargetKind = "core" | "pool" | "order";
 
@@ -24,6 +25,16 @@ const SHARED_ERROR_ABI = [
 const CORE_ERROR_ABI = [...OpenBetCoreABI, ...SHARED_ERROR_ABI] as const;
 const POOL_ERROR_ABI = [...OpenBetPoolABI, ...SHARED_ERROR_ABI] as const;
 const ORDER_ERROR_ABI = [...OpenBetOrderABI, ...SHARED_ERROR_ABI] as const;
+/** Every OpenBet market, resolver, router and ERC-20 custom error. */
+const ALL_ERROR_ABI = [
+  ...OpenBetCoreABI,
+  ...OpenBetPoolABI,
+  ...OpenBetOrderABI,
+  ...SHARED_ERROR_ABI,
+] as const;
+const KNOWN_CUSTOM_ERROR_NAMES: ReadonlySet<string> = new Set(
+  ALL_ERROR_ABI.flatMap((item) => (item.type === "error" ? [item.name] : [])),
+);
 
 const CORE_STATUS_KEYS = ["NONE", "OPEN", "LOCKED", "CANCELLED", "RESOLVED"] as const;
 const POOL_STATUS_KEYS = ["NONE", "OPEN", "RESOLVED"] as const;
@@ -228,6 +239,24 @@ function extractDetail(err: unknown): string {
 }
 
 /**
+ * Returns the decoded revert when `err` (or any nested cause) carries a custom
+ * error declared by the OpenBet market, resolver, router or ERC-20 error ABIs;
+ * Solidity `Error(string)` / `Panic(uint256)` and undecodable payloads yield
+ * `null`. Used to decide whether a pre-send simulation failure is a genuine
+ * contract rejection worth surfacing before the wallet prompt.
+ */
+export function extractKnownOpenBetRevert(
+  err: unknown,
+): { errorName: string; args: readonly unknown[] } | null {
+  try {
+    const decoded = extractRevertError(err, ALL_ERROR_ABI as unknown as typeof CORE_ERROR_ABI);
+    return decoded && KNOWN_CUSTOM_ERROR_NAMES.has(decoded.errorName) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Decodes a viem/wagmi/EVM revert into a localized message. Core and Pool use
  * different ABIs so InvalidStatus(uint8,uint8) maps expected/actual to
  * BetStatus for "core" and PoolStatus for "pool" even though the selector is
@@ -245,6 +274,8 @@ export function decodeOpenBetError(
         ? ORDER_ERROR_ABI
         : POOL_ERROR_ABI;
   try {
+    if (isUserRejectedError(err)) return dict.txToast.userRejected;
+
     const decoded = extractRevertError(err, abi);
     if (decoded && decoded.errorName !== "Error" && decoded.errorName !== "Panic") {
       const formatted = formatDecodedError(decoded, targetKind, dict);

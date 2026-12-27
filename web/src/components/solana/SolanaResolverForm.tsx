@@ -39,6 +39,7 @@ import { deriveWitnessSetPda } from "../../solana/pda";
 import { formatUtcTimestamp } from "../guards";
 import { useI18n } from "../Providers";
 import {
+  AdvancedSettingsDetails,
   CHECKBOX_CLASS,
   READOUT_CLASS,
   ResolverOptionCard,
@@ -1633,7 +1634,7 @@ export function SolanaResolverForm({
                     placeholder={dict.solana.witness.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                   <button
                     type="button"
@@ -1869,7 +1870,7 @@ export function SolanaResolverForm({
                     placeholder={dict.solana.witness.witnessPlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${INPUT_CLASS} font-mono-tabular`}
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                   />
                 </Field>
                 <Field label={dict.solana.witness.witnessCountLabel}>
@@ -1902,7 +1903,7 @@ export function SolanaResolverForm({
                       placeholder={dict.solana.witness.witnessPlaceholder}
                       spellCheck={false}
                       autoComplete="off"
-                      className={`${INPUT_CLASS} font-mono-tabular`}
+                      className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
                     />
                     <button
                       type="button"
@@ -2044,22 +2045,6 @@ export function SolanaResolverForm({
                 ))}
               </select>
             </Field>
-            <Field
-              label={dict.solana.pyth.expectedExpoLabel}
-              hint={dict.solana.pyth.targetPriceHint}
-            >
-              <input
-                type="text"
-                inputMode="numeric"
-                value={String(value.expectedExpo ?? "")}
-                onChange={(event) =>
-                  update({ expectedExpo: event.target.value })
-                }
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
             <Field label={dict.solana.pyth.targetPriceLabel}>
               <input
                 type="text"
@@ -2073,48 +2058,77 @@ export function SolanaResolverForm({
                 className={`${INPUT_CLASS} font-mono-tabular`}
               />
             </Field>
-            <Field
-              label={dict.solana.pyth.maxConfLabel}
-              hint={dict.solana.pyth.maxConfHint}
-            >
-              <input
-                type="text"
-                inputMode="numeric"
-                value={String(value.maxConf ?? "")}
-                onChange={(event) => update({ maxConf: event.target.value })}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field label={dict.solana.pyth.maxStalenessLabel}>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={String(value.maxStaleness ?? "")}
-                onChange={(event) =>
-                  update({ maxStaleness: event.target.value })
-                }
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
-            <Field label={dict.solana.pyth.touchChallengeWindowLabel}>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={touchMode ? String(value.touchChallengeWindow ?? "") : "0"}
-                disabled={!touchMode}
-                onChange={(event) =>
-                  update({ touchChallengeWindow: event.target.value })
-                }
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
           </div>
+
+          <AdvancedSettingsDetails
+            hint={dict.creationTemplates.advancedOracleHint}
+            autoOpen={
+              String(value.expectedExpo ?? "-8").trim() !== "-8" ||
+              String(value.maxConf ?? "500000000").trim() !== "500000000" ||
+              String(value.maxStaleness ?? "3600").trim() !== "3600" ||
+              touchMode
+            }
+          >
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field
+                label={dict.solana.pyth.expectedExpoLabel}
+                hint={dict.solana.pyth.targetPriceHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.expectedExpo ?? "")}
+                  onChange={(event) =>
+                    update({ expectedExpo: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field
+                label={dict.solana.pyth.maxConfLabel}
+                hint={dict.solana.pyth.maxConfHint}
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.maxConf ?? "")}
+                  onChange={(event) => update({ maxConf: event.target.value })}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.solana.pyth.maxStalenessLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={String(value.maxStaleness ?? "")}
+                  onChange={(event) =>
+                    update({ maxStaleness: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+              <Field label={dict.solana.pyth.touchChallengeWindowLabel}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={touchMode ? String(value.touchChallengeWindow ?? "") : "0"}
+                  disabled={!touchMode}
+                  onChange={(event) =>
+                    update({ touchChallengeWindow: event.target.value })
+                  }
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </div>
+          </AdvancedSettingsDetails>
 
           <Field
             label={dict.solana.pyth.priceUpdateAccountLabel}

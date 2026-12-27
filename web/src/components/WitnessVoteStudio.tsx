@@ -25,12 +25,13 @@ import {
 } from "../lib";
 import { decodeOpenBetError } from "../lib/errors";
 import { useChainTimestamp, useDeploymentOverride, useI18n } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import { useRuntimeEndpoints } from "./runtime-settings";
 import {
   parseAddressField,
   parseSignatureHex,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   Card,
   CopyButton,
@@ -583,7 +584,7 @@ export function WitnessVoteStudio({
       const encodedProof = encodeMultisigProof(proof);
       const hash =
         kind === "core"
-          ? await walletClient.writeContract({
+          ? await simulateAndWriteContract(publicClient, walletClient, {
               account: address,
               address: coreAddress,
               abi: OpenBetCoreABI,
@@ -591,14 +592,14 @@ export function WitnessVoteStudio({
               args: [marketId, encodedProof],
             })
           : kind === "pool"
-            ? await walletClient.writeContract({
+            ? await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetPoolABI,
                 functionName: "resolve",
                 args: [marketId, encodedProof],
               })
-            : await walletClient.writeContract({
+            : await simulateAndWriteContract(publicClient, walletClient, {
                 account: address,
                 address: coreAddress,
                 abi: OpenBetOrderABI,
@@ -721,6 +722,7 @@ export function WitnessVoteStudio({
             </p>
           ) : null}
           {signError ? <InlineAlert tone="strong">{signError}</InlineAlert> : null}
+          <UndeployedSmartWalletAlert chainId={chainId} />
           {erc6492Warning ? (
             <InlineAlert
               tone="strong"

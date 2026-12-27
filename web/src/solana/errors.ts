@@ -9,6 +9,7 @@
 
 import { formatTemplate } from "../i18n/index";
 import type { TranslationDictionary } from "../i18n/types";
+import { isUserRejectedError } from "../lib/wallet-rejection";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   BPF_UPGRADEABLE_LOADER_ID,
@@ -272,6 +273,8 @@ export function decodeSolanaOpenBetError(
   dict: TranslationDictionary,
   expectedProgramId?: string,
 ): string {
+  if (isUserRejectedError(error)) return dict.txToast.userRejected;
+
   const code = extractSolanaOpenBetErrorCode(error, expectedProgramId);
   if (code !== null) {
     const name = getOpenBetSolanaErrorName(code);

@@ -24,6 +24,10 @@ import {
   publishTermsToCompanion,
 } from "../../lib/terms-store";
 import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../../lib/creation-templates";
+import {
   SYS_PROGRAM_ID,
   WSOL_DECIMALS,
   WSOL_MINT,
@@ -45,9 +49,11 @@ import {
 } from "../guards";
 import { useI18n } from "../Providers";
 import {
+  AdvancedSettingsDetails,
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   ProvenanceDetails,
   StakeReadout,
@@ -450,6 +456,25 @@ export function SolanaCoreDesk() {
       !pending,
   );
 
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "core",
+      family: "solana",
+      nowSec: clockNow,
+      dict,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setOutcome1(draft.outcomes[0] ?? "");
+    setOutcome2(draft.outcomes[1] ?? "");
+    setAcceptDeadline(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.solanaResolverPatch }));
+  };
+
   const handleRandomSeed = () => {
     setBetSeedInput(randomUint64Decimal());
   };
@@ -751,6 +776,7 @@ export function SolanaCoreDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.solana.desks.common.termsTitleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -1035,38 +1061,43 @@ export function SolanaCoreDesk() {
             </Card>
           ) : null}
           <StudioGroup>
-            <Field
-              label={dict.solana.desks.common.seedLabel}
-              hint={dict.solana.desks.common.seedHint}
-              error={parsedSeed === null ? dict.solana.tx.invalidSeed : undefined}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedSeedHint}
+              autoOpen={parsedSeed === null}
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={betSeedInput}
-                  onChange={(event) => setBetSeedInput(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button type="button" onClick={handleRandomSeed} className={SECONDARY_BUTTON_CLASS}>
-                  {dict.solana.desks.common.randomSeed}
-                </button>
-              </div>
-            </Field>
-            <ProvenanceDetails
-              entries={[
-                {
-                  label: dict.solana.desks.core.derivedBetPdaLabel,
-                  value: pdaPreview?.betPda ?? dict.common.none,
-                },
-                {
-                  label: dict.solana.desks.core.derivedVaultPdaLabel,
-                  value: pdaPreview?.vaultPda ?? dict.common.none,
-                },
-              ]}
-            />
+              <Field
+                label={dict.solana.desks.common.seedLabel}
+                hint={dict.solana.desks.common.seedHint}
+                error={parsedSeed === null ? dict.solana.tx.invalidSeed : undefined}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={betSeedInput}
+                    onChange={(event) => setBetSeedInput(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                  />
+                  <button type="button" onClick={handleRandomSeed} className={SECONDARY_BUTTON_CLASS}>
+                    {dict.solana.desks.common.randomSeed}
+                  </button>
+                </div>
+              </Field>
+              <dl className="divide-y divide-[var(--border)] border-t border-[var(--border)] text-xs">
+                <DataRow label={dict.solana.desks.core.derivedBetPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {pdaPreview?.betPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+                <DataRow label={dict.solana.desks.core.derivedVaultPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {pdaPreview?.vaultPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+              </dl>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           <StudioGroup>

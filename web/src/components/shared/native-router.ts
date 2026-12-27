@@ -12,7 +12,7 @@ import {
   type PlannedEvmCall,
   type SplitPermitSignature,
 } from "../../lib";
-import { isContractDeployed, waitForSuccessfulReceipt } from "../tx";
+import { isContractDeployed, preflightEvmCall, waitForSuccessfulReceipt } from "../tx";
 
 export interface CheckNativeRouterBindingParams {
   publicClient: PublicClient | null | undefined;
@@ -171,6 +171,12 @@ export async function sendPlannedCall(params: {
   call: PlannedEvmCall;
 }): Promise<TransactionReceipt> {
   const { walletClient, publicClient, account, call } = params;
+  await preflightEvmCall(publicClient, {
+    account,
+    to: call.to,
+    data: call.data,
+    ...(call.value !== undefined ? { value: BigInt(call.value) } : {}),
+  });
   const hash = await walletClient.sendTransaction({
     account,
     chain: walletClient.chain,

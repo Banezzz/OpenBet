@@ -38,6 +38,10 @@ import {
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
 import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../lib/creation-templates";
+import {
   readStoredEndpointOverrides,
   trackLocalEvmMarket,
   useRuntimeEndpoints,
@@ -59,7 +63,7 @@ import {
   type ResolverFormState,
   type ResolverResolution,
 } from "./guards";
-import { waitForSuccessfulReceipt } from "./tx";
+import { simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   CreationStepRail,
   CreationStudioShell,
@@ -76,6 +80,7 @@ import {
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   EvmCollateralField,
   ProvenanceDetails,
@@ -382,6 +387,25 @@ export function CoreDesk() {
     termsPayload: NonNullable<typeof termsPayload>;
   } | null>(null);
 
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "core",
+      family: "evm",
+      nowSec: chainNow,
+      dict,
+      chainId: activeChainId,
+      evmSamples: samples,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setAcceptDeadline(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.evmResolverPatch }));
+  };
+
   const handleSwitchNetwork = async () => {
     setError(null);
     try {
@@ -655,7 +679,7 @@ export function CoreDesk() {
                 call.to.toLowerCase() === coreAddress.toLowerCase() &&
                 call.data === createBetData
               ) {
-                const hash = await walletClient.writeContract({
+                const hash = await simulateAndWriteContract(publicClient, walletClient, {
                   account: connected,
                   address: coreAddress,
                   abi: OpenBetCoreABI,
@@ -913,6 +937,7 @@ export function CoreDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.terms.titleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}

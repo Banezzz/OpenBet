@@ -63,6 +63,7 @@ import {
   useDeploymentOverride,
   useI18n,
 } from "./Providers";
+import { UndeployedSmartWalletAlert } from "./shared/SmartWalletDeploymentAlert";
 import {
   useChainlinkFeed,
   useContractSupportedEvmTokens,
@@ -83,7 +84,7 @@ import {
   shouldShowManualPayloadInput,
   timestampToDateTimeLocal,
 } from "./guards";
-import { isContractDeployed, waitForSuccessfulReceipt } from "./tx";
+import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
   ShareLinkCard,
@@ -119,6 +120,7 @@ import {
   type MarketLifecycleStage,
 } from "./CoreBetDetail";
 import { OptimisticBondStudio, ToggleCard } from "./OptimisticBondStudio";
+import { NotifyBell } from "./NotifyBell";
 import { WitnessVoteStudio } from "./WitnessVoteStudio";
 import {
   buildShareUrl,
@@ -1225,7 +1227,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
               call.to.toLowerCase() === market.contract.toLowerCase() &&
               call.data === fillOrderData
             ) {
-              const hash = await walletClient.writeContract({
+              const hash = await simulateAndWriteContract(publicClient, walletClient, {
                 account: connected,
                 address: market.contract,
                 abi: OpenBetOrderABI,
@@ -1297,7 +1299,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,
@@ -1321,7 +1323,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("void-unmatched");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetOrderABI,
@@ -1379,7 +1381,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,
@@ -1403,7 +1405,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
     if (!connected || !walletClient || !publicClient || writeBlocked) return;
     setPendingAction("timeout-void");
     try {
-      const hash = await walletClient.writeContract({
+      const hash = await simulateAndWriteContract(publicClient, walletClient, {
         account: connected,
         address: market.contract,
         abi: OpenBetOrderABI,
@@ -1453,7 +1455,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
         }
       }
       if (!routed) {
-        const hash = await walletClient.writeContract({
+        const hash = await simulateAndWriteContract(publicClient, walletClient, {
           account: connected,
           address: market.contract,
           abi: OpenBetOrderABI,
@@ -1947,6 +1949,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
             ? dict.wallet.unverifiedContractBadge
             : classificationLabel(classification, dict)}
         </StatusPill>
+        <NotifyBell market={market} />
       </MarketDetailTopBar>
 
       {mismatch ? networkAlert : null}
@@ -2124,6 +2127,7 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
                   value={inviteDeadlineLocal}
                   onChange={setInviteDeadlineLocal}
                 />
+                <UndeployedSmartWalletAlert chainId={market.chainId} />
                 {inviteErc6492 ? (
                   <InlineAlert
                     tone="strong"

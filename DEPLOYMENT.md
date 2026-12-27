@@ -842,6 +842,10 @@ never be committed to `deployments/*.json` or `web/src/config/*.json`.
 | `OPENBET_COMPANION_POLL_MS` | `companion-server.mjs` | Default indexer poll interval in ms (default `15000`, `0` disables). |
 | `OPENBET_COMPANION_WRITE_RATE_LIMIT` | `companion-server.mjs` | Per-IP write budget per minute (default `60`). |
 | `OPENBET_COMPANION_MAX_TICKETS_PER_MARKET` | `companion-server.mjs` | Per-market stored ticket cap (default `128`). |
+| `OPENBET_VAPID_PUBLIC_KEY` | `companion-server.mjs` | Optional VAPID P-256 public key (base64url); enables Web Push together with private key and subject (see Section 9.2). |
+| `OPENBET_VAPID_PRIVATE_KEY` | `companion-server.mjs` | Optional VAPID P-256 private key (base64url, keep secret). |
+| `OPENBET_VAPID_SUBJECT` | `companion-server.mjs` | `mailto:` or `https:` contact URI presented in VAPID headers. |
+| `OPENBET_WEB_URL` | `companion-server.mjs` | Public frontend base URL (including `NEXT_PUBLIC_BASE_PATH`) used to build push notification links. |
 | `KEEPER_DRY_RUN` | `keeper.mjs` | Set `true`/`1` to force simulation-only cycles. |
 | `KEEPER_INTERVAL_MS` | `keeper.mjs` | Default `--loop` interval in ms (default `15000`). |
 | `KEEPER_LOCK_FILE` | `keeper.mjs` | Default single-instance lockfile path. |
@@ -894,3 +898,72 @@ OpenBet v1.2 keeps the adminless, immutable v1/v1.1 contracts and adds the follo
 ```bash
 node formal/verify-statechart.mjs --check
 ```
+
+---
+
+## 9. Installable PWA & Optional Web Push Notifications
+
+The static frontend ships as an installable Progressive Web App (PWA) with an offline app shell and optional per-market Web Push notifications dispatched by the Companion server. Both features are additive and preserve the static, adminless deployment model.
+
+### 9.1 Progressive Web App (PWA) hosting & caching
+
+`npm --prefix web run build` runs `next build && node scripts/build-sw.mjs`, writing `web/out/sw.js` alongside the relative `web/out/manifest.webmanifest` and icon set (`web/out/icons/`).
+
+- **HTTPS requirement**: Browsers only register service workers and offer PWA installation in a secure context (`https://`, or `http://localhost` / `http://127.0.0.1` for local testing). Plain HTTP deployments continue to work as a normal web app without service worker caching or push notifications. Local dev servers (`npm --prefix web run dev`) never register the service worker so HMR stays cache-free.
+- **Subpath deployments (`NEXT_PUBLIC_BASE_PATH`)**: Both `manifest.webmanifest` (`id`, `start_url`, `scope`, icons, and shortcuts) and `sw.js` resolve every asset against the manifest URL / `self.registration.scope`. Rebuilding with `NEXT_PUBLIC_BASE_PATH=/OpenBet npm --prefix web run build` scopes the worker to `/OpenBet/` and rewrites HTML `<link>` tags automatically without extra server rewrites.
+- **Caching & update behaviour**:
+  - **Precache**: `index.html`, `404.html`, `manifest.webmanifest`, icons, and all `_next/static/**` files (excluding `.map` and `.LICENSE.txt`) are precached under a deterministic content-hashed cache name (`openbet-precache-<version>`). Old `openbet-*` caches are purged on `activate`.
+  - **Navigations**: network-first, falling back to the cached shell (`index.html`, ignoring the query string) when offline so bookmarked or deep-linked market views still load the shell.
+  - **Immutable assets**: `_next/static/*` is served cache-first; shell assets use network-with-cache-fallback.
+  - **Strict bypass**: all non-`GET` requests, cross-origin requests (EVM/Solana RPCs, Companion API, block explorers, wallets), and out-of-scope same-origin paths bypass the service worker completely and are never cached.
+  - **User-controlled updates**: a new service worker waits until the user confirms the in-app update banner, which posts `{ type: "SKIP_WAITING" }` and reloads cleanly—never interrupting an in-progress wallet signature or form.
+- **Verifying installability**:
+  1. Build and serve `web/out/` over HTTPS (or `http://127.0.0.1`).
+  2. Open Chrome/Edge DevTools → **Application → Manifest** and confirm `manifest.webmanifest` loads with `display: standalone`, valid `192x192`, `512x512`, and `maskable` icons, and no installability warnings.
+  3. Under **Application → Service Workers**, confirm `sw.js` is activated and controlling the scope (`/` or `<NEXT_PUBLIC_BASE_PATH>/`), then toggle **Offline** and reload to verify the offline banner and cached shell.
+  4. Automated verification: run `npx --prefix web playwright test e2e/pwa.spec.ts`.
+
+### 9.2 Optional Companion Web Push (VAPID)
+
+Market detail views (EVM and Solana Core, Pool, and Order) include a **Notify me** toggle (`NotifyBell`) that subscribes the browser to Companion lifecycle notifications (accepted, filled, pool activity, expiry reached, resolve deadline within one hour, resolved, voided, cancelled).
+
+Web Push is **disabled by default** (`GET /v1/push/config` returns `{ "enabled": false, "publicKey": null }`, and subscribe/unsubscribe return `503`) until all three VAPID variables are configured.
+
+#### Generate VAPID keys
+
+```bash
+npx --prefix web web-push generate-vapid-keys
+```
+
+Store the generated private key as a server secret—never commit it to Git or expose it in `NEXT_PUBLIC_*` variables.
+
+#### Companion environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `OPENBET_VAPID_PUBLIC_KEY` | Yes (to enable) | Base64url uncompressed P-256 public key served by `GET /v1/push/config`. |
+| `OPENBET_VAPID_PRIVATE_KEY` | Yes (to enable) | Base64url 32-byte P-256 private key used by the Companion to sign VAPID JWTs. |
+| `OPENBET_VAPID_SUBJECT` | Yes (to enable) | `mailto:` or `https:` contact URI identifying the Companion operator to push services. |
+| `OPENBET_WEB_URL` | Recommended | Public frontend URL including any `NEXT_PUBLIC_BASE_PATH` (e.g. `https://openbet.example` or `https://<user>.github.io/OpenBet`), used to build deep links opened when a user taps a notification. |
+
+Example launch:
+
+```bash
+export OPENBET_VAPID_PUBLIC_KEY="<public-key>"
+export OPENBET_VAPID_PRIVATE_KEY="<private-key>"
+export OPENBET_VAPID_SUBJECT="mailto:ops@example.com"
+export OPENBET_WEB_URL="https://openbet.example"
+
+node web/scripts/companion-server.mjs \
+  --host 127.0.0.1 \
+  --port 8787 \
+  --db ./companion.sqlite \
+  --evm-rpc 8453=https://mainnet.base.org \
+  --evm-deployment web/src/config/deployments.json
+```
+
+#### Privacy, security, and platform notes
+
+- **Minimal stored metadata**: The Companion SQLite tables (`push_subscriptions`, `push_watches`, `push_deliveries`) store only the browser push endpoint, its `p256dh`/`auth` encryption keys, the user's UI locale, and the watched market references. No wallet addresses, balances, signatures, or identities are required or stored.
+- **SSRF & scope guards**: `POST /v1/push/subscribe` accepts only `https://` endpoints on standard browser push service hosts (`fcm.googleapis.com`, `*.push.services.mozilla.com`, `*.push.apple.com`, `*.notify.windows.com`) with no userinfo or non-443 ports, and `sw.js` rejects any out-of-scope or cross-origin notification click URL.
+- **iOS / iPadOS 16.4+ requirement**: Apple restricts Web Push to Home Screen web apps. On iPhone and iPad, users must first install OpenBet via Safari's **Share → Add to Home Screen** flow and open the installed app before turning on notifications; the UI surfaces this guidance automatically when opened in a regular Safari tab.

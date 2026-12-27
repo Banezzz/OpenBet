@@ -24,6 +24,10 @@ import {
   publishTermsToCompanion,
 } from "../../lib/terms-store";
 import {
+  buildCreationTemplateDraft,
+  type CreationTemplateId,
+} from "../../lib/creation-templates";
+import {
   SYS_PROGRAM_ID,
   WSOL_DECIMALS,
   SolanaBlockhashExpiredError,
@@ -46,9 +50,11 @@ import {
 } from "../guards";
 import { useI18n } from "../Providers";
 import {
+  AdvancedSettingsDetails,
   CHECKBOX_CLASS,
   CompanionPublishRow,
   CreationReceipt,
+  CreationTemplateBar,
   DeadlineTimeline,
   ProvenanceDetails,
   StakeReadout,
@@ -562,6 +568,25 @@ export function SolanaOrderDesk() {
         makerFundingAccount !== null),
   );
 
+  const handleApplyTemplate = (id: CreationTemplateId) => {
+    const draft = buildCreationTemplateDraft({
+      id,
+      desk: "order",
+      family: "solana",
+      nowSec: clockNow,
+      dict,
+    });
+    deadlinesInitialized.current = true;
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setOutcome1(draft.outcomes[0] ?? "");
+    setOutcome2(draft.outcomes[1] ?? "");
+    setFillCloseTime(timestampToDateTimeLocal(draft.deadlines.close));
+    setExpiry(timestampToDateTimeLocal(draft.deadlines.expiry));
+    setResolveDeadline(timestampToDateTimeLocal(draft.deadlines.resolve));
+    setResolverState((previous) => ({ ...previous, ...draft.solanaResolverPatch }));
+  };
+
   const handleRandomSeed = () => {
     setOrderSeedInput(randomUint64Decimal());
   };
@@ -888,6 +913,7 @@ export function SolanaOrderDesk() {
 
       <CreationStudioShell rail={<CreationStepRail steps={steps} />} preview={preview}>
         <StudioStep step={steps[0]}>
+          <CreationTemplateBar onSelect={handleApplyTemplate} />
           <Field
             label={dict.solana.desks.common.termsTitleLabel}
             error={title.trim() === "" ? dict.common.invalidInput : undefined}
@@ -935,21 +961,26 @@ export function SolanaOrderDesk() {
           </div>
 
           <StudioGroup>
-            <Field
-              label={dict.order.gateSignerLabel}
-              hint={dict.order.gateSignerHint}
-              error={gateSignerError ?? undefined}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedAccessHint}
+              autoOpen={gateSignerInput.trim() !== "" || gateSignerError !== null}
             >
-              <input
-                type="text"
-                value={gateSignerInput}
-                onChange={(event) => setGateSignerInput(event.target.value)}
-                placeholder={SYS_PROGRAM_ID}
-                spellCheck={false}
-                autoComplete="off"
-                className={`${INPUT_CLASS} font-mono-tabular`}
-              />
-            </Field>
+              <Field
+                label={dict.order.gateSignerLabel}
+                hint={dict.order.gateSignerHint}
+                error={gateSignerError ?? undefined}
+              >
+                <input
+                  type="text"
+                  value={gateSignerInput}
+                  onChange={(event) => setGateSignerInput(event.target.value)}
+                  placeholder={SYS_PROGRAM_ID}
+                  spellCheck={false}
+                  autoComplete="off"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
+                />
+              </Field>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           {termsPayload ? (
@@ -1248,42 +1279,48 @@ export function SolanaOrderDesk() {
           ) : null}
 
           <StudioGroup>
-            <Field
-              label={dict.solana.desks.common.seedLabel}
-              hint={dict.solana.desks.common.seedHint}
-              error={parsedSeed === null ? dict.solana.tx.invalidSeed : undefined}
+            <AdvancedSettingsDetails
+              hint={dict.creationTemplates.advancedSeedHint}
+              autoOpen={parsedSeed === null}
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={orderSeedInput}
-                  onChange={(event) => setOrderSeedInput(event.target.value)}
-                  spellCheck={false}
-                  autoComplete="off"
-                  className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
-                />
-                <button type="button" onClick={handleRandomSeed} className={SECONDARY_BUTTON_CLASS}>
-                  {dict.solana.desks.common.randomSeed}
-                </button>
-              </div>
-            </Field>
-            <ProvenanceDetails
-              entries={[
-                {
-                  label: dict.order.orderIdLabel,
-                  value: pdaPreview?.orderPda ?? dict.common.none,
-                },
-                {
-                  label: dict.solana.program.vaultAuthPdaLabel,
-                  value: pdaPreview?.orderAuthPda ?? dict.common.none,
-                },
-                {
-                  label: dict.solana.program.vaultPdaLabel,
-                  value: pdaPreview?.orderVaultPda ?? dict.common.none,
-                },
-              ]}
-            />
+              <Field
+                label={dict.solana.desks.common.seedLabel}
+                hint={dict.solana.desks.common.seedHint}
+                error={parsedSeed === null ? dict.solana.tx.invalidSeed : undefined}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={orderSeedInput}
+                    onChange={(event) => setOrderSeedInput(event.target.value)}
+                    spellCheck={false}
+                    autoComplete="off"
+                    className={`${INPUT_CLASS} min-w-0 flex-1 font-mono-tabular`}
+                  />
+                  <button type="button" onClick={handleRandomSeed} className={SECONDARY_BUTTON_CLASS}>
+                    {dict.solana.desks.common.randomSeed}
+                  </button>
+                </div>
+              </Field>
+              <dl className="divide-y divide-[var(--border)] border-t border-[var(--border)] text-xs">
+                <DataRow label={dict.order.orderIdLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {pdaPreview?.orderPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+                <DataRow label={dict.solana.program.vaultAuthPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {pdaPreview?.orderAuthPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+                <DataRow label={dict.solana.program.vaultPdaLabel}>
+                  <span className="break-all font-mono-tabular">
+                    {pdaPreview?.orderVaultPda ?? dict.common.none}
+                  </span>
+                </DataRow>
+              </dl>
+            </AdvancedSettingsDetails>
           </StudioGroup>
 
           <StudioGroup>
