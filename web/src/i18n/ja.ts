@@ -1287,6 +1287,18 @@ export const ja: TranslationDictionary = {
       timeout: "タイムアウト無効化へ",
     },
   },
+  outcomeReceipt: {
+    heading: "結果シナリオ明細",
+    ifYouWin: "勝利時",
+    ifVoidOrTimeout: "無効 / 期限切れ時",
+    netProfitInline: "純利益 {profit}",
+    totalInline: "（合計 {total}）",
+    fullRefundInline: "{refund} 全額返金",
+    volatileSettlementDisclaimer: "ネイティブ ETH/SOL で決済されます — コイン建の払戻数量は市場価格で変わりません。",
+    poolIrreversibleNote: "プールのステークは確定までロックされ、締切前のキャンセルはできません。",
+    coreLockNote: "受諾すると双方のステークが精算までエスクローにロックされます。",
+    orderLockNote: "約定した枠は精算までロックされ、キャンセルできません。",
+  },
   errors: {
     ZeroAddress: "必須のアドレスにゼロアドレスは指定できません。",
     ZeroAmount: "数量は 0 より大きい必要があります。",

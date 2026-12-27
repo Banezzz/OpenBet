@@ -1281,6 +1281,18 @@ export const ko: TranslationDictionary = {
       timeout: "시간 초과 무효화",
     },
   },
+  outcomeReceipt: {
+    heading: "결과 시나리오 요약",
+    ifYouWin: "승리 시",
+    ifVoidOrTimeout: "무효 / 시간 초과 시",
+    netProfitInline: "순수익 {profit}",
+    totalInline: "(총 {total})",
+    fullRefundInline: "{refund} 전액 환불",
+    volatileSettlementDisclaimer: "네이티브 ETH/SOL로 정산됩니다 — 코인 지급 수량은 시장 가격에 따라 변하지 않습니다.",
+    poolIrreversibleNote: "풀 스테이크는 정산까지 잠기며 마감 전 취소할 수 없습니다.",
+    coreLockNote: "수락하면 양측 스테이크가 정산까지 에스크로에 잠깁니다.",
+    orderLockNote: "체결된 수량은 정산까지 잠기며 취소할 수 없습니다.",
+  },
   errors: {
     ZeroAddress: "필수 주소는 0 주소일 수 없습니다.",
     ZeroAmount: "수량은 0보다 커야 합니다.",

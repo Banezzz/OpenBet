@@ -1241,6 +1241,18 @@ export const zhCN: TranslationDictionary = {
       timeout: "触发超时流局",
     },
   },
+  outcomeReceipt: {
+    heading: "结果情景账单",
+    ifYouWin: "如果你获胜",
+    ifVoidOrTimeout: "若流局 / 超时",
+    netProfitInline: "{profit} 净收益",
+    totalInline: "（总计 {total}）",
+    fullRefundInline: "全额退还 {refund}",
+    volatileSettlementDisclaimer: "以原生 ETH/SOL 结算 — 币本位赔付不随市场法币价格变动。",
+    poolIrreversibleNote: "彩池筹码在裁决前持续锁定，封盘前不支持撤单。",
+    coreLockNote: "接受后双方筹码将锁定在托管合约中直至结算。",
+    orderLockNote: "成交份额将锁定至结算，不支持撤销。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "数量必须大于零。",

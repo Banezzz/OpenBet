@@ -1293,6 +1293,18 @@ export const en: TranslationDictionary = {
       timeout: "Trigger timeout void",
     },
   },
+  outcomeReceipt: {
+    heading: "Outcome summary",
+    ifYouWin: "If you win",
+    ifVoidOrTimeout: "If void / timeout",
+    netProfitInline: "{profit} net",
+    totalInline: "({total} total)",
+    fullRefundInline: "{refund} full refund",
+    volatileSettlementDisclaimer: "Settled in native ETH/SOL — coin payout does not change with market price.",
+    poolIrreversibleNote: "Pool stakes lock until resolution — no cancellation before close.",
+    coreLockNote: "Accepting locks both stakes in escrow until settlement.",
+    orderLockNote: "Filled slices lock until settlement and cannot be cancelled.",
+  },
   errors: {
     ZeroAddress: "A required address must not be the zero address.",
     ZeroAmount: "The amount must be greater than zero.",

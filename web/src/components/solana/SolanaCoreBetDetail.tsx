@@ -92,6 +92,7 @@ import {
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2600,6 +2601,14 @@ function SolanaCoreBetDetailContent({
                 onChange={setAcceptNativeSol}
               />
             ) : null}
+            <OutcomeReceiptPreview
+              stake={bet.takerStake}
+              totalPayoutOnWin={bet.makerStake + bet.takerStake}
+              refundOnVoid={bet.takerStake}
+              decimals={liveDecimals}
+              symbol={collateralSymbol ?? ""}
+              irreversibleNote={dict.outcomeReceipt.coreLockNote}
+            />
             <button
               type="button"
               onClick={() => void handleAccept()}

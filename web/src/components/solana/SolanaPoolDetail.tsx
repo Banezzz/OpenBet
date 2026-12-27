@@ -23,6 +23,7 @@ import {
   formatTokenAmount,
   parseTokenAmount,
 } from "../../lib/math";
+import { computePoolOutcomeReceiptMath } from "../../lib/fiat-reference";
 import { isAddressInList } from "../../lib/market-role";
 import {
   getCachedTermsPayload,
@@ -75,6 +76,7 @@ import {
 import { useI18n } from "../Providers";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
@@ -2147,6 +2149,28 @@ export function SolanaPoolDetail({
               })}
             </InlineAlert>
           ) : null}
+          {(() => {
+            const poolReceipt =
+              parsedBetAmount !== null && parsedBetAmount > 0n
+                ? computePoolOutcomeReceiptMath({
+                    additionalStake: parsedBetAmount,
+                    existingUserOutcomeStake: currentUserOutcomeStake,
+                    existingUserTotalStake: userTotalStake,
+                    existingOutcomePool: currentOutcomePool,
+                    existingTotalPool: pool.totalPool,
+                  })
+                : null;
+            return poolReceipt ? (
+              <OutcomeReceiptPreview
+                stake={poolReceipt.stake}
+                totalPayoutOnWin={poolReceipt.totalPayoutOnWin}
+                refundOnVoid={poolReceipt.refundOnVoid}
+                decimals={decimals}
+                symbol={collateralSymbol ?? ""}
+                irreversibleNote={dict.outcomeReceipt.poolIrreversibleNote}
+              />
+            ) : null;
+          })()}
           <button
             type="button"
             onClick={() => void handlePlaceBet()}

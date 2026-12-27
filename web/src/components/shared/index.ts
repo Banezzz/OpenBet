@@ -50,6 +50,8 @@ export {
   ResolutionRulesDisclosure,
 } from "./RoleContextBanner";
 export type { RoleContextBannerProps } from "./RoleContextBanner";
+export { OutcomeReceiptPreview } from "./OutcomeReceiptPreview";
+export type { OutcomeReceiptPreviewProps } from "./OutcomeReceiptPreview";
 export {
   useCompanionLiveSync,
   buildEvmLiveMarketKey,

@@ -92,6 +92,7 @@ import {
   ChallengeCountdownBanner,
   LiveSyncBadge,
   OddsSplitBar,
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -2086,6 +2087,14 @@ export function CoreBetDetail({ market }: { market: ParsedMarketQuery }) {
       {!connected ? (
         <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
       ) : null}
+      <OutcomeReceiptPreview
+        stake={bet.takerStake}
+        totalPayoutOnWin={totalPot}
+        refundOnVoid={bet.takerStake}
+        decimals={decimals}
+        symbol={tokenSymbol}
+        irreversibleNote={dict.outcomeReceipt.coreLockNote}
+      />
       <button
         type="button"
         onClick={() => void handleAccept()}

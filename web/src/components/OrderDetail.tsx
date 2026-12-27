@@ -57,6 +57,7 @@ import {
   resolveTermsForMarket,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { computeOrderOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
@@ -88,6 +89,7 @@ import {
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -1721,6 +1723,28 @@ export function OrderDetail({ market }: { market: ParsedMarketQuery }) {
       {!connected ? (
         <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
       ) : null}
+      {(() => {
+        const orderReceipt =
+          parsedFillAmount !== null &&
+          parsedFillAmount > 0n &&
+          parsedFillAmount <= order.totalTakerStake
+            ? computeOrderOutcomeReceiptMath({
+                fillAmount: parsedFillAmount,
+                totalMakerStake: order.totalMakerStake,
+                totalTakerStake: order.totalTakerStake,
+              })
+            : null;
+        return orderReceipt ? (
+          <OutcomeReceiptPreview
+            stake={orderReceipt.stake}
+            totalPayoutOnWin={orderReceipt.totalPayoutOnWin}
+            refundOnVoid={orderReceipt.refundOnVoid}
+            decimals={decimals}
+            symbol={tokenSymbol}
+            irreversibleNote={dict.outcomeReceipt.orderLockNote}
+          />
+        ) : null;
+      })()}
       <button
         type="button"
         onClick={() => void handleFill()}

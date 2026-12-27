@@ -1240,6 +1240,18 @@ export const zhTW: TranslationDictionary = {
       timeout: "觸發逾時流局",
     },
   },
+  outcomeReceipt: {
+    heading: "結果情境帳單",
+    ifYouWin: "如果你獲勝",
+    ifVoidOrTimeout: "若流局 / 逾時",
+    netProfitInline: "{profit} 淨收益",
+    totalInline: "（總計 {total}）",
+    fullRefundInline: "全額退還 {refund}",
+    volatileSettlementDisclaimer: "以原生 ETH/SOL 結算 — 幣本位賠付不隨市場法幣價格變動。",
+    poolIrreversibleNote: "彩池籌碼在裁決前持續鎖定，封盤前不支援撤單。",
+    coreLockNote: "接受後雙方籌碼將鎖定在託管合約中直至結算。",
+    orderLockNote: "成交份額將鎖定至結算，不支援撤銷。",
+  },
   errors: {
     ZeroAddress: "必填地址不能是零地址。",
     ZeroAmount: "數量必須大於零。",

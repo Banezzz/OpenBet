@@ -1404,5 +1404,20 @@ export interface TranslationDictionary {
       timeout: string;
     };
   };
+  outcomeReceipt: {
+    heading: string;
+    ifYouWin: string;
+    ifVoidOrTimeout: string;
+    /** Placeholder: {profit} */
+    netProfitInline: string;
+    /** Placeholder: {total} */
+    totalInline: string;
+    /** Placeholder: {refund} */
+    fullRefundInline: string;
+    volatileSettlementDisclaimer: string;
+    poolIrreversibleNote: string;
+    coreLockNote: string;
+    orderLockNote: string;
+  };
   errors: ErrorMessages;
 }

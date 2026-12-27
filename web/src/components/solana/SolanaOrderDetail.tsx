@@ -19,6 +19,7 @@ import {
   type ParsedSolanaMarketQuery,
 } from "../../lib/links";
 import { formatTokenAmount, parseTokenAmount } from "../../lib/math";
+import { computeOrderOutcomeReceiptMath } from "../../lib/fiat-reference";
 import { isAddressInList } from "../../lib/market-role";
 import {
   cacheVerifiedTermsPayload,
@@ -97,6 +98,7 @@ import { useI18n } from "../Providers";
 import { NotifyBell } from "../NotifyBell";
 import { useRuntimeEndpoints } from "../runtime-settings";
 import {
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   SlippageSimulatorCard,
@@ -2918,6 +2920,28 @@ function SolanaOrderDetailContent({
               })}
             </InlineAlert>
           ) : null}
+          {(() => {
+            const orderReceipt =
+              parsedFillAmount !== null &&
+              parsedFillAmount > 0n &&
+              parsedFillAmount <= order.totalTakerStake
+                ? computeOrderOutcomeReceiptMath({
+                    fillAmount: parsedFillAmount,
+                    totalMakerStake: order.totalMakerStake,
+                    totalTakerStake: order.totalTakerStake,
+                  })
+                : null;
+            return orderReceipt ? (
+              <OutcomeReceiptPreview
+                stake={orderReceipt.stake}
+                totalPayoutOnWin={orderReceipt.totalPayoutOnWin}
+                refundOnVoid={orderReceipt.refundOnVoid}
+                decimals={liveDecimals}
+                symbol={collateralSymbol ?? ""}
+                irreversibleNote={dict.outcomeReceipt.orderLockNote}
+              />
+            ) : null;
+          })()}
           <button
             type="button"
             onClick={() => void handleFillOrder()}

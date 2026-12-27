@@ -52,6 +52,7 @@ import {
   resolveTermsForMarket,
 } from "../lib/terms-store";
 import { decodeOpenBetError } from "../lib/errors";
+import { computePoolOutcomeReceiptMath } from "../lib/fiat-reference";
 import { isAddressInList } from "../lib/market-role";
 import { trackLocalEvmMarket, useRuntimeEndpoints } from "./runtime-settings";
 import {
@@ -85,6 +86,7 @@ import {
 import { isContractDeployed, simulateAndWriteContract, waitForSuccessfulReceipt } from "./tx";
 import {
   ChallengeCountdownBanner,
+  OutcomeReceiptPreview,
   ResolutionRulesDisclosure,
   RoleContextBanner,
   ShareLinkCard,
@@ -1605,6 +1607,28 @@ export function PoolDetail({ market }: { market: ParsedMarketQuery }) {
       {!connected ? (
         <p className="text-sm text-[var(--muted)]">{dict.wallet.connect}</p>
       ) : null}
+      {(() => {
+        const poolReceipt =
+          parsedBetAmount !== null && parsedBetAmount > 0n
+            ? computePoolOutcomeReceiptMath({
+                additionalStake: parsedBetAmount,
+                existingUserOutcomeStake: existingUserStake,
+                existingUserTotalStake: userTotalStake,
+                existingOutcomePool,
+                existingTotalPool: pool.totalPool,
+              })
+            : null;
+        return poolReceipt ? (
+          <OutcomeReceiptPreview
+            stake={poolReceipt.stake}
+            totalPayoutOnWin={poolReceipt.totalPayoutOnWin}
+            refundOnVoid={poolReceipt.refundOnVoid}
+            decimals={decimals}
+            symbol={tokenSymbol}
+            irreversibleNote={dict.outcomeReceipt.poolIrreversibleNote}
+          />
+        ) : null;
+      })()}
       <button
         type="button"
         onClick={() => void handlePlaceBet()}
